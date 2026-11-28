@@ -349,6 +349,7 @@ async fn status_resource_query_rejects_stale_expected_identity() {
             agent_present: Some(true),
             // agent 进程组聚合(仅 include_processes 时填充)；每 project 一条
             agents: Vec::new(),
+            workspace_disk: None,
         });
 
     // 身份匹配(expected=A,registry=A):资源返回。
@@ -608,6 +609,7 @@ async fn status_endpoint_reports_agent_resource_usage() {
             agent_present: Some(true),
             // agent 进程组聚合(仅 include_processes 时填充)；每 project 一条
             agents: Vec::new(),
+            workspace_disk: None,
         });
 
     let result = post_json(

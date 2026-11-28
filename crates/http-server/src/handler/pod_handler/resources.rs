@@ -12,9 +12,27 @@ use tracing::{debug, error, info, instrument, warn};
 
 use crate::router::AppState;
 use crate::{AppError, HttpResult};
+use rcoder_engine::service::workspace_disk;
 use shared_types::{ComputerPodResourcesQuery, ComputerPodResourcesResponse};
 
 use super::I18nQuery;
+
+/// 这次查询要不要向 agent 要工作区磁盘样本。只有 computer 族、并且跑在 K8s 上才有
+/// agent 侧的样本可要；Docker 形态的磁盘来自运行时的目录统计，不走这条 RPC。
+fn wants_agent_workspace_disk(target: &ResourceTarget) -> bool {
+    target.service_type.is_computer_family()
+        && workspace_disk::deployment_form() == workspace_disk::DeploymentForm::Kubernetes
+}
+
+/// `disk` 字段的 JSON：有值就是那个对象，没有值就是显式的 `null`。两种资源接口
+/// 的每个响应都带这个字段，调用方不用区分"没有这个字段"和"值为空"。
+fn disk_json(disk: Option<shared_types::ComputerWorkspaceDisk>) -> serde_json::Value {
+    disk.map(|disk| serde_json::to_value(&disk))
+        .transpose()
+        .ok()
+        .flatten()
+        .unwrap_or(serde_json::Value::Null)
+}
 
 /// 解析后的查询目标：业务场景 + 该场景下用于定位容器的标识符。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,7 +265,16 @@ fn first_detail_absent(container_id: &str) -> bool {
                     "container_memory_limit_mb": 3954,
                     "container_cpu_limit_cores": 2.0,
                     "uptime_seconds": 3600,
-                    "container_id": "abc123def456"
+                    "container_id": "abc123def456",
+                    "disk": {
+                        "total_bytes": 105089261568_u64,
+                        "used_bytes": 15459790848_u64,
+                        "used_percent": 14.7,
+                        "available_bytes": 89612693504_u64,
+                        "provisioned_bytes": 107374182400_u64,
+                        "source": "volume",
+                        "sampled_at": "2026-11-27T09:00:00Z"
+                    }
                 },
                 "error": null
             })
@@ -271,7 +298,7 @@ fn first_detail_absent(container_id: &str) -> bool {
     tag = "pod",
     operation_id = "computer_pod_resources",
     summary = "查询 Computer 容器资源用量(整个 pod)",
-    description = "按与 /computer/pod/ensure 相同的三字段(service_type + app_id + app_stage)定位容器,返回容器 cgroup v2 级别的 CPU/内存实时用量与创建时设定的资源限额。缺省(不传任何分派字段)= computer-agent-runner,行为与改动前一致;computer-normal-project 与 computer 共容器(标识符 user_id);userapp + app_id + app_stage=dev(缺省) 定位 UserappBuilder 开发容器(有 agent_runner,可返回进程明细与 agents);app_stage=prod 的业务运行 Deployment 没有 agent_runner,返回 ERR_OPERATION_NOT_SUPPORTED;web-agent-runner 用 project_id。与 /computer/agent/status(agent 进程组粒度)互补:容器口径包含 VNC/桌面环境等全部进程。资源字段在采集降级时缺省(None),不报错。"
+    description = "按与 /computer/pod/ensure 相同的三字段(service_type + app_id + app_stage)定位容器,返回容器 cgroup v2 级别的 CPU/内存实时用量与创建时设定的资源限额。缺省(不传任何分派字段)= computer-agent-runner,行为与改动前一致;computer-normal-project 与 computer 共容器(标识符 user_id);userapp + app_id + app_stage=dev(缺省) 定位 UserappBuilder 开发容器(有 agent_runner,可返回进程明细与 agents);app_stage=prod 的业务运行 Deployment 没有 agent_runner,返回 ERR_OPERATION_NOT_SUPPORTED;web-agent-runner 用 project_id。与 /computer/agent/status(agent 进程组粒度)互补:容器口径包含 VNC/桌面环境等全部进程。资源字段在采集降级时缺省(None),不报错。disk 是工作区磁盘信息,字段固定出现:K8s + per-agent 卷是文件系统统计(与容器内 df /home/user 相同)加 PVC 容量 provisioned_bytes;Docker Compose 只有 used_bytes(用户目录已分配空间)和 available_bytes(宿主机该盘可用空间)。容器没在运行、该容器族不支持、或这一轮没取到时 disk 为 null,不影响其它字段;字段含义见 ComputerWorkspaceDisk。"
 )]
 #[instrument(skip(state))]
 pub async fn computer_pod_resources(
@@ -342,6 +369,8 @@ pub async fn computer_pod_resources(
             process_count: None,
             process_groups: None,
             agents: Vec::new(),
+            // 容器没在运行：没有这一轮的磁盘信息，也不延用上一次的。
+            disk: None,
         }));
     }
 
@@ -363,14 +392,17 @@ pub async fn computer_pod_resources(
         AppError::internal_server_error(&format!("Failed to build grpc address: {e}"))
     })?;
 
-    let response = match crate::grpc::status_query::query_container_status_with_options(
+    let response = match crate::grpc::status_query::query_container_status_for_resources(
         &state.grpc_pool,
         &grpc_addr,
         params.user_id.as_deref().unwrap_or_default(),
         &container_info.project_id,
-        None,
         std::time::Duration::from_secs(shared_types::GRPC_CONTAINER_STATUS_TIMEOUT_SECS),
-        params.include_processes.unwrap_or(true),
+        crate::grpc::status_query::ContainerStatusOptions {
+            include_processes: params.include_processes.unwrap_or(true),
+            include_workspace_disk: wants_agent_workspace_disk(&target),
+            ..Default::default()
+        },
     )
     .await
     {
@@ -397,6 +429,8 @@ pub async fn computer_pod_resources(
                 process_count: None,
                 process_groups: None,
                 agents: Vec::new(),
+                // 这一轮查询没成功：没有磁盘信息，不从别处补。
+                disk: None,
             }));
         }
     };
@@ -423,6 +457,18 @@ pub async fn computer_pod_resources(
     }
     let agents: Vec<shared_types::ComputerAgentExecution> =
         response.agents.iter().map(map_agent_execution).collect();
+    // 工作区磁盘：K8s 用 agent 这次带回的样本，Docker 读运行时的目录统计。
+    // 只读内存，不会让这次响应多等一次后台统计。
+    let disk = workspace_disk::observe(
+        &workspace_disk::WorkspaceDiskRequest {
+            runtime: state.runtime(),
+            user_id: &target.identifier,
+            service_type: &target.service_type,
+            container_id: &container_info.container_id,
+        },
+        response.workspace_disk.as_ref(),
+    )
+    .await;
 
     Ok(HttpResult::success(ComputerPodResourcesResponse {
         user_id: params.user_id.clone(),
@@ -440,6 +486,7 @@ pub async fn computer_pod_resources(
         process_count,
         process_groups: groups,
         agents,
+        disk,
     }))
 }
 
@@ -535,7 +582,8 @@ use std::convert::Infallible;
                 agent:{alive,status,cpu_percent,memory_mb},\n\
                 processes?:[{pid,comm,rss_mb,cpu_seconds,group}],\n\
                 agents?:[{project_id,session_id,status,rss_mb,cpu_seconds,process_count}],\n\
-                process_groups?:{infra_rss_mb,platform_rss_mb,workload_rss_mb}}`\n\n\
+                process_groups?:{infra_rss_mb,platform_rss_mb,workload_rss_mb},\n\
+                disk:{total_bytes,used_bytes,used_percent,available_bytes,provisioned_bytes,source,sampled_at} | null}`\n\n\
               **`processes` / `agents` / `process_groups` 仅在 `include_processes=true`（默认 true）时携带**：\n\
               - `processes` 是容器内进程明细（含 cgroup 角色分组 group：infra/platform/workload）；\n\
               - `agents` 是**每个 project 一条**的 agent 进程组聚合（会话级 RSS/CPU/进程数），\n\
@@ -545,6 +593,9 @@ use std::convert::Infallible;
               `usage`——那是 metrics-server 的窗口平均值，两者数值会有差异，别混用）。\n\
               agent 字段为容器内当前执行的实时观测（执行换代后自动跟随新代次）；\n\
               采集降级时对应字段缺省；连续失败（约 30s）将关断流，客户端需自行重连。\n\
+              **`disk` 是工作区磁盘信息，每个事件都带**，字段含义与单次查询接口的 `disk` 相同\n\
+              （K8s 是文件系统统计加 PVC 容量；Docker Compose 只有已用和宿主机可用空间，见 ComputerWorkspaceDisk）。\n\
+              某个 tick 的查询失败时 `disk` 为 null，不沿用上一轮的值。\n\
               **容器死亡时流会断开**：要感知 OOM/重启请用 `/computer/pod/health`，不要只靠本流。\n\
               Content-Type: text/event-stream",
         ),
@@ -623,6 +674,15 @@ pub async fn computer_pod_resources_stream(
     let project_id = container_info.project_id.clone();
     let container_id = container_info.container_id.clone();
     let alive_at_open = super::is_container_running(&container_info.status);
+    let status_options = crate::grpc::status_query::ContainerStatusOptions {
+        include_processes: params.include_processes.unwrap_or(true),
+        include_workspace_disk: wants_agent_workspace_disk(&target),
+        ..Default::default()
+    };
+    // 流是 `'static` 的：它要用的东西都得归它自己所有，不能借外面的局部变量。
+    let runtime = Arc::clone(state.runtime());
+    let disk_user_id = target.identifier.clone();
+    let disk_service_type = target.service_type;
 
     let stream = async_stream::stream! {
         let mut consecutive_failures: u32 = 0;
@@ -630,14 +690,13 @@ pub async fn computer_pod_resources_stream(
         // agent 报成已退出(采集降级 ≠ agent 退出),未知时为 None。
         let mut last_agent_present: Option<bool> = None;
         loop {
-            let tick = crate::grpc::status_query::query_container_status_with_options(
+            let tick = crate::grpc::status_query::query_container_status_for_resources(
                 &grpc_pool,
                 &grpc_addr,
                 user_id.as_deref().unwrap_or_default(),
                 &project_id,
-                None,
                 std::time::Duration::from_secs(shared_types::GRPC_CONTAINER_STATUS_TIMEOUT_SECS),
-                params.include_processes.unwrap_or(true),
+                status_options,
             )
             .await;
 
@@ -645,6 +704,16 @@ pub async fn computer_pod_resources_stream(
                 Ok(response) => {
                     consecutive_failures = 0;
                     last_agent_present = response.agent_present;
+                    let disk = workspace_disk::observe(
+                        &workspace_disk::WorkspaceDiskRequest {
+                            runtime: &runtime,
+                            user_id: &disk_user_id,
+                            service_type: &disk_service_type,
+                            container_id: &container_id,
+                        },
+                        response.workspace_disk.as_ref(),
+                    )
+                    .await;
                     serde_json::json!({
                         "ts": chrono::Utc::now().to_rfc3339(),
                         "container": {
@@ -712,6 +781,8 @@ pub async fn computer_pod_resources_stream(
                                 "workload_rss_mb": response.workload_rss_bytes.unwrap_or(0) as f64 / 1_048_576.0,
                             }))
                         },
+                        // 工作区磁盘：有样本就是那个对象，没有就是显式的 null。
+                        "disk": disk_json(disk),
                     })
                 }
                 Err(e) => {
@@ -725,6 +796,8 @@ pub async fn computer_pod_resources_stream(
                         "container": {"alive": alive_at_open && consecutive_failures <= 1},
                         // 沿用上次已知值:一次查询失败不代表 agent 退出
                         "agent": {"alive": last_agent_present},
+                        // 这一轮查询失败:容器可能已经停了,磁盘信息不延用上一次的。
+                        "disk": disk_json(None),
                     })
                 }
             };
@@ -762,6 +835,65 @@ pub async fn computer_pod_resources_stream(
 mod tests {
     use super::*;
     use shared_types::grpc::{AgentExecution, ContainerProcess, GetContainerStatusResponse};
+
+    use shared_types::WorkspaceDiskSource;
+
+    fn disk_object() -> shared_types::ComputerWorkspaceDisk {
+        shared_types::ComputerWorkspaceDisk {
+            total_bytes: Some(100),
+            used_bytes: 40,
+            used_percent: Some(40.0),
+            available_bytes: Some(58),
+            provisioned_bytes: Some(100),
+            source: WorkspaceDiskSource::Volume,
+            sampled_at: chrono::Utc::now(),
+        }
+    }
+
+    /// `disk` 是每个资源响应都带的字段：有值是对象，没有值是显式的 `null`。
+    #[test]
+    fn disk_is_an_object_when_present_and_an_explicit_null_when_absent() {
+        let present = disk_json(Some(disk_object()));
+        assert_eq!(present["total_bytes"], 100);
+        assert_eq!(present["used_bytes"], 40);
+        assert_eq!(present["source"], "volume");
+        assert!(present.is_object());
+
+        let absent = disk_json(None);
+        assert!(absent.is_null());
+        let wrapped = serde_json::json!({ "alive": true, "disk": absent });
+        assert!(
+            wrapped.get("disk").is_some(),
+            "the key must always be serialized"
+        );
+        assert!(wrapped["disk"].is_null());
+    }
+
+    /// 只有 computer 族才向 agent 要磁盘样本；web/userapp 一律不要。
+    #[test]
+    fn only_the_computer_family_asks_the_agent_for_a_disk_sample() {
+        for (service_type, target) in [
+            (shared_types::ServiceType::WebAgentRunner, "proj-1"),
+            (shared_types::ServiceType::UserappBuilder, "app-1"),
+        ] {
+            assert!(
+                !wants_agent_workspace_disk(&ResourceTarget {
+                    service_type,
+                    identifier: target.to_string(),
+                }),
+                "{service_type}"
+            );
+        }
+        // computer 族是否要样本取决于部署形态：K8s 才有 agent 侧的样本。
+        let computer = ResourceTarget {
+            service_type: shared_types::ServiceType::ComputerAgentRunner,
+            identifier: "u_1".to_string(),
+        };
+        assert_eq!(
+            wants_agent_workspace_disk(&computer),
+            workspace_disk::deployment_form() == workspace_disk::DeploymentForm::Kubernetes
+        );
+    }
 
     /// 未采样（agent_runner 当次没跑进程扫描）→ 三组字段都缺省，
     /// 与「采样了但确实是 0 条」必须可区分。

@@ -37,7 +37,7 @@
 
 | 接口 | 方式 | 用途 | 建议频率 |
 |---|---|---|---|
-| `/computer/pod/resources/stream` | **SSE** | 单容器**实时**资源（CPU/内存/进程/会话） | 长连接，服务端推送 |
+| `/computer/pod/resources/stream` | **SSE** | 单容器**实时**资源（CPU/内存/磁盘/进程/会话） | 长连接，服务端推送 |
 | `/computer/pod/overview` | GET | **全部 Pod** 的规格/健康/用量/事件 | 5~10s 或打开页面时一次 |
 | `/computer/pod/health` | GET | 单容器**健康 + 最后一次重启原因** | 3~5s |
 
@@ -64,7 +64,7 @@ Accept: text/event-stream
 
 ```
 event: resources
-data: {"ts":"2026-11-18T12:43:45.082621157+00:00","container":{"alive":true,"cpu_percent":0.7945,"memory_mb":599,"memory_limit_mb":6144,"cpu_limit_cores":2.0},"agent":{"alive":false,"status":"Idle","cpu_percent":null,"memory_mb":null},"processes":[{"pid":380,"comm":"chrome-devtools","rss_mb":149.22,"cpu_seconds":0.73,"group":"platform"},...],"agents":[],"process_groups":{"infra_rss_mb":1065.76,"platform_rss_mb":400.75,"workload_rss_mb":0.0}}
+data: {"ts":"2026-11-18T12:43:45.082621157+00:00","container":{"alive":true,"cpu_percent":0.7945,"memory_mb":599,"memory_limit_mb":6144,"cpu_limit_cores":2.0},"agent":{"alive":false,"status":"Idle","cpu_percent":null,"memory_mb":null},"disk":{"total_bytes":105089261568,"used_bytes":15459790848,"used_percent":14.7,"available_bytes":89612693504,"provisioned_bytes":107374182400,"source":"volume","sampled_at":"2026-11-18T12:43:45.08+00:00"},"processes":[{"pid":380,"comm":"chrome-devtools","rss_mb":149.22,"cpu_seconds":0.73,"group":"platform"},...],"agents":[],"process_groups":{"infra_rss_mb":1065.76,"platform_rss_mb":400.75,"workload_rss_mb":0.0}}
 ```
 
 字段说明：
@@ -78,17 +78,33 @@ data: {"ts":"2026-11-18T12:43:45.082621157+00:00","container":{"alive":true,"cpu
 | `container.cpu_limit_cores` | CPU 限额（核） |
 | `agent.alive` | 容器内 agent 进程是否存活（`null` = 未知，**不要当 false**） |
 | `agent.status` | `Idle` / `Running` 等 |
+| `disk` | 工作区（`/home/user` 对应的卷）的磁盘信息，**每个事件都带**，见下 |
 | `processes[]` | 进程明细：`pid` / `comm` / `rss_mb` / `cpu_seconds` / `group` |
 | `processes[].group` | `infra`（基础设施）/ `platform`（平台）/ `workload`（业务） |
 | `agents[]` | **每个 project 一条**的会话聚合：`project_id` / `session_id` / `status` / `rss_mb` / `cpu_seconds` / `process_count` |
 | `process_groups` | 三组 RSS 汇总（MB） |
+
+**`disk` 字段**：
+
+| 字段 | K8s（per-agent 卷） | Docker Compose |
+|---|---|---|
+| `total_bytes` | 卷所在文件系统的总量（100Gi 的卷约 98G） | `null` |
+| `used_bytes` | 文件系统已用，等于容器内 `df /home/user` 的 Used | 用户目录的已分配空间（含隐藏目录和 `.git`） |
+| `used_percent` | 已用占文件系统总量的百分比，一位小数 | `null` |
+| `available_bytes` | 普通用户还能写入的量；**不等于总量减已用**，差的是保留块 | 宿主机该盘的可用空间，不是这个用户专属的额度 |
+| `provisioned_bytes` | PVC 容量（申请的空间，已分配值）。只展示，不参与计算 | `null` |
+| `source` | `volume` | `directory` |
+| `sampled_at` | agent 实际采样的时间 | 最近一轮后台统计完成的时间 |
+
+- `used_percent` 和 `df` 显示的使用率公式不同（`df` 的分母是"已用加可用"），可能相差 1 个百分点以上；
+- `disk` 为 `null`：某个 tick 的查询失败（**不沿用上一轮的值**）、web/userapp 容器、或这一轮没取到。`null` 只说明这一轮没有，不影响其它字段。
 
 **注意**：
 - `processes` / `agents` / `process_groups` **缺省 = 本轮未采样**，与 `[]`（采样了但确实 0 条）语义不同；
 - **容器死亡时流会断开**（数据源在容器内）。感知 OOM/重启请用 `/computer/pod/health`；
 - 连续失败约 30s 服务端会关流，客户端需自行重连。
 
-**如果不需要实时推送**，用 `GET /computer/pod/resources`（同参数、同数据、普通 GET），省掉重连逻辑。
+**如果不需要实时推送**，用 `GET /computer/pod/resources`（同参数、同数据、普通 GET），省掉重连逻辑。单次查询同样带 `disk`；容器没在运行时没有 CPU/内存，`disk` 也是 `null`。
 
 ### 2.2 `GET /computer/pod/overview` —— 命名空间概览
 
