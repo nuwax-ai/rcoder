@@ -8,12 +8,15 @@
 //!
 //! 统计只在后台做，结果进观测缓存（规则见 `observation_cache`），请求路径读缓存。
 //!
-//! `du` 以非零退出时这一轮作废，只有一种例外：工作区正在被增删文件时，`du` 会
-//! 报"文件不存在"并以 1 退出，但总量照常可用。见 [`finish`]。
+//! `du` 以非零退出时这一轮的总量作废：非零退出时的总量可能只是"读得到的那部分"。
+//! 工作区正在被增删文件时 `du` 很容易撞上"文件不存在"、以 1 退出；这种失败转瞬
+//! 即逝，在同一轮、同一个 deadline 内再试几次，见 [`measure_used_bytes`]。
 //!
-//! `du` 是子进程，能终止。超时或者运行时关闭时杀掉它并等它退出，确认退出之后
-//! 这一轮的在途登记和名额才释放。处在不可中断 I/O 里的进程没法保证按时退出，
-//! 那种情况下这一轮会一直占着，直到它真的退出——所以预算是"到点不再等结果"，
+//! 整轮统计（解析目录、确认目录形态、各次 `du`）共用一个 deadline，每一步都响应
+//! 运行时关闭。`du` 是子进程，能终止：到点或者运行时关闭时杀掉它并等它退出，确认
+//! 退出之后这一轮的在途登记和名额才释放。文件系统的元数据读取（目录形态、
+//! `statvfs`）没法中断：到点只是不再等它，那次读取自己占着一个名额，直到它真的
+//! 返回。处在不可中断 I/O 里的调用没法保证按时返回，所以预算是"到点不再等结果"，
 //! 不是"到点一定结束"。
 
 use std::fmt;
@@ -30,6 +33,7 @@ use shared_types::{ServiceType, WorkspaceDirectorySample};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tracing::debug;
 
 use super::observation_cache::{Closing, ObservationCache, RefreshPolicy};
@@ -37,22 +41,24 @@ use super::observation_cache::{Closing, ObservationCache, RefreshPolicy};
 /// `du` 程序。用的是 GNU coreutils 的选项；镜像里换成别的实现时这条路径会降级，
 /// 不会换一种统计口径。
 const DU_PROGRAM: &str = "du";
-/// `du` 从启动到拿到退出码的总预算。
+/// 一轮统计从开始到拿到 `du` 结果的总预算：解析目录、确认形态和各次 `du` 共用。
 const DU_BUDGET: Duration = Duration::from_secs(10);
+/// `du` 因为"遍历中有条目被删"而失败时，一轮里最多试几次（含第一次）。
+const VANISH_ATTEMPTS: u32 = 3;
 /// 同时在跑的目录统计上限，一整轮算一个。
 const MAX_CONCURRENT_SCANS: usize = 2;
 /// 可用空间采样一次的等待上限。
 const AVAILABLE_BUDGET: Duration = Duration::from_secs(2);
-/// 同时还没返回的可用空间采样上限。
-const MAX_CONCURRENT_AVAILABLE: usize = 8;
+/// 同时还没返回的文件系统元数据读取上限（目录形态检查与 `statvfs` 共用）。
+const MAX_CONCURRENT_FS_READS: usize = 8;
 /// 标准输出只需要一个汇总数；超过这个长度说明跑的不是预期的 `du`。
 const STDOUT_LIMIT: usize = 8 * 1024;
 /// 标准错误要持续排空（不读会把子进程堵在写上），但只留末尾这么多给日志。
 const STDERR_TAIL: usize = 4 * 1024;
 
-/// 可用空间采样的名额。`statvfs` 没法中断，名额跟着真实读取走。
-static AVAILABLE_PERMITS: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_AVAILABLE)));
+/// 文件系统元数据读取的名额。`stat` / `statvfs` 没法中断，名额跟着真实读取走。
+static FS_READ_PERMITS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_FS_READS)));
 
 /// 生产用的目录统计缓存。
 pub(crate) fn directory_cache() -> ObservationCache<WorkspaceDirectorySample> {
@@ -97,7 +103,7 @@ impl ScanSpec {
         )
     }
 
-    /// 一整轮后台统计：先 `du`，成功后取可用空间。
+    /// 一整轮后台统计：解析目录、确认形态、`du`，成功后取可用空间。
     async fn run(
         self,
         user_id: String,
@@ -106,10 +112,12 @@ impl ScanSpec {
         if closing.is_closed() {
             return Err("the runtime is shutting down".to_string());
         }
-        let directory = self.workspace_dir(&user_id).await.map_err(|error| {
-            format!("resolve the workspace directory of user {user_id}: {error}")
-        })?;
-        let used_bytes = run_du(&directory, &mut closing, &self.du_program, self.du_budget)
+        // 解析目录、确认形态和 `du` 的各次尝试共用这一个 deadline。
+        let deadline = Instant::now() + self.du_budget;
+        let directory = self
+            .resolve_directory(&user_id, &mut closing, deadline)
+            .await?;
+        let used_bytes = measure_directory(&directory, &mut closing, &self.du_program, deadline)
             .await
             .map_err(|failure| failure.to_string())?;
         let available_bytes = sample_available_space(&directory, closing).await;
@@ -119,6 +127,25 @@ impl ScanSpec {
             available_bytes,
             sampled_at: Utc::now(),
         })
+    }
+
+    /// 在 deadline 和关闭信号的约束下解析用户的工作区目录。
+    async fn resolve_directory(
+        &self,
+        user_id: &str,
+        closing: &mut Closing,
+        deadline: Instant,
+    ) -> Result<PathBuf, String> {
+        let resolving = self.workspace_dir(user_id);
+        tokio::pin!(resolving);
+        tokio::select! {
+            resolved = &mut resolving => resolved
+                .map_err(|error| format!("resolve the workspace directory of user {user_id}: {error}")),
+            () = closing.wait() => Err("abandoned: the runtime is shutting down".to_string()),
+            () = tokio::time::sleep_until(deadline) => Err(format!(
+                "resolving the workspace directory of user {user_id} did not finish within the budget"
+            )),
+        }
     }
 
     /// 用户的工作区目录，rcoder 进程视角。只解析，不创建。
@@ -143,6 +170,8 @@ impl ScanSpec {
 struct DuFailure {
     reason: String,
     stderr_tail: Vec<u8>,
+    /// 失败只因遍历中有条目被删：转瞬即逝，值得马上再试一次。
+    vanished_entries: bool,
 }
 
 impl DuFailure {
@@ -150,6 +179,7 @@ impl DuFailure {
         Self {
             reason: reason.into(),
             stderr_tail: Vec::new(),
+            vanished_entries: false,
         }
     }
 
@@ -157,6 +187,7 @@ impl DuFailure {
         Self {
             reason: reason.into(),
             stderr_tail,
+            vanished_entries: false,
         }
     }
 }
@@ -173,36 +204,61 @@ impl fmt::Display for DuFailure {
     }
 }
 
-/// 跑一次 `du -s -x -B1 -- <目录>`，返回目录的已分配字节数。
-async fn run_du(
+/// 一轮里拿到"已用"之前的全部步骤：先确认目录形态，再跑 `du`。
+async fn measure_directory(
     directory: &Path,
     closing: &mut Closing,
     du_program: &str,
-    du_budget: Duration,
+    deadline: Instant,
 ) -> Result<u64, DuFailure> {
-    check_directory_shape(directory).await?;
-    let mut child = Command::new(du_program)
-        .args(["-s", "-x", "-B1", "--"])
-        .arg(directory)
-        // 计数不带本地化的千分位。
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // 兜底：`Child` 被放掉时至少发得出终止请求。超时和关闭的正常路径
-        // 都在下面显式终止并确认退出。
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| DuFailure::new(format!("start {du_program}: {error}")))?;
-    let Some(stdout) = child.stdout.take() else {
-        return Err(DuFailure::new("du stdout was not captured"));
-    };
-    let Some(stderr) = child.stderr.take() else {
-        return Err(DuFailure::new("du stderr was not captured"));
-    };
+    check_directory_shape(directory, closing, deadline, |path| {
+        std::fs::symlink_metadata(path)
+    })
+    .await?;
+    measure_used_bytes(directory, closing, du_program, deadline).await
+}
 
-    let deadline = tokio::time::sleep(du_budget);
-    tokio::pin!(deadline);
+/// 这一轮的已用：跑 `du`；如果是因为遍历中有条目被删而失败，在同一轮、同一个
+/// deadline 内再试，最多 [`VANISH_ATTEMPTS`] 次。
+///
+/// 工作区正在被增删时，`du` 先读到一份目录列表、再逐个去看，中间文件被删了就会报
+/// "文件不存在"、以 1 退出（实测三成左右的轮次如此）。这种情况总量不可信——子目录
+/// 被整体改名时它会漏算还在盘上的内容——所以照样作废；但它转瞬即逝，隔一会儿再跑
+/// 一次几乎就好了。各次尝试分摊同一个 deadline，预算不会因为重试变长。
+async fn measure_used_bytes(
+    directory: &Path,
+    closing: &mut Closing,
+    du_program: &str,
+    deadline: Instant,
+) -> Result<u64, DuFailure> {
+    let mut attempt = 1;
+    loop {
+        match run_du_until(directory, closing, du_program, deadline).await {
+            Err(failure)
+                if failure.vanished_entries
+                    && attempt < VANISH_ATTEMPTS
+                    && Instant::now() < deadline =>
+            {
+                debug!(
+                    event = "workspace_du.retry",
+                    attempt,
+                    "entries vanished while du was walking; trying again within the same deadline"
+                );
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// 跑一次 `du -s -x -B1 -- <目录>`，返回目录的已分配字节数。最多等到 `deadline`。
+async fn run_du_until(
+    directory: &Path,
+    closing: &mut Closing,
+    du_program: &str,
+    deadline: Instant,
+) -> Result<u64, DuFailure> {
+    let (mut child, stdout, stderr) = spawn_du(directory, du_program)?;
     tokio::select! {
         collected = collect(&mut child, stdout, stderr) => match collected {
             Ok((output, stderr_tail, stderr_kind, status)) => {
@@ -217,12 +273,11 @@ async fn run_du(
                 )))
             }
         },
-        () = deadline.as_mut() => {
+        () = tokio::time::sleep_until(deadline) => {
             terminate(&mut child).await;
-            Err(DuFailure::new(format!(
-                "did not finish within its {} ms budget",
-                u64::try_from(du_budget.as_millis()).unwrap_or(u64::MAX)
-            )))
+            Err(DuFailure::new(
+                "did not finish within the budget of this round",
+            ))
         }
         () = closing.wait() => {
             terminate(&mut child).await;
@@ -231,16 +286,66 @@ async fn run_du(
     }
 }
 
+/// 启动 `du`，拿到它的两路输出。
+fn spawn_du(
+    directory: &Path,
+    du_program: &str,
+) -> Result<(Child, ChildStdout, ChildStderr), DuFailure> {
+    let mut child = Command::new(du_program)
+        .args(["-s", "-x", "-B1", "--"])
+        .arg(directory)
+        // 计数不带本地化的千分位。
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // 兜底：`Child` 被放掉时至少发得出终止请求。超时和关闭的正常路径
+        // 都在上面显式终止并确认退出。
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| DuFailure::new(format!("start {du_program}: {error}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| DuFailure::new("du stdout was not captured"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| DuFailure::new("du stderr was not captured"))?;
+    Ok((child, stdout, stderr))
+}
+
 /// 工作区目录的形态要和预期一致。目录不存在也不创建：这里只统计，不改磁盘。
-async fn check_directory_shape(directory: &Path) -> Result<(), DuFailure> {
+///
+/// 形态来自一次元数据读取：放在阻塞线程池里并占一个元数据名额，到点或者运行时
+/// 关闭就不再等，见 [`bounded_fs_read`]。
+async fn check_directory_shape(
+    directory: &Path,
+    closing: &mut Closing,
+    deadline: Instant,
+    inspect: impl FnOnce(PathBuf) -> std::io::Result<std::fs::Metadata> + Send + 'static,
+) -> Result<(), DuFailure> {
     let shown = directory.display().to_string();
-    let metadata = tokio::fs::symlink_metadata(directory)
-        .await
-        .map_err(|error| {
-            DuFailure::new(format!(
-                "workspace path {shown} cannot be inspected: {error}"
-            ))
-        })?;
+    let Some(metadata) = bounded_fs_read(
+        "workspace_directory_inspection",
+        directory,
+        closing,
+        deadline,
+        inspect,
+    )
+    .await
+    else {
+        return Err(DuFailure::new(if closing.is_closed() {
+            "abandoned: the runtime is shutting down"
+        } else {
+            "the workspace directory could not be inspected in time: the budget of this round ran out, or too many file-system reads are still running"
+        }));
+    };
+    let metadata = metadata.map_err(|error| {
+        DuFailure::new(format!(
+            "workspace path {shown} cannot be inspected: {error}"
+        ))
+    })?;
     if metadata.file_type().is_symlink() {
         // 末级是符号链接时不去跟：跟过去可能数到别处，或者把整块盘的剩余
         // 当成这个用户的占用。
@@ -254,6 +359,72 @@ async fn check_directory_shape(directory: &Path) -> Result<(), DuFailure> {
         )));
     }
     Ok(())
+}
+
+/// 有界地做一次文件系统元数据读取。
+///
+/// 读取放在阻塞闭包里，闭包持有一个元数据名额。调用方最多等到 `deadline`，运行时
+/// 关闭时立刻不再等。读取本身没法中断——放弃等待之后它还占着名额，直到真的返回，
+/// 所以卡住的读取不会无限累积，同时最多 [`MAX_CONCURRENT_FS_READS`] 个。
+///
+/// 返回 `None`：没能在期限内观察到结果（到点、关闭、名额已满，或者读取任务自己
+/// 没跑完）。究竟是哪种由调用方按自己的上下文区分。
+async fn bounded_fs_read<T, F>(
+    what: &'static str,
+    path: &Path,
+    closing: &mut Closing,
+    deadline: Instant,
+    read: F,
+) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce(PathBuf) -> T + Send + 'static,
+{
+    let Ok(permit) = Arc::clone(&FS_READ_PERMITS).try_acquire_owned() else {
+        debug!(
+            event = "workspace_fs_read.skipped",
+            reason = "permits_exhausted",
+            read = what,
+            "file-system read skipped: too many reads are still running"
+        );
+        return None;
+    };
+    let path = path.to_path_buf();
+    let reading = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read(path)
+    });
+    tokio::pin!(reading);
+    tokio::select! {
+        observed = &mut reading => match observed {
+            Ok(value) => Some(value),
+            Err(error) => {
+                debug!(
+                    event = "workspace_fs_read.task_failed",
+                    read = what,
+                    error = %error,
+                    "the file-system read task did not complete"
+                );
+                None
+            }
+        },
+        () = tokio::time::sleep_until(deadline) => {
+            debug!(
+                event = "workspace_fs_read.timed_out",
+                read = what,
+                "gave up waiting for a file-system read; it keeps its permit until it returns"
+            );
+            None
+        }
+        () = closing.wait() => {
+            debug!(
+                event = "workspace_fs_read.abandoned",
+                read = what,
+                "the runtime is shutting down; the read keeps its permit until it returns"
+            );
+            None
+        }
+    }
 }
 
 /// 读完两路输出并等到退出。两个管道同时读：先读完一路再读另一路的话，另一路
@@ -380,29 +551,27 @@ const DU_EXIT_TROUBLE: i32 = 1;
 
 /// `collect` 的结果换算成字节数。
 ///
-/// 退出码不是 0 时，总量可能只是"读得到的那部分"（比如某个子目录没有权限读），
-/// 所以不采信。只有一种例外：工作区正在被改，`du` 走到某个条目时它刚好被删了。
-/// 这时 `du` 以 1 退出并报 `No such file or directory`，但总量仍然是"遍历结束时
-/// 还在盘上的东西"——被删掉的文件本来就不占空间了。工作区一有增删这种退出就很
-/// 常见，按失败处理的话，磁盘变化最剧烈的时候反而拿不到数。
+/// 退出码不是 0 就不采信输出：非零退出时的总量可能只是"读得到的那部分"——子目录
+/// 没权限读，或者遍历中途被整体改名（旧名字下扑空、新名字不在它读到的目录快照里），
+/// 那部分还在盘上却没算进去。
 ///
-/// 例外只认"标准错误里每一行都是这一种诊断"：混进任何别的内容都还是作废。
-///
-/// 已知的代价：遍历中途被整个改名的子目录，这一轮会漏算（`du` 在旧名字下扑空，
-/// 新名字不在它读到的那份目录快照里），下一次刷新才纠正。
+/// 失败里只有一种会被记成"转瞬即逝"：`du` 走到某个条目时它刚好被删了。这时它以 1
+/// 退出，标准错误每一行都是这一种诊断。只认"每一行都是"——混进任何别的内容（比如
+/// 权限错误）都是普通失败。这个标记只用来决定要不要马上再试一次，不改变"总量作废"。
 fn finish(
     output: &[u8],
     stderr_tail: Vec<u8>,
     stderr_kind: StderrKind,
     status: ExitStatus,
 ) -> Result<u64, DuFailure> {
-    let only_vanished_entries =
-        status.code() == Some(DU_EXIT_TROUBLE) && stderr_kind == StderrKind::OnlyVanished;
-    if !status.success() && !only_vanished_entries {
-        return Err(DuFailure::with_stderr(
-            format!("exited with {status}"),
+    if !status.success() {
+        let vanished_entries =
+            status.code() == Some(DU_EXIT_TROUBLE) && stderr_kind == StderrKind::OnlyVanished;
+        return Err(DuFailure {
+            reason: format!("exited with {status}"),
             stderr_tail,
-        ));
+            vanished_entries,
+        });
     }
     parse_du_output(output).map_err(|detail| {
         DuFailure::with_stderr(format!("unexpected output: {detail}"), stderr_tail)
@@ -464,48 +633,41 @@ async fn terminate(child: &mut Child) {
 
 /// 承载文件系统的可用空间。采样放在阻塞线程池里并限数：文件系统卡住时
 /// `statvfs` 不返回，名额跟着真实读取走。超时或者关闭就当作没有——已用不受影响。
-async fn sample_available_space(directory: &Path, mut closing: Closing) -> Option<u64> {
+async fn sample_available_space(directory: &Path, closing: Closing) -> Option<u64> {
+    sample_available_space_with(directory, closing, AVAILABLE_BUDGET, |path| {
+        available_space(&path)
+    })
+    .await
+}
+
+async fn sample_available_space_with(
+    directory: &Path,
+    mut closing: Closing,
+    budget: Duration,
+    read: impl FnOnce(PathBuf) -> std::io::Result<u64> + Send + 'static,
+) -> Option<u64> {
     if closing.is_closed() {
         return None;
     }
-    let permit = match Arc::clone(&AVAILABLE_PERMITS).try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
+    match bounded_fs_read(
+        "available_space",
+        directory,
+        &mut closing,
+        Instant::now() + budget,
+        read,
+    )
+    .await
+    {
+        Some(Ok(bytes)) => Some(bytes),
+        Some(Err(error)) => {
             debug!(
-                event = "workspace_available.skipped",
-                reason = "permits_exhausted",
-                "available-space sample skipped: too many reads still in flight"
+                event = "workspace_available.failed",
+                error = %error,
+                "available-space sampling failed"
             );
-            return None;
+            None
         }
-    };
-    let directory = directory.to_path_buf();
-    let sampling = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        available_space(&directory)
-    });
-    let sampled = tokio::time::timeout(AVAILABLE_BUDGET, sampling);
-    tokio::pin!(sampled);
-    tokio::select! {
-        result = sampled.as_mut() => match result {
-            Ok(Ok(Ok(bytes))) => Some(bytes),
-            Ok(Ok(Err(error))) => {
-                debug!(event = "workspace_available.failed", error = %error, "available-space sample failed");
-                None
-            }
-            Ok(Err(error)) => {
-                debug!(event = "workspace_available.task_failed", error = %error, "available-space sample task did not complete");
-                None
-            }
-            Err(_) => {
-                debug!(
-                    event = "workspace_available.timed_out",
-                    "available-space sample timed out; the read is still running and keeps its permit"
-                );
-                None
-            }
-        },
-        () = closing.wait() => None,
+        None => None,
     }
 }
 
