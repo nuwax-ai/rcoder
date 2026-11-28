@@ -93,10 +93,7 @@ impl LocalWorkspaceResolver {
         let computer_root = std::env::var(ENV_COMPUTER_WORKSPACE_DIR)
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(COMPUTER_WORKSPACE_ROOT));
-        let single_user_computer = std::env::var("RCODER_AGENT_BOUND_USER_ID")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
+        let single_user_computer = shared_types::agent_bound_user_id();
         Self {
             project_root,
             computer_root,

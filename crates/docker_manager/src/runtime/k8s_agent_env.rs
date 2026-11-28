@@ -85,7 +85,7 @@ pub(crate) fn build_agent_env_vars(inputs: AgentEnvInputs<'_>) -> Vec<EnvVar> {
         )
     {
         env_vars.push(EnvVar {
-            name: "RCODER_AGENT_BOUND_USER_ID".to_string(),
+            name: shared_types::AGENT_BOUND_USER_ID_ENV.to_string(),
             value: Some(user_id_val.to_string()),
             ..Default::default()
         });
