@@ -12463,13 +12463,19 @@ dependencies = [
 name = "sandbox-e2b"
 version = "0.1.5"
 dependencies = [
+ "async-trait",
  "axum",
  "chrono",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "percent-encoding",
  "sandbox-transport",
  "serde",
  "serde_json",
  "shared_types",
+ "tokio",
+ "tower",
  "tracing",
 ]
 
