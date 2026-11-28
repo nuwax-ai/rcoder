@@ -8,6 +8,9 @@
 //!
 //! 统计只在后台做，结果进观测缓存（规则见 `observation_cache`），请求路径读缓存。
 //!
+//! `du` 以非零退出时这一轮作废，只有一种例外：工作区正在被增删文件时，`du` 会
+//! 报"文件不存在"并以 1 退出，但总量照常可用。见 [`finish`]。
+//!
 //! `du` 是子进程，能终止。超时或者运行时关闭时杀掉它并等它退出，确认退出之后
 //! 这一轮的在途登记和名额才释放。处在不可中断 I/O 里的进程没法保证按时退出，
 //! 那种情况下这一轮会一直占着，直到它真的退出——所以预算是"到点不再等结果"，
@@ -202,7 +205,9 @@ async fn run_du(
     tokio::pin!(deadline);
     tokio::select! {
         collected = collect(&mut child, stdout, stderr) => match collected {
-            Ok((output, stderr_tail, status)) => finish(&output, stderr_tail, status),
+            Ok((output, stderr_tail, stderr_kind, status)) => {
+                finish(&output, stderr_tail, stderr_kind, status)
+            }
             Err(error) => {
                 // 输出读不下去（超长，或者读本身出错）时子进程还在跑：
                 // 先终止并确认退出，再报错。
@@ -257,13 +262,14 @@ async fn collect(
     child: &mut Child,
     stdout: ChildStdout,
     stderr: ChildStderr,
-) -> std::io::Result<(Vec<u8>, Vec<u8>, ExitStatus)> {
+) -> std::io::Result<(Vec<u8>, Vec<u8>, StderrKind, ExitStatus)> {
+    let mut classifier = StderrClassifier::default();
     let (output, stderr_tail) = tokio::try_join!(
         read_up_to(stdout, STDOUT_LIMIT),
-        read_tail(stderr, STDERR_TAIL)
+        read_stderr(stderr, &mut classifier)
     )?;
     let status = child.wait().await?;
-    Ok((output, stderr_tail, status))
+    Ok((output, stderr_tail, classifier.kind, status))
 }
 
 /// 一直读到结束，总量超过 `limit` 就报错。
@@ -282,27 +288,117 @@ async fn read_up_to<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> std::i
     }
 }
 
-/// 一直读到结束（不读会把子进程堵住），但只保留末尾 `tail` 个字节。
-async fn read_tail<R: AsyncRead + Unpin>(mut reader: R, tail: usize) -> std::io::Result<Vec<u8>> {
+/// 一直读到 `du` 的标准错误结束（不读会把子进程堵住）。每一行都交给 `classifier`，
+/// 但只保留末尾 [`STDERR_TAIL`] 个字节给日志。
+async fn read_stderr<R: AsyncRead + Unpin>(
+    mut reader: R,
+    classifier: &mut StderrClassifier,
+) -> std::io::Result<Vec<u8>> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 8192];
     loop {
         let read = reader.read(&mut chunk).await?;
         if read == 0 {
-            return Ok(buffer);
+            break;
         }
+        classifier.push(&chunk[..read]);
         buffer.extend_from_slice(&chunk[..read]);
-        if buffer.len() > tail {
-            let excess = buffer.len() - tail;
+        if buffer.len() > STDERR_TAIL {
+            let excess = buffer.len() - STDERR_TAIL;
             buffer.drain(..excess);
         }
     }
+    classifier.finish_line();
+    Ok(buffer)
 }
 
-/// `collect` 的结果换算成字节数。退出码不是 0 就不采信输出——非零退出时的总量
-/// 可能只是"读得到的那部分"。
-fn finish(output: &[u8], stderr_tail: Vec<u8>, status: ExitStatus) -> Result<u64, DuFailure> {
-    if !status.success() {
+/// `du` 的标准错误属于哪一类。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum StderrKind {
+    /// 一行都没有。
+    #[default]
+    Empty,
+    /// 每一行都是"遍历中途文件没了"。
+    OnlyVanished,
+    /// 有别的内容。
+    Other,
+}
+
+/// "遍历中途文件没了"的依据：`du` 的诊断以系统错误的原因结尾。只要原因是
+/// `No such file or directory`，就是它走到某个条目时那个条目已经被删了。
+///
+/// 只看结尾的原因，不看前面的 `cannot access`：目录消失时 `du` 的措辞可能不同，
+/// 但原因一定是这一句。`du` 以 `LC_ALL=C` 启动，文案是英文。
+const VANISHED_REASON: &[u8] = b": No such file or directory";
+
+/// 一行诊断的长度上限。路径再长也远到不了这里；超了就按"不是文件没了"处理。
+const MAX_DIAGNOSTIC_LINE: usize = 64 * 1024;
+
+/// 边排空边归类 `du` 的标准错误。
+///
+/// 归类看的是全部输出，不是留给日志的那一小段尾巴：尾巴里只剩"文件没了"，不能
+/// 说明前面没有权限错误。
+#[derive(Default)]
+struct StderrClassifier {
+    kind: StderrKind,
+    line: Vec<u8>,
+    line_overflowed: bool,
+}
+
+impl StderrClassifier {
+    fn push(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if byte == b'\n' {
+                self.finish_line();
+            } else if self.line.len() < MAX_DIAGNOSTIC_LINE {
+                self.line.push(byte);
+            } else {
+                self.line_overflowed = true;
+            }
+        }
+    }
+
+    /// 一行结束（或者输出结束）：按这一行更新归类。
+    fn finish_line(&mut self) {
+        if !self.line.is_empty() {
+            let vanished = !self.line_overflowed && self.line.ends_with(VANISHED_REASON);
+            self.kind = match (self.kind, vanished) {
+                (StderrKind::Empty, true) | (StderrKind::OnlyVanished, true) => {
+                    StderrKind::OnlyVanished
+                }
+                _ => StderrKind::Other,
+            };
+        }
+        self.line.clear();
+        self.line_overflowed = false;
+    }
+}
+
+/// `du` 因为遍历中途遇到问题而退出时的退出码（GNU coreutils：0 正常，1 一般错误，
+/// 2 用法错误）。
+const DU_EXIT_TROUBLE: i32 = 1;
+
+/// `collect` 的结果换算成字节数。
+///
+/// 退出码不是 0 时，总量可能只是"读得到的那部分"（比如某个子目录没有权限读），
+/// 所以不采信。只有一种例外：工作区正在被改，`du` 走到某个条目时它刚好被删了。
+/// 这时 `du` 以 1 退出并报 `No such file or directory`，但总量仍然是"遍历结束时
+/// 还在盘上的东西"——被删掉的文件本来就不占空间了。工作区一有增删这种退出就很
+/// 常见，按失败处理的话，磁盘变化最剧烈的时候反而拿不到数。
+///
+/// 例外只认"标准错误里每一行都是这一种诊断"：混进任何别的内容都还是作废。
+///
+/// 已知的代价：遍历中途被整个改名的子目录，这一轮会漏算（`du` 在旧名字下扑空，
+/// 新名字不在它读到的那份目录快照里），下一次刷新才纠正。
+fn finish(
+    output: &[u8],
+    stderr_tail: Vec<u8>,
+    stderr_kind: StderrKind,
+    status: ExitStatus,
+) -> Result<u64, DuFailure> {
+    let only_vanished_entries =
+        status.code() == Some(DU_EXIT_TROUBLE) && stderr_kind == StderrKind::OnlyVanished;
+    if !status.success() && !only_vanished_entries {
         return Err(DuFailure::with_stderr(
             format!("exited with {status}"),
             stderr_tail,

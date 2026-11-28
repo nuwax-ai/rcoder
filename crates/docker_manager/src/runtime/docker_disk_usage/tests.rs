@@ -168,6 +168,169 @@ async fn a_non_zero_exit_discards_the_total_and_keeps_the_stderr_tail() {
     assert!(message.contains("Permission denied"), "{message}");
 }
 
+/// 工作区正在被增删文件时，`du` 走到某个条目它刚好没了：报"文件不存在"、以 1
+/// 退出，但总量照常给出。coreutils 9.7 实测：349 轮里 154 轮如此，每一轮都有总量。
+#[tokio::test]
+async fn entries_vanishing_mid_walk_do_not_void_the_total() {
+    let root = TempDir::new().unwrap();
+    let (_open, mut closing) = an_open_closing_signal();
+    let du = fake_du(
+        "printf '123456\\t/some/dir\\n'\n\
+         i=0\n\
+         while [ $i -lt 50 ]; do echo \"du: cannot access '/w/.npm/$i': No such file or directory\" >&2; i=$((i+1)); done\n\
+         exit 1",
+    );
+    assert_eq!(
+        run_du(root.path(), &mut closing, &du.to_string_lossy(), QUICK)
+            .await
+            .ok(),
+        Some(123_456),
+        "entries that disappeared during the walk are not a reason to throw the total away"
+    );
+}
+
+#[tokio::test]
+async fn any_other_kind_of_failed_exit_still_discards_the_total() {
+    let root = TempDir::new().unwrap();
+    let total = "printf '123456\\t/some/dir\\n'";
+    let vanished = "echo \"du: cannot access '/w/.npm/1': No such file or directory\" >&2";
+    for (body, because, expected) in [
+        (
+            format!(
+                "{total}; echo \"du: cannot read directory '/w/sub': Permission denied\" >&2; exit 1"
+            ),
+            "a subdirectory that cannot be read: its contents still occupy space",
+            "exited with",
+        ),
+        (
+            format!(
+                "{total}; {vanished}; echo \"du: cannot access '/w/a': Input/output error\" >&2; exit 1"
+            ),
+            "another system error next to vanished entries",
+            "exited with",
+        ),
+        (
+            format!("{total}; exit 1"),
+            "exit 1 without saying why",
+            "exited with",
+        ),
+        (
+            format!("{total}; {vanished}; exit 2"),
+            "a usage error",
+            "exited with",
+        ),
+        (
+            format!("{vanished}; exit 1"),
+            "nothing on stdout: the workspace itself is gone",
+            "nothing was printed",
+        ),
+    ] {
+        let (_open, mut closing) = an_open_closing_signal();
+        let du = fake_du(&body);
+        let error = run_du(root.path(), &mut closing, &du.to_string_lossy(), QUICK)
+            .await
+            .expect_err(because);
+        assert!(error.to_string().contains(expected), "{because}: {error}");
+    }
+}
+
+/// 归类看的是整段标准错误，不是留给日志的尾巴：第一行的权限错误早被后面的
+/// "文件没了"冲出了尾巴，这一轮照样作废。
+#[tokio::test]
+async fn a_permission_error_buried_under_a_flood_of_vanished_entries_still_voids_the_total() {
+    let root = TempDir::new().unwrap();
+    let (_open, mut closing) = an_open_closing_signal();
+    let du = fake_du(
+        "echo \"du: cannot read directory '/w/sub': Permission denied\" >&2\n\
+         i=0\n\
+         while [ $i -lt 3000 ]; do echo \"du: cannot access '/w/f-$i': No such file or directory\" >&2; i=$((i+1)); done\n\
+         printf '123456\\t/some/dir\\n'\n\
+         exit 1",
+    );
+    let error = run_du(
+        root.path(),
+        &mut closing,
+        &du.to_string_lossy(),
+        Duration::from_secs(20),
+    )
+    .await
+    .expect_err("a flood of vanished entries must not hide the permission error");
+    assert!(error.to_string().contains("exited with"), "{error}");
+}
+
+#[tokio::test]
+async fn a_flood_of_vanished_entries_alone_keeps_the_total() {
+    let root = TempDir::new().unwrap();
+    let (_open, mut closing) = an_open_closing_signal();
+    let du = fake_du(
+        "i=0\n\
+         while [ $i -lt 3000 ]; do echo \"du: cannot access '/w/f-$i': No such file or directory\" >&2; i=$((i+1)); done\n\
+         printf '123456\\t/some/dir\\n'\n\
+         exit 1",
+    );
+    assert_eq!(
+        run_du(
+            root.path(),
+            &mut closing,
+            &du.to_string_lossy(),
+            Duration::from_secs(20)
+        )
+        .await
+        .ok(),
+        Some(123_456)
+    );
+}
+
+#[test]
+fn a_diagnostic_is_about_a_vanished_entry_only_when_that_is_its_reason() {
+    let mut classifier = StderrClassifier::default();
+    assert_eq!(classifier.kind, StderrKind::Empty);
+
+    classifier.push(b"du: cannot access '/w/.npm/1': No such file or directory\n");
+    assert_eq!(classifier.kind, StderrKind::OnlyVanished);
+    // 目录整个没了：措辞不同，原因相同。
+    classifier.push(b"du: cannot read directory '/w/gone': No such file or directory\n");
+    assert_eq!(classifier.kind, StderrKind::OnlyVanished);
+
+    // 一行分几次到达，最后没有换行：读到最后一个字节才下结论。
+    classifier.push(b"du: cannot access '/w/a\\'");
+    assert_eq!(classifier.kind, StderrKind::OnlyVanished);
+    classifier.push(b"'b': No such file or directory");
+    classifier.finish_line();
+    assert_eq!(classifier.kind, StderrKind::OnlyVanished);
+
+    classifier.push(b"du: cannot access '/w/c': Permission denied\n");
+    assert_eq!(classifier.kind, StderrKind::Other);
+}
+
+#[test]
+fn once_any_other_diagnostic_appears_the_stream_stays_other() {
+    let mut classifier = StderrClassifier::default();
+    classifier.push(b"du: cannot access '/w/c': Permission denied\n");
+    classifier.push(b"du: cannot access '/w/d': No such file or directory\n");
+    assert_eq!(classifier.kind, StderrKind::Other);
+}
+
+#[test]
+fn blank_and_absurdly_long_lines_are_not_evidence_of_vanished_entries() {
+    let mut classifier = StderrClassifier::default();
+    classifier.push(b"\n\n\n");
+    assert_eq!(
+        classifier.kind,
+        StderrKind::Empty,
+        "blank lines say nothing"
+    );
+
+    let mut line = vec![b'x'; MAX_DIAGNOSTIC_LINE + 4096];
+    line.extend_from_slice(b": No such file or directory\n");
+    classifier.push(&line);
+    assert_eq!(
+        classifier.kind,
+        StderrKind::Other,
+        "a line too long to inspect is not trusted"
+    );
+}
+
 #[tokio::test]
 async fn a_hanging_du_is_killed_and_reaped_at_its_deadline() {
     let root = TempDir::new().unwrap();
@@ -450,4 +613,78 @@ async fn the_real_du_matches_itself_and_counts_hard_links_once() {
     );
     // 隐藏目录确实算在内（至少有 .git/HEAD 的那一个块）。
     assert!(measured >= 4096, "at least one block: {measured}");
+}
+
+/// 真实的 GNU `du` 遇上正在被增删的工作区：会报"文件不存在"、以 1 退出，总量照常
+/// 给出。统计不能因此作废——否则磁盘变化最剧烈的时候反而拿不到数。
+///
+/// coreutils 9.7 实测这个增删节奏下约三成的轮次如此（441 轮里 128 轮），所以
+/// 这里只要还按失败处理，几乎必然在 5 秒内撞上一次。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_real_du_keeps_reporting_while_the_workspace_is_changing() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const BASE_FILES: usize = 2000;
+    const SCRATCH_FILES: usize = 300;
+    let block = vec![7_u8; 64 * 1024];
+
+    let root = TempDir::new().unwrap();
+    let workspace = root.path().join("user");
+    std::fs::create_dir_all(&workspace).unwrap();
+    for index in 0..BASE_FILES {
+        std::fs::write(workspace.join(format!("base-{index}")), &block).unwrap();
+    }
+
+    // 另一个线程在工作区根目录里不停地写一批文件、再整批删掉，和 du 的遍历赛跑。
+    let churning = Arc::new(AtomicBool::new(true));
+    let finished_rounds = Arc::new(AtomicUsize::new(0));
+    let churn = {
+        let churning = Arc::clone(&churning);
+        let finished_rounds = Arc::clone(&finished_rounds);
+        let workspace = workspace.clone();
+        std::thread::spawn(move || {
+            while churning.load(Ordering::Relaxed) {
+                for index in 0..SCRATCH_FILES {
+                    std::fs::write(workspace.join(format!(".scratch-{index}")), b"x").unwrap();
+                }
+                for index in 0..SCRATCH_FILES {
+                    std::fs::remove_file(workspace.join(format!(".scratch-{index}"))).unwrap();
+                }
+                finished_rounds.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+
+    // 先让它完整跑一轮再开始计时：这批文件名第一次出现时目录自身会长出几个块，
+    // 长完之后就不变了，基准和赛跑期间量的才是同一个目录。
+    while finished_rounds.load(Ordering::Relaxed) < 1 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let (_open, mut closing) = an_open_closing_signal();
+    let budget = Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut rounds = 0_u32;
+    let mut smallest = u64::MAX;
+    while Instant::now() < deadline {
+        let measured = run_du(&workspace, &mut closing, "du", budget)
+            .await
+            .expect("a concurrent create or delete must not void the scan");
+        smallest = smallest.min(measured);
+        rounds += 1;
+    }
+    churning.store(false, Ordering::Relaxed);
+    churn.join().unwrap();
+
+    // 增删停了之后再量一次当基准：基准文件从头到尾没动过，所以赛跑期间的每一轮
+    // 都不该比它少（留出目录自身那几个块的余量）。
+    let settled = run_du(&workspace, &mut closing, "du", budget)
+        .await
+        .expect("a quiet workspace is measured without trouble");
+    assert!(rounds >= 2, "the scan must have run repeatedly: {rounds}");
+    assert!(
+        smallest + 64 * 1024 >= settled,
+        "the base files are never removed: {smallest} bytes over {rounds} rounds, {settled} when quiet"
+    );
 }
