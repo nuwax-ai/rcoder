@@ -8,11 +8,12 @@
 
 use std::sync::Arc;
 
+use axum::Json;
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use shared_types::sandbox::{API_KEY_HEADER, OpensandboxControl, OpensandboxDataPlane, codes};
 
@@ -100,9 +101,15 @@ async fn echo_request_id(request: Request, next: Next) -> Response {
     response
 }
 
-/// 控制面路由。全部挂在同一鉴权中间件之后；其余路径落到 `not_supported`。
+/// 这些路由的 OpenAPI 文档（JSON）。上游的 `/openapi.json` 与 `/health` 一样免鉴权。
+async fn openapi_document() -> Response {
+    Json(crate::openapi::document()).into_response()
+}
+
+/// 控制面路由：`/v1/…` 全部挂在同一鉴权中间件之后，其余路径落到 `not_supported`；
+/// `/openapi.json` 在鉴权之外。
 pub fn routes(deps: OpensandboxDeps) -> Router {
-    Router::new()
+    let control = Router::new()
         .route(
             "/v1/sandboxes",
             post(osb::create_sandbox).get(osb::list_sandboxes),
@@ -126,5 +133,8 @@ pub fn routes(deps: OpensandboxDeps) -> Router {
             deps.clone(),
             api_key_auth,
         ))
-        .with_state(deps)
+        .with_state(deps);
+    Router::new()
+        .route("/openapi.json", get(openapi_document))
+        .merge(control)
 }

@@ -943,6 +943,34 @@ async fn everything_else_under_v1_is_not_supported() {
     assert_eq!(head.status, 200, "{}", head.body);
 }
 
+/// 上游的 `/openapi.json` 免鉴权；文档只列真正支持的路由。
+#[tokio::test]
+async fn the_openapi_document_is_served_without_authentication() {
+    let (address, core) = app().await;
+    let wire = request(address, "GET", "/openapi.json", &[], None).await;
+    assert_eq!(
+        wire.status,
+        200,
+        "{}",
+        &wire.body[..80.min(wire.body.len())]
+    );
+    let document = wire.json();
+    assert_eq!(document["openapi"], "3.1.0");
+    let paths = document["paths"].as_object().expect("paths");
+    for path in [
+        "/v1/sandboxes",
+        "/v1/sandboxes/{sandbox_id}",
+        "/v1/sandboxes/{sandbox_id}/renew-expiration",
+        "/v1/sandboxes/{sandbox_id}/endpoints/{port}",
+        "/v1/metrics/events",
+    ] {
+        assert!(paths.contains_key(path), "{path} missing");
+    }
+    assert!(!paths.contains_key("/v1/sandboxes/{sandbox_id}/pause"));
+    assert!(!paths.contains_key("/v1/snapshots"));
+    assert!(core.calls().is_empty(), "取文档不碰核心");
+}
+
 #[tokio::test]
 async fn a_request_id_is_echoed_back() {
     let (address, _) = app().await;
