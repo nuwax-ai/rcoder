@@ -10,10 +10,13 @@
 //!   的同名冲突由此消解。
 //!
 //! 路由自身不做 feature 门控；挂不挂由宿主决定（http-server 只在 `kubernetes` feature 下挂载）。
+//! [`document`] 是这些路由的 OpenAPI 文档，由宿主合进主文档。
 
 mod guard;
 mod handlers;
+mod openapi;
 mod routes;
 
 pub use guard::data_plane_guard;
+pub use openapi::document;
 pub use routes::{SandboxCore, SandboxDeps, routes};
