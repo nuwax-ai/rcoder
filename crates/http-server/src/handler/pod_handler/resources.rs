@@ -18,7 +18,8 @@ use shared_types::{ComputerPodResourcesQuery, ComputerPodResourcesResponse};
 use super::I18nQuery;
 
 /// 这次查询要不要向 agent 要工作区磁盘样本。只有 computer 族、并且跑在 K8s 上才有
-/// agent 侧的样本可要；Docker 形态的磁盘来自运行时的目录统计，不走这条 RPC。
+/// agent 侧的样本可要；Docker 形态的磁盘来自运行时读到的宿主机文件系统统计，
+/// 不走这条 RPC。
 /// 形态由调用方给：这个函数是纯判定，测试不用去动环境变量。
 fn wants_agent_workspace_disk(
     target: &ResourceTarget,
@@ -313,7 +314,7 @@ fn first_detail_absent(container_id: &str) -> bool {
     tag = "pod",
     operation_id = "computer_pod_resources",
     summary = "查询 Computer 容器资源用量(整个 pod)",
-    description = "按与 /computer/pod/ensure 相同的三字段(service_type + app_id + app_stage)定位容器,返回容器 cgroup v2 级别的 CPU/内存实时用量与创建时设定的资源限额。缺省(不传任何分派字段)= computer-agent-runner,行为与改动前一致;computer-normal-project 与 computer 共容器(标识符 user_id);userapp + app_id + app_stage=dev(缺省) 定位 UserappBuilder 开发容器(有 agent_runner,可返回进程明细与 agents);app_stage=prod 的业务运行 Deployment 没有 agent_runner,返回 ERR_OPERATION_NOT_SUPPORTED;web-agent-runner 用 project_id。与 /computer/agent/status(agent 进程组粒度)互补:容器口径包含 VNC/桌面环境等全部进程。资源字段在采集降级时缺省(None),不报错。disk 是工作区磁盘信息,字段固定出现:K8s + per-agent 卷是文件系统统计(与容器内 df /home/user 相同)加 PVC 容量 provisioned_bytes;Docker Compose 只有 used_bytes(用户目录已分配空间)和 available_bytes(宿主机该盘可用空间)。容器没在运行、该容器族不支持、或这一轮没取到时 disk 为 null,不影响其它字段;Docker Compose 下按 pod_id 定位的共享容器(挂的是租户/空间目录)同样为 null;字段含义见 ComputerWorkspaceDisk。"
+    description = "按与 /computer/pod/ensure 相同的三字段(service_type + app_id + app_stage)定位容器,返回容器 cgroup v2 级别的 CPU/内存实时用量与创建时设定的资源限额。缺省(不传任何分派字段)= computer-agent-runner,行为与改动前一致;computer-normal-project 与 computer 共容器(标识符 user_id);userapp + app_id + app_stage=dev(缺省) 定位 UserappBuilder 开发容器(有 agent_runner,可返回进程明细与 agents);app_stage=prod 的业务运行 Deployment 没有 agent_runner,返回 ERR_OPERATION_NOT_SUPPORTED;web-agent-runner 用 project_id。与 /computer/agent/status(agent 进程组粒度)互补:容器口径包含 VNC/桌面环境等全部进程。资源字段在采集降级时缺省(None),不报错。disk 是工作区磁盘信息,字段固定出现:K8s + per-agent 卷是文件系统统计(与容器内 df /home/user 相同)加 PVC 容量 provisioned_bytes;Docker Compose 是用户目录所在宿主机文件系统的统计(与宿主机上 df 该目录相同;那块盘由这台宿主机上的所有沙箱共用,不是某个用户自己的用量),没有申请空间。容器没在运行、该容器族不支持、或这一轮没取到时 disk 为 null,不影响其它字段;Docker Compose 下按 pod_id 定位的共享容器(挂的是租户/空间目录)同样为 null;字段含义见 ComputerWorkspaceDisk。"
 )]
 #[instrument(skip(state))]
 pub async fn computer_pod_resources(
@@ -475,7 +476,7 @@ pub async fn computer_pod_resources(
     }
     let agents: Vec<shared_types::ComputerAgentExecution> =
         response.agents.iter().map(map_agent_execution).collect();
-    // 工作区磁盘：K8s 用 agent 这次带回的样本，Docker 读运行时的目录统计。
+    // 工作区磁盘：K8s 用 agent 这次带回的样本，Docker 读运行时缓存的宿主机文件系统统计。
     // 只读内存，不会让这次响应多等一次后台统计。
     let disk = workspace_disk::observe(
         &workspace_disk::WorkspaceDiskRequest {
@@ -613,9 +614,9 @@ use std::convert::Infallible;
               agent 字段为容器内当前执行的实时观测（执行换代后自动跟随新代次）；\n\
               采集降级时对应字段缺省；连续失败（约 30s）将关断流，客户端需自行重连。\n\
               **`disk` 是工作区磁盘信息，每个事件都带**，字段含义与单次查询接口的 `disk` 相同\n\
-              （K8s 是文件系统统计加 PVC 容量；Docker Compose 只有已用和宿主机可用空间，见 ComputerWorkspaceDisk）。\n\
+              （K8s 是文件系统统计加 PVC 容量；Docker Compose 是用户目录所在宿主机文件系统的统计（那块盘由这台宿主机上的所有沙箱共用），见 ComputerWorkspaceDisk）。\n\
               某个 tick 的查询失败时 `disk` 为 null，不沿用上一轮的值；Docker Compose 下按 pod_id\n\
-              定位的共享容器恒为 null（它挂的是租户/空间目录，没有可统计的用户目录）。\n\
+              定位的共享容器恒为 null（它挂的是租户/空间目录，本批不统计）。\n\
               **容器死亡时流会断开**：要感知 OOM/重启请用 `/computer/pod/health`，不要只靠本流。\n\
               Content-Type: text/event-stream",
         ),
@@ -865,10 +866,10 @@ mod tests {
 
     fn disk_object() -> shared_types::ComputerWorkspaceDisk {
         shared_types::ComputerWorkspaceDisk {
-            total_bytes: Some(100),
+            total_bytes: 100,
             used_bytes: 40,
-            used_percent: Some(40.0),
-            available_bytes: Some(58),
+            used_percent: 40.0,
+            available_bytes: 58,
             provisioned_bytes: Some(100),
             source: WorkspaceDiskSource::Volume,
             sampled_at: chrono::Utc::now(),
@@ -894,8 +895,28 @@ mod tests {
         assert!(wrapped["disk"].is_null());
     }
 
+    /// Docker Compose 的 `disk`：三个数是宿主机那块盘的；没有申请空间，是显式 `null`。
+    #[test]
+    fn a_compose_disk_reports_the_host_filesystem_without_a_provisioned_size() {
+        let disk = shared_types::ComputerWorkspaceDisk {
+            total_bytes: 3_900_000_000_000,
+            used_bytes: 2_300_000_000_000,
+            used_percent: 59.0,
+            available_bytes: 1_200_000_000_000,
+            provisioned_bytes: None,
+            source: WorkspaceDiskSource::HostFilesystem,
+            sampled_at: chrono::Utc::now(),
+        };
+        let value = disk_json(Some(disk));
+        assert_eq!(value["source"], "host_filesystem");
+        assert_eq!(value["total_bytes"], 3_900_000_000_000_u64);
+        assert_eq!(value["used_bytes"], 2_300_000_000_000_u64);
+        assert_eq!(value["available_bytes"], 1_200_000_000_000_u64);
+        assert!(value["provisioned_bytes"].is_null(), "Compose has no quota");
+    }
+
     /// 只有 computer 族、并且跑在 K8s 上才向 agent 要磁盘样本；web/userapp 一律不要，
-    /// Docker 形态下 computer 族也不要（那里的磁盘来自运行时的目录统计）。
+    /// Docker 形态下 computer 族也不要（那里的磁盘来自运行时读到的宿主机文件系统统计）。
     #[test]
     fn only_the_computer_family_on_kubernetes_asks_the_agent_for_a_disk_sample() {
         use workspace_disk::DeploymentForm;

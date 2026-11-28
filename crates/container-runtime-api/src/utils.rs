@@ -38,7 +38,7 @@ pub fn image_repository(reference: &str) -> &str {
 
 /// 这次请求在不在"computer 工作区磁盘"的范围内：标识符合法，并且是 computer 族。
 ///
-/// K8s 的申请空间和 Docker Compose 的目录统计共用这一个判断，两边不会一个认、
+/// K8s 的申请空间和 Docker Compose 的宿主机文件系统统计共用这一个判断，两边不会一个认、
 /// 一个不认。返回 `Ok(false)` 表示不适用——别的容器族没有"用户工作区磁盘"
 /// 可言，不是错误。标识符不合法才是错误：那是调用方传错了参数。
 pub fn in_computer_workspace_scope(

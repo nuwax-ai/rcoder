@@ -1063,17 +1063,17 @@ pub trait WorkspaceRuntime: Send + Sync {
         Ok(None)
     }
 
-    /// 工作区的目录磁盘统计（Docker Compose：用户目录的已分配空间，加承载
-    /// 文件系统的可用空间）。
+    /// 工作区所在文件系统的统计（Docker Compose：用户目录所在宿主机文件系统的
+    /// 总量、已用、可用，来自一次 statvfs）。
     ///
     /// 与 [`Self::workspace_provisioned_bytes`] 同一条规则：只读缓存，没有或
-    /// 过期时返回 `Ok(None)` 并触发一次后台统计，不在调用里等 `du`。K8s 不实现
+    /// 过期时返回 `Ok(None)` 并触发一次后台采样，不在调用里等。K8s 不实现
     /// ——K8s 的磁盘信息来自 agent 容器内的采样，不经过这里。
     async fn workspace_disk_usage(
         &self,
         _identifier: &str,
         _service_type: &ServiceType,
-    ) -> ContainerRuntimeResult<Option<shared_types::WorkspaceDirectorySample>> {
+    ) -> ContainerRuntimeResult<Option<shared_types::WorkspaceFilesystemUsage>> {
         Ok(None)
     }
 

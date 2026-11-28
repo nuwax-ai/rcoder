@@ -4,10 +4,10 @@
 //! |---|---|---|
 //! | K8s + per-agent 卷 | agent-runner 在容器内对工作区挂载根做的一次 `statvfs`，随 `GetContainerStatus` 带回 | PVC 容量，读运行时的缓存 |
 //! | K8s + 共享卷 | 不支持 | 不支持 |
-//! | Docker Compose | 运行时缓存里的目录统计（后台 `du` 加 `statvfs`） | 没有配额 |
+//! | Docker Compose | 运行时缓存里的统计：用户目录所在宿主机文件系统，后台一次 `statvfs` | 没有配额 |
 //!
 //! 按形态明确分派，不做"这边没有就换那边"的回退：K8s 上 agent 没带回样本，就是
-//! 磁盘信息不可用，不会改走目录统计。运行时的两个读取方法都只读内存，所以这里
+//! 磁盘信息不可用，不会改去读宿主机文件系统。运行时的两个读取方法都只读内存，所以这里
 //! 每个分支都不发 I/O，也不等后台任务。
 
 use std::sync::{Arc, LazyLock, Mutex};
@@ -19,7 +19,7 @@ use moka::ops::compute::{CompResult, Op};
 use moka::sync::Cache;
 use shared_types::grpc::WorkspaceFilesystemSample;
 use shared_types::{
-    ComputerWorkspaceDisk, ServiceType, WorkspaceDirectorySample, WorkspaceDiskSource, used_percent,
+    ComputerWorkspaceDisk, ServiceType, WorkspaceDiskSource, WorkspaceFilesystemUsage, used_percent,
 };
 use tracing::{info, warn};
 
@@ -92,10 +92,9 @@ pub(crate) async fn observe_in(
     match form {
         DeploymentForm::Kubernetes => observe_volume(request, sample).await,
         // Compose 下这种容器的工作区是 `{租户}/{空间}[/{项目}]` 目录，不是
-        // `COMPUTER_WORKSPACE_DIR/{pod_id}`：没有"它自己用了多少"可数的目录。
-        // 不去统计，免得每轮都对一个不存在的路径跑 du 再报失败。
+        // `COMPUTER_WORKSPACE_DIR/{pod_id}`，按 pod_id 解析不到它的目录。本批不统计。
         DeploymentForm::Docker if request.shared_container => None,
-        DeploymentForm::Docker => observe_directory(request).await,
+        DeploymentForm::Docker => observe_host_filesystem(request).await,
     }
 }
 
@@ -122,19 +121,21 @@ async fn observe_volume(
             None
         }
     };
-    Some(volume_disk(validated, provisioned_bytes))
+    volume_disk(validated, provisioned_bytes)
 }
 
-/// Docker Compose：整组数字都来自运行时缓存的目录统计。
-async fn observe_directory(request: &WorkspaceDiskRequest<'_>) -> Option<ComputerWorkspaceDisk> {
+/// Docker Compose：整组数字都来自运行时缓存里的一次宿主机文件系统统计。
+async fn observe_host_filesystem(
+    request: &WorkspaceDiskRequest<'_>,
+) -> Option<ComputerWorkspaceDisk> {
     match request
         .runtime
         .workspace_disk_usage(request.identifier, request.service_type)
         .await
     {
-        Ok(Some(sample)) => Some(directory_disk(&sample)),
-        // 冷缓存、已过期，或者统计失败：这一轮没有。
+        // 冷缓存、已过期，或者采样失败：这一轮没有。
         Ok(None) => None,
+        Ok(Some(usage)) => host_disk(&usage),
         Err(error) => {
             warn_rate_limited("workspace_disk_usage", &error);
             None
@@ -151,10 +152,8 @@ pub struct ValidatedSample {
     pub sampled_at: DateTime<Utc>,
 }
 
-/// 再校验一次 agent 带回的样本，不只看它在不在。
-///
-/// 三个数要么整组有效，要么整组不用：总量为 0、已用超过总量、可用超过"总量减
-/// 已用"、采样时间无法解析，都算不可用。
+/// 再校验一次 agent 带回的样本，不只看它在不在：三个数不合理，或者采样时间无法
+/// 解析，都算不可用。
 pub fn validate_sample(sample: Option<&WorkspaceFilesystemSample>) -> Option<ValidatedSample> {
     let sample = sample?;
     if sample.total_bytes == 0 || sample.used_bytes > sample.total_bytes {
@@ -165,11 +164,48 @@ pub fn validate_sample(sample: Option<&WorkspaceFilesystemSample>) -> Option<Val
         return None;
     }
     let sampled_at = DateTime::from_timestamp_millis(sample.sampled_at_unix_ms)?;
+    validate_counts(
+        sample.total_bytes,
+        sample.used_bytes,
+        sample.available_bytes,
+        sampled_at,
+    )
+}
+
+/// 三个数要么整组有效，要么整组不用：总量为 0、已用超过总量、可用超过"总量减已用"，
+/// 都算不可用。两种形态的数字在交出去之前都过这一道。
+fn validate_counts(
+    total_bytes: u64,
+    used_bytes: u64,
+    available_bytes: u64,
+    sampled_at: DateTime<Utc>,
+) -> Option<ValidatedSample> {
+    if total_bytes == 0 || used_bytes > total_bytes {
+        return None;
+    }
+    let unallocated = total_bytes - used_bytes;
+    if available_bytes > unallocated {
+        return None;
+    }
     Some(ValidatedSample {
+        total_bytes,
+        used_bytes,
+        available_bytes,
+        sampled_at,
+    })
+}
+
+/// 校验过的三个数换成对外的对象。使用率算不出来（总量为 0——校验过的样本不会
+/// 这样，但 `ValidatedSample` 的字段是公开的）就没有对象，不拿默认值凑一个。
+fn disk_of(sample: ValidatedSample, source: WorkspaceDiskSource) -> Option<ComputerWorkspaceDisk> {
+    Some(ComputerWorkspaceDisk {
         total_bytes: sample.total_bytes,
         used_bytes: sample.used_bytes,
+        used_percent: used_percent(sample.used_bytes, sample.total_bytes)?,
         available_bytes: sample.available_bytes,
-        sampled_at,
+        provisioned_bytes: None,
+        source,
+        sampled_at: sample.sampled_at,
     })
 }
 
@@ -177,30 +213,22 @@ pub fn validate_sample(sample: Option<&WorkspaceFilesystemSample>) -> Option<Val
 pub fn volume_disk(
     sample: ValidatedSample,
     provisioned_bytes: Option<u64>,
-) -> ComputerWorkspaceDisk {
-    ComputerWorkspaceDisk {
-        total_bytes: Some(sample.total_bytes),
-        used_bytes: sample.used_bytes,
-        used_percent: used_percent(sample.used_bytes, sample.total_bytes),
-        available_bytes: Some(sample.available_bytes),
-        provisioned_bytes,
-        source: WorkspaceDiskSource::Volume,
-        sampled_at: sample.sampled_at,
-    }
+) -> Option<ComputerWorkspaceDisk> {
+    let mut disk = disk_of(sample, WorkspaceDiskSource::Volume)?;
+    disk.provisioned_bytes = provisioned_bytes;
+    Some(disk)
 }
 
-/// Docker Compose 的 `disk`：没有总量、使用率和配额，只有已用和承载文件系统的
-/// 可用空间。
-pub fn directory_disk(sample: &WorkspaceDirectorySample) -> ComputerWorkspaceDisk {
-    ComputerWorkspaceDisk {
-        total_bytes: None,
-        used_bytes: sample.used_bytes,
-        used_percent: None,
-        available_bytes: sample.available_bytes,
-        provisioned_bytes: None,
-        source: WorkspaceDiskSource::Directory,
-        sampled_at: sample.sampled_at,
-    }
+/// Docker Compose 的 `disk`：总量、已用、可用是用户目录所在宿主机文件系统的数，
+/// 由所有沙箱共用；Compose 没有配额，申请空间为空。
+pub fn host_disk(usage: &WorkspaceFilesystemUsage) -> Option<ComputerWorkspaceDisk> {
+    let validated = validate_counts(
+        usage.total_bytes,
+        usage.used_bytes,
+        usage.available_bytes,
+        usage.sampled_at,
+    )?;
+    disk_of(validated, WorkspaceDiskSource::HostFilesystem)
 }
 
 /// agent 没带回可用的样本。要不要提示，看 rcoder 凭内存里的缓存是否已知这个用户

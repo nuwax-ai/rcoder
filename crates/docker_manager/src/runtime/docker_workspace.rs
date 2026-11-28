@@ -65,8 +65,8 @@ impl WorkspaceRuntime for DockerRuntime {
         &self,
         identifier: &str,
         service_type: &ServiceType,
-    ) -> ContainerRuntimeResult<Option<shared_types::WorkspaceDirectorySample>> {
-        super::docker_disk_usage::disk_usage_for(&self.workspace_disk, identifier, service_type)
+    ) -> ContainerRuntimeResult<Option<shared_types::WorkspaceFilesystemUsage>> {
+        super::docker_disk_usage::usage_for(&self.workspace_disk, identifier, service_type)
     }
 
     async fn capture_app_storage_resize(

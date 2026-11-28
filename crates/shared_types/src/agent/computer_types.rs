@@ -523,6 +523,8 @@ pub struct ComputerPodResourcesResponse {
 
     /// 工作区磁盘信息。容器运行且当轮查询成功、且这个容器支持磁盘信息时才有值；
     /// 否则为 null（字段固定出现）。SSE 流的每个事件里有同名的同形字段。
+    /// Docker Compose 下是用户目录所在宿主机文件系统的统计，由所有沙箱共用，不是
+    /// 某个用户自己的用量；字段含义见 `ComputerWorkspaceDisk`。
     #[schema(example = json!({
         "total_bytes": 105089261568,
         "used_bytes": 15459790848,

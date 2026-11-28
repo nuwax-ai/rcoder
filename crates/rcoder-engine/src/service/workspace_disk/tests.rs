@@ -7,7 +7,7 @@ use container_runtime_api::{
     AgentContainerRuntime, ContainerCreateParams, ContainerRuntimeError, ContainerRuntimeResult,
     RuntimeContainerInfo, UserAppDeploymentRuntime, WorkspaceLayoutHint, WorkspaceRuntime,
 };
-use shared_types::{ContainerBasicInfo, ServiceType, WorkspaceDirectorySample};
+use shared_types::{ContainerBasicInfo, ServiceType, WorkspaceFilesystemUsage};
 
 use super::*;
 
@@ -16,14 +16,14 @@ use super::*;
 struct StubRuntime {
     probes: Arc<Probes>,
     provisioned: Result<Option<u64>, &'static str>,
-    directory: Result<Option<WorkspaceDirectorySample>, &'static str>,
+    host: Result<Option<WorkspaceFilesystemUsage>, &'static str>,
     hint: WorkspaceLayoutHint,
 }
 
 #[derive(Default)]
 struct Probes {
     provisioned_reads: AtomicUsize,
-    directory_reads: AtomicUsize,
+    host_reads: AtomicUsize,
 }
 
 #[async_trait]
@@ -95,10 +95,9 @@ impl WorkspaceRuntime for StubRuntime {
         &self,
         _: &str,
         _: &ServiceType,
-    ) -> ContainerRuntimeResult<Option<WorkspaceDirectorySample>> {
-        self.probes.directory_reads.fetch_add(1, Ordering::SeqCst);
-        self.directory
-            .clone()
+    ) -> ContainerRuntimeResult<Option<WorkspaceFilesystemUsage>> {
+        self.probes.host_reads.fetch_add(1, Ordering::SeqCst);
+        self.host
             .map_err(|reason| ContainerRuntimeError::ConnectionError(reason.to_string()))
     }
 
@@ -109,14 +108,14 @@ impl WorkspaceRuntime for StubRuntime {
 
 fn runtime(
     provisioned: Result<Option<u64>, &'static str>,
-    directory: Result<Option<WorkspaceDirectorySample>, &'static str>,
+    host: Result<Option<WorkspaceFilesystemUsage>, &'static str>,
     hint: WorkspaceLayoutHint,
 ) -> (Arc<dyn ContainerRuntime>, Arc<Probes>) {
     let probes = Arc::new(Probes::default());
     let runtime = Arc::new(StubRuntime {
         probes: Arc::clone(&probes),
         provisioned,
-        directory,
+        host,
         hint,
     });
     (runtime, probes)
@@ -215,38 +214,77 @@ fn a_volume_sample_maps_every_field_and_never_touches_provisioned_for_math() {
         )))
         .unwrap(),
         Some(107_374_182_400),
-    );
-    assert_eq!(disk.total_bytes, Some(105_089_261_568));
+    )
+    .expect("a validated sample always maps to a disk object");
+    assert_eq!(disk.total_bytes, 105_089_261_568);
     assert_eq!(disk.used_bytes, 15_459_790_848);
-    assert_eq!(disk.used_percent, Some(14.7));
-    assert_eq!(disk.available_bytes, Some(89_612_693_504));
+    assert_eq!(disk.used_percent, 14.7);
+    assert_eq!(disk.available_bytes, 89_612_693_504);
     assert_eq!(disk.provisioned_bytes, Some(107_374_182_400));
     assert_eq!(disk.source, WorkspaceDiskSource::Volume);
     assert_eq!(disk.sampled_at.timestamp_millis(), SAMPLED_AT_MS);
 }
 
 #[test]
-fn a_directory_sample_has_no_total_percent_or_quota() {
-    let directory = WorkspaceDirectorySample {
-        used_bytes: 23_456,
-        available_bytes: Some(290_000),
+fn a_host_filesystem_sample_maps_all_three_numbers_and_has_no_quota() {
+    let usage = WorkspaceFilesystemUsage {
+        total_bytes: 3_900_000_000_000,
+        used_bytes: 23_456_789_012,
+        available_bytes: 290_000_000_000,
         sampled_at: Utc::now(),
     };
-    let disk = directory_disk(&directory);
-    assert_eq!(disk.total_bytes, None);
-    assert_eq!(disk.used_bytes, 23_456);
-    assert_eq!(disk.used_percent, None);
-    assert_eq!(disk.available_bytes, Some(290_000));
-    assert_eq!(disk.provisioned_bytes, None);
-    assert_eq!(disk.source, WorkspaceDiskSource::Directory);
-    assert_eq!(disk.sampled_at, directory.sampled_at);
+    let disk = host_disk(&usage).expect("a consistent sample maps to a disk object");
+    assert_eq!(disk.total_bytes, 3_900_000_000_000);
+    assert_eq!(disk.used_bytes, 23_456_789_012);
+    assert_eq!(disk.used_percent, 0.6);
+    assert_eq!(disk.available_bytes, 290_000_000_000);
+    assert_eq!(
+        disk.provisioned_bytes, None,
+        "Compose has no quota, so there is no provisioned size"
+    );
+    assert_eq!(disk.source, WorkspaceDiskSource::HostFilesystem);
+    assert_eq!(disk.sampled_at, usage.sampled_at);
 
-    // 可用空间采样失败的那一轮：已用照常，可用为空。
-    let without_available = WorkspaceDirectorySample {
-        available_bytes: None,
-        ..directory
+    // 三个数不合理时整组不用，和 agent 的样本同一条规则。
+    let unallocated = usage.total_bytes - usage.used_bytes;
+    for (bad, because) in [
+        (
+            WorkspaceFilesystemUsage {
+                total_bytes: 0,
+                ..usage
+            },
+            "zero total",
+        ),
+        (
+            WorkspaceFilesystemUsage {
+                used_bytes: usage.total_bytes + 1,
+                ..usage
+            },
+            "used above total",
+        ),
+        (
+            WorkspaceFilesystemUsage {
+                available_bytes: unallocated + 1,
+                ..usage
+            },
+            "available above total minus used",
+        ),
+    ] {
+        assert_eq!(host_disk(&bad), None, "{because}");
+    }
+}
+
+#[test]
+fn a_sample_with_zero_total_has_no_disk_object_instead_of_a_default_percentage() {
+    // 校验过的样本不会长这样；但这个结构体的字段是公开的，映射这一步不能靠
+    // "反正校验过" 来用一个默认的比例。
+    let bogus = ValidatedSample {
+        total_bytes: 0,
+        used_bytes: 0,
+        available_bytes: 0,
+        sampled_at: Utc::now(),
     };
-    assert_eq!(directory_disk(&without_available).available_bytes, None);
+    assert_eq!(volume_disk(bogus, Some(100)), None);
 }
 
 // ---- K8s 分支 ----
@@ -292,13 +330,13 @@ async fn on_kubernetes_the_sample_is_the_source_and_provisioned_is_only_read_wit
     )
     .await
     .expect("a valid sample yields a disk object");
-    assert_eq!(disk.total_bytes, Some(100));
+    assert_eq!(disk.total_bytes, 100);
     assert_eq!(disk.provisioned_bytes, Some(107_374_182_400));
     assert_eq!(probes.provisioned_reads.load(Ordering::SeqCst), 1);
     assert_eq!(
-        probes.directory_reads.load(Ordering::SeqCst),
+        probes.host_reads.load(Ordering::SeqCst),
         0,
-        "K8s never reads the directory scan"
+        "K8s never reads the host filesystem sample"
     );
 }
 
@@ -316,18 +354,19 @@ async fn a_failed_provisioned_lookup_leaves_the_sample_untouched() {
     )
     .await
     .expect("the sample itself is still valid");
-    assert_eq!(disk.total_bytes, Some(100));
+    assert_eq!(disk.total_bytes, 100);
     assert_eq!(disk.used_bytes, 40);
     assert_eq!(disk.provisioned_bytes, None);
 }
 
 #[tokio::test]
-async fn a_missing_sample_never_falls_back_to_a_directory_scan_on_kubernetes() {
+async fn a_missing_sample_never_falls_back_to_the_host_filesystem_on_kubernetes() {
     let (runtime, probes) = runtime(
         Ok(None),
-        Ok(Some(WorkspaceDirectorySample {
+        Ok(Some(WorkspaceFilesystemUsage {
+            total_bytes: 10,
             used_bytes: 1,
-            available_bytes: None,
+            available_bytes: 5,
             sampled_at: Utc::now(),
         })),
         WorkspaceLayoutHint::KnownPerAgent,
@@ -340,9 +379,9 @@ async fn a_missing_sample_never_falls_back_to_a_directory_scan_on_kubernetes() {
         )
         .await,
         None,
-        "a K8s agent without a sample means unavailable, not 'use du instead'"
+        "a K8s agent without a sample means unavailable, not 'read the host filesystem instead'"
     );
-    assert_eq!(probes.directory_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(probes.host_reads.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -358,9 +397,9 @@ async fn a_volume_that_outgrew_its_cached_provisioned_size_is_still_shown_in_ful
     )
     .await
     .expect("a sample larger than the cached quota is still a valid sample");
-    assert_eq!(disk.total_bytes, Some(150));
+    assert_eq!(disk.total_bytes, 150);
     assert_eq!(disk.used_bytes, 40);
-    assert_eq!(disk.available_bytes, Some(108));
+    assert_eq!(disk.available_bytes, 108);
     assert_eq!(
         disk.provisioned_bytes,
         Some(100),
@@ -371,33 +410,35 @@ async fn a_volume_that_outgrew_its_cached_provisioned_size_is_still_shown_in_ful
 // ---- Docker 分支 ----
 
 #[tokio::test]
-async fn on_docker_the_cached_directory_scan_is_the_only_source() {
-    let directory = WorkspaceDirectorySample {
+async fn on_docker_the_cached_host_filesystem_sample_is_the_only_source() {
+    let usage = WorkspaceFilesystemUsage {
+        total_bytes: 2_000_000,
         used_bytes: 4096,
-        available_bytes: Some(1_000_000),
+        available_bytes: 1_000_000,
         sampled_at: Utc::now(),
     };
     let (runtime, probes) = runtime(
         Ok(Some(107_374_182_400)),
-        Ok(Some(directory.clone())),
+        Ok(Some(usage)),
         WorkspaceLayoutHint::Unknown,
     );
     let computer = ServiceType::ComputerAgentRunner;
 
     let disk = observe_in(DeploymentForm::Docker, &request(&runtime, &computer), None)
         .await
-        .expect("a cached scan yields a disk object");
-    assert_eq!(disk.source, WorkspaceDiskSource::Directory);
+        .expect("a cached sample yields a disk object");
+    assert_eq!(disk.source, WorkspaceDiskSource::HostFilesystem);
+    assert_eq!(disk.total_bytes, 2_000_000);
     assert_eq!(disk.used_bytes, 4096);
-    assert_eq!(disk.available_bytes, Some(1_000_000));
-    assert_eq!(disk.total_bytes, None);
+    assert_eq!(disk.available_bytes, 1_000_000);
     assert_eq!(
         disk.provisioned_bytes, None,
         "Compose has no quota, and the PVC lookup must not even run"
     );
     assert_eq!(probes.provisioned_reads.load(Ordering::SeqCst), 0);
 
-    // 即使有人传进来了 agent 样本，Docker 形态也不看它：目录统计才是这里的数据源。
+    // 即使有人传进来了 agent 样本，Docker 形态也不看它：宿主机文件系统的统计
+    // 才是这里的数据源。
     let disk = observe_in(
         DeploymentForm::Docker,
         &request(&runtime, &computer),
@@ -405,21 +446,23 @@ async fn on_docker_the_cached_directory_scan_is_the_only_source() {
     )
     .await
     .unwrap();
-    assert_eq!(disk.source, WorkspaceDiskSource::Directory);
+    assert_eq!(disk.source, WorkspaceDiskSource::HostFilesystem);
+    assert_eq!(disk.total_bytes, 2_000_000);
 }
 
-/// Compose 下按 pod_id 定位的共享容器没有按它命名的用户目录：不统计，也不去跑
-/// 那个注定失败的目录扫描。K8s 上它有自己的 PVC，照常读。
+/// Compose 下按 pod_id 定位的共享容器解析不到它的目录：不统计，也不去读。K8s 上
+/// 它有自己的 PVC，照常读。
 #[tokio::test]
 async fn a_shared_container_is_only_measured_on_kubernetes() {
-    let directory = WorkspaceDirectorySample {
+    let usage = WorkspaceFilesystemUsage {
+        total_bytes: 2_000_000,
         used_bytes: 4096,
-        available_bytes: Some(1_000_000),
+        available_bytes: 1_000_000,
         sampled_at: Utc::now(),
     };
     let (runtime, probes) = runtime(
         Ok(Some(107_374_182_400)),
-        Ok(Some(directory)),
+        Ok(Some(usage)),
         WorkspaceLayoutHint::Unknown,
     );
     let computer = ServiceType::ComputerAgentRunner;
@@ -434,9 +477,9 @@ async fn a_shared_container_is_only_measured_on_kubernetes() {
         None
     );
     assert_eq!(
-        probes.directory_reads.load(Ordering::SeqCst),
+        probes.host_reads.load(Ordering::SeqCst),
         0,
-        "Docker must not look up a directory named after the pod_id"
+        "Docker must not sample a directory named after the pod_id"
     );
     assert_eq!(probes.provisioned_reads.load(Ordering::SeqCst), 0);
 
@@ -451,7 +494,7 @@ async fn a_shared_container_is_only_measured_on_kubernetes() {
 }
 
 #[tokio::test]
-async fn a_cold_or_failed_directory_scan_is_an_absent_value() {
+async fn a_cold_or_failed_host_sample_is_an_absent_value() {
     let (cold, _) = runtime(Ok(None), Ok(None), WorkspaceLayoutHint::Unknown);
     assert_eq!(
         observe_in(
@@ -465,7 +508,7 @@ async fn a_cold_or_failed_directory_scan_is_an_absent_value() {
 
     let (failing, _) = runtime(
         Ok(None),
-        Err("du failed: exited with exit status: 1"),
+        Err("read the filesystem of /w/u_1: input/output error"),
         WorkspaceLayoutHint::KnownPerAgent,
     );
     assert_eq!(
@@ -476,7 +519,7 @@ async fn a_cold_or_failed_directory_scan_is_an_absent_value() {
         )
         .await,
         None,
-        "a failed scan degrades the field, it does not fail the resource endpoint"
+        "a failed sample degrades the field, it does not fail the resource endpoint"
     );
 }
 
@@ -503,7 +546,7 @@ async fn other_container_families_touch_nothing() {
         );
     }
     assert_eq!(probes.provisioned_reads.load(Ordering::SeqCst), 0);
-    assert_eq!(probes.directory_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(probes.host_reads.load(Ordering::SeqCst), 0);
 }
 
 // ---- 提示去重 ----
