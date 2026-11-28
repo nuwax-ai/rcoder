@@ -11,10 +11,15 @@
 //! （Burstable 下 envd 的 oom wrapper 会被 kubelet floor 拒绝，实测结论）。
 
 mod facade;
+mod opensandbox;
 
 pub use facade::{
     DataPlaneGrant, DataPlaneSelector, E2bDetail, SandboxApiError, SandboxControl,
     SandboxDataPlane, SandboxE2b, SandboxPrincipal, SandboxView, SandboxVolumeView, SandboxVolumes,
+};
+pub use opensandbox::{
+    OpensandboxApiKeyRecord, OpensandboxInstanceRecord, OpensandboxInstanceState,
+    OpensandboxStore, OpensandboxTemplateSpec,
 };
 
 /// envd 在 E2B 沙箱里监听的端口，也是 `E2b-Sandbox-Port` 头缺省时的数据面端口。

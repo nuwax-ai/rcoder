@@ -1,0 +1,616 @@
+//! OpenSandbox 存储的 PG 用例。
+//!
+//! 需要可破坏的 PG（`RCODER_PG_TEST_DSN`）；未设置时跳过，CI 的 postgres service 下真跑。
+//! 每个用例一套私有 schema，可并发、可反复跑。
+
+use shared_types::sandbox::{
+    OpensandboxApiKeyRecord, OpensandboxInstanceRecord, OpensandboxInstanceState, OpensandboxStore,
+    OpensandboxTemplateSpec, SandboxStore, SandboxStoreError,
+};
+
+use super::PgOpensandboxStore;
+use crate::pg::test_support;
+
+const NOW: i64 = 1_700_000_000_000_000;
+
+/// 建一个私有 schema 并返回它的名字。名字带用例标签：同一用例上次运行失败时
+/// 没走到清理，留下的 schema 这次先清掉，免得在共享的测试库里越积越多。
+/// nextest 每个用例一个进程，同一用例不会和自己并发，所以按标签清是安全的。
+async fn fresh_schema(dsn: &str, label: &str) -> String {
+    // 标签是测试代码里的字面量：只许小写字母、数字、下划线，直接拼进 SQL。查系统表有两处
+    // 驱动做不了类型推断，都要绕开：`LIKE` 的绑定参数，以及 `nspname` 的 `name` 类型（转成 text）。
+    assert!(
+        label
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'),
+        "invalid schema label {label:?}"
+    );
+    let prefix = format!("opensandbox_store_{label}_");
+    let mut admin = toasty::Db::builder().connect(dsn).await.unwrap();
+    let stale = toasty::sql::query(format!(
+        "SELECT nspname::text FROM pg_namespace WHERE nspname LIKE '{prefix}%'"
+    ))
+    .exec(&mut admin)
+    .await
+    .unwrap();
+    for value in stale {
+        let toasty_core::stmt::Value::Record(record) = value else {
+            panic!("unexpected schema row");
+        };
+        let [toasty_core::stmt::Value::String(schema)] = record.fields.as_slice() else {
+            panic!("unexpected schema row");
+        };
+        drop(
+            toasty::sql::statement(format!("DROP SCHEMA {schema} CASCADE"))
+                .exec(&mut admin)
+                .await,
+        );
+    }
+    let schema = format!("{prefix}{}", uuid::Uuid::new_v4().simple());
+    toasty::sql::statement(format!("CREATE SCHEMA {schema}"))
+        .exec(&mut admin)
+        .await
+        .unwrap();
+    schema
+}
+
+async fn drop_schema(dsn: &str, schema: String) {
+    let mut admin = toasty::Db::builder().connect(dsn).await.unwrap();
+    drop(
+        toasty::sql::statement(format!("DROP SCHEMA {schema} CASCADE"))
+            .exec(&mut admin)
+            .await,
+    );
+}
+
+struct Fixture {
+    store: PgOpensandboxStore,
+    dsn: String,
+    schema: String,
+}
+
+impl Fixture {
+    /// `label` 用用例名：这个用例上次失败留下的 schema 会先被清掉。
+    async fn new(dsn: &str, label: &str) -> Self {
+        let schema = fresh_schema(dsn, label).await;
+        let store = PgOpensandboxStore::connect(&scoped_config(dsn, &schema))
+            .await
+            .unwrap();
+        Self {
+            store,
+            dsn: dsn.to_string(),
+            schema,
+        }
+    }
+
+    /// 清掉本次的私有 schema（尽力而为；失败不影响断言结论）。
+    async fn cleanup(self) {
+        drop_schema(&self.dsn, self.schema).await;
+    }
+
+    fn spec(template_id: &str, revision: i64, image: &str) -> OpensandboxTemplateSpec {
+        OpensandboxTemplateSpec {
+            template_id: template_id.to_string(),
+            revision,
+            image: image.to_string(),
+            image_digest: None,
+            execd_port: 44772,
+            runtime_class: None,
+            default_cpu_millicores: 1000,
+            default_memory_mib: 2048,
+            max_cpu_millicores: 4000,
+            max_memory_mib: 8192,
+            ttl_max_seconds: 3600,
+        }
+    }
+
+    fn key(key_id: &str, secret: &str) -> OpensandboxApiKeyRecord {
+        OpensandboxApiKeyRecord {
+            key_id: key_id.to_string(),
+            tenant_id: "tenant-a".to_string(),
+            public_prefix: secret.chars().take(8).collect(),
+            key_hash: secret.to_string(),
+            created_at_us: NOW,
+        }
+    }
+
+    /// 先落好一把 key 和一个模板，供实例用例使用。
+    async fn seeded(dsn: &str, label: &str) -> Self {
+        let fixture = Self::new(dsn, label).await;
+        fixture
+            .store
+            .seed_api_key(&Self::key("key-1", "hash-of-secret"))
+            .await
+            .unwrap();
+        fixture
+            .store
+            .seed_template(&Self::spec("osb-base", 1, "image:v1"), true)
+            .await
+            .unwrap();
+        fixture
+    }
+
+    fn instance(sandbox_id: &str, tenant_id: &str) -> OpensandboxInstanceRecord {
+        OpensandboxInstanceRecord {
+            sandbox_id: sandbox_id.to_string(),
+            tenant_id: tenant_id.to_string(),
+            key_id: "key-1".to_string(),
+            template_id: "osb-base".to_string(),
+            template_revision: 1,
+            image: "image:v1".to_string(),
+            image_digest: None,
+            runtime_class: None,
+            cpu_millicores: 1000,
+            memory_mib: 2048,
+            execd_port: 44772,
+            desired_state: OpensandboxInstanceState::Pending,
+            instance_revision: 1,
+            namespace: "nuwax-e2b".to_string(),
+            pod_name: format!("osb-{sandbox_id}"),
+            pod_uid: None,
+            execd_token_hash: "token-hash".to_string(),
+            encrypted_execd_token: Some("ciphertext".to_string()),
+            revoke_generation: 1,
+            env: vec![("K".to_string(), "V".to_string())],
+            metadata: [("team".to_string(), "core".to_string())]
+                .into_iter()
+                .collect(),
+            failure_reason: None,
+            created_at_us: NOW,
+            updated_at_us: NOW,
+            ready_at_us: None,
+            expires_at_us: None,
+            hard_deadline_us: Some(NOW + 3_600_000_000),
+            create_deadline_us: NOW + 25_000_000,
+            terminated_at_us: None,
+        }
+    }
+
+    async fn state(&self, sandbox_id: &str) -> OpensandboxInstanceRecord {
+        self.store
+            .get_instance(sandbox_id)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("instance {sandbox_id} missing"))
+    }
+
+    async fn insert_running(&self, sandbox_id: &str, tenant_id: &str) -> OpensandboxInstanceRecord {
+        self.store
+            .insert_instance(&Self::instance(sandbox_id, tenant_id))
+            .await
+            .unwrap();
+        self.store
+            .mark_running(sandbox_id, 1, Some("uid-1"), NOW + 1, NOW + 600_000_000)
+            .await
+            .unwrap()
+    }
+}
+
+/// 私有 schema 上的连接配置：靠 `search_path` 隔离（账本与表都按 current_schema() 管理）。
+fn scoped_config(dsn: &str, schema: &str) -> crate::config::PostgresConfig {
+    let separator = if dsn.contains('?') { '&' } else { '?' };
+    crate::config::PostgresConfig {
+        url: Some(format!("{dsn}{separator}options=-csearch_path%3D{schema}")),
+        ..Default::default()
+    }
+}
+
+async fn active_ids(fixture: &Fixture, tenant_id: &str) -> Vec<String> {
+    fixture
+        .store
+        .list_tenant_active(tenant_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|record| record.sandbox_id)
+        .collect()
+}
+
+/// 某个 schema 的 ledger 里登记了哪些组件。
+async fn ledger_components(dsn: &str, schema: &str) -> Vec<String> {
+    let mut db = toasty::Db::builder()
+        .connect(&scoped_config(dsn, schema).url.unwrap())
+        .await
+        .unwrap();
+    toasty::sql::query("SELECT component FROM rcoder_schema_migrations ORDER BY component")
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|value| match value {
+            toasty_core::stmt::Value::Record(record) => match record.fields.as_slice() {
+                [toasty_core::stmt::Value::String(component)] => component.clone(),
+                other => panic!("unexpected ledger row: {other:?}"),
+            },
+            other => panic!("unexpected ledger row: {other:?}"),
+        })
+        .collect()
+}
+
+fn assert_conflict<T: std::fmt::Debug>(result: Result<T, SandboxStoreError>, what: &str) {
+    match result {
+        Err(SandboxStoreError::Conflict(_)) => {}
+        other => panic!("{what}: 应当是 CAS 冲突，实际 {other:?}"),
+    }
+}
+
+/// 轮换生效：同一个 `key_id` 换 secret 后，旧 secret 失效、新 secret 可用。
+#[tokio::test]
+async fn api_key_seed_is_idempotent_and_rotation_takes_effect() {
+    let Some(dsn) = test_support::test_dsn().await else {
+        return;
+    };
+    let fixture = Fixture::new(&dsn, "api_key_seed").await;
+    fixture
+        .store
+        .seed_api_key(&Fixture::key("key-1", "old-hash"))
+        .await
+        .unwrap();
+    fixture
+        .store
+        .seed_api_key(&Fixture::key("key-1", "old-hash"))
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .store
+            .find_api_key_by_hash("old-hash")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    fixture
+        .store
+        .seed_api_key(&Fixture::key("key-1", "new-hash"))
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .store
+            .find_api_key_by_hash("new-hash")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        fixture
+            .store
+            .find_api_key_by_hash("old-hash")
+            .await
+            .unwrap()
+            .is_none(),
+        "换掉 secret 之后旧 secret 必须立刻失效"
+    );
+    assert!(
+        fixture
+            .store
+            .find_api_key_by_hash("never-seeded")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fixture.cleanup().await;
+}
+
+/// 修订行不可变；头行以配置为准（推进修订、启停）。
+#[tokio::test]
+async fn template_seed_keeps_revisions_immutable_and_follows_config_for_the_head() {
+    let Some(dsn) = test_support::test_dsn().await else {
+        return;
+    };
+    let fixture = Fixture::new(&dsn, "template_seed").await;
+    fixture
+        .store
+        .seed_template(&Fixture::spec("osb-base", 1, "image:v1"), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .get_template("osb-base")
+            .await
+            .unwrap()
+            .unwrap()
+            .image,
+        "image:v1"
+    );
+
+    // 同号修订换了镜像：被忽略——改镜像必须升修订号
+    fixture
+        .store
+        .seed_template(&Fixture::spec("osb-base", 1, "image:changed"), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .get_template("osb-base")
+            .await
+            .unwrap()
+            .unwrap()
+            .image,
+        "image:v1"
+    );
+
+    fixture
+        .store
+        .seed_template(&Fixture::spec("osb-base", 2, "image:v2"), true)
+        .await
+        .unwrap();
+    let current = fixture
+        .store
+        .get_template("osb-base")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((current.revision, current.image.as_str()), (2, "image:v2"));
+    assert_eq!(fixture.store.list_templates().await.unwrap().len(), 1);
+
+    // 配置里停用：get 与 list 都不再给出它
+    fixture
+        .store
+        .seed_template(&Fixture::spec("osb-base", 3, "image:v3"), false)
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .store
+            .get_template("osb-base")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(fixture.store.list_templates().await.unwrap().is_empty());
+    assert!(
+        fixture
+            .store
+            .get_template("no-such-template")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fixture.cleanup().await;
+}
+
+/// 状态机每一步都是 CAS：过期版本号、重复转移、跳跃都被拒；撤销让代次 +1 并把到期时间置 0。
+#[tokio::test]
+async fn instance_lifecycle_is_cas_guarded() {
+    let Some(dsn) = test_support::test_dsn().await else {
+        return;
+    };
+    let fixture = Fixture::seeded(&dsn, "lifecycle").await;
+    let inserted = fixture
+        .store
+        .insert_instance(&Fixture::instance("sbx1", "tenant-a"))
+        .await
+        .unwrap();
+    assert_eq!(inserted.desired_state, OpensandboxInstanceState::Pending);
+    assert_eq!(inserted.instance_revision, 1);
+    assert_eq!(inserted.revoke_generation, 1);
+    assert_eq!(inserted.env, vec![("K".to_string(), "V".to_string())]);
+    assert_eq!(inserted.metadata["team"], "core");
+
+    // 还没就绪不能续期、不能撤销
+    assert_conflict(
+        fixture.store.set_expires("sbx1", 1, NOW + 5).await,
+        "pending 续期",
+    );
+    assert_conflict(fixture.store.revoke("sbx1", 1).await, "pending 撤销");
+
+    let running = fixture
+        .store
+        .mark_running("sbx1", 1, Some("uid-1"), NOW + 1, NOW + 600_000_000)
+        .await
+        .unwrap();
+    assert_eq!(running.desired_state, OpensandboxInstanceState::Running);
+    assert_eq!(running.instance_revision, 2);
+    assert_eq!(running.pod_uid.as_deref(), Some("uid-1"));
+    assert_eq!(running.expires_at_us, Some(NOW + 600_000_000));
+    assert_conflict(
+        fixture.store.mark_running("sbx1", 1, None, NOW, NOW).await,
+        "重复进入 Running",
+    );
+
+    // 续期：只能带最新版本号
+    assert_conflict(
+        fixture.store.set_expires("sbx1", 1, NOW + 7).await,
+        "过期版本号续期",
+    );
+    let renewed = fixture
+        .store
+        .set_expires("sbx1", 2, NOW + 1_200_000_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        (renewed.instance_revision, renewed.expires_at_us),
+        (3, Some(NOW + 1_200_000_000))
+    );
+
+    // 撤销：代次 +1、到期时间置 0、状态 Stopping
+    let revoked = fixture.store.revoke("sbx1", 3).await.unwrap();
+    assert_eq!(revoked.desired_state, OpensandboxInstanceState::Stopping);
+    assert_eq!(revoked.revoke_generation, 2);
+    assert_eq!(revoked.expires_at_us, Some(0));
+    assert_eq!(revoked.instance_revision, 4);
+    assert_conflict(fixture.store.revoke("sbx1", 4).await, "重复撤销");
+    assert_conflict(
+        fixture.store.set_expires("sbx1", 4, NOW + 9).await,
+        "撤销后续期",
+    );
+
+    // 终态化：只在非终态上生效一次
+    let terminated = fixture
+        .store
+        .finish("sbx1", 4, OpensandboxInstanceState::Terminated, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        terminated.desired_state,
+        OpensandboxInstanceState::Terminated
+    );
+    assert_eq!(terminated.instance_revision, 5);
+    assert!(terminated.terminated_at_us.is_some());
+    assert_eq!(terminated.revoke_generation, 2, "终态化不再动撤销代次");
+    assert_conflict(
+        fixture
+            .store
+            .finish("sbx1", 5, OpensandboxInstanceState::Failed, Some("late"))
+            .await,
+        "终态行重复 finish",
+    );
+    assert_eq!(
+        fixture.state("sbx1").await.desired_state,
+        OpensandboxInstanceState::Terminated
+    );
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn finish_rejects_non_terminal_targets() {
+    let Some(dsn) = test_support::test_dsn().await else {
+        return;
+    };
+    let fixture = Fixture::seeded(&dsn, "finish_guard").await;
+    fixture
+        .store
+        .insert_instance(&Fixture::instance("sbx1", "tenant-a"))
+        .await
+        .unwrap();
+    let result = fixture
+        .store
+        .finish("sbx1", 1, OpensandboxInstanceState::Running, None)
+        .await;
+    assert!(
+        matches!(result, Err(SandboxStoreError::InvalidOperation(_))),
+        "终态化只能指向 Terminated / Failed，实际 {result:?}"
+    );
+    assert_eq!(
+        fixture.state("sbx1").await.desired_state,
+        OpensandboxInstanceState::Pending
+    );
+    fixture.cleanup().await;
+}
+
+/// 创建失败也可以从 Pending 直接终态化，并保留失败原因。
+#[tokio::test]
+async fn a_pending_instance_can_fail_with_a_reason() {
+    let Some(dsn) = test_support::test_dsn().await else {
+        return;
+    };
+    let fixture = Fixture::seeded(&dsn, "pending_fail").await;
+    fixture
+        .store
+        .insert_instance(&Fixture::instance("sbx1", "tenant-a"))
+        .await
+        .unwrap();
+    let failed = fixture
+        .store
+        .finish(
+            "sbx1",
+            1,
+            OpensandboxInstanceState::Failed,
+            Some("unschedulable"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.desired_state, OpensandboxInstanceState::Failed);
+    assert_eq!(failed.failure_reason.as_deref(), Some("unschedulable"));
+    assert!(
+        active_ids(&fixture, "tenant-a").await.is_empty(),
+        "终态实例不进租户的活跃列表"
+    );
+    fixture.cleanup().await;
+}
+
+/// 租户的活跃列表按租户分、只含非终态、按创建时间倒序；非终态扫描横跨所有租户。
+#[tokio::test]
+async fn lists_separate_active_from_terminal_and_tenant_from_tenant() {
+    let Some(dsn) = test_support::test_dsn().await else {
+        return;
+    };
+    let fixture = Fixture::seeded(&dsn, "lists").await;
+    fixture.insert_running("older", "tenant-a").await;
+    let mut newer = Fixture::instance("newer", "tenant-a");
+    newer.created_at_us = NOW + 5_000_000;
+    fixture.store.insert_instance(&newer).await.unwrap();
+    fixture.insert_running("for-b", "tenant-b").await;
+    fixture.insert_running("gone", "tenant-a").await;
+    fixture.store.revoke("gone", 2).await.unwrap();
+    fixture
+        .store
+        .finish("gone", 3, OpensandboxInstanceState::Terminated, None)
+        .await
+        .unwrap();
+
+    let active_a: Vec<String> = fixture
+        .store
+        .list_tenant_active("tenant-a")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|record| record.sandbox_id)
+        .collect();
+    assert_eq!(active_a, ["newer", "older"], "倒序，且不含已销毁的");
+    assert_eq!(
+        fixture
+            .store
+            .list_tenant_active("tenant-b")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        fixture
+            .store
+            .list_tenant_active("tenant-none")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut non_terminal: Vec<String> = fixture
+        .store
+        .list_non_terminal()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|record| record.sandbox_id)
+        .collect();
+    non_terminal.sort();
+    assert_eq!(non_terminal, ["for-b", "newer", "older"]);
+    fixture.cleanup().await;
+}
+
+/// E2B 与 OpenSandbox 各自打开自己的 schema：两边的 ledger 互不出现对方，写入互不影响。
+/// 两种协议同部署时各用各的库，就是这条约束保证的。
+#[tokio::test]
+async fn the_e2b_and_opensandbox_components_stay_in_separate_schemas() {
+    let Some(dsn) = test_support::test_dsn().await else {
+        return;
+    };
+    let e2b_schema = fresh_schema(&dsn, "split_e2b").await;
+    let osb = Fixture::new(&dsn, "split_osb").await;
+    let e2b_store =
+        crate::sandbox_store::PgSandboxStore::connect(&scoped_config(&dsn, &e2b_schema))
+            .await
+            .unwrap();
+
+    osb.store
+        .seed_template(&Fixture::spec("osb-base", 1, "image:v1"), true)
+        .await
+        .unwrap();
+    assert_eq!(osb.store.list_templates().await.unwrap().len(), 1);
+    assert!(
+        e2b_store.list_templates().await.unwrap().is_empty(),
+        "E2B 的库里没有 OSB 的模板"
+    );
+
+    assert_eq!(ledger_components(&dsn, &e2b_schema).await, ["sandbox"]);
+    assert_eq!(ledger_components(&dsn, &osb.schema).await, ["opensandbox"]);
+
+    e2b_store.close().await.unwrap();
+    osb.cleanup().await;
+    drop_schema(&dsn, e2b_schema).await;
+}

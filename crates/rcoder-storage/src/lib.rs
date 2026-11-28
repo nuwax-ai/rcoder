@@ -47,4 +47,6 @@ pub mod userapp_lifecycle;
 #[cfg(feature = "pg")]
 pub mod preview_lifecycle;
 #[cfg(feature = "pg")]
+pub mod opensandbox_store;
+#[cfg(feature = "pg")]
 pub mod sandbox_store;
