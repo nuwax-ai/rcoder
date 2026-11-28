@@ -1,5 +1,7 @@
 //! Container runtime 工具函数（日志行解析；Quantity 解析已下沉到 shared_types）
 
+use crate::{ContainerRuntimeError, ContainerRuntimeResult};
+
 // K8s Quantity 工具已下沉到 shared_types（共享，跨 crate 复用）
 // 这里 re-export 保持 container_runtime_api::parse_memory_quantity 向后兼容
 pub use shared_types::{parse_memory_quantity, validate_k8s_storage_size};
@@ -33,3 +35,20 @@ pub fn image_repository(reference: &str) -> &str {
         _ => without_digest,
     }
 }
+
+/// 这次请求在不在"computer 工作区磁盘"的范围内：标识符合法，并且是 computer 族。
+///
+/// K8s 的申请空间和 Docker Compose 的目录统计共用这一个判断，两边不会一个认、
+/// 一个不认。返回 `Ok(false)` 表示不适用——别的容器族没有"用户工作区磁盘"
+/// 可言，不是错误。标识符不合法才是错误：那是调用方传错了参数。
+pub fn in_computer_workspace_scope(
+    identifier: &str,
+    service_type: &shared_types::ServiceType,
+) -> ContainerRuntimeResult<bool> {
+    shared_types::validate_identifier(identifier, "user_id")
+        .map_err(ContainerRuntimeError::ConfigurationError)?;
+    Ok(service_type.is_computer_family())
+}
+
+#[cfg(test)]
+mod tests;

@@ -9,6 +9,8 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::{Attachment, ChatAgentConfig, ModelProviderConfig, ServiceType};
 
+use super::workspace_disk::ComputerWorkspaceDisk;
+
 /// Computer Agent 聊天请求
 ///
 /// 与标准 ChatRequest 的主要区别：
@@ -518,6 +520,19 @@ pub struct ComputerPodResourcesResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(example = "computer-agent-runner-user_123")]
     pub container_name: Option<String>,
+
+    /// 工作区磁盘信息。容器运行且当轮查询成功、且这个容器支持磁盘信息时才有值；
+    /// 否则为 null（字段固定出现）。SSE 流的每个事件里有同名的同形字段。
+    #[schema(example = json!({
+        "total_bytes": 105089261568,
+        "used_bytes": 15459790848,
+        "used_percent": 14.7,
+        "available_bytes": 89612693504,
+        "provisioned_bytes": 107374182400,
+        "source": "volume",
+        "sampled_at": "2026-11-27T09:00:00Z"
+    }))]
+    pub disk: Option<ComputerWorkspaceDisk>,
 }
 
 /// 容器内单进程明细(资源观测)
