@@ -38,7 +38,8 @@ dial9 = ["dep:dial9", "rcoder-obs/dial9"]
 # 启用后可通过 CONTAINER_RUNTIME=kubernetes 环境变量切换到 K8s 模式
 userapp-turso = ["rcoder-storage/userapp-turso"]
 
-kubernetes = ["rcoder-storage/pg", "docker_manager/kubernetes", "shared_types/kubernetes", "app_manager/kubernetes", "file-server/kubernetes", "kube", "k8s-openapi"]
+# hmac 只给 OpenSandbox 核心的代理凭据签名用（该模块在本 feature 下才编译）
+kubernetes = ["rcoder-storage/pg", "docker_manager/kubernetes", "shared_types/kubernetes", "app_manager/kubernetes", "file-server/kubernetes", "kube", "k8s-openapi", "dep:hmac"]
 
 # Agent 项目/会话 PostgreSQL 后端；运行期由 [storage].backend 选择。
 # userApp 后端独立配置，不因 Agent 仍使用 memory 而回退到内存。
@@ -62,7 +63,7 @@ workspace = true
 
 [dependencies]
 sha2 = { workspace = true }
-hmac = { workspace = true }
+hmac = { workspace = true, optional = true }
 aes-gcm = "0.10"
 hex = { workspace = true }
 # Internal crates

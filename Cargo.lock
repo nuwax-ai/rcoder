@@ -11489,6 +11489,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "sandbox-e2b",
+ "sandbox-opensandbox",
  "serde",
  "serde_json",
  "serde_urlencoded",

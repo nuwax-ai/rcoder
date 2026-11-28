@@ -1,0 +1,331 @@
+//! OpenSandbox 兼容门面的装配：独立库 + 独立的 kube client + 核心 + 种子 + 重启对账 + 回收任务
+//! + 专用监听。组合根的一部分。
+//!
+//! 没启用时什么都不做——无监听、无任务、无连接，进程行为与没有这个功能时完全一致。
+//! 启用后任何一步失败都直接让启动失败：不静默降级成"监听在、功能坏"。
+//!
+//! 装配前提是 `kubernetes` 与 `rcoder-pg` 两个 feature：核心在 `kubernetes` 下才编译，
+//! 独立库走 `rcoder-pg` 的 PG 连接层。
+
+use rcoder_engine::config::AppConfig;
+#[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
+use rcoder_engine::config::StorageBackend;
+#[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
+use rcoder_storage::config::PostgresConfig;
+
+/// OpenSandbox 专用监听的端口决定：`Ok(None)` = 没启用，不起监听。
+///
+/// 与主服务端口相撞在这里就报错，而不是等到两边都去 bind、其中一边起不来。
+pub(crate) fn listener_port(config: &AppConfig) -> anyhow::Result<Option<u16>> {
+    if !config.opensandbox_sandbox.enabled {
+        return Ok(None);
+    }
+    let port = config.opensandbox_sandbox.listen_port;
+    if port == 0 {
+        anyhow::bail!("opensandbox_sandbox.listen_port must not be 0");
+    }
+    if port == config.port {
+        anyhow::bail!(
+            "opensandbox_sandbox.listen_port ({port}) collides with the main service port; pick another port"
+        );
+    }
+    Ok(Some(port))
+}
+
+#[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
+/// OpenSandbox 独立库的连接配置：复用主 PG 的连接参数，只把库名换掉。
+///
+/// 主 PG 有两种配法：离散字段（chart 经 `RCODER_PG_*` 环境变量注入的就是这种）或整串 DSN
+/// （设了之后优先）。两种都只动库名。连接池也是独立的一份，大小与主库的配置相同——
+/// 主库的 `max_connections` 是"每个池"的上限。
+pub(crate) fn database_config(config: &AppConfig) -> anyhow::Result<PostgresConfig> {
+    if config.storage.backend != StorageBackend::Postgres {
+        anyhow::bail!("opensandbox_sandbox.enabled=true needs storage.backend = postgres");
+    }
+    let database = config.opensandbox_sandbox.postgres_database.as_str();
+    if !is_plain_database_name(database) {
+        anyhow::bail!(
+            "opensandbox_sandbox.postgres_database {database:?}: use lowercase letters, digits and underscores, starting with a letter or underscore"
+        );
+    }
+    let mut postgres = config.storage.postgres.clone();
+    match postgres.url.as_deref() {
+        Some(url) => {
+            postgres.url = Some(replace_database(url, database).map_err(anyhow::Error::msg)?)
+        }
+        None if postgres.host.is_some() => postgres.database = Some(database.to_string()),
+        None => anyhow::bail!(
+            "opensandbox_sandbox.enabled=true needs the main PostgreSQL connection (storage.postgres.url or storage.postgres.host)"
+        ),
+    }
+    Ok(postgres)
+}
+
+#[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
+/// 库名只用不需要加引号的字符：它会原样出现在 URL 路径与提示操作的 SQL 里。
+fn is_plain_database_name(database: &str) -> bool {
+    let Some(first) = database.as_bytes().first() else {
+        return false;
+    };
+    let starts_well = first.is_ascii_lowercase() || *first == b'_';
+    let rest_is_well = database
+        .bytes()
+        .skip(1)
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    starts_well && rest_is_well && database.len() <= 63
+}
+
+#[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
+/// 把 `postgres://user:pass@host:5432/main?sslmode=disable` 的库名换成 `database`。
+fn replace_database(url: &str, database: &str) -> Result<String, String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("storage.postgres.url {url:?} is not a URL"))?;
+    if scheme.is_empty() || rest.is_empty() {
+        return Err(format!("storage.postgres.url {url:?} is not a URL"));
+    }
+    // 主机部分到第一个 `/` 为止；查询串跟在库名后面
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let query = tail
+        .split_once('?')
+        .map(|(_, query)| format!("?{query}"))
+        .unwrap_or_default();
+    if authority.is_empty() {
+        return Err(format!("storage.postgres.url {url:?} has no host"));
+    }
+    Ok(format!("{scheme}://{authority}/{database}{query}"))
+}
+
+#[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
+pub(crate) async fn start(
+    config: &AppConfig,
+    shutdown_tx: &tokio::sync::broadcast::Sender<()>,
+) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
+    use std::sync::Arc;
+
+    use rcoder_engine::service::opensandbox::{OpensandboxManager, runtime::K8sOpensandboxRuntime};
+    use sandbox_opensandbox::OpensandboxCore;
+
+    let Some(port) = listener_port(config)? else {
+        return Ok(None);
+    };
+    let settings = &config.opensandbox_sandbox;
+    let k8s =
+        docker_manager::runtime::k8s_sandbox::SandboxK8s::discover(settings.namespace.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("opensandbox_sandbox: kube discover: {error}"))?;
+    let postgres = database_config(config)?;
+    let store = Arc::new(
+        rcoder_storage::opensandbox_store::PgOpensandboxStore::connect(&postgres)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "opensandbox_sandbox: {}",
+                    hint_database(&settings.postgres_database, error)
+                )
+            })?,
+    );
+    let manager = Arc::new(
+        OpensandboxManager::new(store, K8sOpensandboxRuntime::new(k8s).shared(), settings)
+            .map_err(|error| anyhow::anyhow!("opensandbox_sandbox: {error}"))?,
+    );
+    manager
+        .seed_registry(settings)
+        .await
+        .map_err(|error| anyhow::anyhow!("opensandbox_sandbox: seed: {}", error.code))?;
+    // 重启对账：创建途中遇到重启的实例、Pod 已经不在的实例，在开始接请求之前收敛。
+    manager.recover().await;
+    let reaper = Arc::clone(&manager);
+    let shutdown_rx = shutdown_tx.subscribe();
+    tokio::spawn(reaper.run_reaper(shutdown_rx, settings.reaper_interval_seconds));
+
+    let deps = sandbox_opensandbox::OpensandboxDeps::new(OpensandboxCore::new(manager));
+    let app = sandbox_opensandbox::routes(deps.clone()).layer(
+        axum::middleware::from_fn_with_state(deps, sandbox_opensandbox::data_plane_guard),
+    );
+    let listener =
+        http_server::server::start_sandbox_facade_listener(app, port, shutdown_tx.clone()).await?;
+    Ok(Some(listener))
+}
+
+/// 库不存在时把该执行的那条 SQL 带出来：库由部署负责创建，rcoder 只建表。
+#[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
+fn hint_database(name: &str, error: shared_types::sandbox::SandboxStoreError) -> String {
+    let text = error.to_string();
+    if text.contains("does not exist") {
+        format!(
+            "{text}; the OpenSandbox database must exist before rcoder starts — create it with \
+             CREATE DATABASE \"{name}\" (or add it to the deployment's database init), then restart"
+        )
+    } else {
+        format!("open database {name:?}: {text}")
+    }
+}
+
+/// 没有这两个 feature 就没有核心：配置却要求启用，直接拒绝启动。
+#[cfg(not(all(feature = "kubernetes", feature = "rcoder-pg")))]
+pub(crate) async fn start(
+    config: &AppConfig,
+    _shutdown_tx: &tokio::sync::broadcast::Sender<()>,
+) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
+    if let Some(port) = listener_port(config)? {
+        anyhow::bail!(
+            "opensandbox_sandbox.enabled=true (listen_port {port}) needs the kubernetes and rcoder-pg features; refusing to start"
+        );
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use rcoder_engine::config::AppConfig;
+
+    use super::listener_port;
+
+    fn config() -> AppConfig {
+        AppConfig {
+            port: 8087,
+            ..AppConfig::default()
+        }
+    }
+
+    /// 装配形态由 OpenSandbox 自己的开关决定：E2B 开不开，不影响它的监听决定。
+    /// 两个都关 = 与现在完全一致（没有监听）；只开 E2B、只开 OpenSandbox、都开，各自的端口互不相干。
+    #[test]
+    fn the_listener_follows_the_opensandbox_switch_alone() {
+        for e2b in [false, true] {
+            let mut config = config();
+            config.e2b_sandbox.enabled = e2b;
+            assert_eq!(listener_port(&config).unwrap(), None, "e2b={e2b}");
+
+            config.opensandbox_sandbox.enabled = true;
+            assert_eq!(listener_port(&config).unwrap(), Some(8089), "e2b={e2b}");
+        }
+    }
+
+    #[test]
+    fn a_listener_port_that_collides_with_the_main_port_is_refused() {
+        let mut config = config();
+        config.opensandbox_sandbox.enabled = true;
+        config.opensandbox_sandbox.listen_port = 8087;
+        let error = listener_port(&config).unwrap_err().to_string();
+        assert!(
+            error.contains("collides with the main service port"),
+            "{error}"
+        );
+
+        config.opensandbox_sandbox.listen_port = 0;
+        let error = listener_port(&config).unwrap_err().to_string();
+        assert!(error.contains("must not be 0"), "{error}");
+    }
+}
+
+#[cfg(all(test, feature = "kubernetes", feature = "rcoder-pg"))]
+mod database_tests {
+    use rcoder_engine::config::{AppConfig, StorageBackend};
+
+    use super::{database_config, is_plain_database_name, replace_database};
+
+    fn with_postgres(config: &mut AppConfig, url: &str) {
+        config.storage.backend = StorageBackend::Postgres;
+        config.storage.postgres.url = Some(url.to_string());
+    }
+
+    #[test]
+    fn the_database_config_reuses_the_main_connection_with_another_name() {
+        let mut config = AppConfig::default();
+        with_postgres(
+            &mut config,
+            "postgres://rcoder:secret@10.43.0.7:5432/nuwax?sslmode=disable&application_name=rcoder",
+        );
+        let postgres = database_config(&config).unwrap();
+        assert_eq!(
+            postgres.url.as_deref(),
+            Some(
+                "postgres://rcoder:secret@10.43.0.7:5432/rcoder_opensandbox?sslmode=disable&application_name=rcoder"
+            )
+        );
+        assert_eq!(
+            postgres.max_connections(),
+            config.storage.postgres.max_connections(),
+            "连接池参数原样沿用"
+        );
+    }
+
+    #[test]
+    fn the_database_config_needs_postgres_and_a_plain_name() {
+        let mut config = AppConfig::default();
+        let error = database_config(&config).unwrap_err().to_string();
+        assert!(error.contains("storage.backend = postgres"), "{error}");
+
+        with_postgres(&mut config, "postgres://rcoder:secret@10.43.0.7:5432/nuwax");
+        for bad in ["Nuwax", "1abc", "with-dash", "a b", "", "rcoder;drop"] {
+            config.opensandbox_sandbox.postgres_database = bad.to_string();
+            assert!(database_config(&config).is_err(), "{bad:?}");
+        }
+        config.opensandbox_sandbox.postgres_database = "a".repeat(64);
+        assert!(
+            database_config(&config).is_err(),
+            "PostgreSQL 标识符上限 63"
+        );
+        assert!(is_plain_database_name(&"a".repeat(63)));
+        config.opensandbox_sandbox.postgres_database = "_osb_2".to_string();
+        assert!(database_config(&config).is_ok());
+
+        config.opensandbox_sandbox.postgres_database = "rcoder_opensandbox".to_string();
+        config.storage.postgres.url = None;
+        let error = database_config(&config).unwrap_err().to_string();
+        assert!(
+            error.contains("storage.postgres.url or storage.postgres.host"),
+            "{error}"
+        );
+    }
+
+    /// chart 管理的部署是这种形态：连接参数是离散字段（RCODER_PG_* 环境变量），没有整串 DSN。
+    #[test]
+    fn the_database_config_keeps_discrete_fields_and_only_swaps_the_name() {
+        let mut config = AppConfig::default();
+        config.storage.backend = StorageBackend::Postgres;
+        let pg = &mut config.storage.postgres;
+        pg.host = Some("10.43.0.7".to_string());
+        pg.port = Some(5432);
+        pg.username = Some("rcoder".to_string());
+        pg.password = Some("secret".to_string());
+        pg.database = Some("rcoder".to_string());
+
+        let postgres = database_config(&config).unwrap();
+        assert_eq!(postgres.database.as_deref(), Some("rcoder_opensandbox"));
+        assert_eq!(postgres.host.as_deref(), Some("10.43.0.7"));
+        assert_eq!(postgres.port, Some(5432));
+        assert_eq!(postgres.username.as_deref(), Some("rcoder"));
+        assert_eq!(postgres.password.as_deref(), Some("secret"));
+        assert!(
+            postgres.url.is_none(),
+            "不把离散字段拼成 DSN：拼装留给连接层"
+        );
+
+        // 什么都不给的配置：不替它猜一个库
+        config.storage.postgres.host = None;
+        assert!(database_config(&config).is_err());
+    }
+
+    #[test]
+    fn replace_database_keeps_everything_but_the_path() {
+        for (url, expected) in [
+            ("postgres://u:p@h:5432/main", "postgres://u:p@h:5432/osb"),
+            (
+                "postgresql://h/main?sslmode=require",
+                "postgresql://h/osb?sslmode=require",
+            ),
+            ("postgres://h", "postgres://h/osb"),
+            ("postgres://u@h/?x=1", "postgres://u@h/osb?x=1"),
+            ("postgres://h/a/b?x=1", "postgres://h/osb?x=1"),
+        ] {
+            assert_eq!(replace_database(url, "osb").unwrap(), expected, "{url}");
+        }
+        for broken in ["", "main", "://h/x", "postgres://", "postgres:///x"] {
+            assert!(replace_database(broken, "osb").is_err(), "{broken:?}");
+        }
+    }
+}
