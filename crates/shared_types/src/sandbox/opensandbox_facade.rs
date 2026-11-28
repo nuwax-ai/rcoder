@@ -1,0 +1,210 @@
+//! OpenSandbox 门面与核心之间的契约（与 E2B 的 `facade` 模块并列）。
+//!
+//! 门面只做解码、校验和映射，经这里的窄 trait 接触核心；门面拿不到 key 摘要、令牌哈希与密文。
+//! 错误用上游的稳定错误码；`message` 面向调用方，内部细节由核心记日志、不进响应。
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+use super::SandboxPrincipal;
+use super::opensandbox::OpensandboxInstanceState;
+
+/// 上游的错误码（钉版 `services/constants.py` 的 `SandboxErrorCodes` 与鉴权中间件）。
+pub mod codes {
+    pub const MISSING_API_KEY: &str = "MISSING_API_KEY";
+    pub const INVALID_API_KEY: &str = "INVALID_API_KEY";
+    pub const FORBIDDEN: &str = "FORBIDDEN";
+    pub const MISSING_OR_INVALID_SECURE_ACCESS: &str = "MISSING_OR_INVALID_SECURE_ACCESS";
+    pub const SANDBOX_NOT_FOUND: &str = "KUBERNETES::SANDBOX_NOT_FOUND";
+    pub const QUOTA_EXCEEDED: &str = "KUBERNETES::QUOTA_EXCEEDED";
+    pub const POD_FAILED: &str = "KUBERNETES::POD_FAILED";
+    pub const POD_IP_NOT_AVAILABLE: &str = "KUBERNETES::POD_IP_NOT_AVAILABLE";
+    pub const API_ERROR: &str = "KUBERNETES::API_ERROR";
+    pub const POD_READY_TIMEOUT: &str = "KUBERNETES::POD_READY_TIMEOUT";
+    pub const INVALID_STATE: &str = "KUBERNETES::INVALID_STATE";
+    pub const INVALID_PARAMETER: &str = "SANDBOX::INVALID_PARAMETER";
+    pub const API_NOT_SUPPORTED: &str = "SANDBOX::API_NOT_SUPPORTED";
+    pub const INTERNAL_ERROR: &str = "SANDBOX::INTERNAL_ERROR";
+}
+
+/// 仅用于 SDK 初始化的端口：endpoint 查询会成功并签发凭据，实际请求在本地回 400，不拨号。
+pub const BOOTSTRAP_ONLY_PORT: u16 = 18080;
+
+/// 门面可向客户端表达的错误。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[error("{code}: {message}")]
+pub struct OpensandboxError {
+    /// HTTP 状态码。
+    #[serde(skip)]
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl OpensandboxError {
+    pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn unauthorized(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(401, code, message)
+    }
+
+    pub fn invalid_parameter(message: impl Into<String>) -> Self {
+        Self::new(400, codes::INVALID_PARAMETER, message)
+    }
+
+    pub fn not_supported(message: impl Into<String>) -> Self {
+        Self::new(400, codes::API_NOT_SUPPORTED, message)
+    }
+
+    pub fn not_found(sandbox_id: &str) -> Self {
+        Self::new(
+            404,
+            codes::SANDBOX_NOT_FOUND,
+            format!("Sandbox '{sandbox_id}' not found"),
+        )
+    }
+
+    /// 内部错误：对外的说明不带细节。
+    pub fn internal() -> Self {
+        Self::new(500, codes::INTERNAL_ERROR, "Internal server error")
+    }
+}
+
+/// create 的已验证入参（门面 DTO → 域类型）。`template_id` 来自请求的 `image.uri`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpensandboxCreateRequest {
+    pub template_id: String,
+    /// 存活秒数；`None` 用模板上限。
+    pub timeout_seconds: Option<i64>,
+    /// `None` 用模板默认规格；给了就按请求数量创建（Guaranteed）。
+    pub cpu_millicores: Option<i64>,
+    pub memory_mib: Option<i64>,
+    /// 租户 env：不进 Pod，由数据面代理在执行请求里注入。
+    pub env: BTreeMap<String, String>,
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// 沙箱对门面的公开投影。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpensandboxSandboxView {
+    pub id: String,
+    /// 终态的实例对查询表现为不存在，门面不会拿到 Terminated / Failed。
+    pub state: OpensandboxInstanceState,
+    /// 实际使用的镜像引用。
+    pub image: String,
+    pub metadata: BTreeMap<String, String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// 仅 Running 实例有。
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpensandboxListQuery {
+    /// 生命周期状态名，多个之间是"或"；大小写不敏感。空 = 不按状态过滤。
+    pub states: Vec<String>,
+    /// 元数据过滤，全部满足才命中。
+    pub metadata: Vec<(String, String)>,
+    /// 从 1 开始。
+    pub page: u32,
+    pub page_size: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpensandboxPage {
+    pub items: Vec<OpensandboxSandboxView>,
+    pub page: u32,
+    pub page_size: u32,
+    pub total_items: u64,
+    pub has_next_page: bool,
+}
+
+/// endpoint 查询的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpensandboxEndpoint {
+    /// 不带 scheme：`<authority>/sandboxes/{id}/port/{port}`。
+    pub endpoint: String,
+    /// 放在 `OpenSandbox-Secure-Access` 头里的代理凭据。
+    pub credential: String,
+}
+
+/// 协议无关的生命周期操作。
+#[async_trait]
+pub trait OpensandboxControl: Send + Sync {
+    async fn authenticate(&self, api_key: &str) -> Result<SandboxPrincipal, OpensandboxError>;
+    /// 同步等到实例 Running 才返回。
+    async fn create(
+        &self,
+        principal: &SandboxPrincipal,
+        request: OpensandboxCreateRequest,
+    ) -> Result<OpensandboxSandboxView, OpensandboxError>;
+    async fn get(
+        &self,
+        principal: &SandboxPrincipal,
+        sandbox_id: &str,
+    ) -> Result<OpensandboxSandboxView, OpensandboxError>;
+    async fn list(
+        &self,
+        principal: &SandboxPrincipal,
+        query: OpensandboxListQuery,
+    ) -> Result<OpensandboxPage, OpensandboxError>;
+    /// 撤销实例：204，Pod 随后删除。已在撤销中的实例也是 204。
+    async fn kill(
+        &self,
+        principal: &SandboxPrincipal,
+        sandbox_id: &str,
+    ) -> Result<(), OpensandboxError>;
+    /// 按绝对时刻 CAS 续期，返回生效的时刻。
+    async fn renew_expiration(
+        &self,
+        principal: &SandboxPrincipal,
+        sandbox_id: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>, OpensandboxError>;
+    /// 签发代理凭据。`port` 必须是真实可拨号的端口或 [`BOOTSTRAP_ONLY_PORT`]。
+    async fn endpoint(
+        &self,
+        principal: &SandboxPrincipal,
+        sandbox_id: &str,
+        port: u16,
+    ) -> Result<OpensandboxEndpoint, OpensandboxError>;
+}
+
+/// 数据面路由：实际请求里的沙箱 id 与端口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpensandboxRoute<'a> {
+    pub sandbox_id: &'a str,
+    pub port: u16,
+}
+
+/// 授权通过后的去向。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpensandboxTarget {
+    /// 转发到沙箱：`address` 是 `ip:port`；`inject` 是要注入给 execd 的头
+    /// （`X-EXECD-ACCESS-TOKEN`）；`env` 是要注入执行请求的租户 env。
+    Upstream {
+        address: String,
+        execd_token: String,
+        env: Vec<(String, String)>,
+    },
+    /// 只用于 SDK 初始化的端口：凭据有效，但本地回 400，不拨号。
+    LocalOnly,
+}
+
+/// 数据面。凭据与路由逐项核对通过后才解析实例；任何失败都是同一个 401，不区分原因。
+#[async_trait]
+pub trait OpensandboxDataPlane: Send + Sync {
+    async fn authorize(
+        &self,
+        route: OpensandboxRoute<'_>,
+        credential: &str,
+    ) -> Result<OpensandboxTarget, OpensandboxError>;
+}

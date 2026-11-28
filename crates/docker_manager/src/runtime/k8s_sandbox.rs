@@ -46,6 +46,7 @@ pub enum SandboxRuntime {
 }
 
 /// 裸沙箱 Pod 的创建参数（由引擎服务从模板规格+请求组装）。
+#[derive(Debug, Clone)]
 pub struct SandboxPodParams {
     pub name: String,
     pub image: String,

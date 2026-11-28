@@ -396,7 +396,6 @@ async fn instance_lifecycle_is_cas_guarded() {
         fixture.store.set_expires("sbx1", 1, NOW + 5).await,
         "pending 续期",
     );
-    assert_conflict(fixture.store.revoke("sbx1", 1).await, "pending 撤销");
 
     let running = fixture
         .store
@@ -427,13 +426,14 @@ async fn instance_lifecycle_is_cas_guarded() {
         (3, Some(NOW + 1_200_000_000))
     );
 
-    // 撤销：代次 +1、到期时间置 0、状态 Stopping
-    let revoked = fixture.store.revoke("sbx1", 3).await.unwrap();
+    // 撤销：代次 +1、到期时间置 0、状态 Stopping；用户销毁不带原因
+    let revoked = fixture.store.revoke("sbx1", 3, None).await.unwrap();
     assert_eq!(revoked.desired_state, OpensandboxInstanceState::Stopping);
     assert_eq!(revoked.revoke_generation, 2);
     assert_eq!(revoked.expires_at_us, Some(0));
     assert_eq!(revoked.instance_revision, 4);
-    assert_conflict(fixture.store.revoke("sbx1", 4).await, "重复撤销");
+    assert_eq!(revoked.failure_reason, None);
+    assert_conflict(fixture.store.revoke("sbx1", 4, None).await, "重复撤销");
     assert_conflict(
         fixture.store.set_expires("sbx1", 4, NOW + 9).await,
         "撤销后续期",
@@ -536,7 +536,7 @@ async fn lists_separate_active_from_terminal_and_tenant_from_tenant() {
     fixture.store.insert_instance(&newer).await.unwrap();
     fixture.insert_running("for-b", "tenant-b").await;
     fixture.insert_running("gone", "tenant-a").await;
-    fixture.store.revoke("gone", 2).await.unwrap();
+    fixture.store.revoke("gone", 2, None).await.unwrap();
     fixture
         .store
         .finish("gone", 3, OpensandboxInstanceState::Terminated, None)
@@ -613,4 +613,46 @@ async fn the_e2b_and_opensandbox_components_stay_in_separate_schemas() {
     e2b_store.close().await.unwrap();
     osb.cleanup().await;
     drop_schema(&dsn, e2b_schema).await;
+}
+
+/// 创建途中的实例被放弃：Pending 也能撤销，原因留在行上，回收器据此落 Failed。
+#[tokio::test]
+async fn a_pending_instance_can_be_revoked_with_a_failure_reason() {
+    let Some(dsn) = test_support::test_dsn().await else {
+        return;
+    };
+    let fixture = Fixture::seeded(&dsn, "pending_revoke").await;
+    fixture
+        .store
+        .insert_instance(&Fixture::instance("sbx1", "tenant-a"))
+        .await
+        .unwrap();
+    let revoked = fixture
+        .store
+        .revoke("sbx1", 1, Some("creation exceeded its budget"))
+        .await
+        .unwrap();
+    assert_eq!(revoked.desired_state, OpensandboxInstanceState::Stopping);
+    assert_eq!(revoked.revoke_generation, 2);
+    assert_eq!(revoked.expires_at_us, Some(0));
+    assert_eq!(
+        revoked.failure_reason.as_deref(),
+        Some("creation exceeded its budget")
+    );
+    let failed = fixture
+        .store
+        .finish(
+            "sbx1",
+            2,
+            OpensandboxInstanceState::Failed,
+            revoked.failure_reason.as_deref(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.desired_state, OpensandboxInstanceState::Failed);
+    assert_eq!(
+        failed.failure_reason.as_deref(),
+        Some("creation exceeded its budget")
+    );
+    fixture.cleanup().await;
 }

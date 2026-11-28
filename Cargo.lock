@@ -11589,6 +11589,7 @@ dependencies = [
  "futures-util",
  "garde",
  "hex",
+ "hmac 0.13.0",
  "hotpath",
  "http-body-util",
  "hyper",

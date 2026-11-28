@@ -12,8 +12,8 @@ use crate::db::{
 };
 use futures::future::BoxFuture;
 use shared_types::sandbox::{
-    OpensandboxApiKeyRecord, OpensandboxInstanceRecord, OpensandboxInstanceState,
-    OpensandboxStore, OpensandboxTemplateSpec, SandboxStoreError,
+    OpensandboxApiKeyRecord, OpensandboxInstanceRecord, OpensandboxInstanceState, OpensandboxStore,
+    OpensandboxTemplateSpec, SandboxStoreError,
 };
 use toasty::Executor;
 use toasty_core::schema::db::Type;
@@ -133,10 +133,11 @@ fn api_key_record(row: OpensandboxApiKey) -> OpensandboxApiKeyRecord {
     }
 }
 
-fn instance_record(row: OpensandboxInstance) -> Result<OpensandboxInstanceRecord, SandboxStoreError> {
-    let desired_state = OpensandboxInstanceState::parse(&row.desired_state).ok_or_else(|| {
-        SandboxStoreError::Corrupt(format!("state {}", row.desired_state))
-    })?;
+fn instance_record(
+    row: OpensandboxInstance,
+) -> Result<OpensandboxInstanceRecord, SandboxStoreError> {
+    let desired_state = OpensandboxInstanceState::parse(&row.desired_state)
+        .ok_or_else(|| SandboxStoreError::Corrupt(format!("state {}", row.desired_state)))?;
     Ok(OpensandboxInstanceRecord {
         sandbox_id: row.sandbox_id,
         tenant_id: row.tenant_id,
@@ -180,7 +181,9 @@ async fn read_back(
         .await
         .map_err(unavailable)?
         .ok_or_else(|| {
-            SandboxStoreError::Unavailable("opensandbox instance row vanished in transaction".into())
+            SandboxStoreError::Unavailable(
+                "opensandbox instance row vanished in transaction".into(),
+            )
         })?;
     instance_record(row)
 }
@@ -220,7 +223,10 @@ async fn current_revision_spec(
 impl OpensandboxStore for PgOpensandboxStore {
     /// 冲突时只跟随配置更新凭据本身（`key_hash` 与其派生的 `public_prefix`）：
     /// 运维换掉同一个 `key_id` 的 secret 后，新 secret 必须生效、旧 secret 立即失效。
-    async fn seed_api_key(&self, record: &OpensandboxApiKeyRecord) -> Result<(), SandboxStoreError> {
+    async fn seed_api_key(
+        &self,
+        record: &OpensandboxApiKeyRecord,
+    ) -> Result<(), SandboxStoreError> {
         let record = record.clone();
         self.run(move |tx| {
             Box::pin(async move {
@@ -315,16 +321,17 @@ impl OpensandboxStore for PgOpensandboxStore {
         template_id: &str,
     ) -> Result<Option<OpensandboxTemplateSpec>, SandboxStoreError> {
         let template_id = template_id.to_string();
-        self.run(move |tx| {
-            Box::pin(async move { current_revision_spec(tx, &template_id).await })
-        })
-        .await
+        self.run(move |tx| Box::pin(async move { current_revision_spec(tx, &template_id).await }))
+            .await
     }
 
     async fn list_templates(&self) -> Result<Vec<OpensandboxTemplateSpec>, SandboxStoreError> {
         self.run(move |tx| {
             Box::pin(async move {
-                let heads = OpensandboxTemplate::all().exec(tx).await.map_err(unavailable)?;
+                let heads = OpensandboxTemplate::all()
+                    .exec(tx)
+                    .await
+                    .map_err(unavailable)?;
                 let mut specs = Vec::new();
                 for head in heads {
                     if !head.enabled {
@@ -482,18 +489,23 @@ impl OpensandboxStore for PgOpensandboxStore {
         &self,
         sandbox_id: &str,
         expected_revision: i64,
+        failure_reason: Option<&str>,
     ) -> Result<OpensandboxInstanceRecord, SandboxStoreError> {
         let sandbox_id = sandbox_id.to_string();
+        let failure_reason = failure_reason.map(str::to_string);
         self.run(move |tx| {
             let sandbox_id = sandbox_id.clone();
+            let failure_reason = failure_reason.clone();
             Box::pin(async move {
                 // expires=0 让数据面凭据立即失效；撤销代次 +1 让此前签发的凭据全部作废。
+                // 原因只在给了的时候改写：用户销毁不带原因，被放弃的创建才带。
                 let count = toasty::sql::statement(
-                    "UPDATE opensandbox_instances SET desired_state='stopping',expires_at_us=0,revoke_generation=revoke_generation+1,instance_revision=instance_revision+1,updated_at_us=$1 WHERE sandbox_id=$2 AND instance_revision=$3 AND desired_state='running'",
+                    "UPDATE opensandbox_instances SET desired_state='stopping',expires_at_us=0,revoke_generation=revoke_generation+1,instance_revision=instance_revision+1,updated_at_us=$1,failure_reason=COALESCE($4,failure_reason) WHERE sandbox_id=$2 AND instance_revision=$3 AND desired_state IN ('pending','running')",
                 )
                 .bind(now_us())
                 .bind(&sandbox_id)
                 .bind(expected_revision)
+                .bind_typed(failure_reason.as_deref(), Type::Text)
                 .exec(tx)
                 .await
                 .map_err(unavailable)?;
