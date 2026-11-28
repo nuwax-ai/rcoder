@@ -4,7 +4,7 @@
 use super::{
     KillReason, SandboxManager, ensure_tenant, k8s_error, random_id, random_token, store_error,
 };
-use docker_manager::runtime::k8s_sandbox::SandboxPodParams;
+use docker_manager::runtime::k8s_sandbox::{SandboxPodParams, SandboxRuntime};
 use shared_types::sandbox::{
     CreateSandboxParams, DataPlaneGrant, DataPlaneSelector, E2bDetail, ENVD_PORT, SandboxApiError,
     SandboxControl, SandboxDataPlane, SandboxE2b, SandboxInstanceRecord, SandboxInstanceState,
@@ -260,7 +260,7 @@ impl SandboxE2b for SandboxManager {
             runtime_class: record.runtime_class.clone(),
             cpu_millicores: record.cpu_millicores,
             memory_mib: record.memory_mib,
-            envd_port: ENVD_PORT,
+            runtime: SandboxRuntime::EnvD { port: ENVD_PORT },
             max_lifetime_seconds: spec.ttl_max_seconds
                 + self.create_ready_timeout.as_secs() as i64
                 + 120,

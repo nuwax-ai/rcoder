@@ -25,7 +25,9 @@ use shared_types::sandbox::{
 };
 
 use crate::config::E2bSandboxConfig;
-use docker_manager::runtime::k8s_sandbox::{SandboxK8s, SandboxK8sError, SandboxPodParams};
+use docker_manager::runtime::k8s_sandbox::{
+    SandboxK8s, SandboxK8sError, SandboxPodParams, SandboxRuntime,
+};
 
 /// kill 的处置资格来源：决定 CAS 重试重读后是否复核原判定仍成立。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -903,7 +905,7 @@ impl SandboxManager {
             runtime_class: record.runtime_class.clone(),
             cpu_millicores: record.cpu_millicores,
             memory_mib: record.memory_mib,
-            envd_port: ENVD_PORT,
+            runtime: SandboxRuntime::EnvD { port: ENVD_PORT },
             // K8s 只允许下调 activeDeadline：spawn 就给"闲置窗口 + 完整可认领
             // 生命周期"，认领时换算下调；未认领的兜底回收靠 record expires（更早）。
             max_lifetime_seconds: self.warm_idle_ttl_seconds
