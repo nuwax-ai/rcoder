@@ -1,13 +1,15 @@
 //! E2B 兼容沙箱编排服务（M1：单副本）。
 //!
-//! 职责：模板注册种子、API key 鉴权、create 全流程（Pod → envd /init → Ready）、
-//! kill/timeout/get/list、数据面 token 授权、超时回收。
+//! 职责：模板注册种子、create 全流程（Pod → envd /init → Ready）、销毁、数据面授权、
+//! 超时回收、重启恢复、温池。门面直接调用的请求级操作在子模块 `facade`。
 //!
 //! 关键不变量：
 //! - 沙箱 Pod 一律 Guaranteed（构造见 docker_manager k8s_sandbox）。
 //! - 变更顺序 = 先持久化意图再产生外部副作用；外部副作用结果未知时落
 //!   CleanupPending 交回收器对账，绝不静默宣称完成。
 //! - envd `/init` 重试 = 同 token + 新 timestamp（envd 源码实证幂等）。
+mod facade;
+
 use std::sync::Arc;
 
 use rand::RngExt;
@@ -17,8 +19,9 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 
 use shared_types::sandbox::{
-    CreateSandboxParams, SandboxApiKeyRecord, SandboxInstanceRecord, SandboxInstanceState,
-    SandboxStore, SandboxStoreError, SandboxTemplateSpec, sha256_hex,
+    CreateSandboxParams, E2bDetail, SandboxApiError, SandboxApiKeyRecord, SandboxInstanceRecord,
+    SandboxInstanceState, SandboxPrincipal, SandboxStore, SandboxStoreError, SandboxTemplateSpec,
+    SandboxView, sha256_hex,
 };
 
 use crate::config::E2bSandboxConfig;
@@ -42,28 +45,6 @@ pub enum KillReason {
 /// 永不签发的常量且 seed 时即置为已过期，无法通过 authenticate）。
 pub const WARM_POOL_KEY_ID: &str = "_warm-pool";
 
-#[derive(Debug, thiserror::Error)]
-pub enum SandboxApiError {
-    #[error("unauthorized")]
-    Unauthorized,
-    #[error("not found: {0}")]
-    NotFound(String),
-    #[error("invalid: {0}")]
-    Invalid(String),
-    #[error("conflict: {0}")]
-    Conflict(String),
-    /// 参数/状态错误带错误码：HTTP 边缘按 Accept-Language 翻译
-    /// （en 默认）；动态细节（模板名/数值）由构造点记日志，不进响应。
-    #[error("invalid: code {0}")]
-    InvalidCode(&'static str),
-    #[error("conflict: code {0}")]
-    ConflictCode(&'static str),
-    #[error("capability not supported: {0}")]
-    NotSupported(&'static str),
-    #[error("unavailable: {0}")]
-    Unavailable(String),
-}
-
 fn store_error(error: SandboxStoreError) -> SandboxApiError {
     match error {
         SandboxStoreError::Conflict(context) => SandboxApiError::Conflict(context),
@@ -76,12 +57,6 @@ fn k8s_error(error: SandboxK8sError) -> SandboxApiError {
     SandboxApiError::Unavailable(error.to_string())
 }
 
-pub struct CreateOutcome {
-    pub record: SandboxInstanceRecord,
-    /// 明文 envdAccessToken（仅 create 响应这一次下发完整值）。
-    pub token: String,
-}
-
 pub struct SandboxManager {
     store: Arc<dyn SandboxStore>,
     k8s: SandboxK8s,
@@ -91,7 +66,6 @@ pub struct SandboxManager {
     create_ready_timeout: Duration,
     envd_init_retries: u32,
     cipher: Aes256Gcm,
-    public_domain: String,
     volume_storage_class: String,
     volume_max_size_gib: i32,
     warm_pool_enabled: bool,
@@ -146,7 +120,6 @@ impl SandboxManager {
             create_ready_timeout: Duration::from_secs(config.create_ready_timeout_seconds),
             envd_init_retries: config.envd_init_retries.max(1),
             cipher: Aes256Gcm::new(key),
-            public_domain: config.public_domain.clone(),
             volume_storage_class: config.volume_storage_class.clone(),
             volume_max_size_gib: config.volume_max_size_gib,
             warm_pool_enabled: config.warm_pool_enabled,
@@ -218,38 +191,6 @@ impl SandboxManager {
         Ok(())
     }
 
-    pub fn public_domain(&self) -> &str {
-        &self.public_domain
-    }
-
-    pub async fn list_templates(
-        &self,
-    ) -> Result<Vec<shared_types::sandbox::SandboxTemplateSummary>, SandboxApiError> {
-        self.store.list_templates().await.map_err(store_error)
-    }
-
-    pub async fn authenticate(
-        &self,
-        provided_key: &str,
-    ) -> Result<SandboxApiKeyRecord, SandboxApiError> {
-        let record = self
-            .store
-            .find_api_key_by_hash(&sha256_hex(provided_key))
-            .await
-            .map_err(store_error)?
-            .ok_or(SandboxApiError::Unauthorized)?;
-        if record.revoked_at_us.is_some() {
-            return Err(SandboxApiError::Unauthorized);
-        }
-        if record
-            .expires_at_us
-            .is_some_and(|expires| expires <= chrono::Utc::now().timestamp_micros())
-        {
-            return Err(SandboxApiError::Unauthorized);
-        }
-        Ok(record)
-    }
-
     fn encrypt_token(&self, token: &str) -> Result<String, SandboxApiError> {
         let nonce_bytes = rand::rng().random::<[u8; 12]>();
         let nonce = Nonce::from_slice(&nonce_bytes);
@@ -265,7 +206,7 @@ impl SandboxManager {
         ))
     }
 
-    pub fn decrypt_token(&self, record: &SandboxInstanceRecord) -> Result<String, SandboxApiError> {
+    fn decrypt_token(&self, record: &SandboxInstanceRecord) -> Result<String, SandboxApiError> {
         let packed = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
             record.encrypted_token.as_deref().unwrap_or_default(),
@@ -283,273 +224,11 @@ impl SandboxManager {
             .map_err(|_| SandboxApiError::Unauthorized)
     }
 
-    /// create 全流程：意图 → Pod → Ready → envd /init → Ready 发布。
-    pub async fn create(
-        &self,
-        key: &SandboxApiKeyRecord,
-        params: &CreateSandboxParams,
-    ) -> Result<CreateOutcome, SandboxApiError> {
-        // 幂等：同 Idempotency-Key 的非终态实例直接返回（网络重试去重）。
-        // 仅租户内匹配 + 仅 Ready 视为可复用成功；进行中/清理中返回 409 让
-        // 客户端重试（官方幂等语义：创建未完成不得当成功发布）。
-        if let Some(idem_key) = &params.idempotency_key
-            && let Some(existing) = self
-                .store
-                .find_by_idempotency_key(&key.tenant_id, idem_key)
-                .await
-                .map_err(store_error)?
-        {
-            return match existing.desired_state {
-                SandboxInstanceState::Ready => {
-                    tracing::info!(sandbox_id = %existing.sandbox_id, "e2b create 幂等命中，返回已有实例");
-                    let token = self.decrypt_token(&existing)?;
-                    Ok(CreateOutcome {
-                        record: existing,
-                        token,
-                    })
-                }
-                state => {
-                    tracing::info!(?state, "e2b create idempotency conflict");
-                    Err(SandboxApiError::ConflictCode(
-                        shared_types::error_codes::ERR_E2B_IDEMPOTENCY_IN_PROGRESS,
-                    ))
-                }
-            };
-        }
-
-        // 温池认领：找 WarmReady 实例 → 原子认领 → /init → Ready（跳过 Pod 创建）。
-        // 卷挂载只能冷启动——温池 Pod 创建时没有任何 PVC。
-        if self.warm_pool_enabled
-            && params.volume_mounts.is_empty()
-            && let Some(outcome) = self.try_claim_warm(key, params).await?
-        {
-            return Ok(outcome);
-        }
-
-        let spec = self
-            .store
-            .get_template_spec(&params.template_id)
-            .await
-            .map_err(store_error)?
-            .ok_or_else(|| {
-                tracing::info!(template = %params.template_id, "e2b template unavailable");
-                SandboxApiError::InvalidCode(
-                    shared_types::error_codes::ERR_E2B_TEMPLATE_UNAVAILABLE,
-                )
-            })?;
-        let ttl_seconds = params.timeout_seconds.unwrap_or(self.default_ttl_seconds);
-        if ttl_seconds <= 0 {
-            return Err(SandboxApiError::InvalidCode(
-                shared_types::error_codes::ERR_E2B_TIMEOUT_INVALID,
-            ));
-        }
-        let ttl_cap = self.max_ttl_seconds.min(spec.ttl_max_seconds);
-        if ttl_seconds > ttl_cap {
-            tracing::info!(ttl_seconds, ttl_cap, "e2b timeout exceeds cap");
-            return Err(SandboxApiError::InvalidCode(
-                shared_types::error_codes::ERR_E2B_TIMEOUT_EXCEEDS_CAP,
-            ));
-        }
-
-        let sandbox_id = random_id(12);
-        let pod_name = format!("e2b-{sandbox_id}");
-        let token = random_token();
-        let token_hash = sha256_hex(&token);
-        let encrypted_token = self.encrypt_token(&token)?;
-
-        let now = chrono::Utc::now().timestamp_micros();
-        // hard_deadline：不可续期硬顶 = 创建时刻 + 模板最大存活 + 创建等待余量。
-        let hard_deadline_us = now
-            + (spec.ttl_max_seconds + self.create_ready_timeout.as_secs() as i64 + 120) * 1_000_000;
-
-        let record = SandboxInstanceRecord {
-            sandbox_id: sandbox_id.clone(),
-            tenant_id: key.tenant_id.clone(),
-            key_id: key.key_id.clone(),
-            template_id: spec.template_id.clone(),
-            template_revision: spec.revision,
-            image: spec.image.clone(),
-            image_digest: spec.image_digest.clone(),
-            envd_version: spec.envd_version.clone(),
-            runtime_class: spec.runtime_class.clone(),
-            cpu_millicores: spec.cpu_millicores,
-            memory_mib: spec.memory_mib,
-            desired_state: SandboxInstanceState::Provisioning,
-            observed_state: None,
-            instance_revision: 1,
-            namespace: self.k8s.namespace().to_string(),
-            pod_name,
-            pod_uid: None,
-            token_hash,
-            encrypted_token: Some(encrypted_token),
-            token_generation: 1,
-            env: params.env.clone(),
-            metadata: params.metadata.clone(),
-            idempotency_key: params.idempotency_key.clone(),
-            failure_reason: None,
-            created_at_us: now,
-            updated_at_us: now,
-            ready_at_us: None,
-            expires_at_us: None,
-            hard_deadline_us: Some(hard_deadline_us),
-            deleted_at_us: None,
-        };
-        // Volume 挂载校验前置（纯读操作，insert 之前——卷名错误不泄漏 Provisioning 行）
-        let mut resolved_volume_mounts = Vec::new();
-        for mount in &params.volume_mounts {
-            if !mount.mount_path.starts_with('/') {
-                return Err(SandboxApiError::Invalid(format!(
-                    "mountPath \"{}\" must start with /",
-                    mount.mount_path
-                )));
-            }
-            if mount.mount_path.contains("..") {
-                return Err(SandboxApiError::Invalid(
-                    "mountPath must not contain path traversal".into(),
-                ));
-            }
-            const SENSITIVE: &[&str] = &["/proc", "/sys", "/dev", "/etc", "/var/run", "/run"];
-            if SENSITIVE
-                .iter()
-                .any(|p| mount.mount_path == *p || mount.mount_path.starts_with(&format!("{}/", p)))
-            {
-                return Err(SandboxApiError::Invalid(format!(
-                    "mountPath \"{}\" must not mount a system path",
-                    mount.mount_path
-                )));
-            }
-            let volume = self
-                .store
-                .find_volume_by_name(&key.tenant_id, &mount.volume_name)
-                .await
-                .map_err(store_error)?
-                .ok_or_else(|| {
-                    SandboxApiError::Invalid(format!(
-                        "volume \"{}\" does not exist",
-                        mount.volume_name
-                    ))
-                })?;
-            resolved_volume_mounts.push((volume.pvc_name.clone(), mount.mount_path.clone()));
-        }
-
-        // 并发同 Idempotency-Key 插入命中条件唯一索引（Conflict）→ 读回已有实例：
-        // 仅租户内且 Ready 才按成功返回（跨租户同键/进行中一律 409，绝不解密
-        // 他人实例）；与前置 find_by_idempotency_key 构成双保险。
-        let record = match self.store.insert_instance(&record).await {
-            Ok(inserted) => inserted,
-            Err(SandboxStoreError::Conflict(reason)) => {
-                if let Some(idem_key) = &params.idempotency_key
-                    && let Some(existing) = self
-                        .store
-                        .find_by_idempotency_key(&key.tenant_id, idem_key)
-                        .await
-                        .map_err(store_error)?
-                {
-                    if existing.desired_state == SandboxInstanceState::Ready {
-                        tracing::info!(
-                            sandbox_id = %existing.sandbox_id,
-                            "e2b create 幂等冲突收敛，返回已有实例"
-                        );
-                        let token = self.decrypt_token(&existing)?;
-                        return Ok(CreateOutcome {
-                            record: existing,
-                            token,
-                        });
-                    }
-                    return Err(SandboxApiError::Conflict(format!(
-                        "a sandbox with the same idempotency key is in state {:?}; retry later",
-                        existing.desired_state
-                    )));
-                }
-                return Err(SandboxApiError::Conflict(reason));
-            }
-            Err(error) => return Err(store_error(error)),
-        };
-
-        // 外部副作用：Pod 创建 + 等待 Ready。
-        let pod_params = SandboxPodParams {
-            name: record.pod_name.clone(),
-            image: record.image.clone(),
-            runtime_class: record.runtime_class.clone(),
-            cpu_millicores: record.cpu_millicores,
-            memory_mib: record.memory_mib,
-            envd_port: ENVD_PORT,
-            max_lifetime_seconds: spec.ttl_max_seconds
-                + self.create_ready_timeout.as_secs() as i64
-                + 120,
-            env: Vec::new(),
-            volume_mounts: resolved_volume_mounts,
-        };
-        if let Err(error) = self.k8s.create_pod(&pod_params).await {
-            return self
-                .fail_create(&record, &format!("create pod: {error}"))
-                .await;
-        }
-        let status = match self
-            .k8s
-            .wait_ready(&record.pod_name, self.create_ready_timeout)
-            .await
-        {
-            Ok(status) => status,
-            Err(error) => {
-                return self
-                    .fail_create(&record, &format!("wait ready: {error}"))
-                    .await;
-            }
-        };
-        let revision = record.instance_revision;
-        let record = self
-            .store
-            .transition_state(
-                &record.sandbox_id,
-                revision,
-                SandboxInstanceState::Initializing,
-                None,
-                Some(&status.phase),
-            )
-            .await
-            .map_err(store_error)?;
-
-        // envd /init（同 token + 新 timestamp 重试；4xx 不重试直接失败）。
-        let mut env_map = spec.default_env.clone();
-        for (key, value) in &params.env {
-            env_map.push((key.clone(), value.clone()));
-        }
-        let pod_ip = status.pod_ip.clone().unwrap_or_default();
-        match self.envd_init(&pod_ip, &token, &spec, &env_map).await {
-            Ok(()) => {}
-            Err(error) => {
-                return self
-                    .fail_create(&record, &format!("envd init: {error}"))
-                    .await;
-            }
-        }
-
-        let ready_at = chrono::Utc::now().timestamp_micros();
-        let record = self
-            .store
-            .mark_ready(
-                &record.sandbox_id,
-                record.instance_revision,
-                status.pod_uid.as_deref(),
-                ready_at,
-                ready_at + ttl_seconds * 1_000_000,
-            )
-            .await
-            .map_err(store_error)?;
-        tracing::info!(
-            sandbox_id = %record.sandbox_id,
-            template = %record.template_id,
-            "e2b sandbox ready"
-        );
-        Ok(CreateOutcome { record, token })
-    }
-
     async fn fail_create(
         &self,
         record: &SandboxInstanceRecord,
         reason: &str,
-    ) -> Result<CreateOutcome, SandboxApiError> {
+    ) -> Result<E2bDetail, SandboxApiError> {
         tracing::warn!(sandbox_id = %record.sandbox_id, reason, "e2b sandbox create failed");
         // Pod 删除结果未知/失败 → CleanupPending 交回收器；成功 → Failed 终态。
         match self.k8s.delete_pod(&record.pod_name).await {
@@ -626,9 +305,10 @@ impl SandboxManager {
         }
     }
 
-    pub async fn get(
+    /// 按主体读取非终态实例；不存在、已终态或属于其他租户，都按不存在处理。
+    async fn record_of(
         &self,
-        key: &SandboxApiKeyRecord,
+        principal: &SandboxPrincipal,
         sandbox_id: &str,
     ) -> Result<SandboxInstanceRecord, SandboxApiError> {
         let record = self
@@ -637,7 +317,7 @@ impl SandboxManager {
             .await
             .map_err(store_error)?
             .ok_or_else(|| SandboxApiError::NotFound(sandbox_id.to_string()))?;
-        ensure_tenant(&record, key)?;
+        ensure_tenant(&record, principal)?;
         if record.desired_state.terminal() {
             // 终态对活跃查询表现为不存在（诊断走管理面）。
             return Err(SandboxApiError::NotFound(sandbox_id.to_string()));
@@ -645,46 +325,9 @@ impl SandboxManager {
         Ok(record)
     }
 
-    pub async fn list(
-        &self,
-        key: &SandboxApiKeyRecord,
-        before: Option<(i64, &str)>,
-        limit: usize,
-    ) -> Result<Vec<SandboxInstanceRecord>, SandboxApiError> {
-        let records = self
-            .store
-            .list_instances(&key.tenant_id, before, limit)
-            .await
-            .map_err(store_error)?;
-        Ok(records
-            .into_iter()
-            .filter(|record| !record.desired_state.terminal())
-            .collect())
-    }
-
-    /// 幂等 kill：终态重复调用返回成功。CAS 重试防竞争（续期/回收/并发 kill）。
-    /// 撤销 token（状态置 Terminating + expires=0）→ 删 Pod → Deleted。
-    pub async fn kill(
-        &self,
-        key: &SandboxApiKeyRecord,
-        sandbox_id: &str,
-    ) -> Result<(), SandboxApiError> {
-        let record = self
-            .store
-            .get_instance(sandbox_id)
-            .await
-            .map_err(store_error)?
-            .ok_or_else(|| SandboxApiError::NotFound(sandbox_id.to_string()))?;
-        ensure_tenant(&record, key)?;
-        if record.desired_state.terminal() {
-            return Ok(());
-        }
-        self.kill_by_record(&record, KillReason::Explicit).await
-    }
-
     /// 内部 kill（回收器/重启恢复直接调，不做租户检查）。CAS 重试上限 5 次，
     /// 每次重读后按 KillReason 复核处置资格。数据面授权立即失效的实际机制是
-    /// 状态检查 + expires=0（authorize_data_plane 拒绝非 Ready 或已到期实例）。
+    /// 状态检查 + expires=0（authorize_record 拒绝非 Ready 或已到期实例）。
     pub async fn kill_by_record(
         &self,
         initial: &SandboxInstanceRecord,
@@ -951,97 +594,8 @@ impl SandboxManager {
         false
     }
 
-    pub async fn set_timeout(
-        &self,
-        key: &SandboxApiKeyRecord,
-        sandbox_id: &str,
-        timeout_seconds: i64,
-    ) -> Result<(), SandboxApiError> {
-        let record = self.get(key, sandbox_id).await?;
-        if record.desired_state != SandboxInstanceState::Ready {
-            return Err(SandboxApiError::InvalidCode(
-                shared_types::error_codes::ERR_E2B_RENEW_REQUIRES_READY,
-            ));
-        }
-        if timeout_seconds <= 0 {
-            return Err(SandboxApiError::InvalidCode(
-                shared_types::error_codes::ERR_E2B_TIMEOUT_INVALID,
-            ));
-        }
-        let spec_cap = self.max_ttl_seconds.min(
-            self.store
-                .get_template_spec(&record.template_id)
-                .await
-                .map_err(store_error)?
-                .map(|spec| spec.ttl_max_seconds)
-                .unwrap_or(self.max_ttl_seconds),
-        );
-        if timeout_seconds > spec_cap {
-            // 数值细节只进日志；响应按错误码 + Accept-Language 翻译（en 默认）。
-            tracing::info!(
-                sandbox_id,
-                timeout_seconds,
-                spec_cap,
-                "e2b set_timeout: timeout exceeds the template cap"
-            );
-            return Err(SandboxApiError::InvalidCode(
-                shared_types::error_codes::ERR_E2B_TIMEOUT_EXCEEDS_CAP,
-            ));
-        }
-        // CAS 重试：续期与回收/kill 可能并发
-        let mut record = record;
-        for attempt in 0..5 {
-            let now = chrono::Utc::now().timestamp_micros();
-            let new_expires = now + timeout_seconds * 1_000_000;
-            if let Some(hard) = record.hard_deadline_us
-                && new_expires > hard
-            {
-                tracing::info!(
-                    sandbox_id,
-                    timeout_seconds,
-                    hard_deadline_us = hard,
-                    "e2b set_timeout: renewal crosses the sandbox hard deadline"
-                );
-                return Err(SandboxApiError::InvalidCode(
-                    shared_types::error_codes::ERR_E2B_RENEW_EXCEEDS_HARD_DEADLINE,
-                ));
-            }
-            match self
-                .store
-                .set_expires(sandbox_id, record.instance_revision, new_expires)
-                .await
-            {
-                Ok(_) => return Ok(()),
-                Err(SandboxStoreError::Conflict(_)) if attempt < 4 => {
-                    tracing::debug!(sandbox_id, attempt, "set_timeout CAS 冲突，重读重试");
-                    record = self
-                        .store
-                        .get_instance(sandbox_id)
-                        .await
-                        .map_err(store_error)?
-                        .ok_or_else(|| SandboxApiError::NotFound(sandbox_id.to_string()))?;
-                    if record.desired_state != SandboxInstanceState::Ready {
-                        return Err(SandboxApiError::InvalidCode(
-                            shared_types::error_codes::ERR_E2B_NOT_READY,
-                        ));
-                    }
-                    continue;
-                }
-                Err(error) => return Err(store_error(error)),
-            }
-        }
-        tracing::warn!(
-            sandbox_id,
-            attempts = 5,
-            "e2b set_timeout: gave up after repeated CAS conflicts"
-        );
-        Err(SandboxApiError::ConflictCode(
-            shared_types::error_codes::ERR_E2B_RENEW_CONFLICT,
-        ))
-    }
-
     /// 数据面授权：沙箱存在、Ready、未到期、token 匹配。
-    pub async fn authorize_data_plane(
+    async fn authorize_record(
         &self,
         sandbox_id: &str,
         token: &str,
@@ -1067,136 +621,27 @@ impl SandboxManager {
     }
 
     /// 代理目标解析：取沙箱 Pod IP（授权之后调用）。
-    pub async fn pod_ip(&self, record: &SandboxInstanceRecord) -> Result<String, SandboxApiError> {
+    async fn pod_ip(&self, pod_name: &str) -> Result<String, SandboxApiError> {
         let status = self
             .k8s
-            .pod_status(&record.pod_name)
+            .pod_status(pod_name)
             .await
             .map_err(k8s_error)?
-            .ok_or_else(|| SandboxApiError::NotFound(record.pod_name.clone()))?;
+            .ok_or_else(|| SandboxApiError::NotFound(pod_name.to_string()))?;
         status
             .pod_ip
             .ok_or_else(|| SandboxApiError::Unavailable("pod has no IP address yet".into()))
     }
 
-    // ---------- Volumes（M5） ----------
-
-    pub async fn create_volume(
-        &self,
-        key: &SandboxApiKeyRecord,
-        name: &str,
-        size_gib: i32,
-    ) -> Result<shared_types::sandbox::SandboxVolumeRecord, SandboxApiError> {
-        if name.is_empty() || name.len() > 64 {
-            return Err(SandboxApiError::InvalidCode(
-                shared_types::error_codes::ERR_E2B_VOLUME_NAME_INVALID,
-            ));
-        }
-        if size_gib <= 0 || size_gib > self.volume_max_size_gib {
-            // 数值细节只进日志；响应按错误码 + Accept-Language 翻译（en 默认）。
-            tracing::info!(
-                name,
-                size_gib,
-                volume_max_size_gib = self.volume_max_size_gib,
-                "e2b create_volume: size exceeds the allowed range"
-            );
-            return Err(SandboxApiError::InvalidCode(
-                shared_types::error_codes::ERR_E2B_VOLUME_SIZE_INVALID,
-            ));
-        }
-        // 同名检查
-        if self
-            .store
-            .find_volume_by_name(&key.tenant_id, name)
-            .await
-            .map_err(store_error)?
-            .is_some()
-        {
-            return Err(SandboxApiError::Conflict(format!(
-                "volume \"{name}\" already exists"
-            )));
-        }
-        // 先落行（(tenant,name) 唯一索引承担并发仲裁），再建 PVC——
-        // 回收器只删"无行或已软删"的 PVC，这个顺序保证新卷不会被对账误删。
-        let volume_id = random_id(12);
-        let pvc_name = format!("e2b-vol-{volume_id}");
-        let now = chrono::Utc::now().timestamp_micros();
-        let record = shared_types::sandbox::SandboxVolumeRecord {
-            volume_id: volume_id.clone(),
-            tenant_id: key.tenant_id.clone(),
-            key_id: key.key_id.clone(),
-            name: name.to_string(),
-            pvc_name: pvc_name.clone(),
-            storage_class: self.volume_storage_class.clone(),
-            size_gib,
-            created_at_us: now,
-            updated_at_us: now,
-            deleted_at_us: None,
-        };
-        let record = self
-            .store
-            .insert_volume(&record)
-            .await
-            .map_err(store_error)?;
-        if let Err(error) = self
-            .k8s
-            .create_pvc(&pvc_name, &self.volume_storage_class, size_gib)
-            .await
-        {
-            // 建卷失败回滚：软删行 + 清理可能半建的 PVC。
-            let _unused = self.store.mark_volume_deleted(&volume_id).await;
-            let _unused = self.k8s.delete_pvc(&pvc_name).await;
-            return Err(k8s_error(error));
-        }
-        Ok(record)
-    }
-
-    pub async fn list_volumes(
-        &self,
-        key: &SandboxApiKeyRecord,
-    ) -> Result<Vec<shared_types::sandbox::SandboxVolumeRecord>, SandboxApiError> {
-        self.store
-            .list_volumes(&key.tenant_id)
-            .await
-            .map_err(store_error)
-    }
-
-    pub async fn delete_volume(
-        &self,
-        key: &SandboxApiKeyRecord,
-        volume_id: &str,
-    ) -> Result<(), SandboxApiError> {
-        let record = self
-            .store
-            .get_volume(volume_id)
-            .await
-            .map_err(store_error)?
-            .ok_or_else(|| SandboxApiError::NotFound(volume_id.to_string()))?;
-        if record.tenant_id != key.tenant_id {
-            return Err(SandboxApiError::NotFound(volume_id.to_string()));
-        }
-        if record.deleted_at_us.is_some() {
-            return Ok(()); // 幂等
-        }
-        // 先软删（防新沙箱挂载），再删 PVC。
-        self.store
-            .mark_volume_deleted(volume_id)
-            .await
-            .map_err(store_error)?;
-        let _unused = self.k8s.delete_pvc(&record.pvc_name).await; // PVC 删除失败不阻塞（回收器兜底）
-        tracing::info!(volume_id = %record.volume_id, "e2b volume deleted");
-        Ok(())
-    }
-
     // ---------- 温池（M4） ----------
 
-    /// 尝试从温池认领一个实例。成功返回 Some(CreateOutcome)；池空/被并发抢先
+    /// 尝试从温池认领一个实例。成功返回 Some(详情)；池空/被并发抢先
     /// 返回 None 走冷启动。认领成功后的任何失败都会 kill 该实例（不留孤儿）。
     async fn try_claim_warm(
         &self,
-        key: &SandboxApiKeyRecord,
+        principal: &SandboxPrincipal,
         params: &CreateSandboxParams,
-    ) -> Result<Option<CreateOutcome>, SandboxApiError> {
+    ) -> Result<Option<E2bDetail>, SandboxApiError> {
         // 先做与冷路径一致的入参校验（模板可用 + TTL 合法），再找候选。
         let Some(spec) = self
             .store
@@ -1246,8 +691,8 @@ impl SandboxManager {
             .claim_warm_instance(shared_types::sandbox::ClaimWarmInstance {
                 sandbox_id: &record.sandbox_id,
                 expected_revision: record.instance_revision,
-                tenant_id: &key.tenant_id,
-                key_id: &key.key_id,
+                tenant_id: principal.tenant_id(),
+                key_id: principal.key_id(),
                 token_hash: &token_hash,
                 encrypted_token: &encrypted_token,
                 env_json: &env_json,
@@ -1315,7 +760,10 @@ impl SandboxManager {
         .await;
 
         match claimed {
-            Ok(()) => Ok(Some(CreateOutcome { record, token })),
+            Ok(()) => Ok(Some(E2bDetail {
+                sandbox: SandboxView::from_record(&record),
+                envd_access_token: token,
+            })),
             Err(error) => {
                 // 认领后的失败必须回收：实例已带租户数据且置了 Initializing，
                 // 不 kill 会变成无 expires 的僵尸行。
@@ -1686,9 +1134,9 @@ fn select_warm_candidate<'a>(
 
 fn ensure_tenant(
     record: &SandboxInstanceRecord,
-    key: &SandboxApiKeyRecord,
+    principal: &SandboxPrincipal,
 ) -> Result<(), SandboxApiError> {
-    if record.tenant_id != key.tenant_id {
+    if record.tenant_id != principal.tenant_id() {
         // 跨租户访问按不存在处理，不泄露存在性。
         return Err(SandboxApiError::NotFound(record.sandbox_id.clone()));
     }

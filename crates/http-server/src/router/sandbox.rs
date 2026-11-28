@@ -5,10 +5,11 @@
 //! 数据面不在此路由：请求带 `E2b-Sandbox-Id` 头时由最外层守卫
 //! （middleware/sandbox_guard）短路进流式代理，路径与 rcoder 自有路由
 //! 天然解耦（/health、/files 同名冲突即由此消解）。
-#[cfg(feature = "kubernetes")]
 use std::sync::Arc;
 
 use axum::Router;
+
+use shared_types::sandbox::{SandboxControl, SandboxDataPlane, SandboxE2b, SandboxVolumes};
 
 #[cfg(feature = "kubernetes")]
 use axum::Json;
@@ -25,35 +26,78 @@ use axum::routing::{delete, get, post, put};
 
 #[cfg(feature = "kubernetes")]
 use crate::handler::sandbox as sbx_handler;
-#[cfg(feature = "kubernetes")]
-pub use rcoder_engine::service::sandbox_manager::SandboxManager;
 
-/// 门面依赖容器（http-server 侧的注入边界；kubernetes feature 关闭时恒为空）。
-#[derive(Clone, Default)]
-pub struct SandboxDeps {
-    #[cfg(feature = "kubernetes")]
-    pub manager: Option<Arc<SandboxManager>>,
-    /// 数据面端口白名单（M1.5）；空 = 不放行任何端口。
-    pub allowed_ports: Vec<i32>,
+/// 门面依赖的核心能力，装配时成组注入：同一个实现同时提供四类操作。
+/// 门面只经这组 trait 对象接触核心，不持有具体的管理器类型。
+#[derive(Clone)]
+pub struct SandboxCore {
+    pub control: Arc<dyn SandboxControl>,
+    pub e2b: Arc<dyn SandboxE2b>,
+    pub volumes: Arc<dyn SandboxVolumes>,
+    pub data_plane: Arc<dyn SandboxDataPlane>,
 }
 
-impl SandboxDeps {
-    /// 门面内部取用点（handler/middleware/路由鉴权链）；非 kubernetes 构建
-    /// 没有 manager 字段，调用方本身也随 feature 一起编译掉，故同门控。
-    #[cfg(feature = "kubernetes")]
-    pub(crate) fn manager(&self) -> Option<Arc<SandboxManager>> {
-        self.manager.clone()
-    }
-    #[cfg(feature = "kubernetes")]
-    pub fn new(manager: Arc<SandboxManager>, allowed_ports: Vec<i32>) -> Self {
+impl SandboxCore {
+    pub fn new<T>(core: Arc<T>) -> Self
+    where
+        T: SandboxControl + SandboxE2b + SandboxVolumes + SandboxDataPlane + 'static,
+    {
+        let control: Arc<dyn SandboxControl> = core.clone();
+        let e2b: Arc<dyn SandboxE2b> = core.clone();
+        let volumes: Arc<dyn SandboxVolumes> = core.clone();
+        let data_plane: Arc<dyn SandboxDataPlane> = core;
         Self {
-            manager: Some(manager),
-            allowed_ports,
+            control,
+            e2b,
+            volumes,
+            data_plane,
         }
     }
 }
 
-/// 控制面 e2b key 鉴权中间件：校验通过注入 `Extension<SandboxApiKeyRecord>`。
+/// 门面依赖容器（http-server 侧的注入边界；kubernetes feature 关闭时恒为空）。
+#[derive(Clone, Default)]
+pub struct SandboxDeps {
+    /// `None` = e2b_sandbox.enabled=false。字段随 kubernetes feature 编译：
+    /// 该 feature 关闭时没有任何取用点。
+    #[cfg(feature = "kubernetes")]
+    core: Option<SandboxCore>,
+    /// 数据面端口白名单（M1.5）；空 = 不放行任何端口。
+    pub allowed_ports: Vec<i32>,
+    /// create / get / connect 响应里的 domain 字段。
+    pub public_domain: String,
+}
+
+impl SandboxDeps {
+    #[cfg(feature = "kubernetes")]
+    pub fn new(core: SandboxCore, allowed_ports: Vec<i32>, public_domain: String) -> Self {
+        Self {
+            core: Some(core),
+            allowed_ports,
+            public_domain,
+        }
+    }
+
+    // 取用点只存在于随 kubernetes feature 一起编译的门面代码里，故同门控。
+    #[cfg(feature = "kubernetes")]
+    pub(crate) fn control(&self) -> Option<Arc<dyn SandboxControl>> {
+        self.core.as_ref().map(|core| core.control.clone())
+    }
+    #[cfg(feature = "kubernetes")]
+    pub(crate) fn e2b(&self) -> Option<Arc<dyn SandboxE2b>> {
+        self.core.as_ref().map(|core| core.e2b.clone())
+    }
+    #[cfg(feature = "kubernetes")]
+    pub(crate) fn volumes(&self) -> Option<Arc<dyn SandboxVolumes>> {
+        self.core.as_ref().map(|core| core.volumes.clone())
+    }
+    #[cfg(feature = "kubernetes")]
+    pub(crate) fn data_plane(&self) -> Option<Arc<dyn SandboxDataPlane>> {
+        self.core.as_ref().map(|core| core.data_plane.clone())
+    }
+}
+
+/// 控制面 e2b key 鉴权中间件：校验通过注入 `Extension<SandboxPrincipal>`。
 #[cfg(feature = "kubernetes")]
 pub(crate) async fn e2b_auth(
     State(deps): State<SandboxDeps>,
@@ -69,7 +113,7 @@ pub(crate) async fn e2b_auth(
         )
             .into_response()
     };
-    let Some(manager) = deps.manager() else {
+    let Some(control) = deps.control() else {
         return unauthorized(shared_types::error_codes::ERR_E2B_NOT_ENABLED);
     };
     let key = request
@@ -80,9 +124,9 @@ pub(crate) async fn e2b_auth(
     if key.is_empty() {
         return unauthorized(shared_types::error_codes::ERR_E2B_API_KEY_MISSING);
     }
-    match manager.authenticate(key).await {
-        Ok(record) => {
-            request.extensions_mut().insert(record);
+    match control.authenticate(key).await {
+        Ok(principal) => {
+            request.extensions_mut().insert(principal);
             next.run(request).await
         }
         Err(_) => unauthorized(shared_types::error_codes::ERR_E2B_API_KEY_INVALID),

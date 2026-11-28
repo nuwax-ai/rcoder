@@ -191,7 +191,12 @@ async fn build_sandbox_deps(
                     config.e2b_sandbox.warm_pool_interval_seconds,
                 ),
             );
-            router::sandbox::SandboxDeps::new(manager, config.e2b_sandbox.allowed_ports.clone())
+            let core = router::sandbox::SandboxCore::new(manager);
+            router::sandbox::SandboxDeps::new(
+                core,
+                config.e2b_sandbox.allowed_ports.clone(),
+                config.e2b_sandbox.public_domain.clone(),
+            )
         }
         Err(error) => {
             tracing::error!("e2b_sandbox 装配失败（fail-fast 禁止静默降级）: {error}");

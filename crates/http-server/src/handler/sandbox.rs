@@ -2,16 +2,15 @@
 //!
 //! wire DTO 的字段名与 E2B SDK 期望严格一致（camelCase + ID 大写，如
 //! `sandboxID/envdVersion`）；鉴权由 router/sandbox.rs 的 e2b key 中间件
-//! 完成（`Extension<SandboxApiKeyRecord>`），数据面走 middleware/sandbox_guard。
+//! 完成（`Extension<SandboxPrincipal>`），数据面走 middleware/sandbox_guard。
+//! handler 只经门面契约（`shared_types::sandbox` 的窄 trait）接触核心。
 use axum::Extension;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use shared_types::sandbox::{SandboxApiKeyRecord, SandboxInstanceRecord, SandboxInstanceState};
-use std::sync::Arc;
+use shared_types::sandbox::{SandboxApiError, SandboxInstanceState, SandboxPrincipal, SandboxView};
 
 use crate::router::sandbox::SandboxDeps;
-use rcoder_engine::service::sandbox_manager::{CreateOutcome, SandboxApiError, SandboxManager};
 
 fn wire_error(error: SandboxApiError, locale: &str) -> Response {
     let status = match &error {
@@ -87,71 +86,55 @@ pub struct SandboxWire {
     pub state: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn wire_from_record(
-    record: &SandboxInstanceRecord,
+fn wire_from_view(
+    sandbox: &SandboxView,
     token: String,
     client_id: String,
     domain: &str,
 ) -> SandboxWire {
     SandboxWire {
-        sandboxID: record.sandbox_id.clone(),
-        templateID: record.template_id.clone(),
+        sandboxID: sandbox.sandbox_id.clone(),
+        templateID: sandbox.template_id.clone(),
         clientID: client_id,
-        envdVersion: record.envd_version.clone(),
+        envdVersion: sandbox.daemon_version.clone(),
         envdAccessToken: token,
         // 官方 wire 的 trafficAccessToken 是独立签发的令牌；我们没有等价物，
         // 也不得把存储的 token_hash 前缀当令牌回传（哈希片段泄露）。
         trafficAccessToken: String::new(),
         domain: domain.to_string(),
-        metadata: record
+        metadata: sandbox
             .metadata
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok()),
-        startedAt: rfc3339(record.created_at_us),
-        endAt: record.expires_at_us.map(rfc3339),
+        startedAt: rfc3339(sandbox.created_at_us),
+        endAt: sandbox.expires_at_us.map(rfc3339),
         cpuCount: None,
         memoryMB: None,
         state: None,
     }
 }
 
-fn detail_wire(
-    manager: &SandboxManager,
-    record: &SandboxInstanceRecord,
-    domain: &str,
-) -> SandboxWire {
-    let token = manager
-        .decrypt_token(record)
-        .unwrap_or_else(|_| String::new());
-    let mut wire = wire_from_record(record, token, "query".to_string(), domain);
-    wire.cpuCount = Some((record.cpu_millicores / 1000).max(1));
-    wire.memoryMB = Some(record.memory_mib);
-    wire.state = Some(if record.desired_state == SandboxInstanceState::Ready {
+fn detail_wire(sandbox: &SandboxView, token: String, domain: &str) -> SandboxWire {
+    let mut wire = wire_from_view(sandbox, token, "query".to_string(), domain);
+    wire.cpuCount = Some((sandbox.cpu_millicores / 1000).max(1));
+    wire.memoryMB = Some(sandbox.memory_mib);
+    wire.state = Some(if sandbox.state == SandboxInstanceState::Ready {
         "running".to_string()
     } else {
-        record.desired_state.as_str().to_string()
+        sandbox.state.as_str().to_string()
     });
     wire
 }
 
-fn domain_of(manager: &SandboxManager) -> String {
-    manager.public_domain().to_string()
-}
-
-// Err 载荷是 axum Response（≥128 字节）：handler 内以 Result<_, Response> 表达
-// 短路响应是 axum 惯用形态，装箱会扩散到所有调用点。
-#[allow(clippy::result_large_err)]
-async fn manager_of(deps: &SandboxDeps, locale: &str) -> Result<Arc<SandboxManager>, Response> {
-    deps.manager().ok_or_else(|| {
-        wire_error(
-            SandboxApiError::Unavailable(shared_types::error_codes::get_error_message(
-                shared_types::error_codes::ERR_E2B_NOT_ENABLED,
-                locale,
-            )),
+/// 门面未启用（kubernetes feature 关闭，或 e2b_sandbox.enabled=false）时的统一响应。
+fn not_enabled(locale: &str) -> Response {
+    wire_error(
+        SandboxApiError::Unavailable(shared_types::error_codes::get_error_message(
+            shared_types::error_codes::ERR_E2B_NOT_ENABLED,
             locale,
-        )
-    })
+        )),
+        locale,
+    )
 }
 
 /// 解析 `volumeMounts`（两种 wire 形态）→ 挂载清单。Err 载荷是错误码。
@@ -241,14 +224,13 @@ fn parse_idempotency_key(headers: &axum::http::HeaderMap) -> Result<Option<Strin
 
 pub async fn create_sandbox(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<CreateSandboxBody>,
 ) -> Response {
     let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let Some(e2b) = deps.e2b() else {
+        return not_enabled(locale);
     };
     let template = match body.template.clone().or_else(|| Some("base".to_string())) {
         Some(template) if !template.is_empty() => template,
@@ -291,13 +273,13 @@ pub async fn create_sandbox(
         volume_mounts,
         idempotency_key,
     };
-    match manager.create(&key, &params).await {
-        Ok(CreateOutcome { record, token }) => {
-            let wire = wire_from_record(
-                &record,
-                token,
-                record.sandbox_id[..8].to_string(),
-                &domain_of(&manager),
+    match e2b.create(&principal, &params).await {
+        Ok(detail) => {
+            let wire = wire_from_view(
+                &detail.sandbox,
+                detail.envd_access_token,
+                detail.sandbox.sandbox_id[..8].to_string(),
+                &deps.public_domain,
             );
             (StatusCode::OK, axum::Json(wire)).into_response()
         }
@@ -310,18 +292,21 @@ pub async fn create_sandbox(
 
 pub async fn get_sandbox(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
     Path(sandbox_id): Path<String>,
 ) -> Response {
     let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let Some(e2b) = deps.e2b() else {
+        return not_enabled(locale);
     };
-    match manager.get(&key, &sandbox_id).await {
-        Ok(record) => {
-            let wire = detail_wire(&manager, &record, &domain_of(&manager));
+    match e2b.get(&principal, &sandbox_id).await {
+        Ok(detail) => {
+            let wire = detail_wire(
+                &detail.sandbox,
+                detail.envd_access_token,
+                &deps.public_domain,
+            );
             (StatusCode::OK, axum::Json(wire)).into_response()
         }
         Err(error) => {
@@ -333,31 +318,27 @@ pub async fn get_sandbox(
 
 pub async fn list_sandboxes(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> Response {
     let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let Some(e2b) = deps.e2b() else {
+        return not_enabled(locale);
     };
     // M1: 无过滤参数；游标经 x-next-token 请求头（edvabe 同款）。
-    let records = match manager.list(&key, None, 100).await {
-        Ok(records) => records,
+    let views = match e2b.list(&principal).await {
+        Ok(views) => views,
         Err(error) => {
             let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
             return wire_error(error, locale);
         }
     };
-    let domain = domain_of(&manager);
-    let items: Vec<serde_json::Value> = records
+    // 列表不下发 token：投影本身不带，这里给空串。
+    let items: Vec<serde_json::Value> = views
         .iter()
-        .map(|record| {
-            let mut wire = detail_wire(&manager, record, &domain);
-            // 列表不泄露 token。
-            wire.envdAccessToken = String::new();
-            wire.trafficAccessToken = String::new();
+        .map(|view| {
+            let wire = detail_wire(view, String::new(), &deps.public_domain);
             serde_json::to_value(&wire).unwrap_or_default()
         })
         .collect();
@@ -367,16 +348,15 @@ pub async fn list_sandboxes(
 
 pub async fn kill_sandbox(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
     Path(sandbox_id): Path<String>,
 ) -> Response {
     let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let Some(control) = deps.control() else {
+        return not_enabled(locale);
     };
-    match manager.kill(&key, &sandbox_id).await {
+    match control.kill(&principal, &sandbox_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
             let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
@@ -392,17 +372,16 @@ pub struct TimeoutBody {
 
 pub async fn set_timeout(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
     Path(sandbox_id): Path<String>,
     axum::Json(body): axum::Json<TimeoutBody>,
 ) -> Response {
     let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let Some(e2b) = deps.e2b() else {
+        return not_enabled(locale);
     };
-    match manager.set_timeout(&key, &sandbox_id, body.timeout).await {
+    match e2b.set_timeout(&principal, &sandbox_id, body.timeout).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
             let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
@@ -413,26 +392,22 @@ pub async fn set_timeout(
 
 pub async fn connect_sandbox(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
     Path(sandbox_id): Path<String>,
 ) -> Response {
     let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let Some(e2b) = deps.e2b() else {
+        return not_enabled(locale);
     };
-    match manager.get(&key, &sandbox_id).await {
-        Ok(record) if record.desired_state == SandboxInstanceState::Ready => {
-            let wire = detail_wire(&manager, &record, &domain_of(&manager));
+    match e2b.connect(&principal, &sandbox_id).await {
+        Ok(detail) => {
+            let wire = detail_wire(
+                &detail.sandbox,
+                detail.envd_access_token,
+                &deps.public_domain,
+            );
             (StatusCode::OK, axum::Json(wire)).into_response()
-        }
-        Ok(_) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-            wire_error(
-                SandboxApiError::InvalidCode(shared_types::error_codes::ERR_E2B_NOT_READY),
-                locale,
-            )
         }
         Err(error) => {
             let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
@@ -443,15 +418,14 @@ pub async fn connect_sandbox(
 
 pub async fn list_templates(
     State(deps): State<SandboxDeps>,
-    Extension(_key): Extension<SandboxApiKeyRecord>,
+    Extension(_principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
 ) -> Response {
     let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let Some(control) = deps.control() else {
+        return not_enabled(locale);
     };
-    match manager.list_templates().await {
+    match control.list_templates().await {
         Ok(templates) => (
             StatusCode::OK,
             axum::Json(serde_json::json!(
@@ -474,7 +448,7 @@ pub async fn list_templates(
 }
 
 pub async fn not_supported(
-    Extension(_key): Extension<SandboxApiKeyRecord>,
+    Extension(_principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
 ) -> Response {
     let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
@@ -511,22 +485,21 @@ pub struct VolumeWire {
 
 pub async fn create_volume(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<CreateVolumeBody>,
 ) -> Response {
     let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let Some(volumes) = deps.volumes() else {
+        return not_enabled(locale);
     };
-    match manager.create_volume(&key, &body.name, body.size).await {
-        Ok(record) => {
+    match volumes.create(&principal, &body.name, body.size).await {
+        Ok(view) => {
             let wire = VolumeWire {
-                volumeID: record.volume_id,
-                name: record.name,
-                sizeGiB: record.size_gib,
-                createdAt: rfc3339(record.created_at_us),
+                volumeID: view.volume_id,
+                name: view.name,
+                sizeGiB: view.size_gib,
+                createdAt: rfc3339(view.created_at_us),
             };
             (StatusCode::CREATED, axum::Json(wire)).into_response()
         }
@@ -539,23 +512,22 @@ pub async fn create_volume(
 
 pub async fn list_volumes(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
 ) -> Response {
     let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let Some(volumes) = deps.volumes() else {
+        return not_enabled(locale);
     };
-    match manager.list_volumes(&key).await {
-        Ok(records) => {
-            let items: Vec<VolumeWire> = records
+    match volumes.list(&principal).await {
+        Ok(views) => {
+            let items: Vec<VolumeWire> = views
                 .into_iter()
-                .map(|r| VolumeWire {
-                    volumeID: r.volume_id,
-                    name: r.name,
-                    sizeGiB: r.size_gib,
-                    createdAt: rfc3339(r.created_at_us),
+                .map(|view| VolumeWire {
+                    volumeID: view.volume_id,
+                    name: view.name,
+                    sizeGiB: view.size_gib,
+                    createdAt: rfc3339(view.created_at_us),
                 })
                 .collect();
             (StatusCode::OK, axum::Json(items)).into_response()
@@ -569,16 +541,15 @@ pub async fn list_volumes(
 
 pub async fn delete_volume(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     Path(volume_id): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Response {
     let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let Some(volumes) = deps.volumes() else {
+        return not_enabled(locale);
     };
-    match manager.delete_volume(&key, &volume_id).await {
+    match volumes.delete(&principal, &volume_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
             let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);

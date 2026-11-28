@@ -10,6 +10,13 @@
 //! `SandboxInstanceState` 文档。Guaranteed QoS 是沙箱 Pod 的硬约束
 //! （Burstable 下 envd 的 oom wrapper 会被 kubelet floor 拒绝，实测结论）。
 
+mod facade;
+
+pub use facade::{
+    DataPlaneGrant, DataPlaneSelector, E2bDetail, SandboxApiError, SandboxControl,
+    SandboxDataPlane, SandboxE2b, SandboxPrincipal, SandboxView, SandboxVolumeView, SandboxVolumes,
+};
+
 use serde::{Deserialize, Serialize};
 
 /// 沙箱实例的期望状态（业务状态机；`observed` 投影由运行时观察填充）。

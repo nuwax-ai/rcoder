@@ -172,7 +172,7 @@ pub async fn e2b_data_plane_guard(
         return next.run(request).await;
     };
     let locale = crate::handler::utils::locale::get_locale_from_headers(request.headers());
-    let Some(manager) = deps.manager() else {
+    let Some(data_plane) = deps.data_plane() else {
         return error_response(
             StatusCode::NOT_FOUND,
             shared_types::error_codes::ERR_E2B_NOT_ENABLED,
@@ -187,8 +187,17 @@ pub async fn e2b_data_plane_guard(
         );
     }
     let token = access_token(request.headers(), request.uri());
-    let record = match manager.authorize_data_plane(&sandbox_id, &token).await {
-        Ok(record) => record,
+    let grant = match data_plane
+        .authorize(
+            shared_types::sandbox::DataPlaneSelector {
+                sandbox_id: &sandbox_id,
+                port,
+            },
+            &token,
+        )
+        .await
+    {
+        Ok(grant) => grant,
         Err(_) => {
             return error_response(
                 StatusCode::UNAUTHORIZED,
@@ -197,7 +206,7 @@ pub async fn e2b_data_plane_guard(
             );
         }
     };
-    let pod_ip = match manager.pod_ip(&record).await {
+    let pod_ip = match data_plane.target_address(&grant).await {
         Ok(ip) => ip,
         Err(_) => {
             return error_response(
