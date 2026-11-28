@@ -12482,6 +12482,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox-opensandbox"
+version = "0.1.5"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "percent-encoding",
+ "sandbox-transport",
+ "serde",
+ "serde_json",
+ "shared_types",
+ "tokio",
+ "tower",
+ "tracing",
+ "utoipa",
+]
+
+[[package]]
 name = "sandbox-transport"
 version = "0.1.5"
 dependencies = [

@@ -121,6 +121,7 @@ pub(super) async fn list(
         page: query.page,
         page_size: query.page_size,
         total_items,
+        total_pages,
         has_next_page: u64::from(query.page) < total_pages,
     })
 }

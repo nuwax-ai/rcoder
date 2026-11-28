@@ -1,0 +1,40 @@
+[package]
+name = "sandbox-opensandbox"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[package.metadata.dist]
+dist = false
+
+[lib]
+name = "sandbox_opensandbox"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+sandbox-transport = { workspace = true }
+shared_types = { workspace = true }
+
+axum = { workspace = true }
+percent-encoding = { workspace = true }
+
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }
+utoipa = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tower = { workspace = true, features = ["util"] }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }

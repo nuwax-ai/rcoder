@@ -139,6 +139,8 @@ pub struct OpensandboxPage {
     pub page: u32,
     pub page_size: u32,
     pub total_items: u64,
+    /// 按页大小向上取整；上游的 `pagination.totalPages`。
+    pub total_pages: u64,
     pub has_next_page: bool,
 }
 
