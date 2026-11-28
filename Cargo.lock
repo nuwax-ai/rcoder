@@ -12465,17 +12465,26 @@ version = "0.1.5"
 dependencies = [
  "axum",
  "chrono",
+ "percent-encoding",
+ "sandbox-transport",
+ "serde",
+ "serde_json",
+ "shared_types",
+ "tracing",
+]
+
+[[package]]
+name = "sandbox-transport"
+version = "0.1.5"
+dependencies = [
+ "axum",
  "futures",
  "http-body-util",
  "hyper",
  "hyper-util",
- "percent-encoding",
  "reqwest",
- "serde",
- "serde_json",
- "shared_types",
+ "thiserror 2.0.21",
  "tokio",
- "tower",
  "tracing",
 ]
 

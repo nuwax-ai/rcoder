@@ -16,7 +16,7 @@ RCoder 是基于 ACP 的 AI 开发平台，主体为 Rust 2024 Cargo workspace�
 | 问题 | 优先查看 |
 |---|---|
 | HTTP 路由、OpenAPI | `crates/http-server/src/`，尤其 `router_docs/api_doc.rs` |
-| E2B 兼容沙箱门面（协议适配） | `crates/sandbox-e2b/`；契约在 `crates/shared_types/src/sandbox.rs`，编排在 `crates/rcoder-engine/src/service/sandbox_manager.rs` |
+| E2B 兼容沙箱门面（协议适配） | `crates/sandbox-e2b/`；门面契约在 `crates/shared_types/src/sandbox.rs`，编排在 `crates/rcoder-engine/src/service/sandbox_manager.rs`，数据面传输（HTTP 流式反代、WebSocket 隧道）在 `crates/sandbox-transport/` |
 | 应用装配、配置与业务编排 | `crates/rcoder-engine/src/`，尤其 `app_state.rs`、`config/`；可执行入口在 `crates/rcoder/src/` |
 | agent 执行、gRPC 服务端 | `crates/agent_runner/` |
 | ACP 连接与协议适配 | `crates/agent_abstraction/` |

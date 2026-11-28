@@ -14,6 +14,7 @@ default-members = [
     "crates/agent_runner",
     "crates/shared_types",
     "crates/sandbox-e2b",
+    "crates/sandbox-transport",
     "crates/docker_manager",
     "crates/rcoder-proxy",
     "crates/container-runtime-api",
@@ -324,6 +325,8 @@ preview-coordinator = { path = "crates/preview-coordinator" }
 rcoder-storage = { path = "crates/rcoder-storage" }
 # E2B 兼容沙箱门面（协议适配层；核心契约在 shared_types::sandbox，实现在 rcoder-engine）
 sandbox-e2b = { path = "crates/sandbox-e2b" }
+# 沙箱数据面的传输层（HTTP 流式反代 + WebSocket 隧道），各协议门面共用
+sandbox-transport = { path = "crates/sandbox-transport" }
 rcoder-engine = { path = "crates/rcoder-engine" }
 rcoder = { path = "crates/rcoder" }
 http-server = { path = "crates/http-server" }
