@@ -33,11 +33,11 @@ pub enum DeploymentForm {
     Docker,
 }
 
-/// 当前进程跑在哪一种部署形态上。
-///
-/// 编译期的 feature 和运行时的选择都认 K8s 才算 K8s：用 K8s 构建的镜像被配成
-/// Docker 运行时的时候，不能去走 K8s 的分支。
-pub fn deployment_form() -> DeploymentForm {
+/// 进程内只判定一次。判定要读环境变量，而运行时选择每读一次都会打一行日志；
+/// 资源流每 2 秒就要问一次形态，不缓存的话每个打开的面板都会刷屏。
+static DEPLOYMENT_FORM: LazyLock<DeploymentForm> = LazyLock::new(detect_deployment_form);
+
+fn detect_deployment_form() -> DeploymentForm {
     let kubernetes = shared_types::is_kubernetes_runtime()
         && docker_manager::runtime_selection::RuntimeType::from_env().is_kubernetes();
     if kubernetes {
@@ -47,12 +47,26 @@ pub fn deployment_form() -> DeploymentForm {
     }
 }
 
+/// 当前进程跑在哪一种部署形态上。
+///
+/// 编译期的 feature 和运行时的选择都认 K8s 才算 K8s：用 K8s 构建的镜像被配成
+/// Docker 运行时的时候，不能去走 K8s 的分支。
+pub fn deployment_form() -> DeploymentForm {
+    *DEPLOYMENT_FORM
+}
+
 /// 组装 `disk` 需要的东西。
 pub struct WorkspaceDiskRequest<'a> {
     pub runtime: &'a Arc<dyn ContainerRuntime>,
-    /// 目标用户（computer 族的容器标识）。
-    pub user_id: &'a str,
+    /// computer 族的容器标识，和运行时其它 workspace 方法用的是同一个键：按
+    /// user_id 定位的容器它就是 user_id，按 pod_id 定位的共享容器它是 pod_id。
+    /// K8s 的工作区 PVC 按它命名。
+    pub identifier: &'a str,
     pub service_type: &'a ServiceType,
+    /// 按 pod_id 定位的共享容器（创建时带了 pod_id）。K8s 上它有自己的 PVC，
+    /// 照常统计；Docker Compose 上它挂的是租户/空间目录，没有按它命名的用户
+    /// 目录，见 [`observe_in`]。
+    pub shared_container: bool,
     /// 容器实例的标识，只用来给"磁盘信息不可用"的提示去重。
     pub container_id: &'a str,
 }
@@ -77,6 +91,10 @@ pub(crate) async fn observe_in(
     }
     match form {
         DeploymentForm::Kubernetes => observe_volume(request, sample).await,
+        // Compose 下这种容器的工作区是 `{租户}/{空间}[/{项目}]` 目录，不是
+        // `COMPUTER_WORKSPACE_DIR/{pod_id}`：没有"它自己用了多少"可数的目录。
+        // 不去统计，免得每轮都对一个不存在的路径跑 du 再报失败。
+        DeploymentForm::Docker if request.shared_container => None,
         DeploymentForm::Docker => observe_directory(request).await,
     }
 }
@@ -94,7 +112,7 @@ async fn observe_volume(
     // PVC 的查询。
     let provisioned_bytes = match request
         .runtime
-        .workspace_provisioned_bytes(request.user_id, request.service_type)
+        .workspace_provisioned_bytes(request.identifier, request.service_type)
         .await
     {
         Ok(bytes) => bytes,
@@ -111,7 +129,7 @@ async fn observe_volume(
 async fn observe_directory(request: &WorkspaceDiskRequest<'_>) -> Option<ComputerWorkspaceDisk> {
     match request
         .runtime
-        .workspace_disk_usage(request.user_id, request.service_type)
+        .workspace_disk_usage(request.identifier, request.service_type)
         .await
     {
         Ok(Some(sample)) => Some(directory_disk(&sample)),
@@ -191,12 +209,12 @@ pub fn directory_disk(sample: &WorkspaceDirectorySample) -> ComputerWorkspaceDis
 fn report_unavailable(request: &WorkspaceDiskRequest<'_>) {
     let hint = request
         .runtime
-        .workspace_layout_hint(request.user_id, request.service_type);
+        .workspace_layout_hint(request.identifier, request.service_type);
     if !should_report_unavailable(hint) {
         return;
     }
     let container_id = if request.container_id.is_empty() {
-        request.user_id
+        request.identifier
     } else {
         request.container_id
     };
@@ -204,7 +222,7 @@ fn report_unavailable(request: &WorkspaceDiskRequest<'_>) {
         info!(
             event = "pod_resources.disk_unavailable",
             container_id,
-            user_id = request.user_id,
+            identifier = request.identifier,
             "the agent returned no usable workspace disk sample; disk stays empty for this container"
         );
     }

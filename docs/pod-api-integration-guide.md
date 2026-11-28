@@ -98,6 +98,7 @@ data: {"ts":"2026-11-18T12:43:45.082621157+00:00","container":{"alive":true,"cpu
 
 - `used_percent` 和 `df` 显示的使用率公式不同（`df` 的分母是"已用加可用"），可能相差 1 个百分点以上；
 - `disk` 为 `null`：某个 tick 的查询失败（**不沿用上一轮的值**）、web/userapp 容器、或这一轮没取到。`null` 只说明这一轮没有，不影响其它字段。
+- Docker Compose 下按 `pod_id` 定位的共享容器恒为 `null`：它挂的是租户/空间目录，没有可统计的用户目录。K8s 上这种容器有自己的 PVC，照常返回。
 
 **注意**：
 - `processes` / `agents` / `process_groups` **缺省 = 本轮未采样**，与 `[]`（采样了但确实 0 条）语义不同；

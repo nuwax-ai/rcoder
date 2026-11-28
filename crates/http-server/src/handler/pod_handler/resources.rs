@@ -19,9 +19,24 @@ use super::I18nQuery;
 
 /// 这次查询要不要向 agent 要工作区磁盘样本。只有 computer 族、并且跑在 K8s 上才有
 /// agent 侧的样本可要；Docker 形态的磁盘来自运行时的目录统计，不走这条 RPC。
-fn wants_agent_workspace_disk(target: &ResourceTarget) -> bool {
+/// 形态由调用方给：这个函数是纯判定，测试不用去动环境变量。
+fn wants_agent_workspace_disk(
+    target: &ResourceTarget,
+    form: workspace_disk::DeploymentForm,
+) -> bool {
+    target.service_type.is_computer_family() && form == workspace_disk::DeploymentForm::Kubernetes
+}
+
+/// 这个目标是按 pod_id 定位的 computer 族共享容器。"给没给"沿用目标解析的规则：
+/// 只有空白算没给。
+fn is_shared_computer_container(
+    target: &ResourceTarget,
+    params: &ComputerPodResourcesQuery,
+) -> bool {
+    let given = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
     target.service_type.is_computer_family()
-        && workspace_disk::deployment_form() == workspace_disk::DeploymentForm::Kubernetes
+        && !given(params.user_id.as_deref())
+        && given(params.pod_id.as_deref())
 }
 
 /// `disk` 字段的 JSON：有值就是那个对象，没有值就是显式的 `null`。两种资源接口
@@ -298,7 +313,7 @@ fn first_detail_absent(container_id: &str) -> bool {
     tag = "pod",
     operation_id = "computer_pod_resources",
     summary = "查询 Computer 容器资源用量(整个 pod)",
-    description = "按与 /computer/pod/ensure 相同的三字段(service_type + app_id + app_stage)定位容器,返回容器 cgroup v2 级别的 CPU/内存实时用量与创建时设定的资源限额。缺省(不传任何分派字段)= computer-agent-runner,行为与改动前一致;computer-normal-project 与 computer 共容器(标识符 user_id);userapp + app_id + app_stage=dev(缺省) 定位 UserappBuilder 开发容器(有 agent_runner,可返回进程明细与 agents);app_stage=prod 的业务运行 Deployment 没有 agent_runner,返回 ERR_OPERATION_NOT_SUPPORTED;web-agent-runner 用 project_id。与 /computer/agent/status(agent 进程组粒度)互补:容器口径包含 VNC/桌面环境等全部进程。资源字段在采集降级时缺省(None),不报错。disk 是工作区磁盘信息,字段固定出现:K8s + per-agent 卷是文件系统统计(与容器内 df /home/user 相同)加 PVC 容量 provisioned_bytes;Docker Compose 只有 used_bytes(用户目录已分配空间)和 available_bytes(宿主机该盘可用空间)。容器没在运行、该容器族不支持、或这一轮没取到时 disk 为 null,不影响其它字段;字段含义见 ComputerWorkspaceDisk。"
+    description = "按与 /computer/pod/ensure 相同的三字段(service_type + app_id + app_stage)定位容器,返回容器 cgroup v2 级别的 CPU/内存实时用量与创建时设定的资源限额。缺省(不传任何分派字段)= computer-agent-runner,行为与改动前一致;computer-normal-project 与 computer 共容器(标识符 user_id);userapp + app_id + app_stage=dev(缺省) 定位 UserappBuilder 开发容器(有 agent_runner,可返回进程明细与 agents);app_stage=prod 的业务运行 Deployment 没有 agent_runner,返回 ERR_OPERATION_NOT_SUPPORTED;web-agent-runner 用 project_id。与 /computer/agent/status(agent 进程组粒度)互补:容器口径包含 VNC/桌面环境等全部进程。资源字段在采集降级时缺省(None),不报错。disk 是工作区磁盘信息,字段固定出现:K8s + per-agent 卷是文件系统统计(与容器内 df /home/user 相同)加 PVC 容量 provisioned_bytes;Docker Compose 只有 used_bytes(用户目录已分配空间)和 available_bytes(宿主机该盘可用空间)。容器没在运行、该容器族不支持、或这一轮没取到时 disk 为 null,不影响其它字段;Docker Compose 下按 pod_id 定位的共享容器(挂的是租户/空间目录)同样为 null;字段含义见 ComputerWorkspaceDisk。"
 )]
 #[instrument(skip(state))]
 pub async fn computer_pod_resources(
@@ -400,7 +415,10 @@ pub async fn computer_pod_resources(
         std::time::Duration::from_secs(shared_types::GRPC_CONTAINER_STATUS_TIMEOUT_SECS),
         crate::grpc::status_query::ContainerStatusOptions {
             include_processes: params.include_processes.unwrap_or(true),
-            include_workspace_disk: wants_agent_workspace_disk(&target),
+            include_workspace_disk: wants_agent_workspace_disk(
+                &target,
+                workspace_disk::deployment_form(),
+            ),
             ..Default::default()
         },
     )
@@ -462,8 +480,9 @@ pub async fn computer_pod_resources(
     let disk = workspace_disk::observe(
         &workspace_disk::WorkspaceDiskRequest {
             runtime: state.runtime(),
-            user_id: &target.identifier,
+            identifier: &target.identifier,
             service_type: &target.service_type,
+            shared_container: is_shared_computer_container(&target, &params),
             container_id: &container_info.container_id,
         },
         response.workspace_disk.as_ref(),
@@ -595,7 +614,8 @@ use std::convert::Infallible;
               采集降级时对应字段缺省；连续失败（约 30s）将关断流，客户端需自行重连。\n\
               **`disk` 是工作区磁盘信息，每个事件都带**，字段含义与单次查询接口的 `disk` 相同\n\
               （K8s 是文件系统统计加 PVC 容量；Docker Compose 只有已用和宿主机可用空间，见 ComputerWorkspaceDisk）。\n\
-              某个 tick 的查询失败时 `disk` 为 null，不沿用上一轮的值。\n\
+              某个 tick 的查询失败时 `disk` 为 null，不沿用上一轮的值；Docker Compose 下按 pod_id\n\
+              定位的共享容器恒为 null（它挂的是租户/空间目录，没有可统计的用户目录）。\n\
               **容器死亡时流会断开**：要感知 OOM/重启请用 `/computer/pod/health`，不要只靠本流。\n\
               Content-Type: text/event-stream",
         ),
@@ -676,13 +696,17 @@ pub async fn computer_pod_resources_stream(
     let alive_at_open = super::is_container_running(&container_info.status);
     let status_options = crate::grpc::status_query::ContainerStatusOptions {
         include_processes: params.include_processes.unwrap_or(true),
-        include_workspace_disk: wants_agent_workspace_disk(&target),
+        include_workspace_disk: wants_agent_workspace_disk(
+            &target,
+            workspace_disk::deployment_form(),
+        ),
         ..Default::default()
     };
     // 流是 `'static` 的：它要用的东西都得归它自己所有，不能借外面的局部变量。
     let runtime = Arc::clone(state.runtime());
-    let disk_user_id = target.identifier.clone();
+    let disk_identifier = target.identifier.clone();
     let disk_service_type = target.service_type;
+    let disk_shared_container = is_shared_computer_container(&target, &params);
 
     let stream = async_stream::stream! {
         let mut consecutive_failures: u32 = 0;
@@ -707,8 +731,9 @@ pub async fn computer_pod_resources_stream(
                     let disk = workspace_disk::observe(
                         &workspace_disk::WorkspaceDiskRequest {
                             runtime: &runtime,
-                            user_id: &disk_user_id,
+                            identifier: &disk_identifier,
                             service_type: &disk_service_type,
+                            shared_container: disk_shared_container,
                             container_id: &container_id,
                         },
                         response.workspace_disk.as_ref(),
@@ -869,30 +894,85 @@ mod tests {
         assert!(wrapped["disk"].is_null());
     }
 
-    /// 只有 computer 族才向 agent 要磁盘样本；web/userapp 一律不要。
+    /// 只有 computer 族、并且跑在 K8s 上才向 agent 要磁盘样本；web/userapp 一律不要，
+    /// Docker 形态下 computer 族也不要（那里的磁盘来自运行时的目录统计）。
     #[test]
-    fn only_the_computer_family_asks_the_agent_for_a_disk_sample() {
-        for (service_type, target) in [
-            (shared_types::ServiceType::WebAgentRunner, "proj-1"),
-            (shared_types::ServiceType::UserappBuilder, "app-1"),
+    fn only_the_computer_family_on_kubernetes_asks_the_agent_for_a_disk_sample() {
+        use workspace_disk::DeploymentForm;
+        for (service_type, identifier, on_kubernetes, on_docker) in [
+            (
+                shared_types::ServiceType::ComputerAgentRunner,
+                "u_1",
+                true,
+                false,
+            ),
+            (
+                shared_types::ServiceType::ComputerNormalProject,
+                "u_1",
+                true,
+                false,
+            ),
+            (
+                shared_types::ServiceType::WebAgentRunner,
+                "proj-1",
+                false,
+                false,
+            ),
+            (
+                shared_types::ServiceType::UserappBuilder,
+                "app-1",
+                false,
+                false,
+            ),
         ] {
+            let target = ResourceTarget {
+                service_type,
+                identifier: identifier.to_string(),
+            };
             assert!(
-                !wants_agent_workspace_disk(&ResourceTarget {
-                    service_type,
-                    identifier: target.to_string(),
-                }),
-                "{service_type}"
+                wants_agent_workspace_disk(&target, DeploymentForm::Kubernetes) == on_kubernetes,
+                "{service_type} on Kubernetes"
+            );
+            assert!(
+                wants_agent_workspace_disk(&target, DeploymentForm::Docker) == on_docker,
+                "{service_type} on Docker"
             );
         }
-        // computer 族是否要样本取决于部署形态：K8s 才有 agent 侧的样本。
-        let computer = ResourceTarget {
-            service_type: shared_types::ServiceType::ComputerAgentRunner,
-            identifier: "u_1".to_string(),
-        };
-        assert_eq!(
-            wants_agent_workspace_disk(&computer),
-            workspace_disk::deployment_form() == workspace_disk::DeploymentForm::Kubernetes
-        );
+    }
+
+    /// 按 pod_id 定位的 computer 族共享容器：给了 pod_id、没给 user_id 才算。
+    #[test]
+    fn only_a_computer_container_addressed_by_pod_id_is_shared() {
+        for (query, expected, because) in [
+            ("pod_id=shared-1", true, "pod_id only"),
+            ("user_id=u_1", false, "user_id only"),
+            (
+                "user_id=u_1&pod_id=shared-1",
+                false,
+                "user_id wins over pod_id",
+            ),
+            (
+                "user_id=%20%20&pod_id=shared-1",
+                true,
+                "a blank user_id counts as absent",
+            ),
+        ] {
+            let params: ComputerPodResourcesQuery =
+                serde_urlencoded::from_str(query).expect("query parses");
+            let target = resolve_resource_target(&params).expect("a valid computer target");
+            assert_eq!(
+                is_shared_computer_container(&target, &params),
+                expected,
+                "{because}"
+            );
+        }
+        // 别的族即使带着 pod_id 也不是这个概念。
+        let params: ComputerPodResourcesQuery = serde_urlencoded::from_str(
+            "project_id=proj-1&pod_id=shared-1&service_type=web-agent-runner",
+        )
+        .expect("query parses");
+        let target = resolve_resource_target(&params).expect("a valid web target");
+        assert!(!is_shared_computer_container(&target, &params));
     }
 
     /// 未采样（agent_runner 当次没跑进程扫描）→ 三组字段都缺省，

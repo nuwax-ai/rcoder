@@ -128,9 +128,22 @@ fn request<'a>(
 ) -> WorkspaceDiskRequest<'a> {
     WorkspaceDiskRequest {
         runtime,
-        user_id: "u_1",
+        identifier: "u_1",
         service_type,
+        shared_container: false,
         container_id: "pod-1",
+    }
+}
+
+/// 按 pod_id 定位的共享容器：标识是 pod_id，不是 user_id。
+fn shared_request<'a>(
+    runtime: &'a Arc<dyn ContainerRuntime>,
+    service_type: &'a ServiceType,
+) -> WorkspaceDiskRequest<'a> {
+    WorkspaceDiskRequest {
+        identifier: "shared-pod-1",
+        shared_container: true,
+        ..request(runtime, service_type)
     }
 }
 
@@ -395,6 +408,48 @@ async fn on_docker_the_cached_directory_scan_is_the_only_source() {
     assert_eq!(disk.source, WorkspaceDiskSource::Directory);
 }
 
+/// Compose 下按 pod_id 定位的共享容器没有按它命名的用户目录：不统计，也不去跑
+/// 那个注定失败的目录扫描。K8s 上它有自己的 PVC，照常读。
+#[tokio::test]
+async fn a_shared_container_is_only_measured_on_kubernetes() {
+    let directory = WorkspaceDirectorySample {
+        used_bytes: 4096,
+        available_bytes: Some(1_000_000),
+        sampled_at: Utc::now(),
+    };
+    let (runtime, probes) = runtime(
+        Ok(Some(107_374_182_400)),
+        Ok(Some(directory)),
+        WorkspaceLayoutHint::Unknown,
+    );
+    let computer = ServiceType::ComputerAgentRunner;
+
+    assert_eq!(
+        observe_in(
+            DeploymentForm::Docker,
+            &shared_request(&runtime, &computer),
+            None
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        probes.directory_reads.load(Ordering::SeqCst),
+        0,
+        "Docker must not look up a directory named after the pod_id"
+    );
+    assert_eq!(probes.provisioned_reads.load(Ordering::SeqCst), 0);
+
+    let disk = observe_in(
+        DeploymentForm::Kubernetes,
+        &shared_request(&runtime, &computer),
+        Some(&sample(100, 40, 58, SAMPLED_AT_MS)),
+    )
+    .await
+    .expect("on Kubernetes the shared container has its own PVC and its own sample");
+    assert_eq!(disk.provisioned_bytes, Some(107_374_182_400));
+}
+
 #[tokio::test]
 async fn a_cold_or_failed_directory_scan_is_an_absent_value() {
     let (cold, _) = runtime(Ok(None), Ok(None), WorkspaceLayoutHint::Unknown);
@@ -493,4 +548,46 @@ fn only_a_user_known_to_be_on_a_per_agent_volume_is_worth_a_hint() {
 fn without_the_kubernetes_feature_the_form_is_docker() {
     // Docker 构建的镜像即使被配成 K8s 运行时，也没有 K8s 的分支可走。
     assert_eq!(deployment_form(), DeploymentForm::Docker);
+}
+
+#[cfg(feature = "kubernetes")]
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+#[cfg(feature = "kubernetes")]
+impl std::io::Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 资源流每 2 秒问一次形态。形态在一个进程里不会变，问多少次都只该判定一次：
+/// 判定要读环境变量，运行时选择每读一次都打一行日志。
+#[cfg(feature = "kubernetes")]
+#[test]
+fn the_deployment_form_is_detected_once_no_matter_how_often_it_is_asked() {
+    let first = deployment_form();
+
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&buffer);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || LogWriter(Arc::clone(&writer)))
+        .finish();
+    let logs = tracing::subscriber::with_default(subscriber, || {
+        for _ in 0..64 {
+            assert_eq!(deployment_form(), first);
+        }
+        String::from_utf8(buffer.lock().unwrap().clone()).unwrap()
+    });
+    assert!(
+        !logs.contains("[RUNTIME]"),
+        "asking for the form must not log: {logs}"
+    );
 }
