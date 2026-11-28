@@ -455,8 +455,10 @@ async fn dropping_the_last_handle_closes_the_cache() {
     );
 }
 
+/// 加载器 panic：登记和名额随 guard 释放，这个键进入退避——下一次读不会原样
+/// 再来、再 panic 一次；退避结束才重试。
 #[tokio::test]
-async fn a_panicking_load_gives_up_its_registration_and_permit() {
+async fn a_panicking_load_gives_up_its_registration_and_permit_and_backs_off() {
     let f = fixture(1);
     f.loader.panics.store(true, Ordering::SeqCst);
     assert_eq!(f.cache.get("a"), None);
@@ -467,14 +469,63 @@ async fn a_panicking_load_gives_up_its_registration_and_permit() {
         "a panic unwinds through the guard and clears the in-flight set"
     );
     assert!(
-        !f.cache.in_backoff("a"),
-        "a panic is not a reported failure"
+        until(|| f.cache.in_backoff("a")).await,
+        "the task watching the load records the panic as a failure"
     );
 
-    // 名额只有 1 个：它也随 guard 还回来了，所以这个键能重新加载。
+    // 退避里：读多少次都不重来。
+    for _ in 0..3 {
+        assert_eq!(f.cache.get("a"), None);
+    }
+    assert_calls_stay(
+        &f.loader,
+        &["a"],
+        "a panicking load must not be retried on every read",
+    )
+    .await;
+
+    // 名额只有 1 个，它随 guard 还回来了：退避结束后这个键能重新加载，这次正常。
     f.loader.panics.store(false, Ordering::SeqCst);
+    f.clock.advance(MINUTE);
     assert_eq!(f.cache.get("a"), None);
-    dispatched_to(&f.loader, 2, "the next read starts a fresh load").await;
+    dispatched_to(&f.loader, 2, "retry once the backoff window is over").await;
+    f.loader.release(1);
+    assert!(until(|| f.cache.peek("a") == Some(1)).await);
+    assert!(!f.cache.in_backoff("a"));
+}
+
+/// 调用方读到的快照已经够旧（该刷新了），但它在登记之前，另一个任务刚好把这个键
+/// 刷新完：登记时的复查要看得到新值，不再多查一次。
+#[tokio::test]
+async fn a_caller_holding_a_stale_snapshot_does_not_refresh_a_key_that_was_just_refreshed() {
+    let f = fixture(4);
+    load_successfully(&f, "a", 1).await;
+
+    // 快照够旧了：照这个快照，该刷新。
+    f.clock.advance(MINUTE * 4);
+    assert_eq!(f.cache.peek("a"), Some(1));
+
+    // 在它登记之前，另一个任务的成功刷新落了地。
+    f.cache.inner.store.publish("a", Ok(2));
+    assert_eq!(f.cache.peek("a"), Some(2));
+
+    // `get` 读完快照后做的就是这一步：现在不该再起任务。
+    assert!(
+        !f.cache.inner.try_refresh("a"),
+        "the freshly published value must not be refreshed again"
+    );
+    assert_calls_stay(
+        &f.loader,
+        &["a"],
+        "a value written just now needs no refresh",
+    )
+    .await;
+    assert!(!f.cache.in_flight("a"));
+
+    // 对照：没有新值、快照确实够旧时，这一步会起任务。
+    f.clock.advance(MINUTE * 4);
+    assert!(f.cache.inner.try_refresh("a"));
+    dispatched_to(&f.loader, 2, "a genuinely stale value is refreshed").await;
 }
 
 #[tokio::test]

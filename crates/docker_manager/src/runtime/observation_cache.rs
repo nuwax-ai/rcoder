@@ -12,6 +12,10 @@
 //! 后台任务。所有查询都在后台任务里做，结果写回缓存，之后的请求自然读到。所以
 //! 拿到 `None` 只说明"这一轮还没有"，下一次就有了。
 //!
+//! "允许刷新"的判断以登记那一刻为准，不以调用方手里的快照为准：调用方读到的
+//! 是几微秒前的缓存，等它走到登记时，这个键可能刚被另一个任务刷新过。所以复查
+//! （退避、成功记录的年龄、关闭状态）和登记在同一个临界区里完成。
+//!
 //! 一份成功记录可以和一条失败退避同时存在：提前刷新失败时旧值照常返回，直到它
 //! 自己硬过期；这段时间不重查。硬过期之后即使后台还没完成也返回 `None`，不会
 //! 无限期沿用旧值。
@@ -19,11 +23,15 @@
 //! 在途登记跟着真实任务走：任务登记上，结束时（成功、失败、panic 展开）由 RAII
 //! guard 摘掉。它**不是**可以过期、可以被容量驱逐的缓存条目——那样的条目可能
 //! 在任务还没结束时先消失，同一个键就会同时跑两个任务。
+//!
+//! 后台任务体异常退出（panic）时不会发布结果，由看着它的那个任务替它记一次失败：
+//! 这个键进入退避，而不是下一次读原样重来。
 
 use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -144,17 +152,17 @@ struct InFlight {
 }
 
 impl InFlight {
-    /// 在同一个短临界区里复查并登记。`blocked` 为真（比如这个键还在退避里）
-    /// 就不登记。返回 `None`：已有同键任务在跑，或者被挡住。
+    /// 在同一个短临界区里复查并登记。`blocked` 为真（比如这个键还在退避里）就不
+    /// 登记。返回 `None`：已有同键任务在跑，或者被挡住。
     ///
-    /// 锁中毒时取回内部集合继续用：临界区里只有 `contains` 和 `insert` 两步，
-    /// 不会留下改了一半的状态。
+    /// `blocked` 也是在这个临界区里求值的：它只做内存判断，这样才能保证"复查时看到
+    /// 的状态"和"登记"之间没有别人插进来改。
     fn register(
         in_flight: &Arc<Mutex<HashSet<String>>>,
         key: &str,
         blocked: impl FnOnce() -> bool,
     ) -> Option<Self> {
-        let mut registered = in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut registered = lock_recovering_from_poison(in_flight);
         if registered.contains(key) || blocked() {
             return None;
         }
@@ -168,15 +176,26 @@ impl InFlight {
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.key);
+        lock_recovering_from_poison(&self.in_flight).remove(&self.key);
     }
 }
 
+/// 锁中毒的恢复只在日志里留一次痕（整个进程一次）。
+static LOCK_RECOVERY_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// 取回锁。锁中毒时（持锁的线程 panic 了）取回内部状态继续用，并留一次痕。
+///
+/// 这些临界区里只有内存判断和插入/删除，不会留下改了一半的状态；真丢掉的只是
+/// "有线程 panic 过"这个事实，所以用日志补上，而不是让读缓存的请求跟着 panic。
 fn lock_recovering_from_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    let guard = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    if mutex.is_poisoned() && !LOCK_RECOVERY_LOGGED.swap(true, AtomicOrdering::Relaxed) {
+        warn!(
+            event = "workspace_observation.lock_recovered",
+            "a thread panicked while holding a lock that guards observation state; the recovered state is used as is"
+        );
+    }
+    guard
 }
 
 /// 后台刷新失败的告警。同一个缓存全局限频：apiserver 故障时每个用户都会失败，
@@ -249,6 +268,28 @@ impl<T: Clone + Send + Sync + 'static> Store<T> {
             .get(key)
             .is_some_and(|retry_not_before| self.clock.now() < retry_not_before)
     }
+
+    /// 此刻还要不要为这个键发起刷新。登记前的复查用：重新读成功记录，不看调用方
+    /// 手里的旧快照。
+    fn needs_refresh(&self, key: &str) -> bool {
+        freshness_of(
+            self.successes.get(key).as_ref(),
+            self.policy,
+            self.clock.now(),
+        )
+        .1
+    }
+}
+
+/// 一条成功记录此刻还能不能返回、要不要刷新。
+fn freshness_of<T>(timed: Option<&Timed<T>>, policy: RefreshPolicy, now: Instant) -> (bool, bool) {
+    match timed {
+        Some(timed) => {
+            let age = timed.age(now);
+            (age < policy.hard_expiry, age >= policy.refresh_after)
+        }
+        None => (false, true),
+    }
 }
 
 struct Inner<T> {
@@ -288,11 +329,14 @@ impl<T: Clone + Send + Sync + 'static> Inner<T> {
         let Ok(permit) = Arc::clone(&self.limiter).try_acquire_owned() else {
             return false;
         };
-        // 退避的复查放在登记的同一个临界区里：免得刚判完"不在退避里"，另一个
-        // 任务的失败写进了退避，这边又把任务起起来。
+        // 复查和登记在同一个临界区里：调用方是拿着旧快照来的，等它走到这里，这个键
+        // 可能刚被另一个任务刷新过（成功发布在摘登记之前，所以这里一定看得到新值），
+        // 也可能刚好进了退避、或者服务刚好开始关闭。
         let store = &self.store;
-        let Some(registration) = InFlight::register(&self.in_flight, key, || store.in_backoff(key))
-        else {
+        let closing = &self.closing;
+        let Some(registration) = InFlight::register(&self.in_flight, key, || {
+            store.in_backoff(key) || !store.needs_refresh(key) || *closing.borrow()
+        }) else {
             return false;
         };
 
@@ -300,13 +344,25 @@ impl<T: Clone + Send + Sync + 'static> Inner<T> {
         let loader = Arc::clone(&self.loader);
         let closing = Closing::subscribe(&self.closing);
         let key = key.to_string();
-        runtime.spawn(async move {
+        let watched = (store.clone(), key.clone());
+        let attempt = runtime.spawn(async move {
             // 两个 guard 都活到任务体结束：查询真正返回之前，这个键一直算在途，
             // 名额也一直被占着。
             let _registration = registration;
             let _permit = permit;
             let result = loader(key.clone(), closing).await;
             store.publish(&key, result);
+        });
+        // 任务体 panic 展开时，guard 会随展开释放，但发布这一步不会执行。看着它的
+        // 这个任务只拿可写的 `Store`，不拿 `Inner`。
+        runtime.spawn(async move {
+            let (store, key) = watched;
+            if let Err(error) = attempt.await {
+                store.publish(
+                    &key,
+                    Err(format!("the background load did not complete: {error}")),
+                );
+            }
         });
         true
     }
@@ -364,15 +420,9 @@ impl<T: Clone + Send + Sync + 'static> ObservationCache<T> {
     pub(crate) fn get(&self, key: &str) -> Option<T> {
         let inner = &self.inner;
         let store = &inner.store;
-        let now = store.clock.now();
         let cached = store.successes.get(key);
-        let still_fresh = cached
-            .as_ref()
-            .is_some_and(|timed| timed.age(now) < store.policy.hard_expiry);
-        let needs_refresh = match &cached {
-            Some(timed) if still_fresh => timed.age(now) >= store.policy.refresh_after,
-            _ => true,
-        };
+        let (still_fresh, needs_refresh) =
+            freshness_of(cached.as_ref(), store.policy, store.clock.now());
         if needs_refresh {
             inner.try_refresh(key);
         }
