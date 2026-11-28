@@ -268,6 +268,24 @@ impl WorkspaceRuntime for KubernetesRuntime {
             .await
     }
 
+    /// 申请空间：per-agent PVC 的容量。只读观测缓存，不发 I/O——第一次读是
+    /// 空的，后台查询写回之后才有值。
+    ///
+    /// 缓存键和查询都用 PVC 名（与 [`Self::workspace_pvc_exists`] 同一个命名），
+    /// 所以 computer 族的两个类型问到的是同一块卷。
+    async fn workspace_provisioned_bytes(
+        &self,
+        identifier: &str,
+        service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<Option<u64>> {
+        use crate::runtime::k8s_pvc::K8sPvcOps;
+        if !container_runtime_api::in_computer_workspace_scope(identifier, service_type)? {
+            return Ok(None);
+        }
+        let pvc_name = self.workspace_pvc_name(identifier, service_type)?;
+        Ok(self.workspace_provisioned.get(&pvc_name))
+    }
+
     fn workspace_layout_hint(
         &self,
         identifier: &str,
