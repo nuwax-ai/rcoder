@@ -13,6 +13,10 @@
 //! 对象命名：`legacy<uuid>` / `fresh<uuid>` / `shared<uuid>`（schema）与 `osb<uuid>`（数据库）
 //! 为本文件专用；每个用例开头先清掉上次运行失败可能留下的同名前缀对象。
 //! 这个 PG 可能同时被别的测试使用，所以不做"全库清单不变"这类有竞争的断言。
+//!
+//! 用到的 `PgSandboxStore` / `PostgresConfig` / `tokio_postgres` 都在 `pg` feature 之后，
+//! 所以整个文件随 feature 编译：不开 `pg` 时（CI 的默认 feature 腿）是一个空的测试二进制。
+#![cfg(feature = "pg")]
 
 use rcoder_storage::config::PostgresConfig;
 use rcoder_storage::sandbox_store::PgSandboxStore;
