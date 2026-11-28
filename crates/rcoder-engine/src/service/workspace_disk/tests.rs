@@ -1,0 +1,496 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use chrono::Utc;
+use container_runtime_api::{
+    AgentContainerRuntime, ContainerCreateParams, ContainerRuntimeError, ContainerRuntimeResult,
+    RuntimeContainerInfo, UserAppDeploymentRuntime, WorkspaceLayoutHint, WorkspaceRuntime,
+};
+use shared_types::{ContainerBasicInfo, ServiceType, WorkspaceDirectorySample};
+
+use super::*;
+
+/// 记录调用次数、按配置回答的运行时。没被这里覆盖的方法一律 panic：磁盘这块
+/// 逻辑不该碰到它们。
+struct StubRuntime {
+    probes: Arc<Probes>,
+    provisioned: Result<Option<u64>, &'static str>,
+    directory: Result<Option<WorkspaceDirectorySample>, &'static str>,
+    hint: WorkspaceLayoutHint,
+}
+
+#[derive(Default)]
+struct Probes {
+    provisioned_reads: AtomicUsize,
+    directory_reads: AtomicUsize,
+}
+
+#[async_trait]
+impl AgentContainerRuntime for StubRuntime {
+    async fn create_container(
+        &self,
+        _: ContainerCreateParams,
+    ) -> ContainerRuntimeResult<ContainerBasicInfo> {
+        panic!("disk observation must not create compute")
+    }
+    async fn get_container_info(
+        &self,
+        _: &str,
+    ) -> ContainerRuntimeResult<Option<ContainerBasicInfo>> {
+        panic!("disk observation must not discover compute")
+    }
+    async fn find_container(
+        &self,
+        _: &str,
+        _: &ServiceType,
+    ) -> ContainerRuntimeResult<Option<RuntimeContainerInfo>> {
+        panic!("disk observation must not discover compute")
+    }
+    async fn stop_container(&self, _: &str) -> ContainerRuntimeResult<()> {
+        panic!("disk observation must not stop compute")
+    }
+    async fn is_container_running(&self, _: &str) -> ContainerRuntimeResult<bool> {
+        panic!("disk observation must not probe compute")
+    }
+    async fn list_containers(&self) -> ContainerRuntimeResult<Vec<RuntimeContainerInfo>> {
+        Ok(vec![])
+    }
+    async fn cleanup_all(&self) -> ContainerRuntimeResult<()> {
+        panic!("disk observation must not clean compute")
+    }
+    async fn health_check(&self) -> ContainerRuntimeResult<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl UserAppDeploymentRuntime for StubRuntime {
+    async fn list_deployments(
+        &self,
+    ) -> ContainerRuntimeResult<Vec<container_runtime_api::DeploymentStatus>> {
+        Ok(vec![])
+    }
+    async fn get_app_container_spec(
+        &self,
+        _: &str,
+    ) -> ContainerRuntimeResult<container_runtime_api::ContainerSpecSnapshot> {
+        panic!("disk observation must not read specs")
+    }
+}
+
+#[async_trait]
+impl WorkspaceRuntime for StubRuntime {
+    async fn workspace_provisioned_bytes(
+        &self,
+        _: &str,
+        _: &ServiceType,
+    ) -> ContainerRuntimeResult<Option<u64>> {
+        self.probes.provisioned_reads.fetch_add(1, Ordering::SeqCst);
+        self.provisioned
+            .map_err(|reason| ContainerRuntimeError::ConnectionError(reason.to_string()))
+    }
+
+    async fn workspace_disk_usage(
+        &self,
+        _: &str,
+        _: &ServiceType,
+    ) -> ContainerRuntimeResult<Option<WorkspaceDirectorySample>> {
+        self.probes.directory_reads.fetch_add(1, Ordering::SeqCst);
+        self.directory
+            .clone()
+            .map_err(|reason| ContainerRuntimeError::ConnectionError(reason.to_string()))
+    }
+
+    fn workspace_layout_hint(&self, _: &str, _: &ServiceType) -> WorkspaceLayoutHint {
+        self.hint
+    }
+}
+
+fn runtime(
+    provisioned: Result<Option<u64>, &'static str>,
+    directory: Result<Option<WorkspaceDirectorySample>, &'static str>,
+    hint: WorkspaceLayoutHint,
+) -> (Arc<dyn ContainerRuntime>, Arc<Probes>) {
+    let probes = Arc::new(Probes::default());
+    let runtime = Arc::new(StubRuntime {
+        probes: Arc::clone(&probes),
+        provisioned,
+        directory,
+        hint,
+    });
+    (runtime, probes)
+}
+
+fn request<'a>(
+    runtime: &'a Arc<dyn ContainerRuntime>,
+    service_type: &'a ServiceType,
+) -> WorkspaceDiskRequest<'a> {
+    WorkspaceDiskRequest {
+        runtime,
+        user_id: "u_1",
+        service_type,
+        container_id: "pod-1",
+    }
+}
+
+fn sample(
+    total: u64,
+    used: u64,
+    available: u64,
+    sampled_at_unix_ms: i64,
+) -> WorkspaceFilesystemSample {
+    WorkspaceFilesystemSample {
+        total_bytes: total,
+        used_bytes: used,
+        available_bytes: available,
+        sampled_at_unix_ms,
+    }
+}
+
+const SAMPLED_AT_MS: i64 = 1_764_230_760_000;
+
+// ---- 接收侧校验 ----
+
+#[test]
+fn a_consistent_sample_passes_with_its_own_timestamp() {
+    let validated = validate_sample(Some(&sample(100, 40, 58, SAMPLED_AT_MS)));
+    assert_eq!(
+        validated,
+        Some(ValidatedSample {
+            total_bytes: 100,
+            used_bytes: 40,
+            available_bytes: 58,
+            sampled_at: DateTime::from_timestamp_millis(SAMPLED_AT_MS).unwrap(),
+        })
+    );
+}
+
+#[test]
+fn zero_used_and_zero_available_are_fine() {
+    assert!(validate_sample(Some(&sample(100, 0, 100, SAMPLED_AT_MS))).is_some());
+    assert!(validate_sample(Some(&sample(100, 100, 0, SAMPLED_AT_MS))).is_some());
+}
+
+#[test]
+fn missing_or_inconsistent_samples_are_rejected() {
+    assert_eq!(validate_sample(None), None, "no sample at all");
+    for (bad, because) in [
+        (sample(0, 0, 0, SAMPLED_AT_MS), "zero total"),
+        (sample(100, 101, 0, SAMPLED_AT_MS), "used above total"),
+        (
+            sample(100, 40, 61, SAMPLED_AT_MS),
+            "available above total minus used",
+        ),
+        (sample(100, 0, 101, SAMPLED_AT_MS), "available above total"),
+        (sample(100, 0, 50, i64::MAX), "unparseable timestamp"),
+    ] {
+        assert_eq!(validate_sample(Some(&bad)), None, "{because}");
+    }
+}
+
+// ---- 纯映射 ----
+
+#[test]
+fn a_volume_sample_maps_every_field_and_never_touches_provisioned_for_math() {
+    let disk = volume_disk(
+        validate_sample(Some(&sample(
+            105_089_261_568,
+            15_459_790_848,
+            89_612_693_504,
+            SAMPLED_AT_MS,
+        )))
+        .unwrap(),
+        Some(107_374_182_400),
+    );
+    assert_eq!(disk.total_bytes, Some(105_089_261_568));
+    assert_eq!(disk.used_bytes, 15_459_790_848);
+    assert_eq!(disk.used_percent, Some(14.7));
+    assert_eq!(disk.available_bytes, Some(89_612_693_504));
+    assert_eq!(disk.provisioned_bytes, Some(107_374_182_400));
+    assert_eq!(disk.source, WorkspaceDiskSource::Volume);
+    assert_eq!(disk.sampled_at.timestamp_millis(), SAMPLED_AT_MS);
+}
+
+#[test]
+fn a_directory_sample_has_no_total_percent_or_quota() {
+    let directory = WorkspaceDirectorySample {
+        used_bytes: 23_456,
+        available_bytes: Some(290_000),
+        sampled_at: Utc::now(),
+    };
+    let disk = directory_disk(&directory);
+    assert_eq!(disk.total_bytes, None);
+    assert_eq!(disk.used_bytes, 23_456);
+    assert_eq!(disk.used_percent, None);
+    assert_eq!(disk.available_bytes, Some(290_000));
+    assert_eq!(disk.provisioned_bytes, None);
+    assert_eq!(disk.source, WorkspaceDiskSource::Directory);
+    assert_eq!(disk.sampled_at, directory.sampled_at);
+
+    // 可用空间采样失败的那一轮：已用照常，可用为空。
+    let without_available = WorkspaceDirectorySample {
+        available_bytes: None,
+        ..directory
+    };
+    assert_eq!(directory_disk(&without_available).available_bytes, None);
+}
+
+// ---- K8s 分支 ----
+
+#[tokio::test]
+async fn on_kubernetes_the_sample_is_the_source_and_provisioned_is_only_read_with_a_sample() {
+    let (runtime, probes) = runtime(
+        Ok(Some(107_374_182_400)),
+        Ok(None),
+        WorkspaceLayoutHint::Unknown,
+    );
+    let computer = ServiceType::ComputerAgentRunner;
+
+    // 没有样本：不读申请空间——否则等于为一个不存在的样本去查 PVC。
+    assert_eq!(
+        observe_in(
+            DeploymentForm::Kubernetes,
+            &request(&runtime, &computer),
+            None
+        )
+        .await,
+        None
+    );
+    assert_eq!(probes.provisioned_reads.load(Ordering::SeqCst), 0);
+
+    // 样本没通过校验：同样不读。
+    assert_eq!(
+        observe_in(
+            DeploymentForm::Kubernetes,
+            &request(&runtime, &computer),
+            Some(&sample(100, 101, 0, SAMPLED_AT_MS)),
+        )
+        .await,
+        None
+    );
+    assert_eq!(probes.provisioned_reads.load(Ordering::SeqCst), 0);
+
+    // 样本有效：读一次申请空间，组装出完整的 disk。
+    let disk = observe_in(
+        DeploymentForm::Kubernetes,
+        &request(&runtime, &computer),
+        Some(&sample(100, 40, 58, SAMPLED_AT_MS)),
+    )
+    .await
+    .expect("a valid sample yields a disk object");
+    assert_eq!(disk.total_bytes, Some(100));
+    assert_eq!(disk.provisioned_bytes, Some(107_374_182_400));
+    assert_eq!(probes.provisioned_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        probes.directory_reads.load(Ordering::SeqCst),
+        0,
+        "K8s never reads the directory scan"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_provisioned_lookup_leaves_the_sample_untouched() {
+    let (runtime, _) = runtime(
+        Err("api server unavailable"),
+        Ok(None),
+        WorkspaceLayoutHint::Unknown,
+    );
+    let disk = observe_in(
+        DeploymentForm::Kubernetes,
+        &request(&runtime, &ServiceType::ComputerNormalProject),
+        Some(&sample(100, 40, 58, SAMPLED_AT_MS)),
+    )
+    .await
+    .expect("the sample itself is still valid");
+    assert_eq!(disk.total_bytes, Some(100));
+    assert_eq!(disk.used_bytes, 40);
+    assert_eq!(disk.provisioned_bytes, None);
+}
+
+#[tokio::test]
+async fn a_missing_sample_never_falls_back_to_a_directory_scan_on_kubernetes() {
+    let (runtime, probes) = runtime(
+        Ok(None),
+        Ok(Some(WorkspaceDirectorySample {
+            used_bytes: 1,
+            available_bytes: None,
+            sampled_at: Utc::now(),
+        })),
+        WorkspaceLayoutHint::KnownPerAgent,
+    );
+    assert_eq!(
+        observe_in(
+            DeploymentForm::Kubernetes,
+            &request(&runtime, &ServiceType::ComputerAgentRunner),
+            None,
+        )
+        .await,
+        None,
+        "a K8s agent without a sample means unavailable, not 'use du instead'"
+    );
+    assert_eq!(probes.directory_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_volume_that_outgrew_its_cached_provisioned_size_is_still_shown_in_full() {
+    // 卷从 100Gi 扩到 150Gi 之后，申请空间的缓存要等下一次刷新才跟上。这段时间
+    // 样本里的总量比缓存的申请空间大，这是正常的：申请空间只展示，不拿来拦样本。
+    let (runtime, _) = runtime(Ok(Some(100)), Ok(None), WorkspaceLayoutHint::Unknown);
+    let grown = sample(150, 40, 108, SAMPLED_AT_MS);
+    let disk = observe_in(
+        DeploymentForm::Kubernetes,
+        &request(&runtime, &ServiceType::ComputerAgentRunner),
+        Some(&grown),
+    )
+    .await
+    .expect("a sample larger than the cached quota is still a valid sample");
+    assert_eq!(disk.total_bytes, Some(150));
+    assert_eq!(disk.used_bytes, 40);
+    assert_eq!(disk.available_bytes, Some(108));
+    assert_eq!(
+        disk.provisioned_bytes,
+        Some(100),
+        "shown as cached, not used for math"
+    );
+}
+
+// ---- Docker 分支 ----
+
+#[tokio::test]
+async fn on_docker_the_cached_directory_scan_is_the_only_source() {
+    let directory = WorkspaceDirectorySample {
+        used_bytes: 4096,
+        available_bytes: Some(1_000_000),
+        sampled_at: Utc::now(),
+    };
+    let (runtime, probes) = runtime(
+        Ok(Some(107_374_182_400)),
+        Ok(Some(directory.clone())),
+        WorkspaceLayoutHint::Unknown,
+    );
+    let computer = ServiceType::ComputerAgentRunner;
+
+    let disk = observe_in(DeploymentForm::Docker, &request(&runtime, &computer), None)
+        .await
+        .expect("a cached scan yields a disk object");
+    assert_eq!(disk.source, WorkspaceDiskSource::Directory);
+    assert_eq!(disk.used_bytes, 4096);
+    assert_eq!(disk.available_bytes, Some(1_000_000));
+    assert_eq!(disk.total_bytes, None);
+    assert_eq!(
+        disk.provisioned_bytes, None,
+        "Compose has no quota, and the PVC lookup must not even run"
+    );
+    assert_eq!(probes.provisioned_reads.load(Ordering::SeqCst), 0);
+
+    // 即使有人传进来了 agent 样本，Docker 形态也不看它：目录统计才是这里的数据源。
+    let disk = observe_in(
+        DeploymentForm::Docker,
+        &request(&runtime, &computer),
+        Some(&sample(100, 40, 58, SAMPLED_AT_MS)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(disk.source, WorkspaceDiskSource::Directory);
+}
+
+#[tokio::test]
+async fn a_cold_or_failed_directory_scan_is_an_absent_value() {
+    let (cold, _) = runtime(Ok(None), Ok(None), WorkspaceLayoutHint::Unknown);
+    assert_eq!(
+        observe_in(
+            DeploymentForm::Docker,
+            &request(&cold, &ServiceType::ComputerAgentRunner),
+            None,
+        )
+        .await,
+        None
+    );
+
+    let (failing, _) = runtime(
+        Ok(None),
+        Err("du failed: exited with exit status: 1"),
+        WorkspaceLayoutHint::KnownPerAgent,
+    );
+    assert_eq!(
+        observe_in(
+            DeploymentForm::Docker,
+            &request(&failing, &ServiceType::ComputerAgentRunner),
+            None,
+        )
+        .await,
+        None,
+        "a failed scan degrades the field, it does not fail the resource endpoint"
+    );
+}
+
+// ---- 范围 ----
+
+#[tokio::test]
+async fn other_container_families_touch_nothing() {
+    let (runtime, probes) = runtime(Ok(Some(1)), Ok(None), WorkspaceLayoutHint::KnownPerAgent);
+    for (form, outside) in [
+        (DeploymentForm::Kubernetes, ServiceType::WebAgentRunner),
+        (DeploymentForm::Kubernetes, ServiceType::UserappBuilder),
+        (DeploymentForm::Docker, ServiceType::WebAgentRunner),
+        (DeploymentForm::Docker, ServiceType::Userapp),
+    ] {
+        assert_eq!(
+            observe_in(
+                form,
+                &request(&runtime, &outside),
+                Some(&sample(100, 40, 58, SAMPLED_AT_MS))
+            )
+            .await,
+            None,
+            "{form:?} {outside}"
+        );
+    }
+    assert_eq!(probes.provisioned_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(probes.directory_reads.load(Ordering::SeqCst), 0);
+}
+
+// ---- 提示去重 ----
+
+#[test]
+fn an_unavailable_container_is_reported_once_per_window() {
+    let reports = UnavailableReports::new(Duration::from_millis(150));
+    assert!(reports.first_time("pod-a"), "first sighting");
+    assert!(!reports.first_time("pod-a"), "still the same container");
+    assert!(
+        reports.first_time("pod-b"),
+        "another container is reported on its own"
+    );
+}
+
+#[tokio::test]
+async fn a_container_nobody_asks_about_again_is_treated_as_new_after_the_window() {
+    let reports = UnavailableReports::new(Duration::from_millis(80));
+    assert!(reports.first_time("pod-a"));
+    // 窗口按最后一次访问续期。
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!reports.first_time("pod-a"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        reports.first_time("pod-a"),
+        "the entry expired: the next sighting starts a new window"
+    );
+}
+
+#[test]
+fn only_a_user_known_to_be_on_a_per_agent_volume_is_worth_a_hint() {
+    // 共享卷用户本来就没有样本；缓存里没有布局时也不知道该不该有。这两种都不提示。
+    assert!(should_report_unavailable(
+        WorkspaceLayoutHint::KnownPerAgent
+    ));
+    assert!(!should_report_unavailable(WorkspaceLayoutHint::KnownShared));
+    assert!(!should_report_unavailable(WorkspaceLayoutHint::Unknown));
+}
+
+#[cfg(not(feature = "kubernetes"))]
+#[test]
+fn without_the_kubernetes_feature_the_form_is_docker() {
+    // Docker 构建的镜像即使被配成 K8s 运行时，也没有 K8s 的分支可走。
+    assert_eq!(deployment_form(), DeploymentForm::Docker);
+}
