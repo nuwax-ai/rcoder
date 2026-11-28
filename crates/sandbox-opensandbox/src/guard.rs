@@ -216,7 +216,6 @@ pub async fn data_plane_guard(
     let OpensandboxTarget::Upstream {
         address,
         execd_token,
-        env: _,
     } = target
     else {
         // 只用于 SDK 初始化的端口：验过凭据后在本地拒绝，没有上游目标，零拨号。

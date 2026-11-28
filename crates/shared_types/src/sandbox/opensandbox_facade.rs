@@ -100,7 +100,7 @@ pub struct OpensandboxCreateRequest {
     /// `None` 用模板默认规格；给了就按请求数量创建（Guaranteed）。
     pub cpu_millicores: Option<i64>,
     pub memory_mib: Option<i64>,
-    /// 租户 env：不进 Pod，由数据面代理在执行请求里注入。
+    /// 租户 env：不进 Pod，创建时经 execd 的文件接口写进沙箱的 `EXECD_ENVS` 文件。
     pub env: BTreeMap<String, String>,
     pub metadata: BTreeMap<String, String>,
 }
@@ -205,12 +205,12 @@ pub struct OpensandboxRoute<'a> {
 /// 授权通过后的去向。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpensandboxTarget {
-    /// 转发到沙箱：`address` 是 `ip:port`；`inject` 是要注入给 execd 的头
-    /// （`X-EXECD-ACCESS-TOKEN`）；`env` 是要注入执行请求的租户 env。
+    /// 转发到沙箱：`address` 是 `ip:port`；`execd_token` 是要注入给 execd 的
+    /// `X-EXECD-ACCESS-TOKEN`。租户 env 不在这里：它已经在创建时写进了沙箱
+    /// （见 rcoder-engine 的 `opensandbox::env_file`），execd 自己叠加。
     Upstream {
         address: String,
         execd_token: String,
-        env: Vec<(String, String)>,
     },
     /// 只用于 SDK 初始化的端口：凭据有效，但本地回 400，不拨号。
     LocalOnly,

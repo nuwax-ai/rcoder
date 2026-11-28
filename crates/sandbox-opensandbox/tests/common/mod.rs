@@ -280,7 +280,6 @@ impl OpensandboxDataPlane for FakeCore {
         Ok(OpensandboxTarget::Upstream {
             address: self.upstream.lock().expect("upstream lock").clone(),
             execd_token: EXECD_TOKEN.to_string(),
-            env: vec![("K".to_string(), "V".to_string())],
         })
     }
 }

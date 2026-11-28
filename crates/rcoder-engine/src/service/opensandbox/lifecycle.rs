@@ -343,6 +343,5 @@ pub(super) async fn authorize(
     Ok(OpensandboxTarget::Upstream {
         address: format!("{pod_ip}:{}", route.port),
         execd_token,
-        env: record.env.clone(),
     })
 }

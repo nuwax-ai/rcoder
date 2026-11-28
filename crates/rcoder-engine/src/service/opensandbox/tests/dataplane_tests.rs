@@ -16,7 +16,6 @@ async fn a_valid_credential_resolves_the_pod_and_the_execd_token() {
     let OpensandboxTarget::Upstream {
         address,
         execd_token,
-        env,
     } = h
         .authorize(&id, 44772, &credential)
         .await
@@ -30,11 +29,6 @@ async fn a_valid_credential_resolves_the_pod_and_the_execd_token() {
         sha256_hex(&execd_token),
         row.execd_token_hash,
         "注入给 execd 的是实例自己的令牌"
-    );
-    assert_eq!(
-        env,
-        vec![("K".to_string(), "V".to_string())],
-        "带上租户 env 供代理注入"
     );
 }
 
