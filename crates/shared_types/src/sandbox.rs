@@ -17,6 +17,9 @@ pub use facade::{
     SandboxDataPlane, SandboxE2b, SandboxPrincipal, SandboxView, SandboxVolumeView, SandboxVolumes,
 };
 
+/// envd 在 E2B 沙箱里监听的端口，也是 `E2b-Sandbox-Port` 头缺省时的数据面端口。
+pub const ENVD_PORT: i32 = 49983;
+
 use serde::{Deserialize, Serialize};
 
 /// 沙箱实例的期望状态（业务状态机；`observed` 投影由运行时观察填充）。

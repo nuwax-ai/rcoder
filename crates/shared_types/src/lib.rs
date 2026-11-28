@@ -115,7 +115,7 @@ pub use shared_types_i18n::{
 };
 
 pub mod request_locale;
-pub use request_locale::{current_request_locale, scope_request_locale};
+pub use request_locale::{current_request_locale, from_headers, scope_request_locale};
 
 // Custom Page（WebAgentRunner 开发阶段 Vite 预览）协调契约——身份/状态机/存储与协调
 // trait/HTTP 兼容信封；kube-free、storage-free，后端由 rcoder-storage(PG) 与

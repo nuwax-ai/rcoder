@@ -13,6 +13,7 @@ default-members = [
     "crates/rcoder-storage",
     "crates/agent_runner",
     "crates/shared_types",
+    "crates/sandbox-e2b",
     "crates/docker_manager",
     "crates/rcoder-proxy",
     "crates/container-runtime-api",
@@ -321,6 +322,8 @@ shared_types_i18n = { path = "crates/shared_types_i18n" }
 # Custom Page 预览协调器（进程内权威存储 + 契约测试套件；协调服务对象批次 2 接入）
 preview-coordinator = { path = "crates/preview-coordinator" }
 rcoder-storage = { path = "crates/rcoder-storage" }
+# E2B 兼容沙箱门面（协议适配层；核心契约在 shared_types::sandbox，实现在 rcoder-engine）
+sandbox-e2b = { path = "crates/sandbox-e2b" }
 rcoder-engine = { path = "crates/rcoder-engine" }
 rcoder = { path = "crates/rcoder" }
 http-server = { path = "crates/http-server" }

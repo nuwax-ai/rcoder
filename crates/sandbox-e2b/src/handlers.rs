@@ -1,16 +1,17 @@
-//! E2B 兼容沙箱门面 handler（feature `kubernetes`）。
+//! E2B 兼容沙箱门面的控制面 handler 与 wire DTO。
 //!
 //! wire DTO 的字段名与 E2B SDK 期望严格一致（camelCase + ID 大写，如
-//! `sandboxID/envdVersion`）；鉴权由 router/sandbox.rs 的 e2b key 中间件
-//! 完成（`Extension<SandboxPrincipal>`），数据面走 middleware/sandbox_guard。
+//! `sandboxID/envdVersion`）；鉴权由 [`crate::routes`] 的 e2b key 中间件
+//! 完成（`Extension<SandboxPrincipal>`），数据面在 [`crate::guard`]。
 //! handler 只经门面契约（`shared_types::sandbox` 的窄 trait）接触核心。
 use axum::Extension;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use shared_types::request_locale::from_headers;
 use shared_types::sandbox::{SandboxApiError, SandboxInstanceState, SandboxPrincipal, SandboxView};
 
-use crate::router::sandbox::SandboxDeps;
+use crate::routes::SandboxDeps;
 
 fn wire_error(error: SandboxApiError, locale: &str) -> Response {
     let status = match &error {
@@ -228,14 +229,14 @@ pub async fn create_sandbox(
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<CreateSandboxBody>,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+    let locale = from_headers(&headers);
     let Some(e2b) = deps.e2b() else {
         return not_enabled(locale);
     };
     let template = match body.template.clone().or_else(|| Some("base".to_string())) {
         Some(template) if !template.is_empty() => template,
         _ => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             return wire_error(
                 SandboxApiError::InvalidCode(shared_types::error_codes::ERR_E2B_TEMPLATE_REQUIRED),
                 locale,
@@ -284,7 +285,7 @@ pub async fn create_sandbox(
             (StatusCode::OK, axum::Json(wire)).into_response()
         }
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
@@ -296,7 +297,7 @@ pub async fn get_sandbox(
     headers: axum::http::HeaderMap,
     Path(sandbox_id): Path<String>,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+    let locale = from_headers(&headers);
     let Some(e2b) = deps.e2b() else {
         return not_enabled(locale);
     };
@@ -310,7 +311,7 @@ pub async fn get_sandbox(
             (StatusCode::OK, axum::Json(wire)).into_response()
         }
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
@@ -322,7 +323,7 @@ pub async fn list_sandboxes(
     headers: axum::http::HeaderMap,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+    let locale = from_headers(&headers);
     let Some(e2b) = deps.e2b() else {
         return not_enabled(locale);
     };
@@ -330,7 +331,7 @@ pub async fn list_sandboxes(
     let views = match e2b.list(&principal).await {
         Ok(views) => views,
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             return wire_error(error, locale);
         }
     };
@@ -352,14 +353,14 @@ pub async fn kill_sandbox(
     headers: axum::http::HeaderMap,
     Path(sandbox_id): Path<String>,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+    let locale = from_headers(&headers);
     let Some(control) = deps.control() else {
         return not_enabled(locale);
     };
     match control.kill(&principal, &sandbox_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
@@ -377,14 +378,14 @@ pub async fn set_timeout(
     Path(sandbox_id): Path<String>,
     axum::Json(body): axum::Json<TimeoutBody>,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+    let locale = from_headers(&headers);
     let Some(e2b) = deps.e2b() else {
         return not_enabled(locale);
     };
     match e2b.set_timeout(&principal, &sandbox_id, body.timeout).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
@@ -396,7 +397,7 @@ pub async fn connect_sandbox(
     headers: axum::http::HeaderMap,
     Path(sandbox_id): Path<String>,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+    let locale = from_headers(&headers);
     let Some(e2b) = deps.e2b() else {
         return not_enabled(locale);
     };
@@ -410,7 +411,7 @@ pub async fn connect_sandbox(
             (StatusCode::OK, axum::Json(wire)).into_response()
         }
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
@@ -421,7 +422,7 @@ pub async fn list_templates(
     Extension(_principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+    let locale = from_headers(&headers);
     let Some(control) = deps.control() else {
         return not_enabled(locale);
     };
@@ -441,7 +442,7 @@ pub async fn list_templates(
         )
             .into_response(),
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
@@ -451,7 +452,7 @@ pub async fn not_supported(
     Extension(_principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+    let locale = from_headers(&headers);
     wire_error(
         SandboxApiError::NotSupported("e2b sandbox M1 does not support this capability"),
         locale,
@@ -489,7 +490,7 @@ pub async fn create_volume(
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<CreateVolumeBody>,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+    let locale = from_headers(&headers);
     let Some(volumes) = deps.volumes() else {
         return not_enabled(locale);
     };
@@ -504,7 +505,7 @@ pub async fn create_volume(
             (StatusCode::CREATED, axum::Json(wire)).into_response()
         }
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
@@ -515,7 +516,7 @@ pub async fn list_volumes(
     Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+    let locale = from_headers(&headers);
     let Some(volumes) = deps.volumes() else {
         return not_enabled(locale);
     };
@@ -533,7 +534,7 @@ pub async fn list_volumes(
             (StatusCode::OK, axum::Json(items)).into_response()
         }
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
@@ -545,14 +546,14 @@ pub async fn delete_volume(
     Path(volume_id): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+    let locale = from_headers(&headers);
     let Some(volumes) = deps.volumes() else {
         return not_enabled(locale);
     };
     match volumes.delete(&principal, &volume_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }

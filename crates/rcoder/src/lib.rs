@@ -146,10 +146,10 @@ pub async fn run() -> anyhow::Result<()> {
 async fn build_sandbox_deps(
     config: &config::AppConfig,
     shutdown_tx: &tokio::sync::broadcast::Sender<()>,
-) -> router::sandbox::SandboxDeps {
+) -> sandbox_e2b::SandboxDeps {
     use std::sync::Arc as StdArc;
     if !config.e2b_sandbox.enabled {
-        return router::sandbox::SandboxDeps::default();
+        return sandbox_e2b::SandboxDeps::default();
     }
     let assembled = async {
         let k8s = docker_manager::runtime::k8s_sandbox::SandboxK8s::discover(
@@ -191,8 +191,8 @@ async fn build_sandbox_deps(
                     config.e2b_sandbox.warm_pool_interval_seconds,
                 ),
             );
-            let core = router::sandbox::SandboxCore::new(manager);
-            router::sandbox::SandboxDeps::new(
+            let core = sandbox_e2b::SandboxCore::new(manager);
+            sandbox_e2b::SandboxDeps::new(
                 core,
                 config.e2b_sandbox.allowed_ports.clone(),
                 config.e2b_sandbox.public_domain.clone(),
@@ -209,18 +209,18 @@ async fn build_sandbox_deps(
 async fn build_sandbox_deps(
     config: &config::AppConfig,
     _shutdown_tx: &tokio::sync::broadcast::Sender<()>,
-) -> router::sandbox::SandboxDeps {
+) -> sandbox_e2b::SandboxDeps {
     if config.e2b_sandbox.enabled {
         tracing::error!("e2b_sandbox.enabled=true 需要 rcoder-pg feature，拒绝启动");
         std::process::exit(1);
     }
-    router::sandbox::SandboxDeps::default()
+    sandbox_e2b::SandboxDeps::default()
 }
 
 #[cfg(not(feature = "kubernetes"))]
 async fn build_sandbox_deps(
     _config: &config::AppConfig,
     _shutdown_tx: &tokio::sync::broadcast::Sender<()>,
-) -> router::sandbox::SandboxDeps {
-    router::sandbox::SandboxDeps::default()
+) -> sandbox_e2b::SandboxDeps {
+    sandbox_e2b::SandboxDeps::default()
 }

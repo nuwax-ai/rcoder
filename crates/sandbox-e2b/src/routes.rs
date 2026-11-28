@@ -1,31 +1,24 @@
-//! E2B 兼容门面路由（feature `kubernetes`）。
+//! E2B 兼容门面的控制面路由与依赖容器。
 //!
 //! 独立鉴权链：控制面用 e2b API key（`X-API-Key` → PG 哈希校验），
 //! 不与 rcoder 服务级 key 混用——对应路径已在 ApiKeyValidator 前缀豁免。
 //! 数据面不在此路由：请求带 `E2b-Sandbox-Id` 头时由最外层守卫
-//! （middleware/sandbox_guard）短路进流式代理，路径与 rcoder 自有路由
+//! （[`crate::data_plane_guard`]）短路进流式代理，路径与宿主自有路由
 //! 天然解耦（/health、/files 同名冲突即由此消解）。
+
 use std::sync::Arc;
 
+use axum::Json;
 use axum::Router;
-
+use axum::extract::State;
+use axum::http::{Request, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use shared_types::request_locale::from_headers;
 use shared_types::sandbox::{SandboxControl, SandboxDataPlane, SandboxE2b, SandboxVolumes};
 
-#[cfg(feature = "kubernetes")]
-use axum::Json;
-#[cfg(feature = "kubernetes")]
-use axum::extract::State;
-#[cfg(feature = "kubernetes")]
-use axum::http::{Request, StatusCode};
-#[cfg(feature = "kubernetes")]
-use axum::middleware::Next;
-#[cfg(feature = "kubernetes")]
-use axum::response::{IntoResponse, Response};
-#[cfg(feature = "kubernetes")]
-use axum::routing::{delete, get, post, put};
-
-#[cfg(feature = "kubernetes")]
-use crate::handler::sandbox as sbx_handler;
+use crate::handlers as sbx_handler;
 
 /// 门面依赖的核心能力，装配时成组注入：同一个实现同时提供四类操作。
 /// 门面只经这组 trait 对象接触核心，不持有具体的管理器类型。
@@ -55,12 +48,11 @@ impl SandboxCore {
     }
 }
 
-/// 门面依赖容器（http-server 侧的注入边界；kubernetes feature 关闭时恒为空）。
+/// 门面依赖容器（宿主侧的注入边界）。`Default` 是"未启用"的空依赖：
+/// 路由照常挂载，请求得到与启用时一致的"门面未启用"响应。
 #[derive(Clone, Default)]
 pub struct SandboxDeps {
-    /// `None` = e2b_sandbox.enabled=false。字段随 kubernetes feature 编译：
-    /// 该 feature 关闭时没有任何取用点。
-    #[cfg(feature = "kubernetes")]
+    /// `None` = e2b_sandbox.enabled=false。
     core: Option<SandboxCore>,
     /// 数据面端口白名单（M1.5）；空 = 不放行任何端口。
     pub allowed_ports: Vec<i32>,
@@ -69,7 +61,6 @@ pub struct SandboxDeps {
 }
 
 impl SandboxDeps {
-    #[cfg(feature = "kubernetes")]
     pub fn new(core: SandboxCore, allowed_ports: Vec<i32>, public_domain: String) -> Self {
         Self {
             core: Some(core),
@@ -78,33 +69,27 @@ impl SandboxDeps {
         }
     }
 
-    // 取用点只存在于随 kubernetes feature 一起编译的门面代码里，故同门控。
-    #[cfg(feature = "kubernetes")]
     pub(crate) fn control(&self) -> Option<Arc<dyn SandboxControl>> {
         self.core.as_ref().map(|core| core.control.clone())
     }
-    #[cfg(feature = "kubernetes")]
     pub(crate) fn e2b(&self) -> Option<Arc<dyn SandboxE2b>> {
         self.core.as_ref().map(|core| core.e2b.clone())
     }
-    #[cfg(feature = "kubernetes")]
     pub(crate) fn volumes(&self) -> Option<Arc<dyn SandboxVolumes>> {
         self.core.as_ref().map(|core| core.volumes.clone())
     }
-    #[cfg(feature = "kubernetes")]
     pub(crate) fn data_plane(&self) -> Option<Arc<dyn SandboxDataPlane>> {
         self.core.as_ref().map(|core| core.data_plane.clone())
     }
 }
 
 /// 控制面 e2b key 鉴权中间件：校验通过注入 `Extension<SandboxPrincipal>`。
-#[cfg(feature = "kubernetes")]
-pub(crate) async fn e2b_auth(
+async fn e2b_auth(
     State(deps): State<SandboxDeps>,
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(request.headers());
+    let locale = from_headers(request.headers());
     let unauthorized = |code: &str| {
         let message = shared_types::error_codes::get_error_message(code, locale);
         (
@@ -133,8 +118,8 @@ pub(crate) async fn e2b_auth(
     }
 }
 
-#[cfg(feature = "kubernetes")]
-pub fn sandbox_routes(deps: SandboxDeps) -> Router {
+/// 控制面路由。全部挂在同一鉴权中间件之后。
+pub fn routes(deps: SandboxDeps) -> Router {
     Router::new()
         .route("/sandboxes", post(sbx_handler::create_sandbox))
         .route("/v2/sandboxes", post(sbx_handler::create_sandbox))
@@ -179,9 +164,4 @@ pub fn sandbox_routes(deps: SandboxDeps) -> Router {
         )
         .layer(axum::middleware::from_fn_with_state(deps.clone(), e2b_auth))
         .with_state(deps)
-}
-
-#[cfg(not(feature = "kubernetes"))]
-pub fn sandbox_routes(_deps: SandboxDeps) -> Router {
-    Router::new()
 }

@@ -2,12 +2,11 @@
 //! 生命周期的内部机制（CAS 重试、回收、恢复、Pod 删除）留在父模块。
 
 use super::{
-    ENVD_PORT, KillReason, SandboxManager, ensure_tenant, k8s_error, random_id, random_token,
-    store_error,
+    KillReason, SandboxManager, ensure_tenant, k8s_error, random_id, random_token, store_error,
 };
 use docker_manager::runtime::k8s_sandbox::SandboxPodParams;
 use shared_types::sandbox::{
-    CreateSandboxParams, DataPlaneGrant, DataPlaneSelector, E2bDetail, SandboxApiError,
+    CreateSandboxParams, DataPlaneGrant, DataPlaneSelector, E2bDetail, ENVD_PORT, SandboxApiError,
     SandboxControl, SandboxDataPlane, SandboxE2b, SandboxInstanceRecord, SandboxInstanceState,
     SandboxPrincipal, SandboxStoreError, SandboxTemplateSummary, SandboxView, SandboxVolumeView,
     SandboxVolumes, sha256_hex,

@@ -19,15 +19,13 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 
 use shared_types::sandbox::{
-    CreateSandboxParams, E2bDetail, SandboxApiError, SandboxApiKeyRecord, SandboxInstanceRecord,
-    SandboxInstanceState, SandboxPrincipal, SandboxStore, SandboxStoreError, SandboxTemplateSpec,
-    SandboxView, sha256_hex,
+    CreateSandboxParams, E2bDetail, ENVD_PORT, SandboxApiError, SandboxApiKeyRecord,
+    SandboxInstanceRecord, SandboxInstanceState, SandboxPrincipal, SandboxStore, SandboxStoreError,
+    SandboxTemplateSpec, SandboxView, sha256_hex,
 };
 
 use crate::config::E2bSandboxConfig;
 use docker_manager::runtime::k8s_sandbox::{SandboxK8s, SandboxK8sError, SandboxPodParams};
-
-pub const ENVD_PORT: i32 = 49983;
 
 /// kill 的处置资格来源：决定 CAS 重试重读后是否复核原判定仍成立。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

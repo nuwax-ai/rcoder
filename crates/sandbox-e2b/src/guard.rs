@@ -1,4 +1,4 @@
-//! E2B 数据面守卫 + 流式代理（feature `kubernetes`；最外层 layer）。
+//! E2B 数据面守卫 + 流式代理。由宿主作为最外层 layer 挂载。
 //!
 //! 拦截规则（三选一，命中即短路，不进入 rcoder 路由树）：
 //! 1. **头路由**（M1，官方 SDK 兼容）：请求带 `E2b-Sandbox-Id` 头
@@ -20,9 +20,10 @@ use axum::http::{HeaderName, HeaderValue, Request, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
+use shared_types::request_locale::from_headers;
+use shared_types::sandbox::ENVD_PORT;
 
-use crate::router::sandbox::SandboxDeps;
-use rcoder_engine::service::sandbox_manager::ENVD_PORT;
+use crate::routes::SandboxDeps;
 
 const HOP_BY_HOP: &[&str] = &[
     "connection",
@@ -163,7 +164,7 @@ fn access_token(headers: &axum::http::HeaderMap, uri: &Uri) -> String {
     String::new()
 }
 
-pub async fn e2b_data_plane_guard(
+pub async fn data_plane_guard(
     State(deps): State<SandboxDeps>,
     request: Request<Body>,
     next: Next,
@@ -171,7 +172,7 @@ pub async fn e2b_data_plane_guard(
     let Some((sandbox_id, port, rest)) = resolve_target(request.uri(), request.headers()) else {
         return next.run(request).await;
     };
-    let locale = crate::handler::utils::locale::get_locale_from_headers(request.headers());
+    let locale = from_headers(request.headers());
     let Some(data_plane) = deps.data_plane() else {
         return error_response(
             StatusCode::NOT_FOUND,

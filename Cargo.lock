@@ -6578,6 +6578,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rustls",
+ "sandbox-e2b",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -11487,6 +11488,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rustls",
+ "sandbox-e2b",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -12455,6 +12457,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "sandbox-e2b"
+version = "0.1.5"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "shared_types",
+ "tokio",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
