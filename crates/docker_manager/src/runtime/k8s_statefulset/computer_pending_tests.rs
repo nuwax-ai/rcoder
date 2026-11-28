@@ -88,6 +88,7 @@ async fn fixture(case: Case) -> Fixture {
         pod_cache: Default::default(),
         subvolume_path_cache: Default::default(),
         workspace_exists_cache: Default::default(),
+        workspace_provisioned: Default::default(),
         event_publisher: Default::default(),
         event_counters: Arc::new(crate::runtime::k8s_event_publisher::PublisherCounters::default()),
     };

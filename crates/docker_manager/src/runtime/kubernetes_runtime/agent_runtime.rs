@@ -500,6 +500,7 @@ impl AgentContainerRuntime for KubernetesRuntime {
                 pod_cache: self.pod_cache.clone(),
                 subvolume_path_cache: self.subvolume_path_cache.clone(),
                 workspace_exists_cache: self.workspace_exists_cache.clone(),
+                workspace_provisioned: self.workspace_provisioned.clone(),
                 event_publisher: self.event_publisher.clone(),
                 event_counters: self.event_counters.clone(),
             };

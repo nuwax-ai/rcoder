@@ -61,6 +61,14 @@ pub(super) async fn capture_prod_directories(
 #[async_trait]
 
 impl WorkspaceRuntime for DockerRuntime {
+    async fn workspace_disk_usage(
+        &self,
+        identifier: &str,
+        service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<Option<shared_types::WorkspaceDirectorySample>> {
+        super::docker_disk_usage::disk_usage_for(&self.workspace_disk, identifier, service_type)
+    }
+
     async fn capture_app_storage_resize(
         &self,
         context: &shared_types::UserAppExecutionContext,

@@ -84,6 +84,9 @@ pub struct KubernetesRuntime {
     /// 已改，勿回退），value 见 [`WorkspaceMigrationCacheValue`]。
     pub(crate) workspace_exists_cache:
         Arc<RwLock<std::collections::HashMap<String, WorkspaceMigrationCacheValue>>>,
+    /// 申请空间（per-agent PVC 容量）的观测缓存。只读内存，未命中时后台去查；
+    /// 测试构造里是没接后端的空缓存。
+    pub(crate) workspace_provisioned: crate::runtime::observation_cache::ObservationCache<u64>,
     /// 受管共享 Event publisher（批次 C）：Arc 共享，clone 不重建；非阻塞
     /// 提交，单消费者串行发布；Default = inactive（测试构造用）。
     pub(crate) event_publisher: super::k8s_event_publisher::KubernetesEventPublisher,
@@ -186,6 +189,8 @@ impl KubernetesRuntime {
         // runtime 持有（观测面，metrics 接线点），不再弃置。
         let (event_publisher, event_counters) =
             super::k8s_event_publisher::KubernetesEventPublisher::start(client.clone());
+        let workspace_provisioned =
+            workspace_provisioned::provisioned_cache(client.clone(), namespace.clone());
 
         Ok(Self {
             client,
@@ -211,6 +216,7 @@ impl KubernetesRuntime {
             pod_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
             subvolume_path_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
             workspace_exists_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            workspace_provisioned,
             event_publisher,
         })
     }
@@ -259,5 +265,7 @@ mod migration_ops;
 #[cfg(feature = "kubernetes")]
 mod pod_overview;
 #[cfg(feature = "kubernetes")]
+#[cfg(feature = "kubernetes")]
+pub(crate) mod workspace_provisioned;
 #[cfg(feature = "kubernetes")]
 pub(crate) mod workspace_runtime;

@@ -80,3 +80,5 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+# Compose 目录统计里的可用空间采样（statvfs 取 f_bavail * f_frsize）
+rustix = { workspace = true }

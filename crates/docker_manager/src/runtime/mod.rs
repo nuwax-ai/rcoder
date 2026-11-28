@@ -23,6 +23,7 @@ mod docker_app_recreate_tests;
 #[cfg(test)]
 pub(crate) mod fake_daemon;
 
+pub(crate) mod docker_disk_usage;
 mod docker_readiness;
 pub mod docker_runtime;
 pub(crate) mod docker_workspace;
@@ -98,6 +99,7 @@ pub(crate) mod k8s_statefulset;
 #[cfg(feature = "kubernetes")]
 pub(crate) mod k8s_translate;
 pub(crate) mod k8s_userapp_impl;
+pub(crate) mod observation_cache;
 
 pub use docker_runtime::DockerRuntime;
 #[cfg(feature = "kubernetes")]

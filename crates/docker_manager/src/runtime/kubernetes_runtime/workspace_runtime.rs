@@ -55,10 +55,9 @@ impl WorkspaceRuntime for KubernetesRuntime {
         service_type: &ServiceType,
     ) -> ContainerRuntimeResult<bool> {
         use crate::runtime::k8s_pvc::K8sPvcOps;
-        const TTL: std::time::Duration = std::time::Duration::from_secs(30);
         let cache_key = self.migration_cache_key(identifier, service_type);
         if let Some((exists, _, at)) = self.workspace_exists_cache.read().await.get(&cache_key)
-            && at.elapsed() < TTL
+            && at.elapsed() < WORKSPACE_CRITERIA_TTL
         {
             return Ok(*exists);
         }
@@ -98,10 +97,9 @@ impl WorkspaceRuntime for KubernetesRuntime {
         service_type: &ServiceType,
     ) -> ContainerRuntimeResult<shared_types::WorkspaceMigrationState> {
         use crate::runtime::k8s_pvc::K8sPvcOps;
-        const TTL: std::time::Duration = std::time::Duration::from_secs(30);
         let cache_key = self.migration_cache_key(identifier, service_type);
         if let Some((_, state, at)) = self.workspace_exists_cache.read().await.get(&cache_key)
-            && at.elapsed() < TTL
+            && at.elapsed() < WORKSPACE_CRITERIA_TTL
         {
             return Ok(*state);
         }
@@ -270,6 +268,34 @@ impl WorkspaceRuntime for KubernetesRuntime {
             .await
     }
 
+    fn workspace_layout_hint(
+        &self,
+        identifier: &str,
+        service_type: &ServiceType,
+    ) -> container_runtime_api::WorkspaceLayoutHint {
+        use crate::runtime::k8s_pvc::K8sPvcOps;
+        use container_runtime_api::WorkspaceLayoutHint as Hint;
+        use shared_types::WorkspaceMigrationState;
+
+        let Ok(cache_key) = self.workspace_pvc_name(identifier, service_type) else {
+            return Hint::Unknown;
+        };
+        // 只凭缓存回答：锁正被别人拿着、或者条目已经过期，都算不知道。这里
+        // 绝不为了分类去发 API 请求。
+        let Ok(cache) = self.workspace_exists_cache.try_read() else {
+            return Hint::Unknown;
+        };
+        match cache.get(&cache_key) {
+            Some((_, state, sampled_at)) if sampled_at.elapsed() < WORKSPACE_CRITERIA_TTL => {
+                match state {
+                    WorkspaceMigrationState::Migrated => Hint::KnownPerAgent,
+                    WorkspaceMigrationState::NotMigrated => Hint::KnownShared,
+                }
+            }
+            _ => Hint::Unknown,
+        }
+    }
+
     async fn run_workspace_migration_sync(
         &self,
         identifier: &str,
@@ -421,6 +447,10 @@ impl WorkspaceRuntime for KubernetesRuntime {
         K8sPvcOps::resize_app_pvc(self, app_id, new_size).await
     }
 }
+
+/// 判据缓存的有效期：迁移 cutover 翻转后最多一个窗口内判据滞后（此时容器
+/// 已按 RBD 起，转发路径不受影响；共享残留窗口只影响"转发 vs 本地"的选择）。
+const WORKSPACE_CRITERIA_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl KubernetesRuntime {
     /// 判据缓存键 = 物理 PVC 名（终审 F5）：ComputerAgentRunner 与
