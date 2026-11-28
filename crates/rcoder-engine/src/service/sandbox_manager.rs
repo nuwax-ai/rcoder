@@ -15,9 +15,6 @@ use std::sync::Arc;
 use rand::RngExt;
 use std::time::Duration;
 
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
-
 use shared_types::sandbox::{
     CreateSandboxParams, E2bDetail, ENVD_PORT, SandboxApiError, SandboxApiKeyRecord,
     SandboxInstanceRecord, SandboxInstanceState, SandboxPrincipal, SandboxStore, SandboxStoreError,
@@ -25,6 +22,7 @@ use shared_types::sandbox::{
 };
 
 use crate::config::E2bSandboxConfig;
+use crate::service::sandbox_token_cipher::SandboxTokenCipher;
 use docker_manager::runtime::k8s_sandbox::{
     SandboxK8s, SandboxK8sError, SandboxPodParams, SandboxRuntime,
 };
@@ -65,7 +63,7 @@ pub struct SandboxManager {
     max_ttl_seconds: i64,
     create_ready_timeout: Duration,
     envd_init_retries: u32,
-    cipher: Aes256Gcm,
+    cipher: SandboxTokenCipher,
     volume_storage_class: String,
     volume_max_size_gib: i32,
     warm_pool_enabled: bool,
@@ -95,16 +93,7 @@ impl SandboxManager {
         k8s: SandboxK8s,
         config: &E2bSandboxConfig,
     ) -> Result<Self, String> {
-        let key_bytes = hex::decode(config.token_key_hex.trim())
-            .map_err(|error| format!("e2b_sandbox token_key_hex is not valid hex: {error}"))?;
-        // 长度校验必须在 from_slice 之前——它对错误长度是 panic 而非错误。
-        if key_bytes.len() != 32 {
-            return Err(format!(
-                "e2b_sandbox token_key_hex has the wrong length: {} bytes (need 32)",
-                key_bytes.len()
-            ));
-        }
-        let key = aes_gcm::Key::<Aes256Gcm>::from_slice(&key_bytes);
+        let cipher = SandboxTokenCipher::new(&config.token_key_hex, "e2b_sandbox")?;
         Ok(Self {
             store,
             k8s,
@@ -119,7 +108,7 @@ impl SandboxManager {
             max_ttl_seconds: config.max_ttl_seconds,
             create_ready_timeout: Duration::from_secs(config.create_ready_timeout_seconds),
             envd_init_retries: config.envd_init_retries.max(1),
-            cipher: Aes256Gcm::new(key),
+            cipher,
             volume_storage_class: config.volume_storage_class.clone(),
             volume_max_size_gib: config.volume_max_size_gib,
             warm_pool_enabled: config.warm_pool_enabled,
@@ -191,37 +180,10 @@ impl SandboxManager {
         Ok(())
     }
 
-    fn encrypt_token(&self, token: &str) -> Result<String, SandboxApiError> {
-        let nonce_bytes = rand::rng().random::<[u8; 12]>();
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = self
-            .cipher
-            .encrypt(nonce, token.as_bytes())
-            .map_err(|error| SandboxApiError::Unavailable(format!("token encrypt: {error}")))?;
-        let mut packed = nonce_bytes.to_vec();
-        packed.extend_from_slice(&ciphertext);
-        Ok(base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            &packed,
-        ))
-    }
-
+    /// 密文解不开（不是本进程的密钥签的）按未授权处理。
     fn decrypt_token(&self, record: &SandboxInstanceRecord) -> Result<String, SandboxApiError> {
-        let packed = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            record.encrypted_token.as_deref().unwrap_or_default(),
-        )
-        .map_err(|error| SandboxApiError::Unavailable(format!("token b64: {error}")))?;
-        if packed.len() < 12 {
-            return Err(SandboxApiError::Unavailable(
-                "token ciphertext is corrupted".into(),
-            ));
-        }
-        let (nonce_bytes, ciphertext) = packed.split_at(12);
         self.cipher
-            .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .map_err(|_| SandboxApiError::Unauthorized)
+            .decrypt(record.encrypted_token.as_deref().unwrap_or_default())
     }
 
     async fn fail_create(
@@ -676,7 +638,7 @@ impl SandboxManager {
 
         let token = random_token();
         let token_hash = sha256_hex(&token);
-        let encrypted_token = self.encrypt_token(&token)?;
+        let encrypted_token = self.cipher.encrypt(&token)?;
         let env_json = serde_json::to_string(&params.env)
             .map_err(|e| SandboxApiError::Unavailable(e.to_string()))?;
         // hard_deadline 与冷路径同公式，但从认领时刻起算（Pod deadline 同步重置）。
@@ -858,7 +820,7 @@ impl SandboxManager {
         let sandbox_id = random_id(12);
         let pod_name = format!("e2b-warm-{sandbox_id}");
         let placeholder_token = random_token();
-        let encrypted = self.encrypt_token(&placeholder_token)?;
+        let encrypted = self.cipher.encrypt(&placeholder_token)?;
         let now = chrono::Utc::now().timestamp_micros();
         let record = SandboxInstanceRecord {
             sandbox_id: sandbox_id.clone(),

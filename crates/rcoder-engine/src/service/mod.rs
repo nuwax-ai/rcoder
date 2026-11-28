@@ -24,3 +24,5 @@ pub use container_status_checker::{ContainerStatusCheckerConfig, start_container
 pub use container_sync::{ContainerSyncConfig, start_container_sync_task};
 #[cfg(feature = "kubernetes")]
 pub mod sandbox_manager;
+#[cfg(feature = "kubernetes")]
+pub mod sandbox_token_cipher;

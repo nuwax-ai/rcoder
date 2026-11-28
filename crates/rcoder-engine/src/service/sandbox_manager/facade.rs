@@ -142,7 +142,7 @@ impl SandboxE2b for SandboxManager {
         let pod_name = format!("e2b-{sandbox_id}");
         let token = random_token();
         let token_hash = sha256_hex(&token);
-        let encrypted_token = self.encrypt_token(&token)?;
+        let encrypted_token = self.cipher.encrypt(&token)?;
 
         let now = chrono::Utc::now().timestamp_micros();
         // hard_deadline：不可续期硬顶 = 创建时刻 + 模板最大存活 + 创建等待余量。
