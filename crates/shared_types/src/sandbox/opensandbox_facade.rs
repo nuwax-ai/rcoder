@@ -24,6 +24,12 @@ pub mod codes {
     pub const API_ERROR: &str = "KUBERNETES::API_ERROR";
     pub const POD_READY_TIMEOUT: &str = "KUBERNETES::POD_READY_TIMEOUT";
     pub const INVALID_STATE: &str = "KUBERNETES::INVALID_STATE";
+    pub const INVALID_METADATA_LABEL: &str = "SANDBOX::INVALID_METADATA_LABEL";
+    /// 上游的通用校验器（`services/validators.py`）把这两个码写死成 `DOCKER::` 前缀，K8s 后端也一样。
+    pub const INVALID_PORT: &str = "DOCKER::INVALID_PORT";
+    pub const INVALID_EXPIRATION: &str = "DOCKER::INVALID_EXPIRATION";
+    /// 数据面的"路径不在白名单"：上游没有对应的码，沿用 P0 桩的写法。
+    pub const NOT_FOUND: &str = "NOT_FOUND";
     pub const INVALID_PARAMETER: &str = "SANDBOX::INVALID_PARAMETER";
     pub const API_NOT_SUPPORTED: &str = "SANDBOX::API_NOT_SUPPORTED";
     pub const INTERNAL_ERROR: &str = "SANDBOX::INTERNAL_ERROR";
@@ -31,6 +37,13 @@ pub mod codes {
 
 /// 仅用于 SDK 初始化的端口：endpoint 查询会成功并签发凭据，实际请求在本地回 400，不拨号。
 pub const BOOTSTRAP_ONLY_PORT: u16 = 18080;
+
+/// 控制面鉴权头（钉版 `SANDBOX_API_KEY_HEADER`）。
+pub const API_KEY_HEADER: &str = "OPEN-SANDBOX-API-KEY";
+/// 数据面的代理凭据头（钉版 `OPEN_SANDBOX_SECURE_ACCESS_HEADER`）。
+pub const SECURE_ACCESS_HEADER: &str = "OpenSandbox-Secure-Access";
+/// execd 的访问令牌头（钉版 execd `model.ApiAccessTokenHeader`）。
+pub const EXECD_TOKEN_HEADER: &str = "X-EXECD-ACCESS-TOKEN";
 
 /// 门面可向客户端表达的错误。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
@@ -103,6 +116,8 @@ pub struct OpensandboxSandboxView {
     pub metadata: BTreeMap<String, String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// 进入 Running 的时刻（上游的 `status.lastTransitionAt`）。
+    pub ready_at: Option<DateTime<Utc>>,
     /// 仅 Running 实例有。
     pub expires_at: Option<DateTime<Utc>>,
 }

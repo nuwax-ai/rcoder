@@ -16,6 +16,9 @@ pub trait OpensandboxRuntime: Send + Sync {
     async fn delete_pod(&self, name: &str) -> Result<bool, String>;
     /// 发一个 GET；返回状态码。连不上、超时都是 `Err`。
     async fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<u16, String>;
+    /// 发一个带原始请求体的 POST；返回状态码。连不上、超时都是 `Err`。
+    async fn post(&self, url: &str, headers: &[(&str, &str)], body: Vec<u8>)
+    -> Result<u16, String>;
 }
 
 /// 就绪探测单次请求的上限：Pod IP 要么很快应答，要么此刻就是不通。
@@ -68,6 +71,26 @@ impl OpensandboxRuntime for K8sOpensandboxRuntime {
             request = request.header(*name, *value);
         }
         let response = request
+            .send()
+            .await
+            .map_err(|error| format!("{url}: {error}"))?;
+        Ok(response.status().as_u16())
+    }
+
+    async fn post(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> Result<u16, String> {
+        let mut request = crate::http_client::probe_client()
+            .post(url)
+            .timeout(PROBE_TIMEOUT);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = request
+            .body(body)
             .send()
             .await
             .map_err(|error| format!("{url}: {error}"))?;

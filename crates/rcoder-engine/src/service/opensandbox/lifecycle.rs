@@ -8,9 +8,9 @@ use shared_types::sandbox::{
     SandboxStoreError, sha256_hex,
 };
 
-use super::{
-    OpensandboxManager, SECURE_ACCESS_HEADER, internal, micros_to_datetime, now_us, store,
-};
+use shared_types::sandbox::SECURE_ACCESS_HEADER;
+
+use super::{OpensandboxManager, internal, micros_to_datetime, now_us, store};
 
 const MICROS_PER_SECOND: i64 = 1_000_000;
 /// CAS 重试上限：续期 / 销毁可能和回收器、另一个请求并发。
@@ -24,6 +24,7 @@ pub(super) fn view(record: &OpensandboxInstanceRecord) -> OpensandboxSandboxView
         metadata: record.metadata.clone(),
         created_at: micros_to_datetime(record.created_at_us),
         updated_at: micros_to_datetime(record.updated_at_us),
+        ready_at: record.ready_at_us.map(micros_to_datetime),
         // 已撤销的实例到期时间是 0，对外就是"没有到期时间"。
         expires_at: record
             .expires_at_us
@@ -192,15 +193,22 @@ pub(super) async fn renew_expiration(
         return Err(internal("running instance without a hard deadline"));
     };
     if expires_at <= Utc::now() {
-        return Err(OpensandboxError::invalid_parameter(
+        // 上游同款的码：通用校验器写的是 `DOCKER::` 前缀，K8s 后端也一样。
+        return Err(OpensandboxError::new(
+            400,
+            shared_types::sandbox::codes::INVALID_EXPIRATION,
             "New expiration time must be in the future.",
         ));
     }
     if expires_at.timestamp_micros() > hard_deadline_us {
-        return Err(OpensandboxError::invalid_parameter(format!(
-            "New expiration time exceeds the sandbox hard deadline {}",
-            micros_to_datetime(hard_deadline_us).to_rfc3339()
-        )));
+        return Err(OpensandboxError::new(
+            400,
+            shared_types::sandbox::codes::INVALID_EXPIRATION,
+            format!(
+                "New expiration time exceeds the sandbox hard deadline {}",
+                micros_to_datetime(hard_deadline_us).to_rfc3339()
+            ),
+        ));
     }
     for attempt in 0..CAS_ATTEMPTS {
         match manager

@@ -8,9 +8,11 @@
 //! - 销毁先撤销（撤销代次 +1、到期时间置 0），后删 Pod：撤销一落库，此前签发的代理凭据全部失效。
 //! - 变更顺序 = 先持久化意图再产生外部副作用；Pod 删除结果未知时留在 Stopping，
 //!   由回收器重试，不静默宣称完成。
+//! - 租户 env 经沙箱里的 `EXECD_ENVS` 文件下发（见 [`env_file`]），写完才发布实例。
 
 mod create;
 mod credential;
+mod env_file;
 mod lifecycle;
 mod reaper;
 pub mod runtime;
@@ -34,9 +36,6 @@ use credential::CredentialSigner;
 use docker_manager::runtime::k8s_sandbox::SandboxPodParams;
 use rand::RngExt;
 use runtime::OpensandboxRuntime;
-
-/// 代理凭据所在的请求头（钉版 `OPEN_SANDBOX_SECURE_ACCESS_HEADER`）。
-pub const SECURE_ACCESS_HEADER: &str = "OpenSandbox-Secure-Access";
 
 pub struct OpensandboxManager {
     store: Arc<dyn OpensandboxStore>,
@@ -292,8 +291,11 @@ pub(super) fn pod_params(
             access_token: execd_token.to_string(),
         },
         max_lifetime_seconds: pod_lifetime_seconds(record, create_budget),
-        // 租户的 env 不进 Pod：由数据面代理在执行请求里注入。
-        env: Vec::new(),
+        // 租户的 env 不进 Pod，只告诉 execd 去哪里读 env 文件（见 `env_file`）。
+        env: vec![(
+            env_file::EXECD_ENVS_VAR.to_string(),
+            env_file::EXECD_ENV_FILE.to_string(),
+        )],
         volume_mounts: Vec::new(),
     }
 }

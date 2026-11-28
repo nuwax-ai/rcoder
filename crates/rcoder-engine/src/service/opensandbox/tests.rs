@@ -665,6 +665,14 @@ pub enum Execd {
     RejectsAll,
 }
 
+/// 运行时替身收到的一次 POST。
+#[derive(Debug, Clone)]
+pub struct Upload {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub struct FakePod {
     pub pod: SandboxPodParams,
@@ -696,6 +704,10 @@ pub struct FakeState {
     pub status_errors: usize,
     /// 接下来这么多次探测请求连不上，模拟 execd 刚起时的瞬时抖动。
     pub probe_errors: usize,
+    /// 收到的上传（写 env 文件用）。
+    pub uploads: Vec<Upload>,
+    /// `Some(status)`：上传一律回这个状态码（默认 200）。
+    pub upload_status: Option<u16>,
 }
 
 impl FakeRuntime {
@@ -745,6 +757,15 @@ impl FakeRuntime {
 
     pub fn probe_errors(&self, count: usize) {
         self.state.lock().unwrap().probe_errors = count;
+    }
+
+    /// 让写 env 文件的上传回这个状态码。
+    pub fn upload_status(&self, status: u16) {
+        self.state.lock().unwrap().upload_status = Some(status);
+    }
+
+    pub fn uploads(&self) -> Vec<Upload> {
+        self.state.lock().unwrap().uploads.clone()
     }
 
     /// 某个沙箱还活着的 Pod。
@@ -829,6 +850,24 @@ impl OpensandboxRuntime for FakeRuntime {
             ip,
         });
         Ok(())
+    }
+
+    async fn post(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> Result<u16, String> {
+        let mut state = self.state.lock().unwrap();
+        state.uploads.push(Upload {
+            url: url.to_string(),
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            body,
+        });
+        Ok(state.upload_status.unwrap_or(200))
     }
 
     async fn pod_status(&self, name: &str) -> Result<Option<SandboxPodStatus>, String> {

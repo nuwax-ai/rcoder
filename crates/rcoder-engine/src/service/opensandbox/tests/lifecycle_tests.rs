@@ -262,9 +262,10 @@ async fn renew_sets_an_absolute_expiry_within_the_hard_deadline() {
             .renew_expiration(&h.principal, &id, at)
             .await
             .expect_err("rejected");
+        // 上游同款的码：通用校验器写的是 `DOCKER::` 前缀
         assert_eq!(
             (error.status, error.code),
-            (400, codes::INVALID_PARAMETER),
+            (400, codes::INVALID_EXPIRATION),
             "{}",
             error.message
         );

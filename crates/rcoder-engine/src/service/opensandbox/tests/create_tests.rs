@@ -8,7 +8,7 @@ use shared_types::sandbox::{
     OpensandboxStore, codes, sha256_hex,
 };
 
-use super::{Execd, Harness, IMAGE, PodPlan, at, at_ms};
+use super::{Execd, Harness, IMAGE, PodPlan, Upload, at, at_ms};
 
 const QUOTA: &str = codes::QUOTA_EXCEEDED;
 const TIMEOUT: &str = codes::POD_READY_TIMEOUT;
@@ -83,7 +83,14 @@ async fn create_returns_a_running_instance_shaped_by_the_request() {
     assert_eq!(pod.pod.image, IMAGE);
     assert_eq!(pod.pod.cpu_millicores, 1500);
     assert_eq!(pod.pod.memory_mib, 3072);
-    assert!(pod.pod.env.is_empty(), "租户 env 只由数据面代理注入");
+    assert_eq!(
+        pod.pod.env,
+        vec![(
+            "EXECD_ENVS".to_string(),
+            "/opt/opensandbox/.env".to_string()
+        )],
+        "Pod 的环境变量里只有 env 文件的位置：租户 env 不进 Pod"
+    );
     assert!(pod.pod.volume_mounts.is_empty());
     assert_eq!(
         pod.pod.max_lifetime_seconds,
@@ -500,6 +507,147 @@ async fn a_failed_create_whose_pod_cannot_be_deleted_is_left_to_the_reaper() {
     );
     assert!(row.failure_reason.is_some());
     assert_eq!(h.runtime.pod_count(), 0);
+}
+
+/// 租户 env 经沙箱里的 `EXECD_ENVS` 文件下发：带着实例自己的令牌上传到 execd 的文件接口，
+/// 内容是 execd 的 env 文件格式。Pod 的环境变量里只有文件的位置。
+#[tokio::test]
+async fn the_tenant_env_is_written_into_the_sandbox_env_file() {
+    let h = Harness::new(5, 1).await;
+    let request = OpensandboxCreateRequest {
+        env: [
+            ("A", "1"),
+            ("PATH_HINT", "/usr/bin:$PATH"),
+            ("NOTE", "it's \"q\""),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect(),
+        ..request("osb-base")
+    };
+    let view = h
+        .manager
+        .create(&h.principal, request)
+        .await
+        .expect("create");
+    assert_eq!(view.state, OpensandboxInstanceState::Running);
+
+    let uploads = h.runtime.uploads();
+    assert_eq!(uploads.len(), 1, "写一次 env 文件");
+    let Upload { url, headers, body } = &uploads[0];
+    let pod = h.runtime.pod_of(&view.id).unwrap();
+    let SandboxRuntime::ExecD { access_token } = &pod.pod.runtime else {
+        panic!("opensandbox pods run execd");
+    };
+    assert_eq!(
+        url.as_str(),
+        format!("http://{}:44772/files/upload", pod.ip)
+    );
+    assert!(
+        headers.contains(&("X-EXECD-ACCESS-TOKEN".to_string(), access_token.clone())),
+        "带的是这个实例自己的令牌：{headers:?}"
+    );
+    let (_, content_type) = headers
+        .iter()
+        .find(|(name, _)| name == "Content-Type")
+        .expect("content type");
+    let boundary = content_type
+        .strip_prefix("multipart/form-data; boundary=")
+        .expect("multipart");
+    let body = String::from_utf8(body.clone()).expect("utf-8 body");
+    assert!(body.starts_with(&format!("--{boundary}\r\n")), "{body}");
+    assert!(body.ends_with(&format!("--{boundary}--\r\n")), "{body}");
+    // 与钉版 `parseUploadForm` 要求一致：两个带 filename 的文件分片，名字是 metadata 与 file
+    assert!(
+        body.contains(
+            "Content-Disposition: form-data; name=\"metadata\"; filename=\"metadata.json\"\r\nContent-Type: application/json\r\n\r\n{\"path\":\"/opt/opensandbox/.env\"}\r\n"
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"env\"\r\nContent-Type: application/octet-stream\r\n\r\nA='1'\nNOTE=\"it's \\\"q\\\"\"\nPATH_HINT='/usr/bin:$PATH'\n\r\n"
+        ),
+        "文件内容是 execd 的 env 文件格式，键按字典序：{body}"
+    );
+}
+
+#[tokio::test]
+async fn instances_without_env_do_not_touch_the_env_file() {
+    let h = Harness::new(5, 1).await;
+    let view = h
+        .manager
+        .create(
+            &h.principal,
+            OpensandboxCreateRequest {
+                env: Default::default(),
+                ..request("osb-base")
+            },
+        )
+        .await
+        .expect("create");
+    assert_eq!(view.state, OpensandboxInstanceState::Running);
+    assert!(h.runtime.uploads().is_empty(), "没有 env 就不写文件");
+}
+
+/// env 文件写不进去：实例不能发布——返回 Running 之后的第一条命令就会看不到这些变量。
+#[tokio::test]
+async fn an_env_file_that_cannot_be_written_fails_the_create_before_it_is_published() {
+    let h = Harness::new(5, 1).await;
+    h.runtime.upload_status(503);
+    let error = create_error(&h, request("osb-base")).await;
+    assert_eq!(
+        (error.status, error.code),
+        (500, codes::INTERNAL_ERROR),
+        "{}",
+        error.message
+    );
+    let row = h.row_of_only().await;
+    assert_eq!(row.desired_state, OpensandboxInstanceState::Failed);
+    assert!(
+        row.failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("env file upload answered 503")),
+        "{:?}",
+        row.failure_reason
+    );
+    assert_eq!(h.runtime.pod_count(), 0, "Pod 被回收");
+}
+
+/// 无法无损写进 env 文件的值、不合规的名字：在任何副作用之前拒绝，并指出是哪个键。
+#[tokio::test]
+async fn env_that_cannot_be_delivered_is_rejected_before_any_side_effect() {
+    let h = Harness::new(5, 1).await;
+    for (key, value, needle) in [
+        ("BAD KEY", "v", "not a valid environment variable name"),
+        ("EXECD_ACCESS_TOKEN", "x", "reserved"),
+        (
+            "PWD_HINT",
+            "it's $HOME",
+            "both a single quote and a dollar sign",
+        ),
+        ("NUL", "a\0b", "must not contain NUL"),
+    ] {
+        let error = create_error(
+            &h,
+            OpensandboxCreateRequest {
+                env: [(key.to_string(), value.to_string())].into_iter().collect(),
+                ..request("osb-base")
+            },
+        )
+        .await;
+        assert_eq!(
+            (error.status, error.code),
+            (400, codes::INVALID_PARAMETER),
+            "{key}: {}",
+            error.message
+        );
+        assert!(error.message.contains(key), "{key}: {}", error.message);
+        assert!(error.message.contains(needle), "{key}: {}", error.message);
+    }
+    assert_eq!(h.runtime.pod_count(), 0, "校验失败不建 Pod");
+    assert!(h.store.all_rows().is_empty(), "校验失败不落行");
+    assert!(h.runtime.uploads().is_empty());
 }
 
 /// 沙箱 id 是随机的，撞上已有行时换一个重来：绝不把别人的行当成自己的创建结果。

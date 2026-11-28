@@ -11,8 +11,10 @@ use shared_types::sandbox::{
     sha256_hex,
 };
 
+use shared_types::sandbox::EXECD_TOKEN_HEADER;
+
 use super::{
-    OpensandboxManager, internal, lifecycle, log_internal, now_us, pod_params, random_id,
+    OpensandboxManager, env_file, internal, lifecycle, log_internal, now_us, pod_params, random_id,
     random_token, store,
 };
 
@@ -23,7 +25,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const PROBE_INTERVAL: Duration = Duration::from_millis(300);
 /// 调度器说明进日志与失败原因，不整段照搬。
 const MAX_SCHEDULER_MESSAGE: usize = 300;
-const EXECD_TOKEN_HEADER: &str = "X-EXECD-ACCESS-TOKEN";
 const INVALID_TOKEN_PROBE: &str = "invalid-token-probe";
 /// 撞上已有沙箱 id 时的重试次数。
 const ID_ATTEMPTS: usize = 3;
@@ -60,6 +61,15 @@ fn ready_timeout(reason: String) -> CreateFailure {
             "Sandbox did not become ready within the creation budget",
         ),
         reason,
+    }
+}
+
+/// 内部错误：细节进日志与行上的原因，对外是固定的 500。
+fn internal_failure(context: String) -> CreateFailure {
+    log_internal(&context);
+    CreateFailure {
+        error: OpensandboxError::internal(),
+        reason: context,
     }
 }
 
@@ -123,6 +133,15 @@ pub(super) async fn create(
             "resourceLimits.memory must be between 1Mi and {}Mi",
             spec.max_memory_mib
         )));
+    }
+
+    let env: Vec<(&str, &str)> = request
+        .env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    if let Err(reason) = env_file::validate(&env) {
+        return Err(OpensandboxError::invalid_parameter(reason));
     }
 
     let started = Instant::now();
@@ -329,16 +348,20 @@ async fn provision(
         {
             Ok(401) => break,
             Ok(answered) => {
-                return Err(CreateFailure {
-                    error: internal("execd accepted an invalid access token"),
-                    reason: format!("execd answered {answered} to an invalid access token"),
-                });
+                return Err(internal_failure(format!(
+                    "execd answered {answered} to an invalid access token"
+                )));
             }
             Err(error) => {
                 tracing::debug!(sandbox_id = %record.sandbox_id, error = %error, "opensandbox create: 拒绝令牌的探测没打成");
             }
         }
         tokio::time::sleep(PROBE_INTERVAL).await;
+    }
+
+    // 租户 env 要在发布之前就位：返回 Running 之后发来的第一条命令就要看得到它们。
+    if !record.env.is_empty() {
+        write_env_file(manager, record, &base, execd_token).await?;
     }
 
     let ready_at = now_us();
@@ -364,10 +387,7 @@ async fn provision(
 
 /// 创建途中被并发的销毁或回收接管：行上的终态由接管方决定，对外是内部错误。
 fn revoked_while_creating() -> CreateFailure {
-    CreateFailure {
-        error: internal("instance was revoked while it was being created"),
-        reason: "instance was revoked while it was being created".to_string(),
-    }
+    internal_failure("instance was revoked while it was being created".to_string())
 }
 
 /// 行还是创建方落下的那一版 Pending 吗？不是 = 并发的销毁或回收已经接管了这个实例。
@@ -379,6 +399,36 @@ async fn superseded(manager: &OpensandboxManager, record: &OpensandboxInstanceRe
                 || current.instance_revision != record.instance_revision
         }
         _ => false,
+    }
+}
+
+/// 把租户 env 写进沙箱里的 `EXECD_ENVS` 文件（格式与路径见 `env_file`）。execd 的上传接口
+/// 成功时回 200 且没有响应体。
+async fn write_env_file(
+    manager: &OpensandboxManager,
+    record: &OpensandboxInstanceRecord,
+    base: &str,
+    execd_token: &str,
+) -> Result<(), CreateFailure> {
+    let env: Vec<(&str, &str)> = record
+        .env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let content = env_file::encode(&env)
+        .map_err(|reason| internal_failure(format!("env file cannot be encoded: {reason}")))?;
+    let upload = env_file::upload(&content);
+    let url = format!("{base}files/upload");
+    let headers = [
+        (EXECD_TOKEN_HEADER, execd_token),
+        ("Content-Type", upload.content_type.as_str()),
+    ];
+    match manager.runtime.post(&url, &headers, upload.body).await {
+        Ok(200) => Ok(()),
+        Ok(status) => Err(internal_failure(format!(
+            "env file upload answered {status}"
+        ))),
+        Err(error) => Err(internal_failure(format!("env file upload: {error}"))),
     }
 }
 

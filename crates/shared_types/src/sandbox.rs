@@ -24,9 +24,10 @@ pub use opensandbox::{
 };
 pub use opensandbox_facade::codes;
 pub use opensandbox_facade::{
-    BOOTSTRAP_ONLY_PORT, OpensandboxControl, OpensandboxCreateRequest, OpensandboxDataPlane,
-    OpensandboxEndpoint, OpensandboxError, OpensandboxListQuery, OpensandboxPage, OpensandboxRoute,
-    OpensandboxSandboxView, OpensandboxTarget,
+    API_KEY_HEADER, BOOTSTRAP_ONLY_PORT, EXECD_TOKEN_HEADER, OpensandboxControl,
+    OpensandboxCreateRequest, OpensandboxDataPlane, OpensandboxEndpoint, OpensandboxError,
+    OpensandboxListQuery, OpensandboxPage, OpensandboxRoute, OpensandboxSandboxView,
+    OpensandboxTarget, SECURE_ACCESS_HEADER,
 };
 
 /// envd 在 E2B 沙箱里监听的端口，也是 `E2b-Sandbox-Port` 头缺省时的数据面端口。
