@@ -36,6 +36,8 @@ pub struct MemoryStore {
 struct BeforeCas {
     conflicts_remaining: usize,
     terminate_next: bool,
+    /// 非 None：下一次 CAS 之前把这些键值并入该行的 metadata。
+    metadata_next: Option<Vec<(String, String)>>,
 }
 
 impl MemoryStore {
@@ -108,6 +110,16 @@ impl MemoryStore {
         }
     }
 
+    /// 让下一次 CAS 之前有"别的请求改了元数据"：并入这些键值并抬版本号。
+    pub fn metadata_before_cas(&self, changes: &[(&str, &str)]) {
+        self.before_cas.lock().unwrap().metadata_next = Some(
+            changes
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        );
+    }
+
     /// CAS 之前的并发写：抬版本号，或者直接把行终结。
     fn write_before_cas(
         &self,
@@ -115,6 +127,15 @@ impl MemoryStore {
         sandbox_id: &str,
     ) {
         let mut before_cas = self.before_cas.lock().unwrap();
+        if let Some(changes) = before_cas.metadata_next.take() {
+            if let Some(row) = rows.get_mut(sandbox_id) {
+                for (key, value) in changes {
+                    row.metadata.insert(key, value);
+                }
+                row.instance_revision += 1;
+            }
+            return;
+        }
         let terminate = if std::mem::take(&mut before_cas.terminate_next) {
             true
         } else if before_cas.conflicts_remaining > 0 {
@@ -279,6 +300,27 @@ impl OpensandboxStore for MemoryStore {
             return Err(conflict(sandbox_id, expected_revision));
         }
         row.expires_at_us = Some(expires_at_us);
+        row.instance_revision += 1;
+        Ok(row.clone())
+    }
+
+    async fn replace_metadata(
+        &self,
+        sandbox_id: &str,
+        expected_revision: i64,
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<OpensandboxInstanceRecord, SandboxStoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        Self::write_before_cas(self, &mut rows, sandbox_id);
+        let Some(row) = rows.get_mut(sandbox_id) else {
+            return Err(conflict(sandbox_id, expected_revision));
+        };
+        if row.instance_revision != expected_revision
+            || row.desired_state != OpensandboxInstanceState::Running
+        {
+            return Err(conflict(sandbox_id, expected_revision));
+        }
+        row.metadata = metadata.clone();
         row.instance_revision += 1;
         Ok(row.clone())
     }
@@ -452,6 +494,16 @@ pub struct FakeState {
     pub uploads: Vec<Upload>,
     /// `Some(status)`：上传一律回这个状态码（默认 200）。
     pub upload_status: Option<u16>,
+    /// 诊断读取：Pod 名 → 主容器日志全文（读取时按请求的行数取末尾，与 kubelet 一致）。
+    pub logs: BTreeMap<String, String>,
+    /// 诊断读取：Pod 名 → 事件行（读取时按请求的条数取开头，与 API 一致）。
+    pub events: BTreeMap<String, Vec<String>>,
+    /// 接下来这么多次日志 / 事件读取返回错误，模拟 API 抖动或 RBAC 拒绝。
+    pub api_errors: usize,
+    /// 收到的日志读取：`(Pod 名, tail_lines)`。
+    pub log_requests: Vec<(String, i64)>,
+    /// 收到的事件读取：`(Pod 名, limit)`。
+    pub event_requests: Vec<(String, u32)>,
 }
 
 impl FakeRuntime {
@@ -510,6 +562,38 @@ impl FakeRuntime {
 
     pub fn uploads(&self) -> Vec<Upload> {
         self.state.lock().unwrap().uploads.clone()
+    }
+
+    /// 给某个沙箱的 Pod 一段主容器日志（诊断接口读的就是它）。
+    pub fn pod_logs(&self, sandbox_id: &str, text: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .logs
+            .insert(format!("osb-{sandbox_id}"), text.to_string());
+    }
+
+    /// 给某个沙箱的 Pod 一组事件行（已经排好版，每行一条）。
+    pub fn pod_events(&self, sandbox_id: &str, lines: &[&str]) {
+        self.state.lock().unwrap().events.insert(
+            format!("osb-{sandbox_id}"),
+            lines.iter().map(|line| line.to_string()).collect(),
+        );
+    }
+
+    /// 让接下来 `count` 次日志 / 事件读取失败。
+    pub fn api_errors(&self, count: usize) {
+        self.state.lock().unwrap().api_errors = count;
+    }
+
+    /// 诊断接口请求日志时各要了多少行。
+    pub fn log_requests(&self) -> Vec<(String, i64)> {
+        self.state.lock().unwrap().log_requests.clone()
+    }
+
+    /// 诊断接口请求事件时各要了多少条。
+    pub fn event_requests(&self) -> Vec<(String, u32)> {
+        self.state.lock().unwrap().event_requests.clone()
     }
 
     /// 某个沙箱还活着的 Pod。
@@ -643,6 +727,48 @@ impl OpensandboxRuntime for FakeRuntime {
             state.deleted.push(name.to_string());
         }
         Ok(before != state.pods.len())
+    }
+
+    async fn pod_logs(&self, name: &str, tail_lines: i64) -> Result<Option<String>, String> {
+        let mut state = self.state.lock().unwrap();
+        if state.api_errors > 0 {
+            state.api_errors -= 1;
+            return Err("the server is currently unable to handle the request".to_string());
+        }
+        state.log_requests.push((name.to_string(), tail_lines));
+        let live = state
+            .pods
+            .iter()
+            .any(|pod| pod.pod.name == name && Self::plan_of(pod) != PodPlan::Vanished);
+        // Pod 已经不在：真实适配器把 API 的 404 映射成 None。
+        if !live {
+            return Ok(None);
+        }
+        let tail = usize::try_from(tail_lines).unwrap_or(0);
+        Ok(Some(
+            state
+                .logs
+                .get(name)
+                .map(|text| {
+                    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+                    lines[lines.len().saturating_sub(tail)..].concat()
+                })
+                .unwrap_or_default(),
+        ))
+    }
+
+    async fn pod_events(&self, name: &str, limit: u32) -> Result<Vec<String>, String> {
+        let mut state = self.state.lock().unwrap();
+        if state.api_errors > 0 {
+            state.api_errors -= 1;
+            return Err("the server is currently unable to handle the request".to_string());
+        }
+        state.event_requests.push((name.to_string(), limit));
+        Ok(state
+            .events
+            .get(name)
+            .map(|lines| lines.iter().take(limit as usize).cloned().collect())
+            .unwrap_or_default())
     }
 
     async fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<u16, String> {

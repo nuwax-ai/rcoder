@@ -19,6 +19,10 @@ pub trait OpensandboxRuntime: Send + Sync {
     /// 发一个带原始请求体的 POST；返回状态码。连不上、超时都是 `Err`。
     async fn post(&self, url: &str, headers: &[(&str, &str)], body: Vec<u8>)
     -> Result<u16, String>;
+    /// Pod 主容器日志的最后 `tail_lines` 行（K8s 加的时间戳在前）。`Ok(None)` = Pod 不在。
+    async fn pod_logs(&self, name: &str, tail_lines: i64) -> Result<Option<String>, String>;
+    /// 与 Pod 相关的 K8s 事件，一行一条，最多 `limit` 条，顺序是 API 给的。
+    async fn pod_events(&self, name: &str, limit: u32) -> Result<Vec<String>, String>;
 }
 
 /// 就绪探测单次请求的上限：Pod IP 要么很快应答，要么此刻就是不通。
@@ -95,5 +99,21 @@ impl OpensandboxRuntime for K8sOpensandboxRuntime {
             .await
             .map_err(|error| format!("{url}: {error}"))?;
         Ok(response.status().as_u16())
+    }
+
+    async fn pod_logs(&self, name: &str, tail_lines: i64) -> Result<Option<String>, String> {
+        self.k8s
+            .pod_logs(name, tail_lines)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn pod_events(&self, name: &str, limit: u32) -> Result<Vec<String>, String> {
+        let events = self
+            .k8s
+            .pod_events(name, limit)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(events.iter().map(super::diagnostics::event_line).collect())
     }
 }

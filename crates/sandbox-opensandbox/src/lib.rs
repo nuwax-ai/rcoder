@@ -4,7 +4,7 @@
 //! `OpensandboxDataPlane`）接触核心；实现在 rcoder-engine，由组合根注入。本 crate 不依赖引擎，
 //! 也不认识具体的管理器类型。
 //!
-//! - 控制面 [`routes`]：`/v1/sandboxes…`，鉴权用 `OPEN-SANDBOX-API-KEY` 头。
+//! - 控制面 [`routes`]：`/v1/sandboxes…`（含 metadata 合并与诊断），鉴权用 `OPEN-SANDBOX-API-KEY` 头。
 //! - 数据面 [`data_plane_guard`]：`/sandboxes/{id}/port/{port}/…`，凭据在
 //!   `OpenSandbox-Secure-Access` 头里；方法 + 精确路径白名单，白名单之外一律不拨号。
 //!
@@ -14,6 +14,7 @@
 //!
 //! 路由自身不做 feature 门控；挂不挂由宿主决定。[`document`] 是这些路由的 OpenAPI 文档。
 
+mod diagnostics;
 mod error;
 mod guard;
 mod handlers;

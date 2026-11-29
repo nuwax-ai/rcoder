@@ -2,14 +2,16 @@
 //!
 //! 只覆盖控制面；数据面（`/sandboxes/{id}/port/{port}/…`）是 execd 的接口经代理暴露，
 //! 不在本文档里。不支持的路径（快照、模板、卷、网络策略…）也不在文档里。
+//! 诊断三个接口来自 rc.4 的 `specs/diagnostic-api.yml`，上游是单独一份文档；这里与生命周期
+//! 接口合在一份里，调用方少记一个地址。
 
 use utoipa::OpenApi;
 
 use crate::error::{ErrorBody, ValidationBody};
 use crate::handlers::RenewRequestBody;
 use crate::wire::{
-    CreateResponseWire, CreateSandboxBody, EndpointWire, ListResponseWire, RenewResponseWire,
-    SandboxWire,
+    CreateResponseWire, CreateSandboxBody, DiagnosticContentWire, DiagnosticContextWire,
+    EndpointWire, ListResponseWire, RenewResponseWire, SandboxWire,
 };
 
 #[derive(OpenApi)]
@@ -22,6 +24,10 @@ use crate::wire::{
         crate::handlers::renew_expiration,
         crate::handlers::get_endpoint,
         crate::handlers::metrics_events,
+        crate::handlers::patch_metadata,
+        crate::diagnostics::context,
+        crate::diagnostics::logs,
+        crate::diagnostics::events,
     ),
     components(schemas(
         CreateSandboxBody,
@@ -31,11 +37,13 @@ use crate::wire::{
         RenewRequestBody,
         RenewResponseWire,
         EndpointWire,
+        DiagnosticContextWire,
+        DiagnosticContentWire,
         ErrorBody,
         ValidationBody,
     )),
     tags(
-        (name = "opensandbox-sandbox", description = "OpenSandbox 兼容的沙箱控制面：创建 / 查询 / 列表 / 销毁 / 续期 / 端点。鉴权用 OPEN-SANDBOX-API-KEY 头。数据面走 /sandboxes/{id}/port/{port}/…，请求头 OpenSandbox-Secure-Access 带端点查询签发的代理凭据"),
+        (name = "opensandbox-sandbox", description = "OpenSandbox 兼容的沙箱控制面：创建 / 查询 / 列表 / 销毁 / 续期 / 端点 / 元数据合并 / 诊断。鉴权用 OPEN-SANDBOX-API-KEY 头。数据面走 /sandboxes/{id}/port/{port}/…，请求头 OpenSandbox-Secure-Access 带端点查询签发的代理凭据"),
     )
 )]
 pub struct OpensandboxApiDoc;
@@ -90,8 +98,21 @@ mod tests {
                 ("GET", "/v1/sandboxes/{sandbox_id}".to_string()),
                 (
                     "GET",
+                    "/v1/sandboxes/{sandbox_id}/diagnostics/context".to_string()
+                ),
+                (
+                    "GET",
+                    "/v1/sandboxes/{sandbox_id}/diagnostics/events".to_string()
+                ),
+                (
+                    "GET",
+                    "/v1/sandboxes/{sandbox_id}/diagnostics/logs".to_string()
+                ),
+                (
+                    "GET",
                     "/v1/sandboxes/{sandbox_id}/endpoints/{port}".to_string()
                 ),
+                ("PATCH", "/v1/sandboxes/{sandbox_id}/metadata".to_string()),
                 ("POST", "/v1/metrics/events".to_string()),
                 ("POST", "/v1/sandboxes".to_string()),
                 (
@@ -106,7 +127,10 @@ mod tests {
     fn every_operation_takes_the_api_key_header_and_names_its_error_codes() {
         let document = document();
         for (path, item) in &document.paths.paths {
-            for operation in [&item.get, &item.post, &item.delete].into_iter().flatten() {
+            for operation in [&item.get, &item.post, &item.delete, &item.patch]
+                .into_iter()
+                .flatten()
+            {
                 let takes_key = operation.parameters.as_ref().is_some_and(|parameters| {
                     parameters
                         .iter()

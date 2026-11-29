@@ -249,6 +249,13 @@ pub trait OpensandboxStore: Send + Sync {
         expected_revision: i64,
         expires_at_us: i64,
     ) -> Result<OpensandboxInstanceRecord, SandboxStoreError>;
+    /// 整体替换 metadata（合并由调用方在最新一行上做完）。CAS，仅 Running。
+    async fn replace_metadata(
+        &self,
+        sandbox_id: &str,
+        expected_revision: i64,
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<OpensandboxInstanceRecord, SandboxStoreError>;
     /// 撤销：状态置 Stopping、`expires_at_us=0`、撤销代次 +1。CAS，仅 Pending / Running。
     /// `failure_reason` 非空表示这是被放弃的创建：Pod 删除完成后终态落 Failed，否则落 Terminated。
     async fn revoke(

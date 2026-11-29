@@ -21,9 +21,11 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use shared_types::sandbox::{
-    OpensandboxControl, OpensandboxCreateRequest, OpensandboxDataPlane, OpensandboxEndpoint,
-    OpensandboxError, OpensandboxInstanceState, OpensandboxListQuery, OpensandboxPage,
-    OpensandboxRoute, OpensandboxSandboxView, OpensandboxTarget, SandboxPrincipal, codes,
+    OpensandboxControl, OpensandboxCreateRequest, OpensandboxDataPlane,
+    OpensandboxDiagnosticContent, OpensandboxDiagnosticContext, OpensandboxDiagnosticKind,
+    OpensandboxEndpoint, OpensandboxError, OpensandboxInstanceState, OpensandboxListQuery,
+    OpensandboxPage, OpensandboxRoute, OpensandboxSandboxView, OpensandboxTarget, SandboxPrincipal,
+    codes,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -72,6 +74,21 @@ pub enum Call {
         tenant: String,
         sandbox: String,
         port: u16,
+    },
+    PatchMetadata {
+        tenant: String,
+        sandbox: String,
+        patch: std::collections::BTreeMap<String, Option<String>>,
+    },
+    DiagnosticContext {
+        tenant: String,
+        sandbox: String,
+    },
+    Diagnostics {
+        tenant: String,
+        sandbox: String,
+        kind: OpensandboxDiagnosticKind,
+        scope: String,
     },
     Authorize {
         sandbox: String,
@@ -247,6 +264,140 @@ impl OpensandboxControl for FakeCore {
         Ok(OpensandboxEndpoint {
             endpoint: format!("rcoder.example:8089/sandboxes/{sandbox_id}/port/{port}"),
             credential: credential_of(sandbox_id, port),
+        })
+    }
+
+    /// 替身把补丁并进固定视图（初始 `team=core`）；`stopping` 表示实例不在 Running。
+    async fn patch_metadata(
+        &self,
+        principal: &SandboxPrincipal,
+        sandbox_id: &str,
+        patch: &std::collections::BTreeMap<String, Option<String>>,
+    ) -> Result<OpensandboxSandboxView, OpensandboxError> {
+        self.record(Call::PatchMetadata {
+            tenant: principal.tenant_id().to_string(),
+            sandbox: sandbox_id.to_string(),
+            patch: patch.clone(),
+        });
+        if sandbox_id == "stopping" {
+            return Err(OpensandboxError::new(
+                409,
+                codes::INVALID_STATE,
+                format!("Sandbox '{sandbox_id}' is not running"),
+            ));
+        }
+        if sandbox_id == "missing" {
+            return Err(OpensandboxError::not_found(sandbox_id));
+        }
+        let mut view = view(sandbox_id, OpensandboxInstanceState::Running);
+        for (key, value) in patch {
+            match value {
+                Some(value) => {
+                    view.metadata.insert(key.clone(), value.clone());
+                }
+                None => {
+                    view.metadata.remove(key);
+                }
+            }
+        }
+        Ok(view)
+    }
+
+    async fn diagnostic_context(
+        &self,
+        principal: &SandboxPrincipal,
+        sandbox_id: &str,
+    ) -> Result<OpensandboxDiagnosticContext, OpensandboxError> {
+        self.record(Call::DiagnosticContext {
+            tenant: principal.tenant_id().to_string(),
+            sandbox: sandbox_id.to_string(),
+        });
+        if sandbox_id == "missing" {
+            return Err(OpensandboxError::not_found(sandbox_id));
+        }
+        let state = if sandbox_id == "failed" {
+            OpensandboxInstanceState::Failed
+        } else {
+            OpensandboxInstanceState::Running
+        };
+        Ok(OpensandboxDiagnosticContext {
+            sandbox_id: sandbox_id.to_string(),
+            state,
+            backend_identifiers: [
+                ("namespace".to_string(), "nuwax-e2b".to_string()),
+                ("podName".to_string(), format!("osb-{sandbox_id}")),
+                ("podUid".to_string(), "uid-1".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        })
+    }
+
+    /// 替身照核心的规则认 scope；正文按种类给一段固定文本，`sbx-long` 标记为已截断。
+    async fn diagnostics(
+        &self,
+        principal: &SandboxPrincipal,
+        sandbox_id: &str,
+        kind: OpensandboxDiagnosticKind,
+        scope: &str,
+    ) -> Result<OpensandboxDiagnosticContent, OpensandboxError> {
+        self.record(Call::Diagnostics {
+            tenant: principal.tenant_id().to_string(),
+            sandbox: sandbox_id.to_string(),
+            kind,
+            scope: scope.to_string(),
+        });
+        let supported: &[&str] = match kind {
+            OpensandboxDiagnosticKind::Logs => &["container", "all"],
+            OpensandboxDiagnosticKind::Events => &["runtime", "all"],
+        };
+        let normalized = scope.trim().to_lowercase();
+        if !supported.contains(&normalized.as_str()) {
+            return Err(OpensandboxError::new(
+                400,
+                codes::DIAGNOSTICS_SCOPE_UNSUPPORTED,
+                format!(
+                    "Unsupported {} diagnostics scope '{scope}'. Supported scopes: {}.",
+                    kind.as_str(),
+                    supported.join(", ")
+                ),
+            ));
+        }
+        if sandbox_id == "missing" {
+            return Err(OpensandboxError::not_found(sandbox_id));
+        }
+        if sandbox_id == "broken" {
+            return Err(OpensandboxError::new(
+                500,
+                codes::API_ERROR,
+                "Failed to read logs of sandbox 'broken'",
+            ));
+        }
+        let (text, warning) = match kind {
+            // `sbx-cjk`：正文带多字节字符，用来核对 contentLength 是字节数而不是字符数
+            OpensandboxDiagnosticKind::Logs if sandbox_id == "sbx-cjk" => (
+                "2026-11-29T10:00:00Z 沙箱日志\n",
+                "The current backend only contributes sandbox container logs to the all scope.",
+            ),
+            OpensandboxDiagnosticKind::Logs => (
+                "2026-11-29T10:00:00Z execd started\n",
+                "The current backend only contributes sandbox container logs to the all scope.",
+            ),
+            OpensandboxDiagnosticKind::Events => (
+                "[2026-11-29T10:00:00Z] Normal   Scheduled            Successfully assigned sandbox pod",
+                "The current backend only contributes runtime events to the all scope.",
+            ),
+        };
+        Ok(OpensandboxDiagnosticContent {
+            sandbox_id: sandbox_id.to_string(),
+            kind,
+            scope: normalized,
+            content: text.to_string(),
+            truncated: sandbox_id == "sbx-long",
+            warnings: (scope.ends_with("all"))
+                .then(|| warning.to_string())
+                .into_iter()
+                .collect(),
         })
     }
 }

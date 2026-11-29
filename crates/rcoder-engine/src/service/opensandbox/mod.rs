@@ -12,6 +12,7 @@
 
 mod create;
 mod credential;
+mod diagnostics;
 mod env_file;
 mod lifecycle;
 mod reaper;
@@ -25,7 +26,8 @@ use std::time::Duration;
 
 use shared_types::sandbox::{
     BOOTSTRAP_ONLY_PORT, OpensandboxApiKeyRecord, OpensandboxControl, OpensandboxCreateRequest,
-    OpensandboxDataPlane, OpensandboxEndpoint, OpensandboxError, OpensandboxInstanceRecord,
+    OpensandboxDataPlane, OpensandboxDiagnosticContent, OpensandboxDiagnosticContext,
+    OpensandboxDiagnosticKind, OpensandboxEndpoint, OpensandboxError, OpensandboxInstanceRecord,
     OpensandboxListQuery, OpensandboxPage, OpensandboxRoute, OpensandboxSandboxView,
     OpensandboxStore, OpensandboxTarget, SandboxPrincipal, SandboxStoreError, sha256_hex,
 };
@@ -362,6 +364,33 @@ impl OpensandboxControl for OpensandboxManager {
         port: u16,
     ) -> Result<OpensandboxEndpoint, OpensandboxError> {
         lifecycle::endpoint(self, principal, sandbox_id, port).await
+    }
+
+    async fn patch_metadata(
+        &self,
+        principal: &SandboxPrincipal,
+        sandbox_id: &str,
+        patch: &std::collections::BTreeMap<String, Option<String>>,
+    ) -> Result<OpensandboxSandboxView, OpensandboxError> {
+        lifecycle::patch_metadata(self, principal, sandbox_id, patch).await
+    }
+
+    async fn diagnostic_context(
+        &self,
+        principal: &SandboxPrincipal,
+        sandbox_id: &str,
+    ) -> Result<OpensandboxDiagnosticContext, OpensandboxError> {
+        diagnostics::context(self, principal, sandbox_id).await
+    }
+
+    async fn diagnostics(
+        &self,
+        principal: &SandboxPrincipal,
+        sandbox_id: &str,
+        kind: OpensandboxDiagnosticKind,
+        scope: &str,
+    ) -> Result<OpensandboxDiagnosticContent, OpensandboxError> {
+        diagnostics::content(self, principal, sandbox_id, kind, scope).await
     }
 }
 

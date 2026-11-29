@@ -33,6 +33,8 @@ pub mod codes {
     pub const INVALID_PARAMETER: &str = "SANDBOX::INVALID_PARAMETER";
     pub const API_NOT_SUPPORTED: &str = "SANDBOX::API_NOT_SUPPORTED";
     pub const INTERNAL_ERROR: &str = "SANDBOX::INTERNAL_ERROR";
+    /// 诊断接口的 scope 当前运行时不支持（上游 `services/diagnostics.py`）。
+    pub const DIAGNOSTICS_SCOPE_UNSUPPORTED: &str = "DIAGNOSTICS_SCOPE_UNSUPPORTED";
 }
 
 /// 仅用于 SDK 初始化的端口：endpoint 查询会成功并签发凭据，实际请求在本地回 400，不拨号。
@@ -153,6 +155,48 @@ pub struct OpensandboxEndpoint {
     pub credential: String,
 }
 
+/// 诊断内容的种类（上游 `DiagnosticKind`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpensandboxDiagnosticKind {
+    /// 沙箱主容器的日志。
+    Logs,
+    /// 运行平台的事件（这里是 K8s 事件）。
+    Events,
+}
+
+impl OpensandboxDiagnosticKind {
+    /// 响应里的 `kind`，也是报错文案里的那一个词。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Logs => "logs",
+            Self::Events => "events",
+        }
+    }
+}
+
+/// 诊断上下文（上游 `DiagnosticContextResponse`）：只读登记信息，不碰集群。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpensandboxDiagnosticContext {
+    pub sandbox_id: String,
+    /// 实例登记的状态；已终结的实例也查得到（事后排查用）。
+    pub state: OpensandboxInstanceState,
+    /// 运行后端用于定位这个沙箱的标识，键由后端定义（`namespace` / `podName` / `podUid`）。
+    pub backend_identifiers: BTreeMap<String, String>,
+}
+
+/// 诊断内容（上游 `DiagnosticResult`）：已经是截断之后的正文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpensandboxDiagnosticContent {
+    pub sandbox_id: String,
+    pub kind: OpensandboxDiagnosticKind,
+    /// 归一化之后（去首尾空白、转小写）的 scope。
+    pub scope: String,
+    pub content: String,
+    pub truncated: bool,
+    /// 关于完整性的非致命提示；空的不出现在响应里。
+    pub warnings: Vec<String>,
+}
+
 /// 协议无关的生命周期操作。
 #[async_trait]
 pub trait OpensandboxControl: Send + Sync {
@@ -193,6 +237,28 @@ pub trait OpensandboxControl: Send + Sync {
         sandbox_id: &str,
         port: u16,
     ) -> Result<OpensandboxEndpoint, OpensandboxError>;
+    /// RFC 7396 合并 metadata：非 `None` 增加 / 覆盖，`None` 删除，缺省不动。返回合并后的沙箱。
+    /// 只对 Running 的实例生效。
+    async fn patch_metadata(
+        &self,
+        principal: &SandboxPrincipal,
+        sandbox_id: &str,
+        patch: &BTreeMap<String, Option<String>>,
+    ) -> Result<OpensandboxSandboxView, OpensandboxError>;
+    /// 诊断上下文：只读登记信息，实例处于任何状态都能查。
+    async fn diagnostic_context(
+        &self,
+        principal: &SandboxPrincipal,
+        sandbox_id: &str,
+    ) -> Result<OpensandboxDiagnosticContext, OpensandboxError>;
+    /// 诊断内容。`scope` 是调用方给的原值；当前运行时不支持的 scope → 400。
+    async fn diagnostics(
+        &self,
+        principal: &SandboxPrincipal,
+        sandbox_id: &str,
+        kind: OpensandboxDiagnosticKind,
+        scope: &str,
+    ) -> Result<OpensandboxDiagnosticContent, OpensandboxError>;
 }
 
 /// 数据面路由：实际请求里的沙箱 id 与端口。

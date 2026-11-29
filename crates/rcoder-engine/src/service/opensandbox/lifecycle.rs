@@ -1,5 +1,7 @@
 //! 请求级生命周期：鉴权、查询、列表、销毁、续期、endpoint、数据面授权。
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use shared_types::sandbox::{
     BOOTSTRAP_ONLY_PORT, OpensandboxApiKeyRecord, OpensandboxEndpoint, OpensandboxError,
@@ -52,8 +54,9 @@ pub(super) async fn authenticate(
         })
 }
 
-/// 按主体读取非终态实例。不存在、已终态、属于别的租户，一律按不存在处理，不泄露存在性。
-async fn owned_record(
+/// 按主体读取实例，不限状态（诊断用：已终结的实例也要查得到定位信息）。
+/// 不存在、属于别的租户，一律按不存在处理，不泄露存在性。
+pub(super) async fn tenant_record(
     manager: &OpensandboxManager,
     principal: &SandboxPrincipal,
     sandbox_id: &str,
@@ -64,10 +67,104 @@ async fn owned_record(
         .await
         .map_err(store)?
         .ok_or_else(|| OpensandboxError::not_found(sandbox_id))?;
-    if record.tenant_id != principal.tenant_id() || record.desired_state.terminal() {
+    if record.tenant_id != principal.tenant_id() {
         return Err(OpensandboxError::not_found(sandbox_id));
     }
     Ok(record)
+}
+
+/// 按主体读取非终态实例。不存在、已终态、属于别的租户，一律按不存在处理，不泄露存在性。
+async fn owned_record(
+    manager: &OpensandboxManager,
+    principal: &SandboxPrincipal,
+    sandbox_id: &str,
+) -> Result<OpensandboxInstanceRecord, OpensandboxError> {
+    let record = tenant_record(manager, principal, sandbox_id).await?;
+    if record.desired_state.terminal() {
+        return Err(OpensandboxError::not_found(sandbox_id));
+    }
+    Ok(record)
+}
+
+fn not_running(sandbox_id: &str) -> OpensandboxError {
+    OpensandboxError::new(
+        409,
+        shared_types::sandbox::codes::INVALID_STATE,
+        format!("Sandbox '{sandbox_id}' is not running"),
+    )
+}
+
+/// 并发写一直抢不到版本号（回收器、别的请求）。
+fn changing(sandbox_id: &str) -> OpensandboxError {
+    OpensandboxError::new(
+        409,
+        shared_types::sandbox::codes::INVALID_STATE,
+        format!("Sandbox '{sandbox_id}' is changing state, retry"),
+    )
+}
+
+/// RFC 7396 合并：`None` 删除（键不存在时静默），其余增加 / 覆盖。
+fn merge_metadata(
+    current: &BTreeMap<String, String>,
+    patch: &BTreeMap<String, Option<String>>,
+) -> BTreeMap<String, String> {
+    let mut merged = current.clone();
+    for (key, value) in patch {
+        match value {
+            Some(value) => {
+                merged.insert(key.clone(), value.clone());
+            }
+            None => {
+                merged.remove(key);
+            }
+        }
+    }
+    merged
+}
+
+/// 改 metadata：合并在最新的一行上做，整体替换，CAS；并发写改了版本号就重读、重新合并。
+/// 合并后没有变化（空补丁、删一个不存在的键）不写库、不抬版本号。
+///
+/// 只对 Running 的实例生效。创建流程末尾的 `mark_running` 是单次 CAS，创建途中改元数据会让创建
+/// 无故失败；撤销中的实例写进去也没有意义（随后就终结）。
+pub(super) async fn patch_metadata(
+    manager: &OpensandboxManager,
+    principal: &SandboxPrincipal,
+    sandbox_id: &str,
+    patch: &BTreeMap<String, Option<String>>,
+) -> Result<OpensandboxSandboxView, OpensandboxError> {
+    let mut record = owned_record(manager, principal, sandbox_id).await?;
+    for attempt in 0..CAS_ATTEMPTS {
+        if record.desired_state != OpensandboxInstanceState::Running {
+            return Err(not_running(sandbox_id));
+        }
+        let merged = merge_metadata(&record.metadata, patch);
+        if merged == record.metadata {
+            return Ok(view(&record));
+        }
+        match manager
+            .store
+            .replace_metadata(sandbox_id, record.instance_revision, &merged)
+            .await
+        {
+            Ok(updated) => return Ok(view(&updated)),
+            // 并发的续期 / 别的补丁改了版本号：在最新的一行上重新合并。
+            Err(SandboxStoreError::Conflict(_)) if attempt + 1 < CAS_ATTEMPTS => {
+                record = manager
+                    .store
+                    .get_instance(sandbox_id)
+                    .await
+                    .map_err(store)?
+                    .ok_or_else(|| OpensandboxError::not_found(sandbox_id))?;
+                if record.tenant_id != principal.tenant_id() || record.desired_state.terminal() {
+                    return Err(OpensandboxError::not_found(sandbox_id));
+                }
+            }
+            Err(SandboxStoreError::Conflict(_)) => break,
+            Err(error) => return Err(store(error)),
+        }
+    }
+    Err(changing(sandbox_id))
 }
 
 pub(super) async fn get(
@@ -168,11 +265,7 @@ pub(super) async fn kill(
             Err(error) => return Err(store(error)),
         }
     }
-    Err(OpensandboxError::new(
-        409,
-        shared_types::sandbox::codes::INVALID_STATE,
-        format!("Sandbox '{sandbox_id}' is changing state, retry"),
-    ))
+    Err(changing(sandbox_id))
 }
 
 /// 按绝对时刻续期，可以缩短、维持或延长；不能越过创建时定下的 hard deadline。
@@ -184,11 +277,7 @@ pub(super) async fn renew_expiration(
 ) -> Result<DateTime<Utc>, OpensandboxError> {
     let mut record = owned_record(manager, principal, sandbox_id).await?;
     if record.desired_state != OpensandboxInstanceState::Running {
-        return Err(OpensandboxError::new(
-            409,
-            shared_types::sandbox::codes::INVALID_STATE,
-            format!("Sandbox '{sandbox_id}' is not running"),
-        ));
+        return Err(not_running(sandbox_id));
     }
     let Some(hard_deadline_us) = record.hard_deadline_us else {
         return Err(internal("running instance without a hard deadline"));
@@ -240,11 +329,7 @@ pub(super) async fn renew_expiration(
             Err(error) => return Err(store(error)),
         }
     }
-    Err(OpensandboxError::new(
-        409,
-        shared_types::sandbox::codes::INVALID_STATE,
-        format!("Sandbox '{sandbox_id}' is changing state, retry"),
-    ))
+    Err(changing(sandbox_id))
 }
 
 /// 签发代理凭据：`exp` 取实例的 hard deadline，撤销代次取当前值。
@@ -256,11 +341,7 @@ pub(super) async fn endpoint(
 ) -> Result<OpensandboxEndpoint, OpensandboxError> {
     let record = owned_record(manager, principal, sandbox_id).await?;
     if record.desired_state != OpensandboxInstanceState::Running {
-        return Err(OpensandboxError::new(
-            409,
-            shared_types::sandbox::codes::INVALID_STATE,
-            format!("Sandbox '{sandbox_id}' is not running"),
-        ));
+        return Err(not_running(sandbox_id));
     }
     if !manager.allowed_ports.contains(&port) && port != BOOTSTRAP_ONLY_PORT {
         return Err(OpensandboxError::invalid_parameter(format!(

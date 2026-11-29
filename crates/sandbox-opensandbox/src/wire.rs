@@ -1,4 +1,5 @@
-//! wire DTO 与映射：字段名、时间格式都与钉版 release-1.2.1 一致。
+//! wire DTO 与映射：字段名、时间格式都与钉版 release-1.2.1 一致（诊断三个接口对照的是
+//! rc.4 的 `specs/diagnostic-api.yml`，SDK 1.2.1 的诊断客户端就是按它生成的）。
 //!
 //! 上游的路由开了 `response_model_exclude_none`：值为 null 的字段不出现在响应里。
 
@@ -93,6 +94,44 @@ pub struct EndpointWire {
     pub headers: BTreeMap<String, String>,
 }
 
+/// 上游 `DiagnosticContextResponse`：定位沙箱所在的运行后端，不碰集群。
+#[derive(Debug, serde::Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticContextWire {
+    pub sandbox_id: String,
+    /// 上游的生命周期状态名；不可用时省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// 本平台恒为 `kubernetes`。
+    pub backend_type: String,
+    /// 后端自定义的标识：`namespace`、`podName`，拿到 uid 之后还有 `podUid`。
+    pub backend_identifiers: BTreeMap<String, String>,
+}
+
+/// 上游 `DiagnosticContentResponse`：诊断正文的描述。本平台一律内联（`delivery: inline`）。
+#[derive(Debug, serde::Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticContentWire {
+    pub sandbox_id: String,
+    /// `logs` 或 `events`。
+    pub kind: String,
+    /// 归一化之后的 scope（去首尾空白、小写）。
+    pub scope: String,
+    /// 恒为 `inline`。
+    pub delivery: &'static str,
+    /// 恒为 `text/plain; charset=utf-8`。
+    pub content_type: &'static str,
+    /// 纯文本正文。行数有上限（日志 100 行、事件 50 行），不是完整内容。
+    pub content: String,
+    /// 正文的 UTF-8 字节数。
+    pub content_length: usize,
+    /// 正文是否被截断。
+    pub truncated: bool,
+    /// 关于完整性的非致命提示；没有时不出现。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 /// create 请求体里用得到的部分（只作文档；解码与校验在 `validation` 里手工做）。
 #[derive(Debug, serde::Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -134,7 +173,7 @@ pub(crate) fn rfc3339(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(seconds_format, true)
 }
 
-fn wire_state(state: OpensandboxInstanceState) -> &'static str {
+pub(crate) fn wire_state(state: OpensandboxInstanceState) -> &'static str {
     match state {
         OpensandboxInstanceState::Pending => "Pending",
         OpensandboxInstanceState::Running => "Running",
@@ -241,6 +280,22 @@ pub(crate) fn query_bool(raw: &str, name: &str, issues: &mut Issues) -> Option<b
                 "bool_parsing",
                 "Input should be a valid boolean, unable to parse input as a boolean",
             );
+            None
+        }
+    }
+}
+
+/// 必填的字符串查询参数（上游 `scope: str = Query(...)`）：没带 → 422 `missing`；
+/// 重复出现时取最后一个（与标量查询参数的取法一致）。
+pub(crate) fn required_query(
+    pairs: &[(String, String)],
+    name: &str,
+    issues: &mut Issues,
+) -> Option<String> {
+    match pairs.iter().rev().find(|(key, _)| key == name) {
+        Some((_, value)) => Some(value.clone()),
+        None => {
+            issues.push_typed(&["query", name], "missing", "Field required");
             None
         }
     }

@@ -14,9 +14,10 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use shared_types::sandbox::{API_KEY_HEADER, OpensandboxControl, OpensandboxDataPlane, codes};
 
+use crate::diagnostics as diag;
 use crate::error::{core_error, error};
 use crate::handlers as osb;
 
@@ -127,6 +128,22 @@ pub fn routes(deps: OpensandboxDeps) -> Router {
             get(osb::get_endpoint),
         )
         .route("/v1/metrics/events", post(osb::metrics_events))
+        .route(
+            "/v1/sandboxes/{sandbox_id}/metadata",
+            patch(osb::patch_metadata),
+        )
+        .route(
+            "/v1/sandboxes/{sandbox_id}/diagnostics/context",
+            get(diag::context),
+        )
+        .route(
+            "/v1/sandboxes/{sandbox_id}/diagnostics/logs",
+            get(diag::logs),
+        )
+        .route(
+            "/v1/sandboxes/{sandbox_id}/diagnostics/events",
+            get(diag::events),
+        )
         .fallback(osb::not_supported)
         .layer(axum::middleware::from_fn(echo_request_id))
         .layer(axum::middleware::from_fn_with_state(

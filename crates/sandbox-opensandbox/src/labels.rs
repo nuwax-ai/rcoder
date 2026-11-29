@@ -1,5 +1,5 @@
 //! metadata 的校验规则：上游把 metadata 当 Kubernetes label 用（`services/validators.py` 的
-//! `ensure_metadata_labels`），文案与字符集照搬。本平台的 metadata 落在自己的库里，不上 label，
+//! `ensure_metadata_labels`，合并补丁另有一层 `_validate_metadata_patch`），文案与字符集照搬。本平台的 metadata 落在自己的库里，不上 label，
 //! 但对调用方的约束与上游一致。
 
 use std::collections::BTreeMap;
@@ -93,4 +93,26 @@ pub(crate) fn check_metadata(metadata: &BTreeMap<String, String>) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// metadata 合并补丁的校验（上游 `_validate_metadata_patch`）：保留前缀的键带了就拒，值为 `null`
+/// （删除）也一样；只校验要写入的值，`null` 的不看字符集。
+pub(crate) fn check_metadata_patch(
+    patch: &BTreeMap<String, Option<String>>,
+) -> Result<(), Rejected> {
+    for key in patch.keys() {
+        if key.starts_with(RESERVED_LABEL_PREFIX) {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                codes::INVALID_METADATA_LABEL,
+                format!("Metadata key '{key}' is reserved (system-managed label prefix)."),
+            )
+            .into());
+        }
+    }
+    let additions: BTreeMap<String, String> = patch
+        .iter()
+        .filter_map(|(key, value)| value.as_ref().map(|value| (key.clone(), value.clone())))
+        .collect();
+    check_metadata(&additions)
 }

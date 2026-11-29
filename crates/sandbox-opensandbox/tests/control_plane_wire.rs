@@ -955,7 +955,8 @@ async fn everything_else_under_v1_is_not_supported() {
         ("POST", "/v1/sandboxes/sbx-1/resume"),
         ("POST", "/v1/sandboxes/sbx-1/snapshots"),
         ("PUT", "/v1/sandboxes/sbx-1/networkpolicy"),
-        ("PATCH", "/v1/sandboxes/sbx-1/metadata"),
+        ("GET", "/v1/sandboxes/sbx-1/credential-vault"),
+        ("GET", "/v1/sandboxes/sbx-1/diagnostics/inspect"),
         ("GET", "/v1/snapshots"),
     ] {
         let wire = call(address, method, target, None).await;

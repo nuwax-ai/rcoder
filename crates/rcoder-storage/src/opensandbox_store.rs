@@ -510,6 +510,37 @@ impl OpensandboxStore for PgOpensandboxStore {
         .await
     }
 
+    async fn replace_metadata(
+        &self,
+        sandbox_id: &str,
+        expected_revision: i64,
+        metadata: &std::collections::BTreeMap<String, String>,
+    ) -> Result<OpensandboxInstanceRecord, SandboxStoreError> {
+        let sandbox_id = sandbox_id.to_string();
+        let metadata_json = serde_json::to_string(metadata)
+            .map_err(|error| SandboxStoreError::Corrupt(format!("metadata json: {error}")))?;
+        self.run(move |tx| {
+            let sandbox_id = sandbox_id.clone();
+            Box::pin(async move {
+                let count = toasty::sql::statement(
+                    "UPDATE opensandbox_instances SET metadata_json=$1,instance_revision=instance_revision+1,updated_at_us=$2 WHERE sandbox_id=$3 AND instance_revision=$4 AND desired_state='running'",
+                )
+                .bind(metadata_json)
+                .bind(now_us())
+                .bind(&sandbox_id)
+                .bind(expected_revision)
+                .exec(tx)
+                .await
+                .map_err(unavailable)?;
+                if count != 1 {
+                    return Err(conflict(&sandbox_id, expected_revision));
+                }
+                read_back(tx, &sandbox_id).await
+            })
+        })
+        .await
+    }
+
     async fn revoke(
         &self,
         sandbox_id: &str,

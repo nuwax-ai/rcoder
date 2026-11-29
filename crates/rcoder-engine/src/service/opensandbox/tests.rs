@@ -5,8 +5,10 @@
 mod config_tests;
 mod create_tests;
 mod dataplane_tests;
+mod diagnostics_tests;
 mod fakes;
 mod lifecycle_tests;
+mod metadata_tests;
 mod reaper_tests;
 
 use std::sync::Arc;

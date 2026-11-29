@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use shared_types::sandbox::{OpensandboxCreateRequest, codes};
 
 use crate::error::{Issues, Rejected, error, not_implemented, unsupported};
-use crate::labels::check_metadata;
+use crate::labels::{check_metadata, check_metadata_patch};
 use crate::quantity::{cpu_millicores, memory_mib};
 
 /// 本平台只跑这一个 entrypoint：沙箱里不由镜像启动业务进程，业务都经 execd 的接口执行。
@@ -460,6 +460,40 @@ pub(crate) fn parse_renew(body: &Value) -> Result<DateTime<Utc>, Rejected> {
             Err(issues.rejected())
         }
     }
+}
+
+/// metadata 合并补丁的请求体（上游 `Dict[str, Optional[str]]`）：值是字符串或 null。
+/// 语法问题 → 422；保留前缀的键、不合法的键值 → 400（与 create 的 metadata 同一套规则）。
+/// 与 FastAPI 的一处差异：类型错误的报告顺序是按键排序，不是请求体里的出现顺序。
+pub(crate) fn parse_metadata_patch(
+    body: &Value,
+) -> Result<BTreeMap<String, Option<String>>, Rejected> {
+    let mut issues = Issues::default();
+    let Value::Object(map) = body else {
+        issues.push_typed(&["body"], "dict_type", "Input should be a valid dictionary");
+        return Err(issues.rejected());
+    };
+    let mut patch = BTreeMap::new();
+    for (key, value) in map {
+        match value {
+            Value::String(text) => {
+                patch.insert(key.clone(), Some(text.clone()));
+            }
+            Value::Null => {
+                patch.insert(key.clone(), None);
+            }
+            _ => issues.push_typed(
+                &["body", key],
+                "string_type",
+                "Input should be a valid string",
+            ),
+        }
+    }
+    if !issues.is_empty() {
+        return Err(issues.rejected());
+    }
+    check_metadata_patch(&patch)?;
+    Ok(patch)
 }
 
 /// RFC 3339（任意时区偏移、任意小数精度）；不带偏移的按 UTC（pydantic 的做法）。

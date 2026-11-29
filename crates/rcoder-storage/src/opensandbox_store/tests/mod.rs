@@ -3,6 +3,8 @@
 //! 需要可破坏的 PG（`RCODER_PG_TEST_DSN`）；未设置时跳过，CI 的 postgres service 下真跑。
 //! 每个用例一套私有 schema，可并发、可反复跑。
 
+use std::collections::BTreeMap;
+
 use shared_types::sandbox::{
     OpensandboxApiKeyRecord, OpensandboxInstanceRecord, OpensandboxInstanceState, OpensandboxStore,
     OpensandboxTemplateSpec, SandboxStore, SandboxStoreError,
@@ -393,6 +395,89 @@ async fn instance_lifecycle_is_cas_guarded() {
         fixture.state("sbx1").await.desired_state,
         OpensandboxInstanceState::Terminated
     );
+    fixture.cleanup().await;
+}
+
+/// metadata 整体替换（合并补丁的落库）：CAS，仅 Running，版本号 +1。
+#[tokio::test]
+async fn metadata_replacement_is_cas_guarded_and_only_for_running_rows() {
+    let Some(dsn) = test_support::test_dsn().await else {
+        return;
+    };
+    let fixture = Fixture::seeded(&dsn, "metadata").await;
+    let inserted = fixture
+        .store
+        .insert_instance(&Fixture::instance("sbx1", "tenant-a"))
+        .await
+        .unwrap();
+    let metadata = BTreeMap::from([("project".to_string(), "new".to_string())]);
+
+    // 创建中：不收
+    assert_conflict(
+        fixture
+            .store
+            .replace_metadata("sbx1", inserted.instance_revision, &metadata)
+            .await,
+        "创建中改元数据",
+    );
+    assert_eq!(fixture.state("sbx1").await.metadata["team"], "core");
+
+    fixture
+        .store
+        .mark_running(
+            "sbx1",
+            inserted.instance_revision,
+            Some("uid-1"),
+            NOW + 1,
+            NOW + 600_000_000,
+        )
+        .await
+        .unwrap();
+    let running = fixture.state("sbx1").await;
+
+    let updated = fixture
+        .store
+        .replace_metadata("sbx1", running.instance_revision, &metadata)
+        .await
+        .unwrap();
+    assert_eq!(
+        updated.metadata, metadata,
+        "整体替换：team 没了，只剩 project"
+    );
+    assert_eq!(updated.instance_revision, running.instance_revision + 1);
+
+    // 过期版本号：冲突，行不动
+    assert_conflict(
+        fixture
+            .store
+            .replace_metadata("sbx1", running.instance_revision, &BTreeMap::new())
+            .await,
+        "过期版本号",
+    );
+    assert_eq!(fixture.state("sbx1").await.metadata, metadata);
+
+    // 清空也是一次合法替换
+    let cleared = fixture
+        .store
+        .replace_metadata("sbx1", updated.instance_revision, &BTreeMap::new())
+        .await
+        .unwrap();
+    assert!(cleared.metadata.is_empty());
+
+    // 撤销之后不再收
+    let revoked = fixture
+        .store
+        .revoke("sbx1", cleared.instance_revision, None)
+        .await
+        .unwrap();
+    assert_conflict(
+        fixture
+            .store
+            .replace_metadata("sbx1", revoked.instance_revision, &metadata)
+            .await,
+        "撤销后改元数据",
+    );
+    assert!(fixture.state("sbx1").await.metadata.is_empty());
     fixture.cleanup().await;
 }
 

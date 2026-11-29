@@ -2,6 +2,7 @@
 //!
 //! 响应的字段名、状态码、错误体与钉版 release-1.2.1 一致；有意不同的地方写在对应的 handler 上。
 //! handler 只经门面契约（`shared_types::sandbox` 的窄 trait）接触核心；鉴权在 [`crate::routes`]。
+//! 诊断三个接口在 [`crate::diagnostics`]。
 
 use std::collections::BTreeMap;
 
@@ -17,7 +18,7 @@ use crate::error::{
     ErrorBody, Issues, ValidationBody, core_error, error, json_body, not_implemented, unsupported,
 };
 use crate::routes::OpensandboxDeps;
-use crate::validation::{parse_create, parse_renew};
+use crate::validation::{parse_create, parse_metadata_patch, parse_renew};
 use crate::wire::{
     CreateResponseWire, CreateSandboxBody, EndpointWire, ListResponseWire, PaginationWire,
     RenewResponseWire, SandboxWire, metadata_filter, pagination, query_bool, query_pairs, rfc3339,
@@ -257,6 +258,54 @@ pub async fn renew_expiration(
             expires_at: rfc3339(effective),
         })
         .into_response(),
+        Err(error) => core_error(error),
+    }
+}
+
+#[utoipa::path(
+    patch,
+    path = "/v1/sandboxes/{sandbox_id}/metadata",
+    tag = "opensandbox-sandbox",
+    operation_id = "opensandbox_patch_metadata",
+    params(
+        ("sandbox_id" = String, Path, description = "沙箱 id"),
+        ("OPEN-SANDBOX-API-KEY" = String, Header, description = "平台签发的 API key"),
+    ),
+    request_body = std::collections::BTreeMap<String, Option<String>>,
+    responses(
+        (status = 200, description = "合并之后的沙箱", body = SandboxWire),
+        (status = 400, description = "键在保留前缀之下（值为 null 也要拒），或要写入的键值不满足 Kubernetes label 规则", body = ErrorBody),
+        (status = 401, description = "缺少或无效的 API key", body = ErrorBody),
+        (status = 404, description = "沙箱不存在、已终结，或不属于当前 key 的租户", body = ErrorBody),
+        (status = 409, description = "实例不在 Running（创建中、撤销中），或并发写一直抢不到；稍后重试", body = ErrorBody),
+        (status = 422, description = "请求体不是 JSON 对象，或值不是字符串 / null", body = ValidationBody),
+    )
+)]
+/// RFC 7396 合并：非 null 增加 / 覆盖，null 删除（键不存在时静默），缺省不动。
+///
+/// 与上游的两处不同：只对 Running 的实例生效（上游不看状态）；并发写有 CAS 保护，
+/// 不会像上游的 K8s 后端那样把另一个 PATCH 刚改的值盖回去。
+pub async fn patch_metadata(
+    State(deps): State<OpensandboxDeps>,
+    Extension(principal): Extension<SandboxPrincipal>,
+    Path(sandbox_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let value = match json_body(&body) {
+        Ok(value) => value,
+        Err(rejected) => return rejected.into_response(),
+    };
+    let patch = match parse_metadata_patch(&value) {
+        Ok(patch) => patch,
+        Err(rejected) => return rejected.into_response(),
+    };
+    match deps
+        .core
+        .control
+        .patch_metadata(&principal, &sandbox_id, &patch)
+        .await
+    {
+        Ok(view) => Json(sandbox_wire(&view)).into_response(),
         Err(error) => core_error(error),
     }
 }
