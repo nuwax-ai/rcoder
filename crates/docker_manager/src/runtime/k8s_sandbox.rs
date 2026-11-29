@@ -289,6 +289,11 @@ impl SandboxK8s {
         &self.namespace
     }
 
+    /// 诊断读取（日志、事件）在 [`super::k8s_sandbox_diagnostics`] 里，经这里拿 client 与 namespace。
+    pub(super) fn api_handle(&self) -> (&Client, &str) {
+        (&self.client, &self.namespace)
+    }
+
     /// 创建 CephFS PVC（RWX，多沙箱可并发挂载）。
     pub async fn create_pvc(
         &self,
