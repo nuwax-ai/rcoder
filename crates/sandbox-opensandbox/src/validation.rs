@@ -159,7 +159,7 @@ pub(crate) fn parse_create(body: &Value) -> Result<CreateFields, Rejected> {
         issues.push_typed(
             &["body"],
             "model_attributes_type",
-            "Input should be a valid dictionary or object",
+            "Input should be a valid dictionary or object to extract fields from",
         );
         return Err(issues.rejected());
     };
@@ -428,7 +428,7 @@ pub(crate) fn parse_renew(body: &Value) -> Result<DateTime<Utc>, Rejected> {
         issues.push_typed(
             &["body"],
             "model_attributes_type",
-            "Input should be a valid dictionary or object",
+            "Input should be a valid dictionary or object to extract fields from",
         );
         return Err(issues.rejected());
     };

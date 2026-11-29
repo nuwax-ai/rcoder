@@ -14,8 +14,7 @@ use shared_types::sandbox::{OpensandboxListQuery, SECURE_ACCESS_HEADER, SandboxP
 use utoipa::ToSchema;
 
 use crate::error::{
-    ErrorBody, Issues, ValidationBody, core_error, error, invalid_json, not_implemented,
-    unsupported,
+    ErrorBody, Issues, ValidationBody, core_error, error, json_body, not_implemented, unsupported,
 };
 use crate::routes::OpensandboxDeps;
 use crate::validation::{parse_create, parse_renew};
@@ -26,11 +25,6 @@ use crate::wire::{
 };
 
 // ---------------------------------------------------------------- handlers
-
-/// `None` = 不是合法 JSON。
-fn json_body(body: &Bytes) -> Option<serde_json::Value> {
-    serde_json::from_slice(body).ok()
-}
 
 #[utoipa::path(
     post,
@@ -56,8 +50,9 @@ pub async fn create_sandbox(
     Extension(principal): Extension<SandboxPrincipal>,
     body: Bytes,
 ) -> Response {
-    let Some(value) = json_body(&body) else {
-        return invalid_json();
+    let value = match json_body(&body) {
+        Ok(value) => value,
+        Err(rejected) => return rejected.into_response(),
     };
     let fields = match parse_create(&value) {
         Ok(fields) => fields,
@@ -244,8 +239,9 @@ pub async fn renew_expiration(
     Path(sandbox_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let Some(value) = json_body(&body) else {
-        return invalid_json();
+    let value = match json_body(&body) {
+        Ok(value) => value,
+        Err(rejected) => return rejected.into_response(),
     };
     let expires_at = match parse_renew(&value) {
         Ok(at) => at,

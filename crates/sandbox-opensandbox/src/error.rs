@@ -120,9 +120,25 @@ impl From<Response> for Rejected {
     }
 }
 
-/// 请求体不是合法 JSON（FastAPI 同款 422）。
-pub(crate) fn invalid_json() -> Response {
+/// 必填的请求体（FastAPI 的 `Body(...)`）：没带或就是 `null` → `missing`；不是合法 JSON → `json_invalid`。
+/// 有意近似的一处：`json_invalid` 的位置不带出错字符的下标（pydantic 给的是 `["body", <下标>]`）。
+pub(crate) fn json_body(body: &[u8]) -> Result<serde_json::Value, Rejected> {
+    if body.is_empty() {
+        return Err(missing_body());
+    }
+    match serde_json::from_slice(body) {
+        Ok(serde_json::Value::Null) => Err(missing_body()),
+        Ok(value) => Ok(value),
+        Err(_) => {
+            let mut issues = Issues::default();
+            issues.push_typed(&["body"], "json_invalid", "JSON decode error");
+            Err(issues.rejected())
+        }
+    }
+}
+
+fn missing_body() -> Rejected {
     let mut issues = Issues::default();
-    issues.push_typed(&["body"], "json_invalid", "JSON decode error");
-    issues.into_response()
+    issues.push_typed(&["body"], "missing", "Field required");
+    issues.rejected()
 }

@@ -196,6 +196,7 @@ pub(crate) fn form_decode(value: &str) -> String {
 
 /// 分页参数（上游 `page: int = Query(1, ge=1)`、`pageSize: int = Query(20, ge=1, le=200)`）。
 /// 不合法时记一笔并返回缺省值：调用方见到问题就不会再往下走。
+/// 重复出现时取最后一个（Starlette 对标量查询参数的取法）。
 pub(crate) fn pagination(
     pairs: &[(String, String)],
     name: &str,
@@ -203,7 +204,7 @@ pub(crate) fn pagination(
     maximum: u32,
     issues: &mut Issues,
 ) -> u32 {
-    let Some((_, raw)) = pairs.iter().find(|(key, _)| key == name) else {
+    let Some((_, raw)) = pairs.iter().rev().find(|(key, _)| key == name) else {
         return default;
     };
     match raw.parse::<i64>() {
@@ -248,7 +249,7 @@ pub(crate) fn query_bool(raw: &str, name: &str, issues: &mut Issues) -> Option<b
 /// 上游：`metadata` 是一段 `k=v&k2=v2`；有解析不了的段（没有 `=`）回 400。
 /// `Err` 里是解析不了的那一段。
 pub(crate) fn metadata_filter(pairs: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
-    let Some((_, raw)) = pairs.iter().find(|(key, _)| key == "metadata") else {
+    let Some((_, raw)) = pairs.iter().rev().find(|(key, _)| key == "metadata") else {
         return Ok(Vec::new());
     };
     let mut filters = Vec::new();

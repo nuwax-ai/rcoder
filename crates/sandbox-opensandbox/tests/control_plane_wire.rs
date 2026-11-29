@@ -287,7 +287,23 @@ async fn create_reports_schema_problems_the_way_fastapi_does() {
     // 不是对象
     let array = create(address, "[1, 2]").await;
     assert_eq!(array.status, 422);
-    assert_eq!(detail(&array)[0].0, "body");
+    assert_eq!(
+        detail(&array),
+        vec![(
+            "body".to_string(),
+            "Input should be a valid dictionary or object to extract fields from".to_string()
+        )]
+    );
+    // 必填的请求体没带，或就是 null：FastAPI 报的是 missing，不是类型错误
+    for body in [None, Some("null")] {
+        let absent = call(address, "POST", "/v1/sandboxes", body).await;
+        assert_eq!(absent.status, 422, "body = {body:?}");
+        assert_eq!(
+            detail(&absent),
+            vec![("body".to_string(), "Field required".to_string())],
+            "body = {body:?}"
+        );
+    }
     // 类型不对：一次报全，并指到具体字段
     let typed = create(
         address,
@@ -688,6 +704,21 @@ async fn renew_validates_its_body_like_upstream() {
     .await;
     assert_eq!(detail(&not_a_time)[0].0, "body.expiresAt");
     assert_eq!(not_a_time.status, 422);
+    for body in [None, Some("null")] {
+        let absent = call(
+            address,
+            "POST",
+            "/v1/sandboxes/sbx-6/renew-expiration",
+            body,
+        )
+        .await;
+        assert_eq!(absent.status, 422, "body = {body:?}");
+        assert_eq!(
+            detail(&absent),
+            vec![("body".to_string(), "Field required".to_string())],
+            "body = {body:?}"
+        );
+    }
     assert!(
         core.calls()
             .iter()
@@ -760,7 +791,7 @@ async fn list_passes_filters_and_pagination_through_and_echoes_the_page() {
 
 #[tokio::test]
 async fn list_rejects_bad_pagination_and_malformed_metadata_filters() {
-    let (address, _) = app().await;
+    let (address, core) = app().await;
     for (query, loc) in [
         ("page=0", "query.page"),
         ("page=abc", "query.page"),
@@ -771,6 +802,17 @@ async fn list_rejects_bad_pagination_and_malformed_metadata_filters() {
         assert_eq!(wire.status, 422, "{query}");
         assert_eq!(detail(&wire)[0].0, loc, "{query}");
     }
+    // 标量查询参数重复出现时取最后一个（Starlette 的取法）：前面那个不合法也不看
+    let duplicated = call(address, "GET", "/v1/sandboxes?page=abc&page=3", None).await;
+    assert_eq!(duplicated.status, 200, "{}", duplicated.body);
+    assert!(matches!(
+        &core.calls()[1],
+        Call::List { query, .. } if query.page == 3
+    ));
+    let bad_last = call(address, "GET", "/v1/sandboxes?page=3&page=abc", None).await;
+    assert_eq!(bad_last.status, 422);
+    assert_eq!(detail(&bad_last)[0].0, "query.page");
+
     let malformed = call(
         address,
         "GET",
