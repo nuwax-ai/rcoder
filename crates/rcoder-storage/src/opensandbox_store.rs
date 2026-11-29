@@ -219,6 +219,50 @@ async fn current_revision_spec(
     Ok(Some(template_spec(row)))
 }
 
+/// 落一条修订行并核对它。修订行不可变：同号已存在时内容必须一致（幂等重放）；
+/// 不一致说明配置改了却没升修订号——报冲突，而不是沿用旧行把改动静默吞掉
+/// （换镜像忘升修订号时，沙箱会一直用旧镜像，且没有任何报错）。
+async fn seed_template_revision(
+    tx: &mut dyn Executor,
+    spec: &OpensandboxTemplateSpec,
+) -> Result<(), SandboxStoreError> {
+    toasty::sql::statement(
+        "INSERT INTO opensandbox_template_revisions(template_id,revision,image,image_digest,execd_port,runtime_class,default_cpu_millicores,default_memory_mib,max_cpu_millicores,max_memory_mib,ttl_max_seconds,created_at_us) \
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(template_id,revision) DO NOTHING",
+    )
+    .bind(&spec.template_id)
+    .bind(spec.revision)
+    .bind(&spec.image)
+    .bind_typed(spec.image_digest.as_deref(), Type::Text)
+    .bind(spec.execd_port)
+    .bind_typed(spec.runtime_class.as_deref(), Type::Text)
+    .bind(spec.default_cpu_millicores)
+    .bind(spec.default_memory_mib)
+    .bind(spec.max_cpu_millicores)
+    .bind(spec.max_memory_mib)
+    .bind(spec.ttl_max_seconds)
+    .bind(now_us())
+    .exec(tx)
+    .await
+    .map_err(unavailable)?;
+    let stored = OpensandboxTemplateRevision::filter_by_template_id(&spec.template_id)
+        .exec(tx)
+        .await
+        .map_err(unavailable)?
+        .into_iter()
+        .find(|row| row.revision == spec.revision)
+        .ok_or_else(|| {
+            SandboxStoreError::Corrupt(format!(
+                "template {:?} revision {} is missing right after its seed insert",
+                spec.template_id, spec.revision
+            ))
+        })?;
+    if let Some(drift) = spec.drift_from(&template_spec(stored)) {
+        return Err(SandboxStoreError::Conflict(drift));
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl OpensandboxStore for PgOpensandboxStore {
     /// 冲突时只跟随配置更新凭据本身（`key_hash` 与其派生的 `public_prefix`）：
@@ -258,27 +302,8 @@ impl OpensandboxStore for PgOpensandboxStore {
         let spec = spec.clone();
         self.run(move |tx| {
             Box::pin(async move {
+                seed_template_revision(tx, &spec).await?;
                 let now = now_us();
-                // 修订行不可变：同号冲突即跳过。
-                toasty::sql::statement(
-                    "INSERT INTO opensandbox_template_revisions(template_id,revision,image,image_digest,execd_port,runtime_class,default_cpu_millicores,default_memory_mib,max_cpu_millicores,max_memory_mib,ttl_max_seconds,created_at_us) \
-                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(template_id,revision) DO NOTHING",
-                )
-                .bind(&spec.template_id)
-                .bind(spec.revision)
-                .bind(&spec.image)
-                .bind_typed(spec.image_digest.as_deref(), Type::Text)
-                .bind(spec.execd_port)
-                .bind_typed(spec.runtime_class.as_deref(), Type::Text)
-                .bind(spec.default_cpu_millicores)
-                .bind(spec.default_memory_mib)
-                .bind(spec.max_cpu_millicores)
-                .bind(spec.max_memory_mib)
-                .bind(spec.ttl_max_seconds)
-                .bind(now)
-                .exec(tx)
-                .await
-                .map_err(unavailable)?;
                 // 头行：配置是唯一事实源。
                 toasty::sql::statement(
                     "INSERT INTO opensandbox_templates(template_id,current_revision,enabled,created_at_us,updated_at_us) \

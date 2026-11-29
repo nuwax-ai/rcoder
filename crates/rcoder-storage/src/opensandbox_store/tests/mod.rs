@@ -17,10 +17,11 @@ const NOW: i64 = 1_700_000_000_000_000;
 
 /// 建一个私有 schema 并返回它的名字。名字带用例标签：同一用例上次运行失败时
 /// 没走到清理，留下的 schema 这次先清掉，免得在共享的测试库里越积越多。
-/// nextest 每个用例一个进程，同一用例不会和自己并发，所以按标签清是安全的。
+/// nextest 每个用例一个进程，同一用例不会和自己并发，所以按标签清是安全的——前提是
+/// 只清自己标签的：模式锚定到"标签 + 恰好 32 位十六进制"，标签 `a_b` 不会把并发用例的
+/// `a_b_c_…` 当成自己的残留删掉（删掉的话，对方初始化到一半就没了 schema）。
 async fn fresh_schema(dsn: &str, label: &str) -> String {
-    // 标签是测试代码里的字面量：只许小写字母、数字、下划线，直接拼进 SQL。查系统表有两处
-    // 驱动做不了类型推断，都要绕开：`LIKE` 的绑定参数，以及 `nspname` 的 `name` 类型（转成 text）。
+    // 标签是测试代码里的字面量：只许小写字母、数字、下划线，直接拼进 SQL。
     assert!(
         label
             .bytes()
@@ -28,9 +29,16 @@ async fn fresh_schema(dsn: &str, label: &str) -> String {
         "invalid schema label {label:?}"
     );
     let prefix = format!("opensandbox_store_{label}_");
+    // 名字必须原样放得下：PG 把超过 63 字节的标识符悄悄截断（只有一条 NOTICE），
+    // 截断后的名字与下面的模式对不上，残留就永远清不掉了。
+    assert!(
+        prefix.len() + 32 <= 63,
+        "schema label {label:?} is too long for the schema name"
+    );
     let mut admin = toasty::Db::builder().connect(dsn).await.unwrap();
+    // 查系统表有两处驱动做不了类型推断，都要绕开：模式的绑定参数，以及 `nspname` 的 `name` 类型（转成 text）。
     let stale = toasty::sql::query(format!(
-        "SELECT nspname::text FROM pg_namespace WHERE nspname LIKE '{prefix}%'"
+        "SELECT nspname::text FROM pg_namespace WHERE nspname::text ~ '^{prefix}[0-9a-f]{{32}}$'"
     ))
     .exec(&mut admin)
     .await
@@ -543,7 +551,7 @@ async fn a_pending_instance_can_be_revoked_with_a_failure_reason() {
     let Some(dsn) = test_support::test_dsn().await else {
         return;
     };
-    let fixture = Fixture::seeded(&dsn, "pending_revoke").await;
+    let fixture = Fixture::seeded(&dsn, "pend_revoke").await;
     fixture
         .store
         .insert_instance(&Fixture::instance("sbx1", "tenant-a"))

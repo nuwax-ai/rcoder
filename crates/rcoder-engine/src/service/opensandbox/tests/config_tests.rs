@@ -273,3 +273,112 @@ async fn seeding_follows_the_configuration_and_can_be_repeated() {
         (400, codes::INVALID_PARAMETER)
     );
 }
+
+/// 配置改了镜像却没升修订号：种子报冲突，错误里带配置路径、修订号与两边的内容。
+/// 以前这一步被静默吞掉，沙箱会一直起旧镜像。
+#[tokio::test]
+async fn seeding_refuses_a_changed_template_that_kept_its_revision() {
+    let mut config = Harness::config(5, 1);
+    let h = Harness::with_config(config.clone()).await;
+
+    // 第一条改了镜像没升修订号；第二条本来是合法的启停变更
+    config.templates[0].image = "registry/other:image:v9".to_string();
+    config.templates[1].enabled = true;
+    let error = h
+        .reassemble(&config)
+        .seed_registry(&config)
+        .await
+        .expect_err("image changed without a revision bump");
+    assert!(
+        error.starts_with("opensandbox_sandbox.templates: \"osb-base\":"),
+        "{error}"
+    );
+    assert!(error.contains("revision 1 is immutable"), "{error}");
+    assert!(
+        error.contains(&format!(
+            "image: configuration \"registry/other:image:v9\", database \"{IMAGE}\""
+        )),
+        "{error}"
+    );
+    assert!(
+        error.ends_with("bump the template revision to publish the change"),
+        "{error}"
+    );
+
+    // 这一条没动：模板还是原来的镜像。排在它后面的模板也没被种进去
+    let base = h
+        .store
+        .get_template("osb-base")
+        .await
+        .unwrap()
+        .expect("revision 1 is untouched");
+    assert_eq!((base.revision, base.image.as_str()), (1, IMAGE));
+    assert!(h.store.get_template("osb-off").await.unwrap().is_none());
+
+    // 升了修订号才生效，后面的模板跟着种进去
+    config.templates[0].revision = 2;
+    h.reassemble(&config)
+        .seed_registry(&config)
+        .await
+        .expect("new revision");
+    let current = h
+        .store
+        .get_template("osb-base")
+        .await
+        .unwrap()
+        .expect("enabled template");
+    assert_eq!(
+        (current.revision, current.image.as_str()),
+        (2, "registry/other:image:v9")
+    );
+    assert!(h.store.get_template("osb-off").await.unwrap().is_some());
+}
+
+/// 头行跟着配置走：同号同内容只翻启停、不报冲突；回退到历史修订也生效。
+#[tokio::test]
+async fn seeding_moves_the_head_without_touching_revisions() {
+    let mut config = Harness::config(5, 1);
+    config.templates.truncate(1);
+    let h = Harness::with_config(config.clone()).await;
+
+    config.templates[0].enabled = false;
+    h.reassemble(&config)
+        .seed_registry(&config)
+        .await
+        .expect("same content, disabled");
+    assert!(h.store.get_template("osb-base").await.unwrap().is_none());
+
+    config.templates[0].revision = 2;
+    config.templates[0].image = "registry/base:v2".to_string();
+    config.templates[0].enabled = true;
+    h.reassemble(&config)
+        .seed_registry(&config)
+        .await
+        .expect("revision 2");
+    assert_eq!(
+        h.store
+            .get_template("osb-base")
+            .await
+            .unwrap()
+            .unwrap()
+            .image,
+        "registry/base:v2"
+    );
+
+    // 回退：修订 1 的内容与库里一致，头回到修订 1
+    config.templates[0].revision = 1;
+    config.templates[0].image = IMAGE.to_string();
+    h.reassemble(&config)
+        .seed_registry(&config)
+        .await
+        .expect("rollback to revision 1");
+    assert_eq!(
+        h.store
+            .get_template("osb-base")
+            .await
+            .unwrap()
+            .unwrap()
+            .image,
+        IMAGE
+    );
+}

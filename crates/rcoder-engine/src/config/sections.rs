@@ -840,7 +840,8 @@ pub struct OpensandboxApiKeySeed {
 #[serde(default)]
 pub struct OpensandboxTemplateSeed {
     pub template_id: String,
-    /// 修订号：镜像 / 规格 / 上限变更必须 +1（修订行不可变，同号冲突被忽略）。
+    /// 修订号：镜像、digest、规格、上限、runtime_class 任何一项变更都必须 +1。
+    /// 修订行不可变——同号但内容与库里已有的修订不同，rcoder 启动直接失败（而不是沿用旧镜像）。
     pub revision: i64,
     pub display_name: Option<String>,
     pub enabled: bool,

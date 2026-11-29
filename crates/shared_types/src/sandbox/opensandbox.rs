@@ -72,6 +72,81 @@ pub struct OpensandboxTemplateSpec {
     pub ttl_max_seconds: i64,
 }
 
+impl OpensandboxTemplateSpec {
+    /// 同号修订的核对（修订行不可变）。`stored` 是库里已有的同号修订：
+    /// 内容一致 → `None`（幂等重放）；不一致 → 给运维看的逐字段说明。
+    /// 不一致意味着配置改了却没升修订号。
+    pub fn drift_from(&self, stored: &Self) -> Option<String> {
+        let text = |name: &str, configured: Option<&str>, stored: Option<&str>| {
+            (configured != stored).then(|| {
+                format!(
+                    "{name}: configuration {:?}, database {:?}",
+                    configured.unwrap_or_default(),
+                    stored.unwrap_or_default()
+                )
+            })
+        };
+        let number = |name: &str, configured: i64, stored: i64| {
+            (configured != stored)
+                .then(|| format!("{name}: configuration {configured}, database {stored}"))
+        };
+        let differences: Vec<String> = [
+            text(
+                "image",
+                Some(self.image.as_str()),
+                Some(stored.image.as_str()),
+            ),
+            text(
+                "image_digest",
+                self.image_digest.as_deref(),
+                stored.image_digest.as_deref(),
+            ),
+            number(
+                "execd_port",
+                i64::from(self.execd_port),
+                i64::from(stored.execd_port),
+            ),
+            text(
+                "runtime_class",
+                self.runtime_class.as_deref(),
+                stored.runtime_class.as_deref(),
+            ),
+            number(
+                "default_cpu_millicores",
+                self.default_cpu_millicores,
+                stored.default_cpu_millicores,
+            ),
+            number(
+                "default_memory_mib",
+                self.default_memory_mib,
+                stored.default_memory_mib,
+            ),
+            number(
+                "max_cpu_millicores",
+                self.max_cpu_millicores,
+                stored.max_cpu_millicores,
+            ),
+            number("max_memory_mib", self.max_memory_mib, stored.max_memory_mib),
+            number(
+                "ttl_max_seconds",
+                self.ttl_max_seconds,
+                stored.ttl_max_seconds,
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!differences.is_empty()).then(|| {
+            format!(
+                "template revision {} is immutable, but the configuration differs from the stored revision ({}); \
+                 bump the template revision to publish the change",
+                self.revision,
+                differences.join("; ")
+            )
+        })
+    }
+}
+
 /// API key 记录（只持有校验摘要）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpensandboxApiKeyRecord {
@@ -132,7 +207,8 @@ pub trait OpensandboxStore: Send + Sync {
     /// 幂等种子：同 `key_id` 换 secret 后必须让新 secret 生效。
     async fn seed_api_key(&self, record: &OpensandboxApiKeyRecord)
     -> Result<(), SandboxStoreError>;
-    /// 修订行不可变；头行以配置为准，允许推进 `current_revision` / `enabled`。
+    /// 修订行不可变：同号已存在且内容与 `spec` 不同 → `Conflict`（配置改了却没升修订号）；
+    /// 内容一致是幂等重放。头行以配置为准，允许推进 / 回退 `current_revision` 与 `enabled`。
     async fn seed_template(
         &self,
         spec: &OpensandboxTemplateSpec,
@@ -200,7 +276,68 @@ pub trait OpensandboxStore: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::OpensandboxInstanceState;
+    use super::{OpensandboxInstanceState, OpensandboxTemplateSpec};
+
+    fn spec() -> OpensandboxTemplateSpec {
+        OpensandboxTemplateSpec {
+            template_id: "osb-base".to_string(),
+            revision: 1,
+            image: "image:v1".to_string(),
+            image_digest: None,
+            execd_port: 44772,
+            runtime_class: None,
+            default_cpu_millicores: 1000,
+            default_memory_mib: 2048,
+            max_cpu_millicores: 4000,
+            max_memory_mib: 8192,
+            ttl_max_seconds: 3600,
+        }
+    }
+
+    /// 修订行核对：原样重放没有差异；每一项差异都在说明里点名，没变的字段不出现。
+    #[test]
+    fn template_drift_names_the_fields_that_differ() {
+        let stored = spec();
+        assert_eq!(spec().drift_from(&stored), None, "identical replay");
+
+        let mut configured = spec();
+        configured.image_digest = Some("sha256:abc".to_string());
+        configured.execd_port = 44773;
+        configured.runtime_class = Some("kata-clh-runtime-rs".to_string());
+        configured.default_cpu_millicores = 500;
+        configured.default_memory_mib = 1024;
+        configured.max_cpu_millicores = 8000;
+        configured.max_memory_mib = 16384;
+        configured.ttl_max_seconds = 7200;
+        let drift = configured.drift_from(&stored).expect("eight fields differ");
+        assert!(
+            drift.starts_with("template revision 1 is immutable"),
+            "{drift}"
+        );
+        for (field, shown) in [
+            ("image_digest", r#"configuration "sha256:abc", database """#),
+            ("execd_port", "configuration 44773, database 44772"),
+            (
+                "runtime_class",
+                r#"configuration "kata-clh-runtime-rs", database """#,
+            ),
+            ("default_cpu_millicores", "configuration 500, database 1000"),
+            ("default_memory_mib", "configuration 1024, database 2048"),
+            ("max_cpu_millicores", "configuration 8000, database 4000"),
+            ("max_memory_mib", "configuration 16384, database 8192"),
+            ("ttl_max_seconds", "configuration 7200, database 3600"),
+        ] {
+            assert!(
+                drift.contains(&format!("{field}: {shown}")),
+                "{field} not named in: {drift}"
+            );
+        }
+        assert!(!drift.contains("image:"), "image did not change: {drift}");
+        assert!(
+            drift.ends_with("bump the template revision to publish the change"),
+            "{drift}"
+        );
+    }
 
     #[test]
     fn state_names_round_trip_and_unknown_is_rejected() {

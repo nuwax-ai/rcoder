@@ -133,7 +133,7 @@ pub(crate) async fn start(
     manager
         .seed_registry(settings)
         .await
-        .map_err(|error| anyhow::anyhow!("opensandbox_sandbox: seed: {}", error.code))?;
+        .map_err(|error| anyhow::anyhow!("opensandbox_sandbox: seed: {error}"))?;
     // 重启对账：创建途中遇到重启的实例、Pod 已经不在的实例，在开始接请求之前收敛。
     manager.recover().await;
     let reaper = Arc::clone(&manager);

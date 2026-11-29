@@ -293,6 +293,7 @@ fn pod_params(pod_name: &str, execd_token: &str) -> SandboxPodParams {
 #[derive(Default)]
 pub struct MemoryStore {
     rows: Mutex<BTreeMap<String, OpensandboxInstanceRecord>>,
+    /// 与 PG 同构：修订行不可变；元组的布尔位是"这一行是启用的头"（每个模板至多一行）。
     templates: Mutex<Vec<(OpensandboxTemplateSpec, bool)>>,
     keys: Mutex<Vec<OpensandboxApiKeyRecord>>,
     /// 每次非终态扫描之后把所有行的版本号 +1，模拟"扫描与撤销之间有并发写"。
@@ -427,11 +428,27 @@ impl OpensandboxStore for MemoryStore {
         spec: &OpensandboxTemplateSpec,
         enabled: bool,
     ) -> Result<(), SandboxStoreError> {
+        let is_same_revision = |existing: &OpensandboxTemplateSpec| {
+            existing.template_id == spec.template_id && existing.revision == spec.revision
+        };
         let mut templates = self.templates.lock().unwrap();
-        templates.retain(|(existing, _)| {
-            existing.template_id != spec.template_id || existing.revision != spec.revision
-        });
-        templates.push((spec.clone(), enabled));
+        if let Some((existing, _)) = templates
+            .iter()
+            .find(|(existing, _)| is_same_revision(existing))
+        {
+            // 修订行不可变：同号必须同内容。
+            if let Some(drift) = spec.drift_from(existing) {
+                return Err(SandboxStoreError::Conflict(drift));
+            }
+        } else {
+            templates.push((spec.clone(), false));
+        }
+        // 头行以配置为准：同模板的其它修订不再是头。
+        for (existing, is_head) in templates.iter_mut() {
+            if existing.template_id == spec.template_id {
+                *is_head = is_same_revision(existing) && enabled;
+            }
+        }
         Ok(())
     }
 
@@ -452,13 +469,13 @@ impl OpensandboxStore for MemoryStore {
         &self,
         template_id: &str,
     ) -> Result<Option<OpensandboxTemplateSpec>, SandboxStoreError> {
-        let templates = self.templates.lock().unwrap();
-        // 头行指向最新修订；禁用的模板对外不存在。
-        Ok(templates
+        // 头行启用的模板对外存在；停用的、被别的修订取代的都不存在。
+        Ok(self
+            .templates
+            .lock()
+            .unwrap()
             .iter()
-            .filter(|(spec, _)| spec.template_id == template_id)
-            .max_by_key(|(spec, _)| spec.revision)
-            .filter(|(_, enabled)| *enabled)
+            .find(|(spec, is_head)| spec.template_id == template_id && *is_head)
             .map(|(spec, _)| spec.clone()))
     }
 

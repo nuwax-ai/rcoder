@@ -99,10 +99,10 @@ impl OpensandboxManager {
     }
 
     /// 幂等种子（配置驱动）。在 `recover` 与回收器启动之前调用。
-    pub async fn seed_registry(
-        &self,
-        config: &OpensandboxSandboxConfig,
-    ) -> Result<(), OpensandboxError> {
+    ///
+    /// 只走启动路径，错误直接给运维看：带配置路径与库里的实际情况，不折成对外的错误码。
+    /// 任一条种子失败都让启动失败——带着残缺的注册表接请求，创建会以 400 的面目报"模板不存在"。
+    pub async fn seed_registry(&self, config: &OpensandboxSandboxConfig) -> Result<(), String> {
         for seed in &config.api_keys {
             self.store
                 .seed_api_key(&OpensandboxApiKeyRecord {
@@ -113,13 +113,20 @@ impl OpensandboxManager {
                     created_at_us: chrono::Utc::now().timestamp_micros(),
                 })
                 .await
-                .map_err(store)?;
+                .map_err(|error| {
+                    format!("opensandbox_sandbox.api_keys: {:?}: {error}", seed.key_id)
+                })?;
         }
         for seed in &config.templates {
             self.store
                 .seed_template(&spec_of(seed), seed.enabled)
                 .await
-                .map_err(store)?;
+                .map_err(|error| {
+                    format!(
+                        "opensandbox_sandbox.templates: {:?}: {error}",
+                        seed.template_id
+                    )
+                })?;
         }
         Ok(())
     }
