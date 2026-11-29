@@ -805,9 +805,10 @@ async fn list_rejects_bad_pagination_and_malformed_metadata_filters() {
     // 标量查询参数重复出现时取最后一个（Starlette 的取法）：前面那个不合法也不看
     let duplicated = call(address, "GET", "/v1/sandboxes?page=abc&page=3", None).await;
     assert_eq!(duplicated.status, 200, "{}", duplicated.body);
+    // 这个用例前面已经发过几次被 422 拦下的请求（各记了一次鉴权），所以看最后一次调用
     assert!(matches!(
-        &core.calls()[1],
-        Call::List { query, .. } if query.page == 3
+        core.calls().last(),
+        Some(Call::List { query, .. }) if query.page == 3
     ));
     let bad_last = call(address, "GET", "/v1/sandboxes?page=3&page=abc", None).await;
     assert_eq!(bad_last.status, 422);
