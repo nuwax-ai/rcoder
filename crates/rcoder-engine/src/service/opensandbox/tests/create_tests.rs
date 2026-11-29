@@ -97,15 +97,25 @@ async fn create_returns_a_running_instance_shaped_by_the_request() {
         3_600 + 5 + 120,
         "Pod 的硬顶 = 实例硬顶 + 创建预算 + 余量"
     );
-    let SandboxRuntime::ExecD { access_token } = &pod.pod.runtime else {
+    let SandboxRuntime::ExecD { access_token_hash } = &pod.pod.runtime else {
         panic!("opensandbox pods run execd");
     };
-    assert_eq!(sha256_hex(access_token), row.execd_token_hash);
-    assert!(access_token.len() >= 32, "令牌是随机的长串");
+    // Pod 规格里只有令牌的 sha256 校验子：从库里的密文还原出明文，确认它不在 Pod 规格里
+    let plaintext = h
+        .cipher
+        .decrypt(row.encrypted_execd_token.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(access_token_hash, &row.execd_token_hash);
+    assert_eq!(access_token_hash, &sha256_hex(&plaintext));
+    assert!(plaintext.len() >= 32, "令牌是随机的长串");
+    assert!(
+        !format!("{:?}", pod.pod).contains(&plaintext),
+        "Pod 规格里没有明文令牌"
+    );
     assert!(
         row.encrypted_execd_token
             .as_deref()
-            .is_some_and(|stored| !stored.contains(access_token.as_str())),
+            .is_some_and(|stored| !stored.contains(plaintext.as_str())),
         "行上只落密文"
     );
 }
@@ -421,7 +431,10 @@ async fn an_execd_that_rejects_its_own_token_times_out_with_504() {
     assert_eq!(row.desired_state, OpensandboxInstanceState::Failed);
     assert_eq!(
         row.failure_reason.as_deref(),
-        Some("execd did not accept the access token within the create budget")
+        Some(
+            "execd did not accept the access token within the create budget \
+             (the image must carry execd release-1.3.0-rc.4 or later: older execd cannot verify a sha256 token)",
+        )
     );
     assert_eq!(h.runtime.pod_count(), 0);
 }
@@ -536,15 +549,22 @@ async fn the_tenant_env_is_written_into_the_sandbox_env_file() {
     assert_eq!(uploads.len(), 1, "写一次 env 文件");
     let Upload { url, headers, body } = &uploads[0];
     let pod = h.runtime.pod_of(&view.id).unwrap();
-    let SandboxRuntime::ExecD { access_token } = &pod.pod.runtime else {
+    let row = h.row(&view.id).await;
+    let SandboxRuntime::ExecD { access_token_hash } = &pod.pod.runtime else {
         panic!("opensandbox pods run execd");
     };
+    let plaintext = h
+        .cipher
+        .decrypt(row.encrypted_execd_token.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(access_token_hash, &row.execd_token_hash);
     assert_eq!(
         url.as_str(),
         format!("http://{}:44772/files/upload", pod.ip)
     );
     assert!(
-        headers.contains(&("X-EXECD-ACCESS-TOKEN".to_string(), access_token.clone())),
+        // 出示的是明文令牌（它的摘要与 Pod 里的校验子对得上），不是摘要本身
+        headers.contains(&("X-EXECD-ACCESS-TOKEN".to_string(), plaintext)),
         "带的是这个实例自己的令牌：{headers:?}"
     );
     let (_, content_type) = headers

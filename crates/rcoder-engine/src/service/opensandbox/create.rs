@@ -231,7 +231,7 @@ async fn provision(
     started: Instant,
 ) -> Result<(), CreateFailure> {
     let budget = manager.create_budget;
-    let params = pod_params(record, execd_token, budget);
+    let params = pod_params(record, budget);
     if let Err(error) = manager.runtime.create_pod(&params).await {
         tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "opensandbox create: pod 创建失败");
         let quota_rejection = is_quota_rejection(&error);
@@ -329,7 +329,8 @@ async fn provision(
         &format!("{base}metrics"),
         &[(EXECD_TOKEN_HEADER, execd_token)],
         200,
-        "execd did not accept the access token within the create budget",
+        "execd did not accept the access token within the create budget \
+         (the image must carry execd release-1.3.0-rc.4 or later: older execd cannot verify a sha256 token)",
     )
     .await?;
     // 就绪的最后一步：鉴权链必须真的在生效。令牌没被拒绝，说明 execd 没按预期读取令牌——

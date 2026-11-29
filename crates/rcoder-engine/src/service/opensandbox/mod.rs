@@ -276,9 +276,10 @@ pub(super) fn pod_lifetime_seconds(
     hard_deadline_us.saturating_sub(pod_start_us) / 1_000_000 + create_budget.as_secs() as i64 + 120
 }
 
+/// Pod 规格。访问令牌只以 sha256 校验子进 Pod：execd 拿摘要去验请求头里的明文，
+/// Pod 规格里因此没有能直接拿来调 execd 的凭据。
 pub(super) fn pod_params(
     record: &OpensandboxInstanceRecord,
-    execd_token: &str,
     create_budget: Duration,
 ) -> SandboxPodParams {
     SandboxPodParams {
@@ -288,7 +289,7 @@ pub(super) fn pod_params(
         cpu_millicores: record.cpu_millicores,
         memory_mib: record.memory_mib,
         runtime: docker_manager::runtime::k8s_sandbox::SandboxRuntime::ExecD {
-            access_token: execd_token.to_string(),
+            access_token_hash: record.execd_token_hash.clone(),
         },
         max_lifetime_seconds: pod_lifetime_seconds(record, create_budget),
         // 租户的 env 不进 Pod，只告诉 execd 去哪里读 env 文件（见 `env_file`）。

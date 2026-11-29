@@ -280,7 +280,7 @@ fn pod_params(pod_name: &str, execd_token: &str) -> SandboxPodParams {
         cpu_millicores: 1000,
         memory_mib: 2048,
         runtime: SandboxRuntime::ExecD {
-            access_token: execd_token.to_string(),
+            access_token_hash: sha256_hex(execd_token),
         },
         max_lifetime_seconds: 3_600,
         env: Vec::new(),
@@ -827,7 +827,7 @@ impl OpensandboxRuntime for FakeRuntime {
         if let Some(error) = &state.create_error {
             return Err(error.clone());
         }
-        let SandboxRuntime::ExecD { access_token } = &params.runtime else {
+        let SandboxRuntime::ExecD { access_token_hash } = &params.runtime else {
             return Err("opensandbox pods must use the ExecD runtime".to_string());
         };
         state.next_ip += 1;
@@ -836,7 +836,7 @@ impl OpensandboxRuntime for FakeRuntime {
         state.pods.push(FakePod {
             pod: SandboxPodParams {
                 runtime: SandboxRuntime::ExecD {
-                    access_token: access_token.clone(),
+                    access_token_hash: access_token_hash.clone(),
                 },
                 ..params.clone()
             },
@@ -927,7 +927,7 @@ impl OpensandboxRuntime for FakeRuntime {
                 return Err("connection reset by peer".to_string());
             }
         }
-        let SandboxRuntime::ExecD { access_token } = pod.pod.runtime else {
+        let SandboxRuntime::ExecD { access_token_hash } = pod.pod.runtime else {
             return Err("not an execd pod".to_string());
         };
         match pod.execd {
@@ -940,11 +940,14 @@ impl OpensandboxRuntime for FakeRuntime {
                     .iter()
                     .find(|(name, _)| *name == "X-EXECD-ACCESS-TOKEN")
                     .map(|(_, value)| *value);
-                Ok(if presented == Some(access_token.as_str()) {
-                    200
-                } else {
-                    401
-                })
+                // 与 execd 的校验子一致：Pod 里只有摘要，出示的明文按摘要比对。
+                Ok(
+                    if presented.is_some_and(|token| sha256_hex(token) == access_token_hash) {
+                        200
+                    } else {
+                        401
+                    },
+                )
             }
         }
     }

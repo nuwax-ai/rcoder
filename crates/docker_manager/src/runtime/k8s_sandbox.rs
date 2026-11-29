@@ -29,8 +29,9 @@ fn err(context: &str, source: impl std::fmt::Display) -> SandboxK8sError {
 
 /// execd（OpenSandbox 沙箱里的守护进程）的端口。
 pub const EXECD_PORT: i32 = 44772;
-/// execd 从这个环境变量读访问令牌；rc.3 仍是明文，靠 non-dumpable 与 launcher 对租户隐藏。
+/// execd 从这个环境变量读访问令牌的 sha256 校验子（值形如 `sha256:<hex>`）。
 const EXECD_ACCESS_TOKEN_ENV: &str = "EXECD_ACCESS_TOKEN";
+const EXECD_TOKEN_HASH_PREFIX: &str = "sha256:";
 /// 标记 Pod 属于哪套沙箱协议；两种沙箱共用一个命名空间时靠它区分。
 const PROTOCOL_LABEL: &str = "sandbox-protocol";
 
@@ -39,10 +40,12 @@ const PROTOCOL_LABEL: &str = "sandbox-protocol";
 pub enum SandboxRuntime {
     /// E2B：envd。身份与 capability 交给镜像，见 [`sandbox_pod`] 里的说明。
     EnvD { port: i32 },
-    /// OpenSandbox：execd 以 uid 1000、零 capability 运行，访问令牌只经环境变量交给它。
+    /// OpenSandbox：execd 以 uid 1000、零 capability 运行。Pod 里只放访问令牌的 sha256 校验子
+    /// （`EXECD_ACCESS_TOKEN=sha256:<hex>`，execd release-1.3.0-rc.4 起支持）；明文令牌只在 rcoder
+    /// 手里，不出现在 Pod 规格里。
     /// 整个 Pod 里没有 root 进程——沙箱内进程与 execd 同身份，隔离靠"谁都没有特权"
     /// 加 execd 自身的 non-dumpable 与 seccomp 底座（P0 在 runc 与 Kata 上实测）。
-    ExecD { access_token: String },
+    ExecD { access_token_hash: String },
 }
 
 /// 裸沙箱 Pod 的创建参数（由引擎服务从模板规格+请求组装）。
@@ -108,7 +111,7 @@ fn sandbox_pod(params: &SandboxPodParams) -> Pod {
                 params.env.clone(),
                 None,
             ),
-            SandboxRuntime::ExecD { access_token } => (
+            SandboxRuntime::ExecD { access_token_hash } => (
                 "opensandbox-sandbox",
                 "opensandbox-sandbox-id",
                 "execd",
@@ -116,7 +119,10 @@ fn sandbox_pod(params: &SandboxPodParams) -> Pod {
                 EXECD_PORT,
                 [
                     params.env.clone(),
-                    vec![(EXECD_ACCESS_TOKEN_ENV.to_string(), access_token.clone())],
+                    vec![(
+                        EXECD_ACCESS_TOKEN_ENV.to_string(),
+                        format!("{EXECD_TOKEN_HASH_PREFIX}{access_token_hash}"),
+                    )],
                 ]
                 .concat(),
                 Some(SecurityContext {
@@ -472,7 +478,7 @@ mod tests {
         SandboxPodParams {
             image: "opensandbox-sandbox:test".to_string(),
             runtime: SandboxRuntime::ExecD {
-                access_token: "execd-secret".to_string(),
+                access_token_hash: "0123456789abcdef".repeat(4),
             },
             ..params()
         }
@@ -612,7 +618,14 @@ mod tests {
             .flatten()
             .filter_map(|var| var.value.as_deref().map(|value| (var.name.as_str(), value)))
             .collect();
-        assert_eq!(env, [("EXECD_ACCESS_TOKEN", "execd-secret")]);
+        // Pod 规格里只有令牌的 sha256 校验子，没有明文
+        assert_eq!(
+            env,
+            [(
+                "EXECD_ACCESS_TOKEN",
+                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            )]
+        );
         let resources = container.resources.as_ref().expect("resources");
         assert_eq!(resources.requests, resources.limits);
     }
