@@ -16,8 +16,8 @@ use super::container_params::ContainerCreateParams;
 use super::types::{
     AgentPodDiagnostic, AppEventInfo, ContainerLogEntry, ContainerRuntimeError,
     ContainerRuntimeResult, ContainerRuntimeStatus, ContainerSpecSnapshot, DeploymentStatus,
-    ExecResult, LogDirectoryMounts, ReclaimPermit, ReclaimRefused, RemovedContainerInfo, ResourceUsage,
-    RuntimeContainerInfo, StorageResizeOutcome,
+    ExecResult, LogDirectoryMounts, ReclaimPermit, ReclaimRefused, RemovedContainerInfo,
+    ResourceUsage, RuntimeContainerInfo, StorageResizeOutcome,
 };
 
 // mpsc 仍在 lib.rs re-export（`container_runtime_api::mpsc::Receiver` 被 docker_manager /

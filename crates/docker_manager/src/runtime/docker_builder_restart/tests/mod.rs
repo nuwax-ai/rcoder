@@ -377,10 +377,7 @@ fn the_archive_carries_the_log_mount_record_of_the_original() {
         target: LOG_TARGET.into(),
         source: "/srv/logs/container/rcoder-app-builder-265-20261029035324".into(),
     }];
-    let labelled = HashMap::from([(
-        LOG_MOUNTS_LABEL.to_owned(),
-        encode_log_mounts(&records),
-    )]);
+    let labelled = HashMap::from([(LOG_MOUNTS_LABEL.to_owned(), encode_log_mounts(&records))]);
     assert_eq!(archived_log_mounts(Some(&labelled)), Some(records));
 
     let other_labels = HashMap::from([("service-type".to_owned(), "userapp-builder".to_owned())]);
