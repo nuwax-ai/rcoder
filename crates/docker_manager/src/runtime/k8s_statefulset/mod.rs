@@ -37,9 +37,12 @@ pub(crate) const TEMPLATE_HASH_ANNOTATION: &str = "rcoder.io/template-hash";
 // pub(super)）；`helpers` 模板指纹/校验自由函数（validate_agent_statefulset
 // 自原 1268-1328 区并入）。helpers 经 pub(super) + 私有 glob 供子模块互见。
 
+mod agent_resources;
 #[cfg(all(test, feature = "kubernetes"))]
 mod agent_statefulset_winner_tests;
 mod agent_sts;
+#[cfg(all(test, feature = "kubernetes"))]
+mod agent_sts_creation_log_tests;
 mod builder_sts;
 #[cfg(all(test, feature = "kubernetes"))]
 mod computer_pending_tests;

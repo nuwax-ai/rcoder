@@ -9,24 +9,28 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 type Requests = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
 
 #[derive(Clone, Copy)]
-enum Case {
+pub(super) enum Case {
     Starting,
     ScaledDown,
     Foreign,
     Deleting,
     MissingUid,
+    /// StatefulSet 还不存在，走创建
+    Absent,
+    /// StatefulSet 在，但属于另一个容器家族，走删旧重建
+    ForeignFamily,
 }
 
-struct Fixture {
-    runtime: KubernetesRuntime,
-    identifier: String,
-    spec: PodSpec,
+pub(super) struct Fixture {
+    pub(super) runtime: KubernetesRuntime,
+    pub(super) identifier: String,
+    pub(super) spec: PodSpec,
     requests: Requests,
     server: tokio::task::JoinHandle<()>,
 }
 
 impl Fixture {
-    async fn finish(self) -> Vec<(String, serde_json::Value)> {
+    pub(super) async fn finish(self) -> Vec<(String, serde_json::Value)> {
         self.server.abort();
         drop(self.server.await);
         self.requests.lock().unwrap().clone()
@@ -63,6 +67,13 @@ async fn request(stream: &mut tokio::net::TcpStream) -> (String, serde_json::Val
 }
 
 async fn fixture(case: Case) -> Fixture {
+    fixture_with_config(case, Default::default()).await
+}
+
+pub(super) async fn fixture_with_config(
+    case: Case,
+    kubernetes_config: shared_types::KubernetesConfig,
+) -> Fixture {
     drop(rustls::crypto::ring::default_provider().install_default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -82,7 +93,7 @@ async fn fixture(case: Case) -> Fixture {
             storage_class: "unused".into(),
             access_mode: "ReadWriteMany".into(),
             docker_manager_config: Default::default(),
-            kubernetes_config: Default::default(),
+            kubernetes_config,
             execution_authority: "k8s:computer-pending-test".into(),
         },
         pod_cache: Default::default(),
@@ -134,6 +145,9 @@ async fn fixture(case: Case) -> Fixture {
         Case::MissingUid => {
             existing["metadata"].as_object_mut().unwrap().remove("uid");
         }
+        Case::ForeignFamily => {
+            existing["metadata"]["labels"]["rcoder.io/service-type"] = "user-app-builder".into();
+        }
         _ => {}
     }
     let requests: Requests = Default::default();
@@ -161,11 +175,18 @@ async fn fixture(case: Case) -> Fixture {
             } else if path.ends_with(&format!("/statefulsets/{name}")) {
                 if first.starts_with("DELETE ") {
                     serde_json::json!({"apiVersion":"v1","kind":"Status","code":200,"status":"Success"})
+                } else if matches!(case, Case::Absent) {
+                    assert!(first.starts_with("GET "));
+                    code = 404;
+                    serde_json::json!({"apiVersion":"v1","kind":"Status","code":404,"reason":"NotFound","message":"StatefulSet not found"})
                 } else {
                     assert!(first.starts_with("GET ") || first.starts_with("PATCH "));
                     existing.clone()
                 }
             } else if path.ends_with("/statefulsets") && first.starts_with("POST ") {
+                if matches!(case, Case::Absent | Case::ForeignFamily) {
+                    code = 201;
+                }
                 existing.clone()
             } else {
                 panic!("unexpected fixture request: {first}")
@@ -212,6 +233,7 @@ async fn computer_normal_ensure_reuses_family_statefulset_without_deletion() {
             &ServiceType::ComputerNormalProject,
             fixture.spec.clone(),
             1,
+            None,
         )
         .await;
     let requests = fixture.finish().await;
@@ -278,6 +300,7 @@ async fn computer_scaled_down_without_pod_can_resume_only_captured_controller() 
             &ServiceType::ComputerNormalProject,
             fixture.spec.clone(),
             1,
+            None,
         )
         .await;
     let requests = fixture.finish().await;

@@ -397,7 +397,7 @@ impl KubernetesRuntime {
             }
             self.ensure_builder_statefulset(context, pod_spec).await?;
         } else {
-            self.ensure_agent_statefulset(identifier, &service_type, pod_spec, 1)
+            self.ensure_agent_statefulset_for(identifier, &service_type, &params, pod_spec)
                 .await?;
         }
 
