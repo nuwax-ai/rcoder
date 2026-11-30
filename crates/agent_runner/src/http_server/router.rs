@@ -74,8 +74,31 @@ impl AppState {
 
 /// 创建 HTTP 路由
 ///
-/// 组合 Computer Agent 路由和 RCoder Agent 路由
+/// 组合 Computer Agent 路由和 RCoder Agent 路由；启用 `RCODER_EMBED_FILE_SERVER` 时
+/// 并入 file-server 路由。
 pub fn create_router(state: Arc<AppState>) -> Router {
+    // 内嵌 file-server 路由（RCODER_EMBED_FILE_SERVER=true；路径族 /api/* 与
+    // agent_runner 自身路由零冲突）。构造失败降级空 Router（warn 可见，与
+    // rcoder 主服务的 merged_router 同款语义）
+    let file_server_routes = if shared_types::FeatureFlags::get().embed_file_server {
+        match crate::file_server_embed::merged_router() {
+            Ok(fs_router) => fs_router,
+            Err(e) => {
+                tracing::warn!("file-server routes not mounted on agent_runner: {e}");
+                Router::new()
+            }
+        }
+    } else {
+        Router::new()
+    };
+
+    create_router_with_file_server(state, file_server_routes)
+}
+
+/// agent_runner 自身接口（chat/status 等 JSON 请求体）的请求体上限。
+const AGENT_BODY_LIMIT_BYTES: usize = 50 * 1024 * 1024;
+
+fn create_router_with_file_server(state: Arc<AppState>, file_server_routes: Router) -> Router {
     use super::handlers::{
         computer_cancel, computer_chat, computer_container_status, computer_permission_resolve,
         computer_progress, computer_status, computer_stop, computer_vnc_status, devcomputer_chat,
@@ -196,34 +219,20 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         Router::new()
     };
 
-    // 内嵌 file-server 路由（RCODER_EMBED_FILE_SERVER=true；路径族 /api/* 与
-    // agent_runner 自身路由零冲突）。构造失败降级空 Router（warn 可见，与
-    // rcoder 主服务的 merged_router 同款语义）
-    let file_server_routes = if shared_types::FeatureFlags::get().embed_file_server {
-        match crate::file_server_embed::merged_router() {
-            Ok(fs_router) => fs_router,
-            Err(e) => {
-                tracing::warn!("file-server routes not mounted on agent_runner: {e}");
-                Router::new()
-            }
-        }
-    } else {
-        Router::new()
-    };
+    // 50MB 请求体上限只挂 agent_runner 自身路由（chat/status 等 JSON 接口）。
+    // 内嵌 file-server 的路由按它自己的 request_body_max_bytes 执行，不进这层。
+    let agent_routes = Router::new()
+        .merge(computer_routes)
+        .merge(devcomputer_routes)
+        .merge(rcoder_routes)
+        .merge(api_routes)
+        .merge(agent_mgmt_routes)
+        .merge(create_swagger_ui())
+        .layer(RequestBodyLimitLayer::new(AGENT_BODY_LIMIT_BYTES));
 
-    // 组合路由。最外层 hotpath::axum! 剖析层（feature 关闭时原样返回 router）：
-    // 按路由模板统计延迟/4xx/5xx，覆盖 body limit 之下全部路由；须在所有 merge 之后包裹。
-    hotpath::axum!(
-        Router::new()
-            .merge(computer_routes)
-            .merge(devcomputer_routes)
-            .merge(rcoder_routes)
-            .merge(api_routes)
-            .merge(agent_mgmt_routes)
-            .merge(file_server_routes)
-            .merge(create_swagger_ui())
-            .layer(RequestBodyLimitLayer::new(50 * 1024 * 1024))
-    ) // 🔥 50MB body 限制
+    // 最外层 hotpath::axum! 剖析层（feature 关闭时原样返回 router）：
+    // 按路由模板统计延迟/4xx/5xx，覆盖全部路由；须在所有 merge 之后包裹。
+    hotpath::axum!(Router::new().merge(agent_routes).merge(file_server_routes))
 }
 
 /// liveness 检查端点（/health）：纯"进程活"立即 200，不检查 gRPC。
@@ -371,3 +380,6 @@ fn create_swagger_ui() -> SwaggerUi {
 
     SwaggerUi::new("/api/docs").url("/api-docs/openapi.json", ApiDoc::openapi())
 }
+
+#[cfg(test)]
+mod body_limit_tests;
