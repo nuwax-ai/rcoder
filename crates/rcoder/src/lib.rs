@@ -89,7 +89,7 @@ pub async fn run() -> anyhow::Result<()> {
     let sse_registry = Arc::clone(&state.session_stream_registry);
     let sandbox_deps = build_sandbox_deps(&config, &shutdown_tx).await;
     // OpenSandbox 的专用监听先起：端口被占这类问题在主服务开始接请求之前就暴露。
-    let opensandbox_listener = opensandbox::start(&config, &shutdown_tx).await?;
+    let opensandbox_tasks = opensandbox::start(&config, &shutdown_tx).await?;
     let app = router::create_router(state, Some(Arc::clone(&telemetry)), merged_fs, sandbox_deps);
     let server_handle = server::start_http_server(
         app,
@@ -115,10 +115,8 @@ pub async fn run() -> anyhow::Result<()> {
     tokio::time::timeout_at(deadline, server_handle)
         .await
         .map_err(|_| anyhow::anyhow!("HTTP drain timed out; storage remains owned"))??;
-    if let Some(listener) = opensandbox_listener {
-        tokio::time::timeout_at(deadline, listener)
-            .await
-            .map_err(|_| anyhow::anyhow!("OpenSandbox listener drain timed out"))??;
+    if let Some(tasks) = opensandbox_tasks {
+        tasks.drain(deadline).await?;
     }
     sse_registry.drain(deadline).await?;
     if let Some(handle) = proxy_result.proxy_handle {

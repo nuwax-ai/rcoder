@@ -13,6 +13,43 @@ use rcoder_engine::config::StorageBackend;
 #[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
 use rcoder_storage::config::PostgresConfig;
 
+/// OpenSandbox 门面的两个长活任务：专用监听与补池器。回收器不在里面——它一轮很短，
+/// 中途被打断也只是把一行留在"撤销中"，下一个进程的重启对账会接着删。
+pub(crate) struct OpensandboxTasks {
+    listener: tokio::task::JoinHandle<()>,
+    replenisher: tokio::task::JoinHandle<()>,
+}
+
+impl OpensandboxTasks {
+    /// 关机：先等专用监听排空，再等补池器收尾，共用同一个截止时刻。
+    ///
+    /// 等补池器是必要的：它收到停止信号时会把在建的保温实例当场收尾（撤销那一行、删 Pod），
+    /// 这要一次写库加一次 K8s 调用。不等的话，运行时一关它就没了，那一行要占到创建预算才被回收器收走，
+    /// 这期间它算在水位里，池子不补（31.45 上实测：节点忙的时候三秒内做不完）。到截止时刻还没做完不算
+    /// 关机失败——那一行由回收器或下一个进程的重启对账收敛。
+    pub(crate) async fn drain(self, deadline: tokio::time::Instant) -> anyhow::Result<()> {
+        let Self {
+            mut listener,
+            mut replenisher,
+        } = self;
+        tokio::time::timeout_at(deadline, &mut listener)
+            .await
+            .map_err(|_| anyhow::anyhow!("OpenSandbox listener drain timed out"))??;
+        match tokio::time::timeout_at(deadline, &mut replenisher).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(
+                %error,
+                "opensandbox_sandbox: the warm pool replenisher ended with an error at shutdown"
+            ),
+            Err(_) => tracing::warn!(
+                "opensandbox_sandbox: the warm pool replenisher did not finish before the shutdown deadline; \
+                 an in-flight warm instance is left to the reaper or the restart recovery"
+            ),
+        }
+        Ok(())
+    }
+}
+
 /// OpenSandbox 专用监听的端口决定：`Ok(None)` = 没启用，不起监听。
 ///
 /// 与主服务端口相撞在这里就报错，而不是等到两边都去 bind、其中一边起不来。
@@ -101,7 +138,7 @@ fn replace_database(url: &str, database: &str) -> Result<String, String> {
 pub(crate) async fn start(
     config: &AppConfig,
     shutdown_tx: &tokio::sync::broadcast::Sender<()>,
-) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
+) -> anyhow::Result<Option<OpensandboxTasks>> {
     use std::sync::Arc;
 
     use rcoder_engine::service::opensandbox::{OpensandboxManager, runtime::K8sOpensandboxRuntime};
@@ -140,10 +177,11 @@ pub(crate) async fn start(
     let reaper = Arc::clone(&manager);
     let shutdown_rx = shutdown_tx.subscribe();
     tokio::spawn(reaper.run_reaper(shutdown_rx, settings.reaper_interval_seconds));
-    // 补池器：温池没开时它只把上一份配置留下的保温实例收走就退出。
+    // 补池器：温池没开时它只把上一份配置留下的保温实例收走就退出。它的句柄留给关机：
+    // 关机时要等它把在建的保温实例收完尾（见 `OpensandboxTasks::drain`）。
     let replenisher = Arc::clone(&manager);
     let shutdown_rx = shutdown_tx.subscribe();
-    tokio::spawn(replenisher.run_replenisher(shutdown_rx));
+    let replenisher = tokio::spawn(replenisher.run_replenisher(shutdown_rx));
 
     let deps = sandbox_opensandbox::OpensandboxDeps::new(OpensandboxCore::new(manager));
     let app = sandbox_opensandbox::routes(deps.clone()).layer(
@@ -151,7 +189,10 @@ pub(crate) async fn start(
     );
     let listener =
         http_server::server::start_sandbox_facade_listener(app, port, shutdown_tx.clone()).await?;
-    Ok(Some(listener))
+    Ok(Some(OpensandboxTasks {
+        listener,
+        replenisher,
+    }))
 }
 
 /// 库不存在时把该执行的那条 SQL 带出来：库由部署负责创建，rcoder 只建表。
@@ -173,13 +214,71 @@ fn hint_database(name: &str, error: shared_types::sandbox::SandboxStoreError) ->
 pub(crate) async fn start(
     config: &AppConfig,
     _shutdown_tx: &tokio::sync::broadcast::Sender<()>,
-) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
+) -> anyhow::Result<Option<OpensandboxTasks>> {
     if let Some(port) = listener_port(config)? {
         anyhow::bail!(
             "opensandbox_sandbox.enabled=true (listen_port {port}) needs the kubernetes and rcoder-pg features; refusing to start"
         );
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tasks_tests {
+    use std::time::Duration;
+
+    use super::OpensandboxTasks;
+
+    /// 关机要等补池器把在手的那一轮做完：没做完之前不返回，做完才返回。
+    #[tokio::test]
+    async fn drain_waits_for_the_replenisher_to_finish() {
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let tasks = OpensandboxTasks {
+            listener: tokio::spawn(async {}),
+            replenisher: tokio::spawn(async {
+                let _unused = released.await;
+            }),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let drain = tokio::spawn(tasks.drain(deadline));
+        // 监听早就退了；补池器还被挡着，drain 不该自己返回
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!drain.is_finished(), "the replenisher has not finished yet");
+
+        release.send(()).expect("the replenisher is listening");
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain returns once the replenisher is done")
+            .expect("the drain task never panics")
+            .expect("a finished replenisher drains cleanly");
+    }
+
+    /// 到了关机的截止时刻补池器还没完：不算关机失败（那一行由回收器或重启对账收敛）；
+    /// 补池器自己出错退出也一样。
+    #[tokio::test]
+    async fn drain_gives_up_at_the_deadline_without_failing_the_shutdown() {
+        let stuck = OpensandboxTasks {
+            listener: tokio::spawn(async {}),
+            replenisher: tokio::spawn(std::future::pending()),
+        };
+        // 先让监听那个任务跑完：这里只考"截止时刻到了、补池器还没完"的情形
+        tokio::task::yield_now().await;
+        let past = tokio::time::Instant::now();
+        stuck
+            .drain(past)
+            .await
+            .expect("a timed-out replenisher is not a shutdown failure");
+
+        let crashed = OpensandboxTasks {
+            listener: tokio::spawn(async {}),
+            replenisher: tokio::spawn(async { panic!("the replenisher died") }),
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        crashed
+            .drain(past)
+            .await
+            .expect("a crashed replenisher is not a shutdown failure either");
+    }
 }
 
 #[cfg(test)]
