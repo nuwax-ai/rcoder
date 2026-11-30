@@ -113,6 +113,11 @@ async fn the_pool_fills_up_to_the_target_and_then_stops() {
         );
     }
     assert!(h.runtime.uploads().is_empty(), "保温时不写 env 文件");
+    assert_eq!(
+        (h.runtime.readiness_probes(), h.runtime.metrics_probes()),
+        (4, 0),
+        "建保温实例同样用轻量接口验令牌：每个带令牌、错令牌各一次"
+    );
 
     // 再跑一轮：水位已满，不重复补
     one_round(&h, &mut Backoff::default()).await;

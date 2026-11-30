@@ -504,14 +504,14 @@ pub fn at_ms(milliseconds: u64) -> Duration {
 /// execd 的姿态。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Execd {
-    /// /ping 200；/metrics 只认自己的令牌，错的 401。
+    /// /ping 200；受令牌保护的接口只认自己的令牌，错的 401。
     #[default]
     Ready,
     /// 端口上没人应答。
     Silent,
-    /// /metrics 对任何令牌都 200——鉴权没生效。
+    /// 受令牌保护的接口对任何令牌都 200——鉴权没生效。
     NoAuth,
-    /// /ping 正常，/metrics 对任何令牌都 401——execd 读到的令牌不是发给它的那个。
+    /// /ping 正常，受令牌保护的接口对任何令牌都 401——execd 读到的令牌不是发给它的那个。
     RejectsAll,
 }
 
@@ -578,8 +578,10 @@ pub struct FakeState {
     pub deadline_patch_errors: usize,
     /// 下调永远不返回（模拟 API server 卡住）。
     pub hang_deadline_patches: bool,
-    /// 收到的 `/metrics` 探测次数（真实 execd 上这个接口恒定要 1 秒）。
+    /// 收到的 `/metrics` 探测次数（真实 execd 上这个接口恒定要 1 秒，就绪链不该再用它）。
     pub metrics_probes: usize,
+    /// 收到的就绪链验令牌探测（`/files/info?path=/`）次数。
+    pub readiness_probes: usize,
 }
 
 impl FakeRuntime {
@@ -687,6 +689,11 @@ impl FakeRuntime {
     /// 收到的 `/metrics` 探测次数。
     pub fn metrics_probes(&self) -> usize {
         self.state.lock().unwrap().metrics_probes
+    }
+
+    /// 收到的就绪链验令牌探测次数。
+    pub fn readiness_probes(&self) -> usize {
+        self.state.lock().unwrap().readiness_probes
     }
 
     /// 收到的 Pod 截止时间下调。
@@ -960,11 +967,14 @@ impl OpensandboxRuntime for FakeRuntime {
         if Self::plan_of(&pod) == PodPlan::Vanished {
             return Err("connection refused".to_string());
         }
-        if url.ends_with("/metrics") {
-            self.state.lock().unwrap().metrics_probes += 1;
-        }
         {
             let mut state = self.state.lock().unwrap();
+            if url.ends_with("/metrics") {
+                state.metrics_probes += 1;
+            }
+            if url.ends_with("/files/info?path=/") {
+                state.readiness_probes += 1;
+            }
             if state.probe_errors > 0 {
                 state.probe_errors -= 1;
                 return Err("connection reset by peer".to_string());

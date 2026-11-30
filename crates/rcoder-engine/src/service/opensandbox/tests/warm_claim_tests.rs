@@ -68,10 +68,12 @@ async fn create_claims_a_warm_instance_instead_of_starting_a_pod() {
     );
 
     assert_eq!(h.runtime.pod_count(), 1, "没有新建 Pod");
+    // 认领时把鉴权链再走一遍：带令牌、错令牌各一次，用的是轻量接口
+    assert_eq!(h.runtime.readiness_probes(), 2);
     assert_eq!(
         h.runtime.metrics_probes(),
         0,
-        "认领不等 /metrics（真实 execd 上恒定 1 秒）"
+        "不等 /metrics（真实 execd 上恒定 1 秒）"
     );
     // Pod 的截止时间下调：存活上限 + 创建预算 + 余量 + 已经闲置的时长（从 Pod 启动起算）。
     // 保温时给的是 600 + 3600 + 8 + 120，这是往下调。

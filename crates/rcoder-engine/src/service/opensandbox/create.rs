@@ -31,6 +31,16 @@ const MAX_SCHEDULER_MESSAGE: usize = 300;
 pub(super) const INVALID_TOKEN_PROBE: &str = "invalid-token-probe";
 /// 撞上已有沙箱 id 时的重试次数。
 const ID_ATTEMPTS: usize = 3;
+/// 就绪链验令牌用的接口（相对 execd 的基地址）：冷启动、保温、认领三处是同一个。
+///
+/// 不用 `/metrics`：execd 的 `/metrics` 恒定要 1 秒（采样一段时间的 CPU 用量），放在就绪链上
+/// 每次冷启动都白等这 1 秒。这个接口几毫秒，鉴权与 `/metrics` 是同一道
+/// （31.45 实测：带令牌 200，不带或带错 401）。
+pub(super) const READINESS_PROBE_PATH: &str = "files/info?path=/";
+
+pub(super) fn readiness_probe(base: &str) -> String {
+    format!("{base}{READINESS_PROBE_PATH}")
+}
 
 /// 创建失败：对外一个稳定的错误，行上留一句原因。
 pub(super) struct CreateFailure {
@@ -373,7 +383,7 @@ pub(super) async fn bring_up(
     wait_for(
         manager,
         started,
-        &format!("{base}metrics"),
+        &readiness_probe(&base),
         &[(EXECD_TOKEN_HEADER, execd_token)],
         200,
         "execd did not accept the access token within the create budget \
@@ -382,7 +392,7 @@ pub(super) async fn bring_up(
     .await?;
     // 就绪的最后一步：鉴权链必须真的在生效。令牌没被拒绝，说明 execd 没按预期读取令牌——
     // 这样的实例不能对外发布。探测本身没打成（超时、连接被拒）不算数，预算内重试。
-    let metrics = format!("{base}metrics");
+    let probe = readiness_probe(&base);
     loop {
         if started.elapsed() >= budget {
             return Err(ready_timeout(
@@ -391,7 +401,7 @@ pub(super) async fn bring_up(
         }
         match manager
             .runtime
-            .get(&metrics, &[(EXECD_TOKEN_HEADER, INVALID_TOKEN_PROBE)])
+            .get(&probe, &[(EXECD_TOKEN_HEADER, INVALID_TOKEN_PROBE)])
             .await
         {
             Ok(401) => break,

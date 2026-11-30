@@ -118,8 +118,9 @@ async fn create_returns_a_running_instance_shaped_by_the_request() {
             .is_some_and(|stored| !stored.contains(plaintext.as_str())),
         "行上只落密文"
     );
-    // 就绪链用 /metrics 验令牌：一次带令牌、一次错令牌
-    assert_eq!(h.runtime.metrics_probes(), 2);
+    // 就绪链验令牌：带令牌、错令牌各一次，用的是轻量接口——不等 /metrics 的那 1 秒
+    assert_eq!(h.runtime.readiness_probes(), 2);
+    assert_eq!(h.runtime.metrics_probes(), 0);
 }
 
 #[tokio::test]
