@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! flag 开? → 路径在透传清单? → 三级定位有目标? → 混住判据(PVC 存在)?
-//!   → wake(幂等 ensure agent, ≤8s 预算) → 全流式转发 http://{pod_ip}:8086
+//!   → wake(幂等 ensure agent, ≤15s 预算; 再探活 ≤10s) → 全流式转发 http://{pod_ip}:8086
 //! ```
 //!
 //! 放行分支的语义：POST body 类路由无 header 时（Java 未集成的存量流量）
@@ -29,15 +29,17 @@ use crate::service::computer_container_manager::{
 
 use super::{TargetResolution, is_pass_through_path, resolve_target};
 
-/// wake 预算：spike 实测冷启动（STS 0→1 到文件可服务）5.0-9.5s，常态 5-6s。
+/// wake 预算（ensure 等到容器 Running）：单节点实测冷启动（STS 0→1 到文件可服务）5.0-9.5s，
+/// 常态 5-6s；多节点预上线集群实测 Pod 创建→容器 Running 就要 9-10s（2026-11-30），故放宽到 15s。
 /// 超预算返回 503+Retry-After；K8s 侧创建继续，下一请求幂等 ensure 走快路径。
-const WAKE_BUDGET: Duration = Duration::from_secs(8);
+const WAKE_BUDGET: Duration = Duration::from_secs(15);
 /// Retry-After 建议值（秒）：覆盖冷启动尾延 + 调用方退避下限。
 const RETRY_AFTER_SECS: &str = "10";
 /// 快路径探活预算：稳态容器 8086 必在线, 只兜 readiness 尾窗（亚秒级）。
 const FAST_PATH_PROBE: Duration = Duration::from_millis(750);
-/// wake 后探活预算：phase Running → 8086 监听的实测间隔 ~200ms-2s。
-const WAKE_PROBE: Duration = Duration::from_secs(3);
+/// wake 后探活预算：phase Running → 8086 监听。单节点实测 ~200ms-2s；预上线集群上 start-up.sh
+/// 起桌面栈更慢，实测容器启动后 4.2s 才监听（2026-11-30），3s 会卡在边缘，故放宽到 10s。
+const WAKE_PROBE: Duration = Duration::from_secs(10);
 
 /// 拦截决策（纯逻辑, 供单测）：四道闸门全开才转发。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,7 +335,7 @@ async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Resp
     };
     let addr = format!("{}:{}", ip, shared_types::HTTP_DEFAULT_PORT);
     // ensure 等的是 phase Running; 8086 监听晚 ~200ms-2s（readinessProbe
-    // period=1s）。预算内探活, 探不到按 503 降级（预览页重试吸收）。
+    // period=1s），预上线集群上实测晚 4.2s。预算内探活, 探不到按 503 降级（预览页重试吸收）。
     match wait_file_server_ready(&addr, WAKE_PROBE).await {
         Some(ready_addr) => stream_to_addr(&ready_addr, req).await,
         None => service_unavailable("agent container is starting, retry shortly"),

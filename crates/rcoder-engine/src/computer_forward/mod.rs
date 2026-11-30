@@ -9,7 +9,7 @@
 //!
 //! 转发内核（流式 + hop-by-hop 剥离）复用 `userapp_forward::upstream` 同款
 //! 语义；混住判据（per-agent PVC 存在性 + TTL 缓存）与 wake-on-forward
-//! （ensure STS → 等 Ready ≤8s → 转发, 超时 503+Retry-After）随 P1 接线落地。
+//! （ensure STS → 等 Ready ≤15s + 探活 ≤10s → 转发, 超时 503+Retry-After）随 P1 接线落地。
 
 pub mod intercept;
 pub mod migration_gate;
