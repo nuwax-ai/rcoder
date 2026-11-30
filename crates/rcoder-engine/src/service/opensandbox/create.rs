@@ -302,7 +302,12 @@ pub(super) async fn start_pod(
     manager: &OpensandboxManager,
     record: &OpensandboxInstanceRecord,
 ) -> Result<(), CreateFailure> {
-    let params = pod_params(record, manager.create_budget);
+    let priority_class_name = if record.tenant_id == warm::WARM_POOL_TENANT {
+        manager.warm.priority_class_name.clone()
+    } else {
+        None
+    };
+    let params = pod_params(record, manager.create_budget, priority_class_name);
     if let Err(error) = manager.runtime.create_pod(&params).await {
         tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "opensandbox create: pod 创建失败");
         let quota_rejection = is_quota_rejection(&error);

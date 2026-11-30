@@ -13,6 +13,8 @@ pub struct ApiState {
     pub pods: BTreeMap<String, String>,
     pub created: Vec<String>,
     pub deleted: Vec<String>,
+    /// Pod 名 → 请求里的 `spec.priorityClassName`（没有就是 None）。
+    pub priority_classes: BTreeMap<String, Option<String>>,
 }
 pub struct FakeApiServer {
     address: std::net::SocketAddr,
@@ -61,6 +63,15 @@ impl FakeApiServer {
 
     pub fn deleted(&self) -> Vec<String> {
         self.state.lock().unwrap().deleted.clone()
+    }
+
+    pub fn priority_class(&self, pod_name: &str) -> Option<Option<String>> {
+        self.state
+            .lock()
+            .unwrap()
+            .priority_classes
+            .get(pod_name)
+            .cloned()
     }
 
     /// 直接放一个 Pod（模拟上一个进程建出来、还在跑的那个）。
@@ -205,10 +216,14 @@ async fn respond(
         .map(|(_, rest)| rest)
         .unwrap_or_default();
     if method == "POST" && resource == "pods" {
-        let name = serde_json::from_slice::<serde_json::Value>(body)
-            .ok()
+        let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
+        let name = parsed
+            .as_ref()
             .and_then(|pod| pod["metadata"]["name"].as_str().map(str::to_string))
             .unwrap_or_else(|| "unnamed".to_string());
+        let priority_class_name = parsed
+            .as_ref()
+            .and_then(|pod| pod["spec"]["priorityClassName"].as_str().map(str::to_string));
         // 闸门：请求到了先记一笔"在等"；放开之后 Pod 才真正建出来（与真实 API server 一样，应答才算数）。
         let mut hold = hold.clone();
         if *hold.borrow() {
@@ -220,6 +235,9 @@ async fn respond(
             let mut state = state.lock().unwrap();
             state.pods.insert(name.clone(), "Pending".to_string());
             state.created.push(name.clone());
+            state
+                .priority_classes
+                .insert(name.clone(), priority_class_name);
         }
         return (201, "Created", pod_json(&name, namespace, "Pending"));
     }

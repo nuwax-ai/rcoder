@@ -7,6 +7,7 @@
 //!
 //! 只在"等 Pod 就绪"这一段打断：建 Pod 的请求中途放手的话，Pod 可能随后才落库，那时已经没有人会删它。
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +15,10 @@ use shared_types::sandbox::{
     SandboxApiError, SandboxInstanceRecord, SandboxInstanceState, SandboxTemplateSpec, sha256_hex,
 };
 
-use super::{SandboxManager, WARM_POOL_KEY_ID, k8s_error, random_id, random_token, store_error};
+use super::{
+    KillReason, SandboxManager, WARM_POOL_KEY_ID, WARM_POOL_TENANT, is_warm_ready, k8s_error,
+    random_id, random_token, store_error,
+};
 use docker_manager::runtime::k8s_sandbox::{SandboxPodParams, SandboxRuntime};
 
 use shared_types::sandbox::ENVD_PORT;
@@ -38,6 +42,8 @@ impl SandboxManager {
         interval_seconds: u64,
     ) {
         if !self.warm_pool_enabled {
+            // 上一份配置留下的保温实例不该再占一个闲置窗口：关池时先排干净。
+            self.drain_stale_warm().await;
             tracing::info!("e2b warm pool disabled, replenisher not started");
             return;
         }
@@ -63,9 +69,10 @@ impl SandboxManager {
         tracing::info!("e2b warm pool replenisher stopped");
     }
 
-    /// 补池器的一轮：每个缺口的模板补一个。补池器要退出了就到此为止。
-    async fn replenish_once(&self) {
-        // 遍历模板，检查温池水位
+    /// 补池器的一轮：排掉不再该保温的，再把每个模板补到目标（在建的也算进水位）。
+    /// 一轮里每个模板至多补一个；超过目标的部分裁掉，先收到期最近的。
+    pub(super) async fn replenish_once(&self) {
+        // 当前启用、且配置了正数 warm_target 的模板规格。
         let templates = match self.store.list_templates().await {
             Ok(list) => list.into_iter().filter(|t| t.enabled).collect::<Vec<_>>(),
             Err(error) => {
@@ -73,60 +80,118 @@ impl SandboxManager {
                 return;
             }
         };
-        // 每轮一次全量温池水位扫描，按模板分组（替代逐模板全表扫）。
-        let warm_all = match self.store.list_warm_ready().await {
-            Ok(list) => list,
-            Err(error) => {
-                tracing::warn!(error = %error, "warm pool: 温池水位扫描失败");
-                return;
-            }
-        };
+        let mut specs = Vec::new();
         for template in templates {
-            if self.warm_spawns_stopped() {
-                return;
-            }
             // 数据库错误与"模板没配 spec"是两件事：前者会让这个模板本轮
             // 静默不补池（水位悄悄补不满，只能靠事后发现），必须单独 warn。
-            let spec = match self.store.get_template_spec(&template.template_id).await {
-                Ok(Some(spec)) => spec,
-                Ok(None) => continue,
+            match self.store.get_template_spec(&template.template_id).await {
+                Ok(Some(spec)) if spec.warm_target > 0 => specs.push(spec),
+                Ok(_) => {}
                 Err(error) => {
                     tracing::warn!(
                         template = %template.template_id,
                         error = %error,
                         "warm pool: 模板 spec 获取失败"
                     );
-                    continue;
                 }
+            }
+        }
+        // 每轮一次全量非终态扫描：Provisioning（在建）与 WarmReady 都算水位；
+        // 按租户过滤，避免把用户冷启动的 Provisioning 算进温池。
+        let all = match self.store.list_all_non_terminal().await {
+            Ok(list) => list,
+            Err(error) => {
+                tracing::warn!(error = %error, "warm pool: 温池水位扫描失败");
+                return;
+            }
+        };
+        let keep: BTreeSet<(String, i64)> = specs
+            .iter()
+            .map(|spec| (spec.template_id.clone(), spec.revision))
+            .collect();
+        for record in &all {
+            if is_warm_ready(record)
+                && !keep.contains(&(record.template_id.clone(), record.template_revision))
+            {
+                tracing::info!(
+                    sandbox_id = %record.sandbox_id,
+                    template = %record.template_id,
+                    revision = record.template_revision,
+                    "warm pool: 实例已不属于当前保温清单，收走"
+                );
+                if let Err(error) = self.kill_by_record(record, KillReason::WarmPoolReap).await {
+                    tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "warm pool: 排旧温池实例失败，下轮重试");
+                }
+            }
+        }
+        for spec in specs {
+            if self.warm_spawns_stopped() {
+                return;
+            }
+            let matching = || {
+                all.iter().filter(|record| {
+                    record.tenant_id == WARM_POOL_TENANT
+                        && record.template_id == spec.template_id
+                        && record.template_revision == spec.revision
+                        && matches!(
+                            record.desired_state,
+                            SandboxInstanceState::Provisioning
+                                | SandboxInstanceState::WarmReady
+                        )
+                })
             };
-            if spec.warm_target <= 0 {
+            let level = matching().count();
+            let target = spec.warm_target as usize;
+            if level > target {
+                // 多出来的收掉，先收到期最近的。在建的 Provisioning 不裁——它占着水位，
+                // 而且创建方还在推进；裁它属于停手 / 回收器的职责。
+                let mut excess: Vec<&SandboxInstanceRecord> = matching()
+                    .filter(|record| record.desired_state == SandboxInstanceState::WarmReady)
+                    .collect();
+                excess.sort_by_key(|record| record.expires_at_us);
+                for record in excess.into_iter().take(level - target) {
+                    if let Err(error) = self.kill_by_record(record, KillReason::WarmPoolReap).await {
+                        tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "warm pool: 裁超额温池实例失败，下轮重试");
+                    }
+                }
                 continue;
             }
-            let warm_count = warm_all
-                .iter()
-                // 水位按 (template_id, revision)：旧修订实例不计入新修订水位，
-                // 保证模板升级后新修订池立即开始补建。
-                .filter(|r| {
-                    r.template_id == template.template_id && r.template_revision == spec.revision
-                })
-                .count();
-            if warm_count >= spec.warm_target as usize {
+            if level >= target {
                 continue;
             }
             // 补一个温池实例
-            tracing::info!(template = %template.template_id, warm_count, target = spec.warm_target, "warm pool: 补池");
+            tracing::info!(template = %spec.template_id, level, target, "warm pool: 补池");
             match self.spawn_warm_instance(&spec).await {
                 Ok(WarmSpawn::Ready) => {}
                 Ok(WarmSpawn::Closed) => {
                     tracing::info!(
-                        template = %template.template_id,
+                        template = %spec.template_id,
                         "warm pool: 补池器停手，在建的保温实例已收尾"
                     );
                     return;
                 }
                 Err(error) => {
-                    tracing::warn!(template = %template.template_id, error = %error.to_string(), "warm pool: 补池失败");
+                    tracing::warn!(template = %spec.template_id, error = %error.to_string(), "warm pool: 补池失败");
                 }
+            }
+        }
+    }
+
+    /// 关池时把上一份配置留下的保温实例排干净（keep-set 为空 = 全部旧实例）。
+    async fn drain_stale_warm(&self) {
+        let all = match self.store.list_all_non_terminal().await {
+            Ok(list) => list,
+            Err(error) => {
+                tracing::warn!(error = %error, "warm pool: 关池排水扫描失败");
+                return;
+            }
+        };
+        for record in &all {
+            if !is_warm_ready(record) {
+                continue;
+            }
+            if let Err(error) = self.kill_by_record(record, KillReason::WarmPoolReap).await {
+                tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "warm pool: 关池排水失败，下轮由回收器收敛");
             }
         }
     }
@@ -258,6 +323,7 @@ impl SandboxManager {
                 + 120,
             env: Vec::new(),
             volume_mounts: Vec::new(),
+            priority_class_name: self.warm_pool_priority_class_name.clone(),
         };
         if let Err(error) = self.k8s.create_pod(&pod_params).await {
             let _unused = self.k8s.delete_pod(&record.pod_name).await;

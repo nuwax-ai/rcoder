@@ -11,6 +11,8 @@ use shared_types::sandbox::{
 use crate::config::OpensandboxSandboxConfig;
 
 use super::super::warm::WARM_POOL_TENANT;
+use super::super::warm::test_support::reconcile;
+use super::super::warm::Backoff;
 use super::{Harness, PodPlan, still_starting, warm_ready, warm_rows};
 
 /// 补池周期设成 60 秒：几秒之内补上了，就说明补池器是被叫醒的，不是等到了下一个周期。
@@ -220,4 +222,64 @@ async fn a_stop_during_pod_creation_waits_for_the_pod_and_then_closes_it() {
     let deleted = h.runtime.state.lock().unwrap().deleted.clone();
     assert_eq!(deleted, vec![row.pod_name.clone()]);
     assert_eq!(h.runtime.pod_count(), 0);
+}
+
+#[tokio::test]
+async fn the_reaper_cleans_up_a_warm_instance_whose_pod_was_preempted() {
+    let h = Harness::warm(1).await;
+    warm_ready(&h, "w-preempted", 1).await;
+    h.runtime.forget_pod("w-preempted");
+
+    h.manager.sweep().await;
+
+    let row = h.row("w-preempted").await;
+    assert_eq!(row.desired_state, OpensandboxInstanceState::Failed);
+    assert_eq!(
+        row.failure_reason.as_deref(),
+        Some("warm instance lost its pod")
+    );
+    assert!(h.runtime.pod_of("w-preempted").is_none());
+}
+
+#[tokio::test]
+async fn the_reaper_keeps_a_warm_instance_whose_pod_is_running() {
+    let h = Harness::warm(1).await;
+    warm_ready(&h, "w-healthy", 1).await;
+
+    h.manager.sweep().await;
+
+    assert_eq!(
+        h.row("w-healthy").await.desired_state,
+        OpensandboxInstanceState::WarmReady
+    );
+    assert!(h.runtime.pod_of("w-healthy").is_some());
+}
+
+#[tokio::test]
+async fn warm_pods_get_the_configured_priority_class() {
+    let mut config = Harness::warm_config(1);
+    config.warm_pool.priority_class_name = Some("nuwax-warm-pool".to_string());
+    let h = Harness::with_config(config).await;
+
+    reconcile(&h.manager, &mut Backoff::default()).await;
+
+    let warm = warm_rows(&h);
+    assert_eq!(warm.len(), 1);
+    let pod = h.runtime.pod_of(&warm[0].sandbox_id).expect("pod");
+    assert_eq!(
+        pod.pod.priority_class_name.as_deref(),
+        Some("nuwax-warm-pool")
+    );
+}
+
+#[tokio::test]
+async fn cold_start_pods_do_not_get_the_warm_priority_class() {
+    let mut config = Harness::warm_config(1);
+    config.warm_pool.priority_class_name = Some("nuwax-warm-pool".to_string());
+    let h = Harness::with_config(config).await;
+
+    // 没有跑补池器：池子空，create 走冷启动
+    let sandbox_id = h.create_ok().await;
+    let pod = h.runtime.pod_of(&sandbox_id).expect("pod");
+    assert!(pod.pod.priority_class_name.is_none());
 }

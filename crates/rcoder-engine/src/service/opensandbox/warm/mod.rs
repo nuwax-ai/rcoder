@@ -67,6 +67,8 @@ pub(super) struct WarmSettings {
     idle_ttl: Duration,
     replenish_interval: Duration,
     targets: Vec<WarmTarget>,
+    /// 温池实例的低优先级类；认领后沿用（Pod 的 priorityClassName 不可变）。
+    pub(super) priority_class_name: Option<String>,
 }
 
 impl WarmSettings {
@@ -160,6 +162,7 @@ pub(super) fn settings(config: &OpensandboxSandboxConfig) -> Result<WarmSettings
         idle_ttl: Duration::from_secs(pool.idle_ttl_seconds as u64),
         replenish_interval: Duration::from_secs(pool.replenish_interval_seconds),
         targets,
+        priority_class_name: pool.priority_class_name.clone(),
     })
 }
 

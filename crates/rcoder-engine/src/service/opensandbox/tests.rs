@@ -272,7 +272,11 @@ pub(super) async fn warm_ready(
         hard_deadline_us: Some(now + (600 + 3_600) * 1_000_000),
         ..instance(sandbox_id, WARM_POOL_TENANT, "none")
     };
-    let params = super::pod_params(&record, h.manager.create_budget);
+    let params = super::pod_params(
+        &record,
+        h.manager.create_budget,
+        h.manager.warm.priority_class_name.clone(),
+    );
     h.runtime.create_pod(&params).await.expect("fake pod");
     h.store.insert_instance(&record).await.expect("insert");
     h.store
@@ -300,7 +304,11 @@ pub(super) async fn still_starting(h: &Harness, sandbox_id: &str) -> Opensandbox
         ..instance(sandbox_id, WARM_POOL_TENANT, "none")
     };
     h.runtime
-        .create_pod(&super::pod_params(&record, h.manager.create_budget))
+        .create_pod(&super::pod_params(
+            &record,
+            h.manager.create_budget,
+            h.manager.warm.priority_class_name.clone(),
+        ))
         .await
         .expect("fake pod");
     h.store.insert_instance(&record).await.expect("insert");
@@ -372,5 +380,6 @@ fn pod_params(pod_name: &str, execd_token: &str) -> SandboxPodParams {
         max_lifetime_seconds: 3_600,
         env: Vec::new(),
         volume_mounts: Vec::new(),
+        priority_class_name: None,
     }
 }

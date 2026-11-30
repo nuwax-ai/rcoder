@@ -693,6 +693,9 @@ pub struct E2bSandboxConfig {
     pub warm_pool_interval_seconds: u64,
     /// 温池实例未被认领的最长闲置秒数（Pod activeDeadline 与 expires 同源）。
     pub warm_idle_ttl_seconds: i64,
+    /// 温池实例的 PriorityClass（默认 None = 不设置）。Class 必须存在且 rcoder 有 use 权限；
+    /// 认领后的实例会沿用这个低优先级（Pod 的 priorityClassName 不可变）。
+    pub warm_pool_priority_class_name: Option<String>,
     /// Volume 使用的 StorageClass（默认 cephfs，RWX 多沙箱并发挂载）。
     pub volume_storage_class: String,
     /// Volume 最大容量（GiB）。
@@ -756,6 +759,7 @@ impl Default for E2bSandboxConfig {
             warm_pool_enabled: false,
             warm_pool_interval_seconds: 30,
             warm_idle_ttl_seconds: 3600,
+            warm_pool_priority_class_name: None,
             volume_storage_class: "cephfs".to_string(),
             volume_max_size_gib: 10,
             allowed_ports: vec![49983, 8787, 8788, 49999],
@@ -887,7 +891,7 @@ impl Default for OpensandboxTemplateSeed {
 
 /// OpenSandbox 的温池。开了之后还要在模板上给 `warm_target` 才会真的保温；
 /// 每个保温实例都按 Guaranteed 占着模板默认规格，用不用都占，所以默认不开。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct OpensandboxWarmPoolConfig {
     pub enabled: bool,
@@ -895,6 +899,9 @@ pub struct OpensandboxWarmPoolConfig {
     pub idle_ttl_seconds: i64,
     /// 补池器的周期（秒）；认领成功之后它会立刻补一轮，不等下一个周期。
     pub replenish_interval_seconds: u64,
+    /// 温池实例的 PriorityClass（默认 None = 不设置）。Class 必须存在且 rcoder 有 use 权限；
+    /// 认领后的实例会沿用这个低优先级（Pod 的 priorityClassName 不可变）。
+    pub priority_class_name: Option<String>,
 }
 
 impl Default for OpensandboxWarmPoolConfig {
@@ -903,6 +910,7 @@ impl Default for OpensandboxWarmPoolConfig {
             enabled: false,
             idle_ttl_seconds: 600,
             replenish_interval_seconds: 10,
+            priority_class_name: None,
         }
     }
 }
@@ -1025,7 +1033,7 @@ mod opensandbox_config_tests {
         assert!(section.api_keys.is_empty());
         assert!(section.templates.is_empty());
         // 温池默认关闭；默认值与 E2B 的那一套一一对应
-        let warm = section.warm_pool;
+        let warm = &section.warm_pool;
         assert!(!warm.enabled);
         assert_eq!(
             (warm.idle_ttl_seconds, warm.replenish_interval_seconds),

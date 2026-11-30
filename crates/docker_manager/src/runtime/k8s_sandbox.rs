@@ -64,6 +64,9 @@ pub struct SandboxPodParams {
     pub env: Vec<(String, String)>,
     /// 卷挂载：(PVC 名称, 容器内挂载路径)。
     pub volume_mounts: Vec<(String, String)>,
+    /// 温池实例的低优先级类；冷启动与用户 Pod 为 None。PriorityClass 必须预先存在，
+    /// 且 rcoder 的 ServiceAccount 要有 `use` 权限，否则 API server 拒绝创建。
+    pub priority_class_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -223,6 +226,7 @@ fn sandbox_pod(params: &SandboxPodParams) -> Pod {
         },
         containers: vec![container],
         runtime_class_name: params.runtime_class.clone(),
+        priority_class_name: params.priority_class_name.clone(),
         active_deadline_seconds: Some(params.max_lifetime_seconds),
         restart_policy: Some("Never".to_string()),
         // 沙箱里跑的是调用方的任意代码。rcoder 的 ServiceAccount 对 secrets、
@@ -476,6 +480,7 @@ mod tests {
             max_lifetime_seconds: 300,
             env: Vec::new(),
             volume_mounts: Vec::new(),
+            priority_class_name: None,
         }
     }
 
@@ -636,6 +641,25 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_pod_sets_the_requested_priority_class() {
+        let params = SandboxPodParams {
+            priority_class_name: Some("nuwax-warm-pool".to_string()),
+            ..params()
+        };
+        let spec = sandbox_pod(&params).spec.expect("pod spec");
+        assert_eq!(
+            spec.priority_class_name.as_deref(),
+            Some("nuwax-warm-pool")
+        );
+    }
+
+    #[test]
+    fn sandbox_pod_omits_the_priority_class_when_not_requested() {
+        let spec = sandbox_pod(&params()).spec.expect("pod spec");
+        assert!(spec.priority_class_name.is_none());
+    }
+
+    #[test]
     fn opensandbox_pod_keeps_extra_container_env() {
         let params = SandboxPodParams {
             env: vec![("TZ".to_string(), "UTC".to_string())],
@@ -719,6 +743,7 @@ mod tests {
             max_lifetime_seconds: 300,
             env: vec![("TZ".to_string(), "UTC".to_string())],
             volume_mounts: vec![("e2b-vol-abc".to_string(), "/data".to_string())],
+            priority_class_name: None,
         });
         let mut actual = serde_json::to_value(&pod).expect("pod json");
         let labels = actual["metadata"]["labels"]

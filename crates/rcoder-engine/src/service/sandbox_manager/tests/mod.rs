@@ -5,9 +5,11 @@
 //! 都是 2026-11-30 在 31.45 上验 OpenSandbox 温池的滚动发布时带出来的：rcoder 关机不等 detached 的后台任务，
 //! 任务手上的半成品会留在库里和集群里（`specs/p1b-e2e/VERIFY-WARM.md` §8.4）。
 
+mod claim_fallback_tests;
 mod fakes;
 mod reaper_tests;
 mod shutdown_tests;
+mod warm_pool_tests;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,7 +19,7 @@ use shared_types::sandbox::{
     SandboxTemplateSummary,
 };
 
-use super::{SandboxManager, WARM_POOL_KEY_ID};
+use super::{SandboxManager, WARM_POOL_KEY_ID, WARM_POOL_TENANT};
 use crate::config::E2bSandboxConfig;
 use fakes::{FakeApiServer, MemoryStore};
 
@@ -36,6 +38,15 @@ pub(super) const TEMPLATE: &str = "tpl";
 
 impl Harness {
     pub async fn new(create_ready_timeout_seconds: u64) -> Self {
+        Self::with_options(create_ready_timeout_seconds, true, None).await
+    }
+
+    /// 定制温池开关与优先级类；模板规格仍由 [`Self::seed_template`] 写入。
+    pub async fn with_options(
+        create_ready_timeout_seconds: u64,
+        warm_pool_enabled: bool,
+        priority_class_name: Option<String>,
+    ) -> Self {
         let store = Arc::new(MemoryStore::default());
         let api = FakeApiServer::start(NAMESPACE).await;
         let config = E2bSandboxConfig {
@@ -43,25 +54,43 @@ impl Harness {
             namespace: NAMESPACE.to_string(),
             token_key_hex: TOKEN_KEY.to_string(),
             create_ready_timeout_seconds,
-            warm_pool_enabled: true,
+            warm_pool_enabled,
             // 补池器允许的最小周期；第一个周期立刻就跑。
             warm_pool_interval_seconds: 10,
             warm_idle_ttl_seconds: 60,
+            warm_pool_priority_class_name: priority_class_name,
             templates: Vec::new(),
             ..Default::default()
         };
         let manager = SandboxManager::new(store.clone(), api.k8s(), &config).expect("valid config");
-        store
+        let harness = Self {
+            store,
+            api,
+            manager: Arc::new(manager),
+        };
+        harness.seed_template(TEMPLATE, 1, true, 1).await;
+        harness
+    }
+
+    /// 写一个模板头与它的（不可变）修订规格。同号重复写入沿用第一条，和 PG 一样。
+    pub async fn seed_template(
+        &self,
+        template_id: &str,
+        revision: i64,
+        enabled: bool,
+        warm_target: i64,
+    ) {
+        self.store
             .seed_template(
                 &SandboxTemplateSummary {
-                    template_id: TEMPLATE.to_string(),
+                    template_id: template_id.to_string(),
                     display_name: None,
-                    enabled: true,
-                    current_revision: 1,
+                    enabled,
+                    current_revision: revision,
                 },
                 &SandboxTemplateSpec {
-                    template_id: TEMPLATE.to_string(),
-                    revision: 1,
+                    template_id: template_id.to_string(),
+                    revision,
                     image: "envd:test".to_string(),
                     image_digest: None,
                     envd_version: "0.1.0".to_string(),
@@ -72,16 +101,11 @@ impl Harness {
                     default_workdir: "/home/user".to_string(),
                     default_env: Vec::new(),
                     ttl_max_seconds: 600,
-                    warm_target: 1,
+                    warm_target,
                 },
             )
             .await
             .expect("seed the template");
-        Self {
-            store,
-            api,
-            manager: Arc::new(manager),
-        }
     }
 
     pub fn row(&self, sandbox_id: &str) -> Option<SandboxInstanceRecord> {
@@ -97,7 +121,7 @@ pub(super) fn warm_row(
 ) -> SandboxInstanceRecord {
     SandboxInstanceRecord {
         sandbox_id: sandbox_id.to_string(),
-        tenant_id: "_warm_pool".to_string(),
+        tenant_id: WARM_POOL_TENANT.to_string(),
         key_id: WARM_POOL_KEY_ID.to_string(),
         template_id: TEMPLATE.to_string(),
         template_revision: 1,
@@ -123,9 +147,8 @@ pub(super) fn warm_row(
         created_at_us,
         updated_at_us: created_at_us,
         ready_at_us: None,
-        // 补池器落行时就把闲置到期时间写下
-        expires_at_us: (desired_state == SandboxInstanceState::WarmReady)
-            .then_some(created_at_us + 3_600 * MICROS_PER_SECOND),
+        // 补池器落行时就把闲置到期时间写下（Provisioning 与 WarmReady 都有）
+        expires_at_us: Some(created_at_us + 3_600 * MICROS_PER_SECOND),
         hard_deadline_us: None,
         deleted_at_us: None,
     }

@@ -328,6 +328,7 @@ pub(super) fn pod_lifetime_seconds(
 pub(super) fn pod_params(
     record: &OpensandboxInstanceRecord,
     create_budget: Duration,
+    priority_class_name: Option<String>,
 ) -> SandboxPodParams {
     SandboxPodParams {
         name: record.pod_name.clone(),
@@ -345,6 +346,7 @@ pub(super) fn pod_params(
             env_file::EXECD_ENV_FILE.to_string(),
         )],
         volume_mounts: Vec::new(),
+        priority_class_name,
     }
 }
 

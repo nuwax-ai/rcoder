@@ -124,6 +124,9 @@ async fn a_late_create_that_finished_meanwhile_is_not_killed() {
         SandboxInstanceState::WarmReady,
         Some(600),
     );
+    // 温池回收器现在会检查 WarmReady 的 Pod 存活：给它一个仍在跑的 Pod，
+    // 这条对照才是在验证“创建方做完的那一行不被误杀”。
+    h.api.seed_pod(&idle_pod);
 
     let (shutdown, task) = start_reaper(&h);
     wait_until("the late create was not marked ready", || {
@@ -167,4 +170,78 @@ async fn an_instance_still_inside_its_grace_is_left_alone() {
         SandboxInstanceState::Provisioning
     );
     assert!(h.api.pods().contains_key(&aging_pod));
+}
+
+#[tokio::test]
+async fn the_reaper_cleans_up_a_warm_instance_whose_pod_was_preempted() {
+    let h = Harness::new(CREATE_READY_TIMEOUT_SECONDS).await;
+    // 只落行，不建 Pod：模拟低优先级温池实例被调度器抢占
+    let record = warm_row(
+        "w-preempted",
+        chrono::Utc::now().timestamp_micros(),
+        SandboxInstanceState::WarmReady,
+    );
+    h.store.insert(record);
+
+    let (shutdown, task) = start_reaper(&h);
+    wait_until("the preempted warm instance was not reaped", || {
+        h.row("w-preempted")
+            .is_some_and(|row| row.desired_state.terminal())
+    })
+    .await;
+    stop(shutdown, task).await;
+
+    assert_eq!(
+        state_of(&h, "w-preempted"),
+        SandboxInstanceState::Deleted
+    );
+}
+
+#[tokio::test]
+async fn the_reaper_keeps_a_warm_instance_whose_pod_is_running() {
+    let h = Harness::new(CREATE_READY_TIMEOUT_SECONDS).await;
+    let pod_name = seed(
+        &h,
+        "w-healthy",
+        0,
+        SandboxInstanceState::WarmReady,
+        Some(600),
+    );
+    h.api.seed_pod(&pod_name);
+
+    let (shutdown, task) = start_reaper(&h);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    stop(shutdown, task).await;
+
+    assert_eq!(
+        state_of(&h, "w-healthy"),
+        SandboxInstanceState::WarmReady
+    );
+    assert!(h.api.pods().contains_key(&pod_name));
+    assert!(h.api.deleted().is_empty());
+}
+
+#[tokio::test]
+async fn the_reaper_drains_stale_warm_instances_without_a_replenisher() {
+    let h = Harness::new(CREATE_READY_TIMEOUT_SECONDS).await;
+    let mut stale = warm_row(
+        "w-stale",
+        chrono::Utc::now().timestamp_micros(),
+        SandboxInstanceState::WarmReady,
+    );
+    stale.template_revision = 2;
+    let pod_name = stale.pod_name.clone();
+    h.store.insert(stale);
+    h.api.seed_pod(&pod_name);
+
+    let (shutdown, task) = start_reaper(&h);
+    wait_until("the stale warm instance was not drained", || {
+        h.row("w-stale")
+            .is_some_and(|row| row.desired_state.terminal())
+    })
+    .await;
+    stop(shutdown, task).await;
+
+    assert_eq!(state_of(&h, "w-stale"), SandboxInstanceState::Deleted);
+    assert_eq!(h.api.deleted(), vec![pod_name]);
 }

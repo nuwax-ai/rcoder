@@ -90,10 +90,26 @@ impl OpensandboxManager {
                 OpensandboxInstanceState::WarmReady if !self.warm.keeps(&record) => {
                     Some(Retirement::WarmStale)
                 }
-                // 还没到期、还在预算内、闲置窗口没过：这一轮不动。
+                // 还没到期、仍该保温：确认 Pod 还活着。低优先级温池实例可能被 rcoder 或
+                // 用户沙箱抢占；行不会自己消失，不清理的话水位被僵尸行占住、池子补不回来。
+                OpensandboxInstanceState::WarmReady => {
+                    match self.runtime.pod_status(&record.pod_name).await {
+                        Ok(Some(status)) if status.phase == "Running" => None,
+                        Ok(_) => Some(Retirement::WarmPodGone),
+                        Err(error) => {
+                            // 查不到不等于没了：API 抖动时保留，下一轮再判。
+                            tracing::warn!(
+                                sandbox_id = %record.sandbox_id,
+                                error = %error,
+                                "opensandbox reaper: 查询温池 Pod 失败，保留实例"
+                            );
+                            None
+                        }
+                    }
+                }
+                // 还没到期、还在预算内：这一轮不动。
                 OpensandboxInstanceState::Pending
-                | OpensandboxInstanceState::Running
-                | OpensandboxInstanceState::WarmReady => None,
+                | OpensandboxInstanceState::Running => None,
                 OpensandboxInstanceState::Stopping => {
                     self.finish_stopping(&record).await;
                     None

@@ -27,6 +27,8 @@ pub struct MemoryStore {
     keys: Mutex<Vec<SandboxApiKeyRecord>>,
     /// 下一次通用转移之前把这一行标成 Ready：模拟创建方在"回收器读到这一行"之后、"动手之前"完成了创建。
     ready_before_next_transition: Mutex<BTreeSet<String>>,
+    /// 下一次通用转移之前把这一行认领成用户的 Initializing：模拟并发 create 赢得 CAS。
+    claim_before_next_transition: Mutex<BTreeSet<String>>,
 }
 
 fn conflict(sandbox_id: &str, expected_revision: i64) -> SandboxStoreError {
@@ -63,6 +65,14 @@ impl MemoryStore {
             .insert(sandbox_id.to_string());
     }
 
+    /// 下一次通用转移之前把 WarmReady 认领成用户的 Initializing（版本号 +1）。
+    pub fn claim_before_next_transition(&self, sandbox_id: &str) {
+        self.claim_before_next_transition
+            .lock()
+            .unwrap()
+            .insert(sandbox_id.to_string());
+    }
+
     /// 通用转移之前的并发写：被标记的行在这里变成 Ready（版本号 +1），之后的 CAS 撞上它。
     fn write_before_transition(
         &self,
@@ -76,6 +86,19 @@ impl MemoryStore {
             .remove(sandbox_id);
         if marked && let Some(row) = rows.get_mut(sandbox_id) {
             row.desired_state = SandboxInstanceState::Ready;
+            row.instance_revision += 1;
+            row.updated_at_us = now_us();
+            return;
+        }
+        let claimed = self
+            .claim_before_next_transition
+            .lock()
+            .unwrap()
+            .remove(sandbox_id);
+        if claimed && let Some(row) = rows.get_mut(sandbox_id) {
+            row.desired_state = SandboxInstanceState::Initializing;
+            row.tenant_id = "tenant-a".to_string();
+            row.key_id = "key-1".to_string();
             row.instance_revision += 1;
             row.updated_at_us = now_us();
         }
@@ -356,10 +379,35 @@ impl SandboxStore for MemoryStore {
         &self,
         claim: ClaimWarmInstance<'_>,
     ) -> Result<SandboxInstanceRecord, SandboxStoreError> {
-        Err(SandboxStoreError::InvalidOperation(format!(
-            "claim_warm_instance is not implemented in the test store ({})",
-            claim.sandbox_id
-        )))
+        let mut rows = self.rows.lock().unwrap();
+        let Some(row) = rows.get_mut(claim.sandbox_id) else {
+            return Err(conflict(claim.sandbox_id, claim.expected_revision));
+        };
+        if row.instance_revision != claim.expected_revision
+            || row.desired_state != SandboxInstanceState::WarmReady
+        {
+            return Err(conflict(claim.sandbox_id, claim.expected_revision));
+        }
+        row.desired_state = SandboxInstanceState::Initializing;
+        row.tenant_id = claim.tenant_id.to_string();
+        row.key_id = claim.key_id.to_string();
+        row.token_hash = claim.token_hash.to_string();
+        row.encrypted_token = Some(claim.encrypted_token.to_string());
+        row.env = serde_json::from_str(claim.env_json)
+            .map_err(|error| SandboxStoreError::Corrupt(error.to_string()))?;
+        row.metadata = claim
+            .metadata_json
+            .map(|json| {
+                serde_json::from_str(json)
+                    .map_err(|error| SandboxStoreError::Corrupt(error.to_string()))
+            })
+            .transpose()?;
+        row.idempotency_key = claim.idempotency_key.map(str::to_string);
+        row.expires_at_us = None;
+        row.hard_deadline_us = Some(claim.hard_deadline_us);
+        row.instance_revision += 1;
+        row.updated_at_us = now_us();
+        Ok(row.clone())
     }
 
     async fn list_warm_ready(&self) -> Result<Vec<SandboxInstanceRecord>, SandboxStoreError> {

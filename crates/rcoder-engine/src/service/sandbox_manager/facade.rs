@@ -266,6 +266,7 @@ impl SandboxE2b for SandboxManager {
                 + 120,
             env: Vec::new(),
             volume_mounts: resolved_volume_mounts,
+            priority_class_name: None,
         };
         if let Err(error) = self.k8s.create_pod(&pod_params).await {
             return self
