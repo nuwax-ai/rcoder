@@ -8,6 +8,7 @@
 //! - `POST /computer/pod/ensure` - 启动/确保容器存在（幂等）
 //! - `POST /computer/pod/keepalive` - 容器保活（刷新活动时间）
 //! - `POST /computer/pod/stop` - 停止并销毁容器（保留数据卷）
+//! - `POST /computer/pod/restart-all` - 批量重启并把镜像对齐到当前配置（`restart_all`）
 
 use axum::extract::State;
 use std::sync::Arc;
@@ -38,6 +39,7 @@ mod overview;
 mod queries;
 mod resources;
 mod restart;
+mod restart_all;
 #[cfg(all(test, feature = "userapp-turso"))]
 mod retirement_tests;
 mod status;
@@ -61,6 +63,7 @@ pub use overview::*;
 pub use queries::*;
 pub use resources::*;
 pub use restart::*;
+pub use restart_all::*;
 pub use status::*;
 pub use stop::*;
 pub use types::*;

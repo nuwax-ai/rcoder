@@ -43,6 +43,7 @@ use crate::handler;
         handler::pod_ensure,
         handler::pod_keepalive,
         handler::pod_restart,
+        handler::pod_restart_all,
         handler::pod_stop,
         handler::pod_compute_operation,
         handler::pod_compute_recover,

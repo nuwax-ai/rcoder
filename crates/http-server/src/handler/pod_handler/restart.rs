@@ -175,6 +175,15 @@ async fn legacy_pod_restart(
     State(state): State<Arc<AppState>>,
     I18nJsonOrQuery(request): I18nJsonOrQuery<RestartPodRequest>,
 ) -> Result<HttpResult<RestartPodResponse>, AppError> {
+    restart_single(state, request).await
+}
+
+/// 按一次重启请求执行到返回结果。`/computer/pod/restart` 与
+/// `/computer/pod/restart-all` 共用，重启语义只在这里维护。
+pub(super) async fn restart_single(
+    state: Arc<AppState>,
+    request: RestartPodRequest,
+) -> Result<HttpResult<RestartPodResponse>, AppError> {
     let locale = shared_types::current_request_locale();
     let flight = crate::handler::utils::owned_operation_flight(&state)?;
     crate::handler::utils::spawn_owned_operation(flight, async move {

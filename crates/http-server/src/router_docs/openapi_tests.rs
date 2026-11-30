@@ -1160,7 +1160,7 @@ fn pod_endpoints_fields_are_documented() {
             }
         }
     }
-    // 请求体 DTO（POST 四兄弟）的 schema 字段（$ref 字段如 resource_limits 跳过）
+    // 请求体 DTO（POST 五个接口）的 schema 字段（$ref 字段如 resource_limits 跳过）
     for (name, schema) in &document
         .components
         .as_ref()
@@ -1169,7 +1169,11 @@ fn pod_endpoints_fields_are_documented() {
     {
         if !matches!(
             name.as_str(),
-            "EnsurePodRequest" | "KeepalivePodRequest" | "RestartPodRequest" | "StopPodRequest"
+            "EnsurePodRequest"
+                | "KeepalivePodRequest"
+                | "RestartPodRequest"
+                | "StopPodRequest"
+                | "RestartAllPodsRequest"
         ) {
             continue;
         }
