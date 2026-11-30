@@ -77,6 +77,9 @@ async fn service_type_header_decides_upstream_and_lifecycle() {
         ts_upstream_port: TS_UPSTREAM_PORT,
         policy: file_server_proxy::RoutePolicy::TsFirst,
         coordinated_dev_lifecycle: false,
+        computer_domain_requires_rust: true,
+        upstream_response_timeout_secs: file_server_proxy::DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
+        response_body_idle_secs: file_server_proxy::DEFAULT_RESPONSE_BODY_IDLE_SECS,
     });
 
     // ── 生命周期: start → status ──

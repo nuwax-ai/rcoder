@@ -5,8 +5,12 @@
 //!
 //! ```text
 //! flag 开? → 路径在透传清单? → 三级定位有目标? → 混住判据(PVC 存在)?
-//!   → wake(幂等 ensure agent, ≤15s 预算; 再探活 ≤10s) → 全流式转发 http://{pod_ip}:8086
+//!   → wake(幂等 ensure agent, ≤15s 预算; 再探活 ≤10s) → 全流式转发到容器的文件入口 http://{pod_ip}:60000
 //! ```
+//!
+//! 转发目标是容器的 :60000（file-server-proxy 分流代理），不直连 :8086。由内嵌的 Rust
+//! file-server 还是 TS nuwax-file-server 来服务，由容器里的代理按 `FILE_SERVER_PROXY_POLICY`
+//! 决定，这一层不感知；就绪探测同样经代理问 `GET /health`，谁在服务就是谁就绪。
 //!
 //! 放行分支的语义：POST body 类路由无 header 时（Java 未集成的存量流量）
 //! 落回 rcoder 本地共享卷直读——共享用户正确；RBD 用户的此类请求在 Java
@@ -35,11 +39,18 @@ use super::{TargetResolution, is_pass_through_path, resolve_target};
 const WAKE_BUDGET: Duration = Duration::from_secs(15);
 /// Retry-After 建议值（秒）：覆盖冷启动尾延 + 调用方退避下限。
 const RETRY_AFTER_SECS: &str = "10";
-/// 快路径探活预算：稳态容器 8086 必在线, 只兜 readiness 尾窗（亚秒级）。
+/// 快路径探活预算：稳态容器的文件入口必在线, 只兜 readiness 尾窗（亚秒级）。
 const FAST_PATH_PROBE: Duration = Duration::from_millis(750);
-/// wake 后探活预算：phase Running → 8086 监听。单节点实测 ~200ms-2s；预上线集群上 start-up.sh
-/// 起桌面栈更慢，实测容器启动后 4.2s 才监听（2026-11-30），3s 会卡在边缘，故放宽到 10s。
+/// wake 后探活预算：phase Running → 文件入口 /health 可答（即上游已监听）。单节点实测
+/// ~200ms-2s；预上线集群上 start-up.sh 起桌面栈更慢，实测容器启动后 4.2s 才可答
+/// （2026-11-30），3s 会卡在边缘，故放宽到 10s。
 const WAKE_PROBE: Duration = Duration::from_secs(10);
+
+/// agent 容器的文件入口：file-server-proxy 监听的 60000。Rust 与 TS 谁来服务由容器内的
+/// 代理按策略决定，转发层只认这个入口。
+fn file_entry_addr(ip: &str) -> String {
+    format!("{}:{}", ip, shared_types::AGENT_FILE_SERVER_PORT)
+}
 
 /// 拦截决策（纯逻辑, 供单测）：四道闸门全开才转发。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,11 +275,11 @@ fn finish_with_guard(
     Response::from_parts(parts, Body::from_stream(guarded))
 }
 
-/// wake（幂等 ensure agent 容器, ≤WAKE_BUDGET）+ 全流式转发其 :8086。
+/// wake（幂等 ensure agent 容器, ≤WAKE_BUDGET）+ 全流式转发到其文件入口 :60000。
 async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Response {
-    // ① 快路径: 容器 Running 且 :8086 探活成功 → 直接转发（稳态分享请求
+    // ① 快路径: 容器 Running 且文件入口探活成功 → 直接转发（稳态分享请求
     // 毫秒级; 跳过 ensure——ensure 即使命中 pod_cache 也要走锁与状态比对）。
-    // 探活兜 readiness 尾窗（phase Running ≠ 8086 已监听, 实测差 ~200ms）;
+    // 探活兜 readiness 尾窗（phase Running ≠ 入口可答, 实测差 ~200ms）;
     // 失败自然落入慢路径 wake。
     if let Some(addr) = running_agent_addr(state, user_id).await
         && let Some(ready_addr) = wait_file_server_ready(&addr, FAST_PATH_PROBE).await
@@ -333,8 +344,8 @@ async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Resp
     else {
         return service_unavailable("agent container address not ready");
     };
-    let addr = format!("{}:{}", ip, shared_types::HTTP_DEFAULT_PORT);
-    // ensure 等的是 phase Running; 8086 监听晚 ~200ms-2s（readinessProbe
+    let addr = file_entry_addr(ip);
+    // ensure 等的是 phase Running; 入口可答晚 ~200ms-2s（readinessProbe
     // period=1s），预上线集群上实测晚 4.2s。预算内探活, 探不到按 503 降级（预览页重试吸收）。
     match wait_file_server_ready(&addr, WAKE_PROBE).await {
         Some(ready_addr) => stream_to_addr(&ready_addr, req).await,
@@ -353,26 +364,32 @@ async fn running_agent_addr(state: &AppState, user_id: &str) -> Option<String> {
         return None;
     }
     let ip = info.container_ip.split(':').next()?.trim();
-    (!ip.is_empty()).then(|| format!("{}:{}", ip, shared_types::HTTP_DEFAULT_PORT))
+    (!ip.is_empty()).then(|| file_entry_addr(ip))
 }
 
-/// 探活 agent 容器内嵌 file-server :8086（TCP connect, 250ms 间隔）。
-/// 返回 Some(addr)=可转发; None=预算内未就绪。
+/// 探活 agent 容器的文件入口 :60000（file-server-proxy）：经它问一次 `GET /health`，
+/// 2xx 才算就绪（250ms 间隔）。返回 Some(addr)=可转发; None=预算内未就绪。
+///
+/// 不能只探 TCP：代理随 agent_runner 一起起，端口先于上游可用。经代理问，由策略选中的
+/// 上游——内嵌 Rust file-server 或 TS nuwax-file-server——来答，谁在服务就是谁就绪。
 async fn wait_file_server_ready(addr: &str, budget: Duration) -> Option<String> {
     let deadline = tokio::time::Instant::now() + budget;
     loop {
-        // connect 必须带自身超时: 无超时时 SYN 被丢(pod 刚删无 endpoint,
-        // Cilium drop 而非 RST)会让单次 connect 挂满内核 tcp_syn_retries
-        // (~127s)——预算检查在 connect 之后, 750ms/3s 预算全部失效。
-        // 剩余预算即本次 connect 的超时上限。
+        // 请求必须带自身超时: 无超时时 SYN 被丢(pod 刚删无 endpoint,
+        // Cilium drop 而非 RST)会让单次请求挂满内核 tcp_syn_retries
+        // (~127s)——预算检查在请求之后, 750ms/10s 预算全部失效。
+        // 剩余预算即本次请求的超时上限。
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return None;
         }
-        if tokio::time::timeout(remaining, tokio::net::TcpStream::connect(addr))
+        let answered = crate::http_client::probe_client()
+            .get(format!("http://{addr}/health"))
+            .timeout(remaining)
+            .send()
             .await
-            .is_ok_and(|r| r.is_ok())
-        {
+            .is_ok_and(|response| response.status().is_success());
+        if answered {
             return Some(addr.to_string());
         }
         if tokio::time::Instant::now() >= deadline {
@@ -593,5 +610,115 @@ mod tests {
         assert!(is_hop_by_hop("x-custom", &listed)); // Connection 动态列举
         assert!(!is_hop_by_hop("content-type", &listed));
         assert!(!is_hop_by_hop("x-app-id", &listed));
+    }
+
+    #[test]
+    fn the_forward_target_is_the_container_file_entry() {
+        // 60000 = file-server-proxy 分流代理。不直连 :8086：Rust 还是 TS 来服务由它决定。
+        assert_eq!(file_entry_addr("10.42.2.62"), "10.42.2.62:60000");
+        assert_eq!(shared_types::AGENT_FILE_SERVER_PORT, 60_000);
+    }
+
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const HEALTH_OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    const BAD_GATEWAY: &str =
+        "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    /// 起一个 HTTP 服务：读完请求头后按 `reply` 应答，并记下第一条请求行；
+    /// `reply = None` 表示接受连接后挂着不应答。返回地址和记录请求行的地方。
+    async fn serve(reply: Option<&'static str>) -> (String, Arc<Mutex<Option<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let request_line: Arc<Mutex<Option<String>>> = Arc::default();
+        let recorded = Arc::clone(&request_line);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let mut read = 0;
+                    while read < buf.len() && !buf[..read].ends_with(b"\r\n\r\n") {
+                        match socket.read(&mut buf[read..]).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => read += n,
+                        }
+                    }
+                    if recorded.lock().unwrap().is_none() {
+                        *recorded.lock().unwrap() = String::from_utf8_lossy(&buf[..read])
+                            .lines()
+                            .next()
+                            .map(str::to_owned);
+                    }
+                    match reply {
+                        Some(reply) => {
+                            drop(socket.write_all(reply.as_bytes()).await);
+                        }
+                        // 上游挂起：把连接攥到探测方按预算放弃之后
+                        None => tokio::time::sleep(Duration::from_secs(30)).await,
+                    }
+                    drop(socket.shutdown().await);
+                });
+            }
+        });
+        (addr, request_line)
+    }
+
+    /// 就绪 = 经入口问 /health 拿到 2xx。
+    #[tokio::test]
+    async fn ready_once_the_file_entry_answers_health() {
+        let (addr, request_line) = serve(Some(HEALTH_OK)).await;
+
+        assert_eq!(
+            wait_file_server_ready(&addr, Duration::from_secs(5))
+                .await
+                .as_deref(),
+            Some(addr.as_str())
+        );
+        assert_eq!(
+            request_line.lock().unwrap().as_deref(),
+            Some("GET /health HTTP/1.1")
+        );
+    }
+
+    /// 代理在、上游没起来时代理答 502：端口是通的，但不算就绪——只探 TCP 会在这里误判。
+    #[tokio::test]
+    async fn not_ready_while_the_entry_answers_502() {
+        let (addr, _) = serve(Some(BAD_GATEWAY)).await;
+
+        assert_eq!(
+            wait_file_server_ready(&addr, Duration::from_millis(600)).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn not_ready_when_nothing_listens_on_the_entry() {
+        // 端口空着：绑定后立刻放掉，得到一个确定没人监听的地址。
+        let addr = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().to_string()
+        };
+
+        assert_eq!(
+            wait_file_server_ready(&addr, Duration::from_millis(300)).await,
+            None
+        );
+    }
+
+    /// 上游挂起时，一次探测不能超过剩余预算（SYN 被丢的场景同理）。对端会攥 30 秒，
+    /// 探测若不按预算放弃，外层这个 2 秒兜底会先到。
+    #[tokio::test]
+    async fn a_hanging_entry_does_not_hold_a_probe_past_the_budget() {
+        let (addr, _) = serve(None).await;
+
+        let probed = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_file_server_ready(&addr, Duration::from_millis(400)),
+        )
+        .await;
+
+        assert_eq!(probed, Ok(None));
     }
 }

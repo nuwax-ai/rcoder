@@ -74,6 +74,9 @@ async fn in_process_router_serves_rust_domain_without_upstream_listener() {
         ts_upstream_port: TS_UPSTREAM_PORT,
         policy: RoutePolicy::TsFirst,
         coordinated_dev_lifecycle: false,
+        computer_domain_requires_rust: true,
+        upstream_response_timeout_secs: file_server_proxy::DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
+        response_body_idle_secs: file_server_proxy::DEFAULT_RESPONSE_BODY_IDLE_SECS,
     });
     file_server_proxy::try_start().await.expect("start");
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;

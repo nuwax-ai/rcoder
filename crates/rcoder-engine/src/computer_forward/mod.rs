@@ -2,7 +2,9 @@
 //!
 //! 架构（plan 文档 computer-rbd-file-server-plan.md §5.1）：
 //! RBD 用户的文件/构建请求不再由 rcoder 挂卷直读，而是转发到该用户 agent
-//! 容器内嵌 file-server（:8086，LocalWorkspaceResolver=/home/user 本地视角）。
+//! 容器的文件入口（:60000 file-server-proxy 分流代理）。入口后面是容器内嵌的
+//! Rust file-server 或 TS nuwax-file-server，由容器里的策略决定谁来服务；两者都按
+//! LocalWorkspaceResolver=/home/user 的本地视角读写该用户的卷。
 //! 本模块提供转发前置的两项纯决策：
 //! - [`resolve_target`]：三级 fallback 定位目标用户（header > query > 路径段）
 //! - [`COMPUTER_PASS_THROUGH_PATHS`]：显式透传清单（守卫测试对齐容器路由文档）

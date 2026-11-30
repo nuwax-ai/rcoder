@@ -110,6 +110,9 @@ async fn embed_and_forward_preserve_duplicate_headers_without_hop_credentials() 
         auth_token: Some("test-private-token".into()),
         public_bind_declared: false,
         coordinated_dev_lifecycle: false,
+        computer_domain_requires_rust: true,
+        upstream_response_timeout_secs: file_server_proxy::DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
+        response_body_idle_secs: file_server_proxy::DEFAULT_RESPONSE_BODY_IDLE_SECS,
     });
     let address = file_server_proxy::try_start().await.unwrap();
     let upstream_address = format!("127.0.0.1:{upstream_port}");
@@ -170,6 +173,147 @@ async fn embed_and_forward_preserve_duplicate_headers_without_hop_credentials() 
     }
     file_server_proxy::stop().await.unwrap();
     upstream.abort();
+}
+
+/// 上游接受连接后永不应答：代理必须按**配置的** `upstream_response_timeout_secs`
+/// 收尾（502），而不是挂到默认的 300 秒——容器形态靠它覆盖 execute-command /
+/// install-project 这类 handler 自身允许跑数百秒的接口。
+#[tokio::test]
+async fn a_configured_upstream_timeout_ends_a_hanging_upstream_with_502() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = listener.local_addr().unwrap().port();
+    let hanging = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            // 把连接攥住，永不应答
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                drop(socket);
+            });
+        }
+    });
+    file_server_proxy::init(FileServerProxyConfig {
+        listen_host: "127.0.0.1".into(),
+        listen_port: 0,
+        rust_upstream_port: upstream_port,
+        ts_upstream_port: upstream_port,
+        policy: RoutePolicy::AllRust,
+        upstream_response_timeout_secs: 1,
+        ..FileServerProxyConfig::default()
+    });
+    let address = file_server_proxy::try_start().await.unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(
+        request_status(&address, "GET", "/api/git/status").await,
+        502
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "必须按配置的 1 秒超时收尾，实际 {:?}",
+        started.elapsed()
+    );
+    file_server_proxy::stop().await.unwrap();
+    hanging.abort();
+}
+
+/// 上游发了响应头就卡住：响应体必须按**配置的** `response_body_idle_secs` 结束，
+/// 而不是挂住——否则客户端会一直等一个永不完结的 body。
+#[tokio::test]
+async fn a_configured_idle_budget_ends_a_stalled_body() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = listener.local_addr().unwrap().port();
+    let stalling = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                // 只读请求头，然后发半个 body 卡住
+                let mut buf = [0u8; 1024];
+                drop(socket.read(&mut buf).await);
+                drop(
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc",
+                        )
+                        .await,
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            });
+        }
+    });
+    file_server_proxy::init(FileServerProxyConfig {
+        listen_host: "127.0.0.1".into(),
+        listen_port: 0,
+        rust_upstream_port: upstream_port,
+        ts_upstream_port: upstream_port,
+        policy: RoutePolicy::AllRust,
+        response_body_idle_secs: 1,
+        ..FileServerProxyConfig::default()
+    });
+    let address = file_server_proxy::try_start().await.unwrap();
+    let mut stream = tokio::net::TcpStream::connect(&address).await.unwrap();
+    stream
+        .write_all(b"GET /api/git/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let mut bytes = Vec::new();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_to_end(&mut bytes),
+    )
+    .await;
+    assert!(read.is_ok(), " stalled body 必须在预算内收尾");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "必须按配置的 1 秒空闲预算收尾，实际 {:?}",
+        started.elapsed()
+    );
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.ends_with("abc"), "已到达的字节要交付: {text}");
+    file_server_proxy::stop().await.unwrap();
+    stalling.abort();
+}
+
+/// 进程内直连（embed 形态）同样受配置的超时约束：router 里的 handler 挂住时按
+/// `upstream_response_timeout_secs` 以 502 收尾。下界断言不可省——上游端口无人听时
+/// 连接被拒也会立刻给出 502，只有"等满了配置的 1 秒"才证明超时真的生效。
+#[tokio::test]
+async fn a_configured_upstream_timeout_also_ends_a_hanging_embedded_handler() {
+    let router = axum::Router::new().route(
+        "/api/git/status",
+        axum::routing::get(|| async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            "never"
+        }),
+    );
+    file_server_proxy::set_in_process_router(router);
+    file_server_proxy::init(FileServerProxyConfig {
+        listen_host: "127.0.0.1".into(),
+        listen_port: 0,
+        // 无人听的端口：证明是进程内直连在服务，而不是转发
+        rust_upstream_port: 1,
+        ts_upstream_port: 1,
+        policy: RoutePolicy::AllRust,
+        upstream_response_timeout_secs: 1,
+        ..FileServerProxyConfig::default()
+    });
+    let address = file_server_proxy::try_start().await.unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(
+        request_status(&address, "GET", "/api/git/status").await,
+        502
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(900),
+        "必须等满配置的 1 秒才算超时生效，实际 {:?}",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "必须按配置的 1 秒超时收尾，实际 {:?}",
+        started.elapsed()
+    );
+    file_server_proxy::clear_in_process_router();
+    file_server_proxy::stop().await.unwrap();
 }
 
 async fn request_status(address: &str, method: &str, path: &str) -> u16 {

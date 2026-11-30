@@ -490,6 +490,17 @@ async fn run() {
         // 独立形态（npm/Electron）无预览协调器（rcoder 主进程装配），恒关；
         // rcoder 嵌入形态由 config.yml 渲染该开关。
         coordinated_dev_lifecycle: false,
+        // computer 域交给 Rust 的规则照旧（独立形态没有"容器里的 TS"一说）。
+        computer_domain_requires_rust: true,
+        // 两个超时上限与容器形态同一对 env（未设 = 缺省值 = 历史行为）。
+        upstream_response_timeout_secs: file_server_proxy::env_timeout_secs(
+            "FILE_SERVER_UPSTREAM_TIMEOUT_SECS",
+            file_server_proxy::DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
+        ),
+        response_body_idle_secs: file_server_proxy::env_timeout_secs(
+            "FILE_SERVER_RESPONSE_IDLE_SECS",
+            file_server_proxy::DEFAULT_RESPONSE_BODY_IDLE_SECS,
+        ),
     });
     match file_server_proxy::try_start().await {
         Ok(address) => {
