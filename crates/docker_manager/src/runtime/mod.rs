@@ -99,6 +99,8 @@ pub(crate) mod k8s_statefulset;
 #[cfg(feature = "kubernetes")]
 pub(crate) mod k8s_translate;
 pub(crate) mod k8s_userapp_impl;
+#[cfg(feature = "kubernetes")]
+pub(crate) mod k8s_workload_inventory;
 pub(crate) mod observation_cache;
 
 pub use docker_runtime::DockerRuntime;

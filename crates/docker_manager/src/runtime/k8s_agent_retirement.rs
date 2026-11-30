@@ -40,6 +40,15 @@ fn conflict(message: &str) -> Error {
 /// An unrequested server-side page is still partial evidence. Callers must
 /// preserve resources instead of treating the first page as authoritative absence.
 fn require_complete_list(metadata: &ListMeta, kind: &str) -> Result<()> {
+    require_complete_list_for(metadata, kind, "Agent retirement")
+}
+
+/// [`require_complete_list`] 的消息可定制版本，供其它清单调用方复用同一判定。
+pub(super) fn require_complete_list_for(
+    metadata: &ListMeta,
+    kind: &str,
+    reader: &str,
+) -> Result<()> {
     if metadata
         .continue_
         .as_ref()
@@ -49,13 +58,14 @@ fn require_complete_list(metadata: &ListMeta, kind: &str) -> Result<()> {
             .is_some_and(|remaining| remaining > 0)
     {
         return Err(Error::K8sError(format!(
-            "Agent retirement observed an incomplete {kind} list; resources are retained"
+            "{reader} observed an incomplete {kind} list; resources are retained"
         )));
     }
     Ok(())
 }
 
-fn scope(metadata: &ObjectMeta) -> Option<(ServiceType, String)> {
+/// 受管 agent 资源的容器族与标识（标签直读）；不是受管 agent 资源返回 `None`。
+pub(super) fn scope(metadata: &ObjectMeta) -> Option<(ServiceType, String)> {
     let labels = metadata.labels.as_ref()?;
     if labels
         .get("app.kubernetes.io/managed-by")

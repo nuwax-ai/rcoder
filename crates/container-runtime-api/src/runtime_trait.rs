@@ -845,6 +845,27 @@ pub trait AgentContainerRuntime: Send + Sync {
         Ok(false)
     }
 
+    /// 列出运行时管理的全部 agent 工作负载及其当前模板（含已缩容到 0 的）。
+    ///
+    /// `/computer/pod/restart-all` 的数据源。默认 Unsupported——Docker 容器重建即新
+    /// 镜像、测试替身无此语义，均不覆写；调用方映射为 503。
+    async fn list_agent_workloads(&self) -> ContainerRuntimeResult<Vec<crate::ManagedWorkload>> {
+        Err(ContainerRuntimeError::ConfigurationError(
+            "agent workload inventory is unsupported by this runtime".into(),
+        ))
+    }
+
+    /// 用创建路径的同一个正向函数预演 `resolved`，要求算出的 limits 与
+    /// `workload` 现有的逐项相等；不等时返回原因，调用方不得重启它。
+    /// requests 不在比较之列（按平台当前策略重算）。默认 Unsupported。
+    fn verify_preserved_limits(
+        &self,
+        _workload: &crate::ManagedWorkload,
+        _resolved: &shared_types::ServiceResourceLimits,
+    ) -> Result<(), String> {
+        Err("resource limits cannot be preserved by this runtime".into())
+    }
+
     /// Get container status
     async fn is_container_running(&self, project_id: &str) -> ContainerRuntimeResult<bool>;
 

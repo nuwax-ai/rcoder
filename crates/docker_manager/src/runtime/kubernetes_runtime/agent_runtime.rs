@@ -742,6 +742,20 @@ impl AgentContainerRuntime for KubernetesRuntime {
             .await
     }
 
+    async fn list_agent_workloads(
+        &self,
+    ) -> ContainerRuntimeResult<Vec<container_runtime_api::ManagedWorkload>> {
+        self.list_agent_workloads_inner().await
+    }
+
+    fn verify_preserved_limits(
+        &self,
+        workload: &container_runtime_api::ManagedWorkload,
+        resolved: &shared_types::ServiceResourceLimits,
+    ) -> Result<(), String> {
+        self.verify_preserved_limits_inner(workload, resolved)
+    }
+
     async fn is_container_running(&self, project_id: &str) -> ContainerRuntimeResult<bool> {
         Ok(self
             .find_container(project_id, &ServiceType::WebAgentRunner)
