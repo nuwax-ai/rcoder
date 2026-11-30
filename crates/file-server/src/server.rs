@@ -123,15 +123,13 @@ impl FileServer {
     }
 
     pub fn router(&self) -> Result<Router> {
-        let request_body_limit = usize::try_from(self.state.config.request_body_max_bytes)
-            .context("REQUEST_BODY_MAX_BYTES exceeds platform usize")?;
         let (api_router, openapi) = crate::routes::api_router().split_for_parts();
         let routed = api_router
             .merge(crate::openapi::swagger_ui(openapi))
             .fallback(not_found);
         // userApp 分流标记（X-Service-Type=userapp → task-local；computer 域
         // workspace 定位据此切开发卷）——容器内主场景层，含于公共栈
-        Ok(apply_common_layers(routed, request_body_limit).with_state(self.state.clone()))
+        Ok(apply_common_layers(routed, self.body_limits()?).with_state(self.state.clone()))
     }
 
     /// 合并进 rcoder 主服务用的基础路由（[`crate::routes::api_router_base`]）。
@@ -146,25 +144,41 @@ impl FileServer {
     /// 中间件栈与 [`Self::router_base`] 一致（含 scope_service_context——容器内
     /// X-Service-Type 切开发卷的主场景层）。
     pub fn router_container(&self) -> Result<Router> {
-        let request_body_limit = usize::try_from(self.state.config.request_body_max_bytes)
-            .context("REQUEST_BODY_MAX_BYTES exceeds platform usize")?;
         let (api_router, _openapi) = crate::routes::api_router_container().split_for_parts();
-        Ok(apply_common_layers(api_router, request_body_limit).with_state(self.state.clone()))
+        Ok(apply_common_layers(api_router, self.body_limits()?).with_state(self.state.clone()))
     }
 
     pub fn router_base(&self) -> Result<Router> {
-        let request_body_limit = usize::try_from(self.state.config.request_body_max_bytes)
-            .context("REQUEST_BODY_MAX_BYTES exceeds platform usize")?;
         let (api_router, _openapi) = crate::routes::api_router_base().split_for_parts();
         // userApp 分流标记含于公共栈（防御性）：内嵌模式下带 X-Service-Type
         // 的请求按约定被 rcoder 拦截层短路，不会进入本地 handler——但这是
         // 跨 crate 的隐式顺序约定，无编译器保证；带上此层后即使约定被打破，
         // 分流也只是 no-op（is_userapp_request 恒 false）而非行为漂移。
-        Ok(apply_common_layers(api_router, request_body_limit).with_state(self.state.clone()))
+        Ok(apply_common_layers(api_router, self.body_limits()?).with_state(self.state.clone()))
+    }
+
+    /// 本次配置对应的两种请求体上限（见 [`BodyLimits`]）。
+    pub fn body_limits(&self) -> Result<BodyLimits> {
+        let config = &self.state.config;
+        Ok(BodyLimits {
+            in_memory: usize::try_from(config.in_memory_body_max_bytes())
+                .context("in-memory request body limit exceeds platform usize")?,
+            multipart: usize::try_from(config.request_body_max_bytes)
+                .context("REQUEST_BODY_MAX_BYTES exceeds platform usize")?,
+        })
     }
 
     // serve/serve_with_shutdown 已随独立 bin 删除（npm 分发统一走
     // file-server-proxy 的全量组装形态，见 file_server_userapp::full_router）。
+}
+
+/// 两种请求体上限，按处理器是否缓冲请求体分档（见 [`apply_common_layers`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyLimits {
+    /// 需要整体读进内存的请求体：`Json` 等提取器。
+    pub in_memory: usize,
+    /// 流式落盘的 multipart 上传请求体。
+    pub multipart: usize,
 }
 
 /// 公共中间件栈（body limit → request_id → locale → userApp 分流标记 → 绑定目录
@@ -177,10 +191,12 @@ impl FileServer {
 /// （其 handler 不读这两个 task-local），包含无行为差异。
 pub fn apply_common_layers<S: Clone + Send + Sync + 'static>(
     router: Router<S>,
-    request_body_limit: usize,
+    limits: BodyLimits,
 ) -> Router<S> {
     router
-        .layer(DefaultBodyLimit::max(request_body_limit))
+        .layer(from_fn(move |req, next| {
+            body_limit_by_content_type(req, next, limits)
+        }))
         .layer(from_fn(request_id_layer))
         .layer(from_fn(locale_layer))
         .layer(from_fn(crate::extract::scope_service_context))
@@ -196,6 +212,34 @@ pub fn apply_common_layers<S: Clone + Send + Sync + 'static>(
                 )
             }),
         )
+}
+
+/// 请求体上限按内容类型分两档（取值见 [`BodyLimits`]）：
+/// - `multipart/form-data`（上传接口）：处理器经 [`crate::ops::multipart::file_field`]
+///   逐块写临时文件，请求体不进内存，用 `multipart`；
+/// - 其余：`Json` 等提取器先把整个请求体读进内存，用 `in_memory`。
+///
+/// `Json` 提取器遇到非 JSON 内容类型会直接拒绝、不读请求体，所以带 multipart
+/// 内容类型的请求到不了 JSON 接口的缓冲路径。新增把 multipart 字段整体留在
+/// 内存里的处理器时，不能沿用这条规则。
+async fn body_limit_by_content_type(mut req: Request, next: Next, limits: BodyLimits) -> Response {
+    let multipart = req
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| {
+            media_type
+                .trim()
+                .eq_ignore_ascii_case("multipart/form-data")
+        });
+    let limit = if multipart {
+        limits.multipart
+    } else {
+        limits.in_memory
+    };
+    DefaultBodyLimit::max(limit).apply(&mut req);
+    next.run(req).await
 }
 
 async fn request_id_layer(req: Request, next: Next) -> Response {
@@ -264,3 +308,6 @@ mod tests {
         let _router = server.router().expect("build embedded router");
     }
 }
+
+#[cfg(test)]
+mod body_limit_tests;

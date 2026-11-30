@@ -17,7 +17,7 @@ use shared_types::AGENT_FILE_SERVER_PORT;
 use shared_types::paths::{COMPUTER_WORKSPACE_ROOT, USERAPP_WORKSPACE_ROOT, WORKSPACE_ROOT};
 
 pub use self::env::MAX_UPLOAD_FILE_SIZE_BYTES;
-use self::env::{default_attachment_extensions, split_default};
+use self::env::{MAX_IN_MEMORY_BODY_BYTES, default_attachment_extensions, split_default};
 
 /// 全部文件打包下载的默认上限，按压缩前的文件总大小计量。
 const DEFAULT_DOWNLOAD_MAX_FILE_SIZE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -153,7 +153,8 @@ pub struct Config {
     pub skill_url_allowed_hosts: Vec<String>,
     /// 全部文件打包下载的压缩前总大小上限，默认 5 GiB。
     pub download_max_file_size_bytes: u64,
-    /// Axum 全局请求体上限；默认且硬上限为 4 GiB（同 `upload_max_file_size_bytes`）。
+    /// 流式落盘的 multipart 上传请求体上限；默认且硬上限为 4 GiB。
+    /// 需要整体读进内存的请求体另见 [`Config::in_memory_body_max_bytes`]。
     pub request_body_max_bytes: u64,
 
     // —— 日志缓存 (对齐 nuwax logCacheManager) ——
@@ -316,6 +317,12 @@ impl Config {
     /// `upload_project_dir.join("temp")` 咒语的单一事实源。
     pub fn upload_temp_dir(&self) -> PathBuf {
         self.upload_project_dir.join("temp")
+    }
+
+    /// 需要整体读进内存的请求体（`Json` 等提取器）的上限：`MAX_IN_MEMORY_BODY_BYTES`，
+    /// 且不超过 `request_body_max_bytes`。
+    pub fn in_memory_body_max_bytes(&self) -> u64 {
+        self.request_body_max_bytes.min(MAX_IN_MEMORY_BODY_BYTES)
     }
 
     /// dev 停止排空/等待预算（FS-09 统一换算）：`attempts × interval` 以毫秒

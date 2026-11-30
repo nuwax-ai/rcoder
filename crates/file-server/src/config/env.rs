@@ -7,6 +7,10 @@ use anyhow::{Context, Result, anyhow};
 /// 所有客户端上传文件共享的硬上限：4 GiB。
 pub const MAX_UPLOAD_FILE_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+/// 需要整体读进内存的请求体（`Json` 等提取器）的共享上限：200 MiB。
+/// 流式落盘的 multipart 上传不在此列，见 [`MAX_UPLOAD_FILE_SIZE_BYTES`]。
+pub(super) const MAX_IN_MEMORY_BODY_BYTES: u64 = 200 * 1024 * 1024;
+
 const GIBIBYTE: u64 = 1024 * 1024 * 1024;
 
 fn max_upload_size_label() -> String {
@@ -177,6 +181,11 @@ mod tests {
         assert!(validate_request_body_limit(MAX_UPLOAD_FILE_SIZE_BYTES).is_ok());
         assert!(validate_request_body_limit(MAX_UPLOAD_FILE_SIZE_BYTES + 1).is_err());
         assert!(validate_request_body_limit(0).is_err());
+    }
+
+    #[test]
+    fn in_memory_body_ceiling_is_two_hundred_mebibytes() {
+        assert_eq!(MAX_IN_MEMORY_BODY_BYTES, 200 * 1024 * 1024);
     }
 
     #[test]

@@ -1,10 +1,13 @@
 # 上传与 skill URL 安全配置
 
-file-server 的 multipart 文件不会聚合到内存。文件字段逐块写入 `UPLOAD_PROJECT_DIR/temp` 下的排他临时文件，超过接口上限立即失败；请求取消、解析失败和正常完成后均由 `TempPath` 自动清理。multipart 文本字段另有 1 MiB 固定上限。
+file-server 的 multipart 文件不会聚合到内存。文件字段逐块写入 `UPLOAD_PROJECT_DIR/temp` 下的排他临时文件，超过接口上限立即失败；请求取消、解析失败和正常完成后均由 `TempPath` 自动清理。multipart 文本字段另有 1 MiB 固定上限，按单个字段计；一个请求内文本字段的总字节数没有单独上限，只受下面请求体上限的约束。
 
 所有客户端上传入口统一使用 `UPLOAD_MAX_FILE_SIZE_BYTES`，默认且硬上限为 `4294967296` 字节（4 GiB）。可以通过环境变量调低，但不能调高；非法配置会在启动阶段失败。已废弃的 `UPLOAD_SINGLE_FILE_SIZE_BYTES` 不再读取，避免单文件、批量文件、附件和 ZIP 接口出现不同上限。批量上传中的每个文件都执行该限制。
 
-Axum 全局请求体通过 `REQUEST_BODY_MAX_BYTES` 或兼容变量 `REQUEST_BODY_LIMIT` 配置，默认且硬上限同样为 4 GiB。multipart 边界和文本字段也计入请求体，因此单个文件的实际可用大小会略低于 4 GiB。任一上传文件仍会在流式写盘过程中执行独立大小检查。
+Axum 请求体上限按内容类型分两档（`server::apply_common_layers`）：
+
+- `multipart/form-data`（上传接口，处理器经 `file_field` 流式写盘，请求体不进内存）：通过 `REQUEST_BODY_MAX_BYTES` 或兼容变量 `REQUEST_BODY_LIMIT` 配置，默认且硬上限同样为 4 GiB。multipart 边界和文本字段也计入请求体，因此单个文件的实际可用大小会略低于 4 GiB。任一上传文件仍会在流式写盘过程中执行独立大小检查。
+- 其余请求体（`Json` 等提取器先把整个请求体读进内存）：固定 200 MiB（`MAX_IN_MEMORY_BODY_BYTES`），且不超过上一档。上传上限放大时，读进内存的请求体不跟着放大。`Json` 提取器遇到非 JSON 内容类型会直接拒绝、不读请求体，所以带上 multipart 内容类型的请求也到不了这条缓冲路径。新增把 multipart 字段整体留在内存里的处理器时，不能沿用这条规则。
 
 agent_runner 内嵌形态下，这组 file-server 路由不受 agent_runner 自身接口的请求体上限约束，只按本节的上限执行；file-server-proxy 只做流量分流，不改上限。
 
