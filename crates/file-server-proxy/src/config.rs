@@ -65,12 +65,12 @@ pub struct FileServerProxyConfig {
     /// 处理时间**；到点本次请求以 502 `file-server upstream timeout` 收尾。
     /// 默认 300。转发的接口里 `execute-command` / `install-project` 的 handler 自身
     /// 允许跑到 `DEV_COMMAND_TIMEOUT_SECS`（默认 600 秒），超出本上限就会被掐断——
-    /// agent 容器形态用 env `FILE_SERVER_UPSTREAM_TIMEOUT_SECS` 调大，主 pod 用
-    /// config.yml 同名字段。旧 config.yml 无此字段 → 300。
+    /// 调大的两条通道：config.yml 同名字段，或 env `FILE_SERVER_UPSTREAM_TIMEOUT_SECS`
+    /// （三种形态都认，`init` 时统一施加，env 优先）。旧 config.yml 无此字段 → 300。
     #[serde(default = "default_upstream_response_timeout_secs")]
     pub upstream_response_timeout_secs: u64,
     /// 响应体流空闲上限（秒）：响应体相邻两个字节之间的最大间隔（SSE 豁免）；到点
-    /// 本次响应以 `TimedOut` 结束。默认 120；env `FILE_SERVER_RESPONSE_IDLE_SECS`。
+    /// 本次响应以 `TimedOut` 结束。默认 120；env `FILE_SERVER_RESPONSE_IDLE_SECS` 同上。
     #[serde(default = "default_response_body_idle_secs")]
     pub response_body_idle_secs: u64,
 }
@@ -123,26 +123,34 @@ fn default_response_body_idle_secs() -> u64 {
     DEFAULT_RESPONSE_BODY_IDLE_SECS
 }
 
-/// 解析秒数 env 值（容器形态与原生形态共用的 env 通道）。
-///
-/// 缺省/空白视为未配置，原样回落 `default`；非数字或 0 按非法值回落并留痕——
-/// 0 会让每个请求立即超时，不是"关闭超时"。
-pub fn parse_timeout_secs(raw: Option<&str>, default: u64) -> u64 {
-    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return default;
-    };
-    match raw.parse::<u64>() {
-        Ok(secs) if secs > 0 => secs,
-        _ => {
-            tracing::warn!("invalid timeout value {raw:?}, fallback to {default}");
-            default
-        }
-    }
+/// 解析秒数 env 值：合法的正整数返回 `Some`；缺省、空白、非数字、0 都返回 `None`
+/// （0 不是"关闭超时"——上游超时为 0 时每个请求立即 502，空闲预算为 0 时响应体
+/// 在第一帧 Pending 就被终止）。
+fn parse_timeout_secs(raw: Option<&str>) -> Option<u64> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
 }
 
-/// 读秒数 env（非法值回落默认并留痕）。
-pub fn env_timeout_secs(name: &str, default: u64) -> u64 {
-    parse_timeout_secs(std::env::var(name).ok().as_deref(), default)
+/// 超时上限的 env 覆盖规则（纯函数，env 值由调用方传入）：未设保持 `configured`；
+/// 合法正整数覆盖；显式设了非法值（非数字、0、非 UTF-8）保持 `configured` 并留痕。
+fn resolve_timeout_secs(name: &str, configured: u64, raw: Option<std::ffi::OsString>) -> u64 {
+    let Some(raw) = raw else {
+        return configured;
+    };
+    let Some(text) = raw.to_str() else {
+        tracing::warn!("invalid {name} (not valid UTF-8), keeping {configured}");
+        return configured;
+    };
+    match parse_timeout_secs(Some(text)) {
+        Some(secs) => secs,
+        None if text.trim().is_empty() => configured,
+        None => {
+            tracing::warn!("invalid {name}={text:?}, keeping {configured}");
+            configured
+        }
+    }
 }
 
 impl Default for FileServerProxyConfig {
@@ -342,6 +350,43 @@ impl FileServerProxyConfig {
             self.auth_token.clone(),
             std::env::var_os("FILE_SERVER_PROXY_TOKEN"),
         )?;
+        Ok(())
+    }
+
+    /// 两个超时上限的 env 覆盖，三种部署形态共用（`init` 时统一施加，与令牌同一条通道）：
+    /// `FILE_SERVER_UPSTREAM_TIMEOUT_SECS` / `FILE_SERVER_RESPONSE_IDLE_SECS`。
+    /// 未设保持配置里的值；合法正整数覆盖；非法值保持原值并留痕（见 [`resolve_timeout_secs`]）。
+    pub fn apply_timeout_env(&mut self) {
+        self.upstream_response_timeout_secs = resolve_timeout_secs(
+            "FILE_SERVER_UPSTREAM_TIMEOUT_SECS",
+            self.upstream_response_timeout_secs,
+            std::env::var_os("FILE_SERVER_UPSTREAM_TIMEOUT_SECS"),
+        );
+        self.response_body_idle_secs = resolve_timeout_secs(
+            "FILE_SERVER_RESPONSE_IDLE_SECS",
+            self.response_body_idle_secs,
+            std::env::var_os("FILE_SERVER_RESPONSE_IDLE_SECS"),
+        );
+    }
+
+    /// 两个超时上限都必须大于 0。config.yml 能写出 0（env 通道不会）：上游超时为 0 时
+    /// 每个请求立即 502，空闲预算为 0 时响应体在第一帧 Pending 就被终止——这种配置
+    /// 在启动时拒绝，不让它变成一串查不出原因的 502。
+    pub fn validate_timeouts(&self) -> Result<(), String> {
+        if self.upstream_response_timeout_secs == 0 {
+            return Err(
+                "file-server proxy upstream_response_timeout_secs must be greater than zero \
+                 (0 would time out every request; omit the field for the default)"
+                    .into(),
+            );
+        }
+        if self.response_body_idle_secs == 0 {
+            return Err(
+                "file-server proxy response_body_idle_secs must be greater than zero \
+                 (0 would cut every streaming response; omit the field for the default)"
+                    .into(),
+            );
+        }
         Ok(())
     }
 
@@ -623,24 +668,65 @@ mod timeout_configuration_tests {
         assert_eq!(parsed.response_body_idle_secs, 600);
     }
 
-    /// env 解析（容器/原生形态共用）：缺省与空白回落默认，合法正值采用，
-    /// 非法与 0 回落并留痕——0 不是"关闭超时"，那会让每个请求立即失败。
+    /// env 覆盖规则（env 值由调用方传入）：未设与空白保持原值，合法正整数覆盖，
+    /// 非法与 0 保持原值——0 不是"关闭超时"，那会让每个请求立即失败。
     #[test]
-    fn timeout_env_values_are_parsed_with_a_safe_fallback() {
-        assert_eq!(parse_timeout_secs(None, 300), 300);
-        assert_eq!(parse_timeout_secs(Some(""), 300), 300);
-        assert_eq!(parse_timeout_secs(Some("   "), 300), 300);
-        assert_eq!(parse_timeout_secs(Some(" 1800 "), 300), 1800);
-        assert_eq!(parse_timeout_secs(Some("1"), 300), 1);
-        assert_eq!(parse_timeout_secs(Some("0"), 300), 300);
-        assert_eq!(parse_timeout_secs(Some("abc"), 300), 300);
-        assert_eq!(parse_timeout_secs(Some("-1"), 300), 300);
-        assert_eq!(parse_timeout_secs(Some("1e3"), 300), 300);
-        // u64 溢出同样按非法值处理
+    fn timeout_env_values_override_only_when_valid() {
+        for (environment, expected) in [
+            (None, 300),
+            (Some(""), 300),
+            (Some("   "), 300),
+            (Some(" 1800 "), 1800),
+            (Some("1"), 1),
+            (Some("0"), 300),
+            (Some("abc"), 300),
+            (Some("-1"), 300),
+            (Some("1e3"), 300),
+            (Some("99999999999999999999999"), 300),
+        ] {
+            assert_eq!(
+                resolve_timeout_secs(
+                    "FILE_SERVER_UPSTREAM_TIMEOUT_SECS",
+                    300,
+                    environment.map(std::ffi::OsString::from),
+                ),
+                expected,
+                "env={environment:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_timeout_env_keeps_the_configured_value() {
+        use std::os::unix::ffi::OsStringExt;
         assert_eq!(
-            parse_timeout_secs(Some("99999999999999999999999"), 300),
+            resolve_timeout_secs(
+                "FILE_SERVER_UPSTREAM_TIMEOUT_SECS",
+                300,
+                Some(std::ffi::OsString::from_vec(vec![0xff, 0xfe])),
+            ),
             300
         );
+    }
+
+    /// 0 在 config.yml 里写得出来，启动前必须被拒：上游超时为 0 每个请求立即 502，
+    /// 空闲预算为 0 响应体在第一帧 Pending 就被终止。
+    #[test]
+    fn zero_timeouts_are_rejected_before_start() {
+        let mut config = FileServerProxyConfig::default();
+        config.validate_timeouts().expect("defaults are positive");
+
+        config.upstream_response_timeout_secs = 0;
+        let error = config
+            .validate_timeouts()
+            .expect_err("zero upstream timeout");
+        assert!(error.contains("upstream_response_timeout_secs"), "{error}");
+
+        config.upstream_response_timeout_secs = DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS;
+        config.response_body_idle_secs = 0;
+        let error = config.validate_timeouts().expect_err("zero idle budget");
+        assert!(error.contains("response_body_idle_secs"), "{error}");
     }
 }
 

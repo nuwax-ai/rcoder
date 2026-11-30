@@ -57,7 +57,7 @@ pub use config::{
     AGENT_FILE_SERVER_PORT, DEFAULT_RESPONSE_BODY_IDLE_SECS,
     DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS, FileServerProxyConfig, NUWAX_FILE_SERVER_INTERNAL_PORT,
     RoutePolicy, SERVICE_TYPE_HEADER, SERVICE_TYPE_USERAPP, USERAPP_PATH_PREFIX, Upstream,
-    env_timeout_secs, parse_route_policy, parse_timeout_secs,
+    parse_route_policy,
 };
 pub use instance::{init, init_result, status, stop, try_start};
 

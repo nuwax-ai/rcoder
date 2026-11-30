@@ -24,21 +24,18 @@
 //! 配套 start-up.sh 须设 `PROJECT_SOURCE_DIR=/home/user` 等覆盖 file-server 的
 //! `/app/...` 默认路径。任何阶段失败只 `warn!`,不阻断 agent_runner 启动。
 //!
-//! 60000 代理的两个超时上限可用 env 调大：`FILE_SERVER_UPSTREAM_TIMEOUT_SECS`
-//! （等上游响应头，含请求体上传与上游处理，默认 300 秒）与
-//! `FILE_SERVER_RESPONSE_IDLE_SECS`（响应体流空闲，默认 120 秒，SSE 豁免）——
-//! `execute-command` / `install-project` 的 handler 自身允许跑到 600 秒，
-//! 不调大就会被代理在 300 秒处掐断。
+//! 60000 代理的两个超时上限可用 env 调大（`file_server_proxy::init` 统一读取，启动
+//! 日志会打出生效值）：`FILE_SERVER_UPSTREAM_TIMEOUT_SECS`（等上游响应头，含请求体
+//! 上传与上游处理，默认 300 秒）与 `FILE_SERVER_RESPONSE_IDLE_SECS`（响应体流空闲，
+//! 默认 120 秒，SSE 豁免）。`execute-command` / `install-project` 的 handler 自身允许
+//! 跑到 600 秒，不调大就会被代理在 300 秒处掐断。
 //!
 //! 参照 `crates/rcoder/src/file_server_embed.rs`(rcoder 版多一层 SubvolumeWorkspaceResolver,
 //! 此处省略)。
 
 use axum::Router;
 use file_server::{Config, FileServer};
-use file_server_proxy::{
-    DEFAULT_RESPONSE_BODY_IDLE_SECS, DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS, FileServerProxyConfig,
-    RoutePolicy,
-};
+use file_server_proxy::{FileServerProxyConfig, RoutePolicy};
 use tracing::{info, warn};
 
 use file_server_proxy::{AGENT_FILE_SERVER_PORT, NUWAX_FILE_SERVER_INTERNAL_PORT};
@@ -66,8 +63,8 @@ pub fn merged_router() -> Result<Router, String> {
 /// 是因为它的 TS 读不到 agent 容器里的卷；这里 TS 就在该用户的卷上，`ts_first` 下
 /// computer/git 请求按"其余 → TS"交给它，带 userApp 标记的仍走 Rust。
 ///
-/// 两个超时上限取 config 模块的缺省值（等上游响应头 300 秒 / 响应体空闲 120 秒）；
-/// 调大走 `spawn_file_server_proxy` 的 env 通道。
+/// 两个超时上限先取缺省值（等上游响应头 300 秒 / 响应体空闲 120 秒），env 覆盖
+/// 由 `file_server_proxy::init` 统一施加（见模块说明）。
 fn container_proxy_config(
     rust_upstream_port: u16,
     listen_port: u16,
@@ -80,8 +77,6 @@ fn container_proxy_config(
         ts_upstream_port: NUWAX_FILE_SERVER_INTERNAL_PORT,
         policy,
         computer_domain_requires_rust: false,
-        upstream_response_timeout_secs: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
-        response_body_idle_secs: DEFAULT_RESPONSE_BODY_IDLE_SECS,
         ..FileServerProxyConfig::default()
     }
 }
@@ -107,18 +102,6 @@ pub async fn spawn_file_server_proxy(rust_upstream_port: u16) {
     config.coordinated_dev_lifecycle = std::env::var("FILE_SERVER_COORDINATED_DEV_LIFECYCLE")
         .ok()
         .is_some_and(|v| v == "true" || v == "1");
-    // 两个超时上限（env 可选调大）：等上游响应头的 300 秒含请求体上传与上游处理，
-    // 而 execute-command / install-project 的 handler 自身允许跑到 600 秒
-    // （DEV_COMMAND_TIMEOUT_SECS）——不调大这类请求会被代理在 300 秒处掐断；
-    // 响应体流空闲 120 秒（SSE 豁免）。调大只影响新建请求，重启进程即生效。
-    config.upstream_response_timeout_secs = file_server_proxy::env_timeout_secs(
-        "FILE_SERVER_UPSTREAM_TIMEOUT_SECS",
-        DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
-    );
-    config.response_body_idle_secs = file_server_proxy::env_timeout_secs(
-        "FILE_SERVER_RESPONSE_IDLE_SECS",
-        DEFAULT_RESPONSE_BODY_IDLE_SECS,
-    );
     file_server_proxy::init(config);
     match file_server_proxy::try_start().await {
         Ok(address) => {
@@ -167,7 +150,9 @@ fn resolve_policy(env_value: Option<&str>) -> RoutePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use file_server_proxy::Upstream;
+    use file_server_proxy::{
+        DEFAULT_RESPONSE_BODY_IDLE_SECS, DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS, Upstream,
+    };
 
     #[test]
     fn resolve_policy_default() {
