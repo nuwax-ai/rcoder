@@ -87,7 +87,7 @@ pub async fn run() -> anyhow::Result<()> {
     } = engine;
 
     let sse_registry = Arc::clone(&state.session_stream_registry);
-    let sandbox_deps = build_sandbox_deps(&config, &shutdown_tx).await;
+    let (sandbox_deps, sandbox_tasks) = build_sandbox_deps(&config, &shutdown_tx).await;
     // OpenSandbox 的专用监听先起：端口被占这类问题在主服务开始接请求之前就暴露。
     let opensandbox_tasks = opensandbox::start(&config, &shutdown_tx).await?;
     let app = router::create_router(state, Some(Arc::clone(&telemetry)), merged_fs, sandbox_deps);
@@ -118,6 +118,7 @@ pub async fn run() -> anyhow::Result<()> {
     if let Some(tasks) = opensandbox_tasks {
         tasks.drain(deadline).await?;
     }
+    sandbox_tasks.drain_background_task(deadline).await;
     sse_registry.drain(deadline).await?;
     if let Some(handle) = proxy_result.proxy_handle {
         tokio::time::timeout_at(deadline, handle)
@@ -147,16 +148,21 @@ pub async fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// E2B 兼容沙箱装配：PG store + 独立 kube client + manager + 种子 + 回收任务。
+/// E2B 兼容沙箱装配：PG store + 独立 kube client + manager + 种子 + 回收与补池任务。
 /// 失败 fail-fast（token key 非法/PG 不可达/kube 配置缺失都不允许静默降级）。
+///
+/// 返回 deps 与两个后台任务的句柄：关机时要等它们收尾（见 [`E2bBackgroundTasks`]）。
 #[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
 async fn build_sandbox_deps(
     config: &config::AppConfig,
     shutdown_tx: &tokio::sync::broadcast::Sender<()>,
-) -> sandbox_e2b::SandboxDeps {
+) -> (sandbox_e2b::SandboxDeps, E2bBackgroundTasks) {
     use std::sync::Arc as StdArc;
     if !config.e2b_sandbox.enabled {
-        return sandbox_e2b::SandboxDeps::default();
+        return (
+            sandbox_e2b::SandboxDeps::default(),
+            E2bBackgroundTasks::none(),
+        );
     }
     let assembled = async {
         let k8s = docker_manager::runtime::k8s_sandbox::SandboxK8s::discover(
@@ -185,24 +191,27 @@ async fn build_sandbox_deps(
         Ok(manager) => {
             let reaper = std::sync::Arc::clone(&manager);
             let shutdown_rx = shutdown_tx.subscribe();
-            tokio::spawn(
+            let reaper_handle = tokio::spawn(
                 reaper.run_reaper(shutdown_rx, config.e2b_sandbox.reaper_interval_seconds),
             );
             // M4 温池补池器（run_pool_replenisher 内部检查 warm_pool_enabled，
-            // 关闭时立即返回——保持装配路径与开关解耦）。
+            // 关闭时立即返回——保持装配路径与开关解耦）。两个任务的句柄都留给关机：
+            // 补池器收到停止信号时会把在建的保温实例收尾，这要一次删 Pod，不等它进程就可能已经退出。
             let replenisher = std::sync::Arc::clone(&manager);
             let shutdown_rx = shutdown_tx.subscribe();
-            tokio::spawn(
-                replenisher.run_pool_replenisher(
+            let replenisher_handle =
+                tokio::spawn(replenisher.run_pool_replenisher(
                     shutdown_rx,
                     config.e2b_sandbox.warm_pool_interval_seconds,
-                ),
-            );
+                ));
             let core = sandbox_e2b::SandboxCore::new(manager);
-            sandbox_e2b::SandboxDeps::new(
-                core,
-                config.e2b_sandbox.allowed_ports.clone(),
-                config.e2b_sandbox.public_domain.clone(),
+            (
+                sandbox_e2b::SandboxDeps::new(
+                    core,
+                    config.e2b_sandbox.allowed_ports.clone(),
+                    config.e2b_sandbox.public_domain.clone(),
+                ),
+                E2bBackgroundTasks::new(reaper_handle, replenisher_handle),
             )
         }
         Err(error) => {
@@ -216,18 +225,72 @@ async fn build_sandbox_deps(
 async fn build_sandbox_deps(
     config: &config::AppConfig,
     _shutdown_tx: &tokio::sync::broadcast::Sender<()>,
-) -> sandbox_e2b::SandboxDeps {
+) -> (sandbox_e2b::SandboxDeps, E2bBackgroundTasks) {
     if config.e2b_sandbox.enabled {
         tracing::error!("e2b_sandbox.enabled=true 需要 rcoder-pg feature，拒绝启动");
         std::process::exit(1);
     }
-    sandbox_e2b::SandboxDeps::default()
+    (
+        sandbox_e2b::SandboxDeps::default(),
+        E2bBackgroundTasks::none(),
+    )
 }
 
 #[cfg(not(feature = "kubernetes"))]
 async fn build_sandbox_deps(
     _config: &config::AppConfig,
     _shutdown_tx: &tokio::sync::broadcast::Sender<()>,
-) -> sandbox_e2b::SandboxDeps {
-    sandbox_e2b::SandboxDeps::default()
+) -> (sandbox_e2b::SandboxDeps, E2bBackgroundTasks) {
+    (
+        sandbox_e2b::SandboxDeps::default(),
+        E2bBackgroundTasks::none(),
+    )
+}
+
+/// E2B 门面的两个长活任务：回收器与温池补池器。
+pub struct E2bBackgroundTasks {
+    reaper: Option<tokio::task::JoinHandle<()>>,
+    replenisher: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl E2bBackgroundTasks {
+    fn none() -> Self {
+        Self {
+            reaper: None,
+            replenisher: None,
+        }
+    }
+
+    #[cfg_attr(
+        not(all(feature = "kubernetes", feature = "rcoder-pg")),
+        allow(dead_code)
+    )]
+    fn new(reaper: tokio::task::JoinHandle<()>, replenisher: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            reaper: Some(reaper),
+            replenisher: Some(replenisher),
+        }
+    }
+
+    /// 关机：等两个任务收尾，共用同一个截止时刻。
+    ///
+    /// 等补池器是必要的：它收到停止信号时会把在建的保温实例当场收尾（删那一行的 Pod、行落 Failed），
+    /// 不等的话，运行时一关它就没了，那一行要占到创建预算才被回收器收走，这期间它算在温池水位之外、
+    /// Pod 一直在跑。到截止时刻还没做完不算关机失败——那一行由回收器或下一个进程的重启对账收敛。
+    pub async fn drain_background_task(self, deadline: tokio::time::Instant) {
+        for (name, handle) in [
+            ("e2b reaper", self.reaper),
+            ("e2b warm pool replenisher", self.replenisher),
+        ] {
+            let Some(handle) = handle else {
+                continue;
+            };
+            if tokio::time::timeout_at(deadline, handle).await.is_err() {
+                tracing::warn!(
+                    "e2b_sandbox: {name} did not finish before the shutdown deadline; \
+                     an instance it was closing is left to the reaper or the restart recovery"
+                );
+            }
+        }
+    }
 }

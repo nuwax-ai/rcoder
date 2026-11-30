@@ -1,0 +1,287 @@
+//! E2B 温池：补池器与保温实例的建立。
+//!
+//! 补池器每个周期看一次水位，哪个模板缺就补一个（一轮里每个模板至多补一个）。
+//! 收到停止信号时正好在补：在建的那一个当场收尾（删 Pod、行落 Failed），补池器随即退出——
+//! 不然 rcoder 关机不等这个任务，任务被丢在半路，那一行留在 Provisioning、Pod 一直在跑
+//! （`specs/p1b-e2e/VERIFY-WARM.md` §8.4）。组合根在关机时会等它做完（`crates/rcoder` 的 `drain_background_task`）。
+//!
+//! 只在"等 Pod 就绪"这一段打断：建 Pod 的请求中途放手的话，Pod 可能随后才落库，那时已经没有人会删它。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use shared_types::sandbox::{
+    SandboxApiError, SandboxInstanceRecord, SandboxInstanceState, SandboxTemplateSpec, sha256_hex,
+};
+
+use super::{SandboxManager, WARM_POOL_KEY_ID, k8s_error, random_id, random_token, store_error};
+use docker_manager::runtime::k8s_sandbox::{SandboxPodParams, SandboxRuntime};
+
+use shared_types::sandbox::ENVD_PORT;
+
+/// 补池器停手时，被收掉的在建实例留在行上的原因。
+const INTERRUPTED_BY_SHUTDOWN: &str = "warm instance creation was interrupted by the shutdown";
+
+/// 建一个保温实例的结果。
+enum WarmSpawn {
+    /// 就绪了，进了池子。
+    Ready,
+    /// 补池器停手：在建的那一个已经收尾，不算补池失败。
+    Closed,
+}
+
+impl SandboxManager {
+    /// 温池补池器（后台任务体）：保持每模板的 WarmReady 数量 ≥ warm_target。
+    pub async fn run_pool_replenisher(
+        self: Arc<Self>,
+        mut shutdown: tokio::sync::broadcast::Receiver<()>,
+        interval_seconds: u64,
+    ) {
+        if !self.warm_pool_enabled {
+            tracing::info!("e2b warm pool disabled, replenisher not started");
+            return;
+        }
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_seconds.max(10)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = shutdown.recv() => break,
+            }
+            // 一轮进行中来停止信号：叫停在建的保温实例（它当场收尾），等这一轮收完再退出。
+            let round = self.replenish_once();
+            tokio::pin!(round);
+            tokio::select! {
+                _ = &mut round => {}
+                _ = shutdown.recv() => {
+                    self.stop_warm_spawns();
+                    round.await;
+                    break;
+                }
+            }
+        }
+        tracing::info!("e2b warm pool replenisher stopped");
+    }
+
+    /// 补池器的一轮：每个缺口的模板补一个。补池器要退出了就到此为止。
+    async fn replenish_once(&self) {
+        // 遍历模板，检查温池水位
+        let templates = match self.store.list_templates().await {
+            Ok(list) => list.into_iter().filter(|t| t.enabled).collect::<Vec<_>>(),
+            Err(error) => {
+                tracing::warn!(error = %error, "warm pool: 模板列表获取失败");
+                return;
+            }
+        };
+        // 每轮一次全量温池水位扫描，按模板分组（替代逐模板全表扫）。
+        let warm_all = match self.store.list_warm_ready().await {
+            Ok(list) => list,
+            Err(error) => {
+                tracing::warn!(error = %error, "warm pool: 温池水位扫描失败");
+                return;
+            }
+        };
+        for template in templates {
+            if self.warm_spawns_stopped() {
+                return;
+            }
+            // 数据库错误与"模板没配 spec"是两件事：前者会让这个模板本轮
+            // 静默不补池（水位悄悄补不满，只能靠事后发现），必须单独 warn。
+            let spec = match self.store.get_template_spec(&template.template_id).await {
+                Ok(Some(spec)) => spec,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        template = %template.template_id,
+                        error = %error,
+                        "warm pool: 模板 spec 获取失败"
+                    );
+                    continue;
+                }
+            };
+            if spec.warm_target <= 0 {
+                continue;
+            }
+            let warm_count = warm_all
+                .iter()
+                // 水位按 (template_id, revision)：旧修订实例不计入新修订水位，
+                // 保证模板升级后新修订池立即开始补建。
+                .filter(|r| {
+                    r.template_id == template.template_id && r.template_revision == spec.revision
+                })
+                .count();
+            if warm_count >= spec.warm_target as usize {
+                continue;
+            }
+            // 补一个温池实例
+            tracing::info!(template = %template.template_id, warm_count, target = spec.warm_target, "warm pool: 补池");
+            match self.spawn_warm_instance(&spec).await {
+                Ok(WarmSpawn::Ready) => {}
+                Ok(WarmSpawn::Closed) => {
+                    tracing::info!(
+                        template = %template.template_id,
+                        "warm pool: 补池器停手，在建的保温实例已收尾"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(template = %template.template_id, error = %error.to_string(), "warm pool: 补池失败");
+                }
+            }
+        }
+    }
+
+    /// 补池器收到停止信号了：在建的保温实例不再等到就绪。
+    fn stop_warm_spawns(&self) {
+        self.warm_stop.send_replace(true);
+    }
+
+    fn warm_spawns_stopped(&self) -> bool {
+        *self.warm_stop.borrow()
+    }
+
+    /// 停止信号来了就完成的 future；已经发过就立刻完成（`wait_for` 而不是 `changed`——
+    /// 落在这段之前发的也要算）。
+    fn warm_stop_signal(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut stop = self.warm_stop.subscribe();
+        async move {
+            let _unused = stop.wait_for(|&stopped| stopped).await;
+        }
+    }
+
+    /// 创建一个温池实例（无租户数据，token 为占位符）。
+    /// 两阶段：先 Provisioning（带闲置 expires，可被恢复/回收器收敛），Pod Running
+    /// 后才转 WarmReady 进入可认领池；任一步失败即终态化，绝不留僵尸 WarmReady 行。
+    ///
+    /// 等 Pod 就绪这一段可以被停止信号打断：打断时收掉在建的那一个，返回 [`WarmSpawn::Closed`]。
+    async fn spawn_warm_instance(
+        &self,
+        spec: &SandboxTemplateSpec,
+    ) -> Result<WarmSpawn, SandboxApiError> {
+        let record = self.start_warm_instance(spec).await?;
+
+        let ready = tokio::select! {
+            ready = self.k8s.wait_ready(&record.pod_name, self.create_ready_timeout) => ready,
+            _ = self.warm_stop_signal() => {
+                self.close_interrupted_spawn(&record).await;
+                return Ok(WarmSpawn::Closed);
+            }
+        };
+        if let Err(error) = ready {
+            let _unused = self.k8s.delete_pod(&record.pod_name).await;
+            let _unused = self
+                .store
+                .finish(
+                    &record.sandbox_id,
+                    record.instance_revision,
+                    SandboxInstanceState::Failed,
+                    Some(&error.to_string()),
+                )
+                .await;
+            return Err(k8s_error(error));
+        }
+        self.store
+            .transition_state(
+                &record.sandbox_id,
+                record.instance_revision,
+                SandboxInstanceState::WarmReady,
+                None,
+                Some("Running"),
+            )
+            .await
+            .map_err(store_error)?;
+        tracing::info!(sandbox_id = %record.sandbox_id, template = %spec.template_id, "warm pool: 实例就绪");
+        Ok(WarmSpawn::Ready)
+    }
+
+    /// 保温实例的前半段：落 Provisioning 行、建 Pod。这一段不打断（见模块说明）。
+    async fn start_warm_instance(
+        &self,
+        spec: &SandboxTemplateSpec,
+    ) -> Result<SandboxInstanceRecord, SandboxApiError> {
+        let sandbox_id = random_id(12);
+        let pod_name = format!("e2b-warm-{sandbox_id}");
+        let placeholder_token = random_token();
+        let encrypted = self.cipher.encrypt(&placeholder_token)?;
+        let now = chrono::Utc::now().timestamp_micros();
+        let record = SandboxInstanceRecord {
+            sandbox_id: sandbox_id.clone(),
+            tenant_id: "_warm_pool".to_string(),
+            key_id: WARM_POOL_KEY_ID.to_string(),
+            template_id: spec.template_id.clone(),
+            template_revision: spec.revision,
+            image: spec.image.clone(),
+            image_digest: spec.image_digest.clone(),
+            envd_version: spec.envd_version.clone(),
+            runtime_class: spec.runtime_class.clone(),
+            cpu_millicores: spec.cpu_millicores,
+            memory_mib: spec.memory_mib,
+            // Provisioning 而非 WarmReady：Pod 未 Running 前不可认领。
+            desired_state: SandboxInstanceState::Provisioning,
+            observed_state: None,
+            instance_revision: 1,
+            namespace: self.k8s.namespace().to_string(),
+            pod_name,
+            pod_uid: None,
+            token_hash: sha256_hex(&placeholder_token),
+            encrypted_token: Some(encrypted),
+            token_generation: 1,
+            env: Vec::new(),
+            metadata: None,
+            idempotency_key: None,
+            failure_reason: None,
+            created_at_us: now,
+            updated_at_us: now,
+            ready_at_us: None,
+            // 未认领到期由回收器收敛（list_expired 含 warm_ready）。
+            expires_at_us: Some(now + self.warm_idle_ttl_seconds * 1_000_000),
+            hard_deadline_us: None,
+            deleted_at_us: None,
+        };
+        let record = self
+            .store
+            .insert_instance(&record)
+            .await
+            .map_err(store_error)?;
+        let pod_params = SandboxPodParams {
+            name: record.pod_name.clone(),
+            image: record.image.clone(),
+            runtime_class: record.runtime_class.clone(),
+            cpu_millicores: record.cpu_millicores,
+            memory_mib: record.memory_mib,
+            runtime: SandboxRuntime::EnvD { port: ENVD_PORT },
+            // K8s 只允许下调 activeDeadline：spawn 就给"闲置窗口 + 完整可认领
+            // 生命周期"，认领时换算下调；未认领的兜底回收靠 record expires（更早）。
+            max_lifetime_seconds: self.warm_idle_ttl_seconds
+                + spec.ttl_max_seconds
+                + self.create_ready_timeout.as_secs() as i64
+                + 120,
+            env: Vec::new(),
+            volume_mounts: Vec::new(),
+        };
+        if let Err(error) = self.k8s.create_pod(&pod_params).await {
+            let _unused = self.k8s.delete_pod(&record.pod_name).await;
+            let _unused = self
+                .store
+                .finish(
+                    &sandbox_id,
+                    record.instance_revision,
+                    SandboxInstanceState::Failed,
+                    Some(&error.to_string()),
+                )
+                .await;
+            return Err(k8s_error(error));
+        }
+        Ok(record)
+    }
+
+    /// 补池器停手时收掉在建的那一个：走创建失败的收尾（Pod 删不掉就转 CleanupPending 交回收器）。
+    /// `fail_create` 总是返回 Err——那是给请求路径用的；收尾的两种结局都已经落库。
+    async fn close_interrupted_spawn(&self, record: &SandboxInstanceRecord) {
+        tracing::info!(
+            sandbox_id = %record.sandbox_id,
+            "warm pool: the replenisher is stopping, closing the instance it was building"
+        );
+        let _unused = self.fail_create(record, INTERRUPTED_BY_SHUTDOWN).await;
+    }
+}
