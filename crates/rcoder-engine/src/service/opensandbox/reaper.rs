@@ -85,9 +85,10 @@ impl OpensandboxManager {
                     Some(Retirement::WarmIdle)
                 }
                 // 不再该保温的（模板升了修订号、被拿掉、温池被关掉）：不等闲置窗口。
-                // 补池器开着的时候每一轮也会收；温池关着的时候补池器只扫一次，之后靠这里——
-                // 上一个进程停手前建的那一个，最多留一个回收周期。
-                OpensandboxInstanceState::WarmReady if !self.warm.keeps(&record) => {
+                // 这道判定依赖本进程配置，只有池子 owner 才能做；非 owner 仍走下面的 Pod 存活检查。
+                OpensandboxInstanceState::WarmReady
+                    if self.warm_pool_ownership.is_owner() && !self.warm.keeps(&record) =>
+                {
                     Some(Retirement::WarmStale)
                 }
                 // 还没到期、仍该保温：确认 Pod 还活着。低优先级温池实例可能被 rcoder 或
@@ -108,8 +109,7 @@ impl OpensandboxManager {
                     }
                 }
                 // 还没到期、还在预算内：这一轮不动。
-                OpensandboxInstanceState::Pending
-                | OpensandboxInstanceState::Running => None,
+                OpensandboxInstanceState::Pending | OpensandboxInstanceState::Running => None,
                 OpensandboxInstanceState::Stopping => {
                     self.finish_stopping(&record).await;
                     None
@@ -196,13 +196,16 @@ impl OpensandboxManager {
                 return;
             }
         };
+        let now_us = now_us();
         for record in records {
             match record.desired_state {
                 // 创建方的请求早随进程没了：按放弃的创建收尾。保温途中重启的也一样。
-                OpensandboxInstanceState::Pending => {
+                // 但另一个副本可能正在创建：预算内的 Pending 不能仅因为本进程启动就收掉。
+                OpensandboxInstanceState::Pending if record.create_deadline_us <= now_us => {
                     self.revoke_and_finish(&record, Retirement::CreateInterrupted)
                         .await;
                 }
+                OpensandboxInstanceState::Pending => {}
                 OpensandboxInstanceState::Stopping => self.finish_stopping(&record).await,
                 OpensandboxInstanceState::Running => {
                     if self.pod_is_running(&record).await == Some(false) {

@@ -175,9 +175,19 @@ async fn build_sandbox_deps(
                 .await
                 .map_err(|error| format!("sandbox pg: {error}"))?,
         );
+        let ownership = StdArc::new(
+            rcoder_storage::warm_pool_ownership::PgWarmPoolOwnership::e2b(
+                config.storage.postgres.clone(),
+            ),
+        );
         let manager = StdArc::new(
-            service::sandbox_manager::SandboxManager::new(store, k8s, &config.e2b_sandbox)
-                .map_err(|error| format!("sandbox manager: {error}"))?,
+            service::sandbox_manager::SandboxManager::new(
+                store,
+                k8s,
+                &config.e2b_sandbox,
+                ownership.clone(),
+            )
+            .map_err(|error| format!("sandbox manager: {error}"))?,
         );
         manager
             .seed_registry(&config.e2b_sandbox)
@@ -185,10 +195,10 @@ async fn build_sandbox_deps(
             .map_err(|error| format!("sandbox seed: {error}"))?;
         // M3: 重启恢复——扫描非终态记录与实际 Pod 对账收敛
         manager.recover_orphans().await;
-        Ok::<_, String>(manager)
+        Ok::<_, String>((manager, ownership))
     };
     match assembled.await {
-        Ok(manager) => {
+        Ok((manager, ownership)) => {
             let reaper = std::sync::Arc::clone(&manager);
             let shutdown_rx = shutdown_tx.subscribe();
             let reaper_handle = tokio::spawn(
@@ -211,7 +221,7 @@ async fn build_sandbox_deps(
                     config.e2b_sandbox.allowed_ports.clone(),
                     config.e2b_sandbox.public_domain.clone(),
                 ),
-                E2bBackgroundTasks::new(reaper_handle, replenisher_handle),
+                E2bBackgroundTasks::new(reaper_handle, replenisher_handle, Some(ownership)),
             )
         }
         Err(error) => {
@@ -251,6 +261,9 @@ async fn build_sandbox_deps(
 pub struct E2bBackgroundTasks {
     reaper: Option<tokio::task::JoinHandle<()>>,
     replenisher: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
+    warm_pool_ownership:
+        Option<std::sync::Arc<rcoder_storage::warm_pool_ownership::PgWarmPoolOwnership>>,
 }
 
 impl E2bBackgroundTasks {
@@ -258,17 +271,23 @@ impl E2bBackgroundTasks {
         Self {
             reaper: None,
             replenisher: None,
+            #[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
+            warm_pool_ownership: None,
         }
     }
 
-    #[cfg_attr(
-        not(all(feature = "kubernetes", feature = "rcoder-pg")),
-        allow(dead_code)
-    )]
-    fn new(reaper: tokio::task::JoinHandle<()>, replenisher: tokio::task::JoinHandle<()>) -> Self {
+    #[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
+    fn new(
+        reaper: tokio::task::JoinHandle<()>,
+        replenisher: tokio::task::JoinHandle<()>,
+        warm_pool_ownership: Option<
+            std::sync::Arc<rcoder_storage::warm_pool_ownership::PgWarmPoolOwnership>,
+        >,
+    ) -> Self {
         Self {
             reaper: Some(reaper),
             replenisher: Some(replenisher),
+            warm_pool_ownership,
         }
     }
 
@@ -290,6 +309,19 @@ impl E2bBackgroundTasks {
                     "e2b_sandbox: {name} did not finish before the shutdown deadline; \
                      an instance it was closing is left to the reaper or the restart recovery"
                 );
+            }
+        }
+        #[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
+        if let Some(ownership) = self.warm_pool_ownership {
+            match tokio::time::timeout_at(deadline, ownership.shutdown()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    %error,
+                    "e2b_sandbox: warm-pool ownership shutdown failed"
+                ),
+                Err(_) => tracing::warn!(
+                    "e2b_sandbox: warm-pool ownership did not close before the shutdown deadline"
+                ),
             }
         }
     }

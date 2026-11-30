@@ -22,7 +22,7 @@ use std::time::Duration;
 use shared_types::sandbox::{
     CreateSandboxParams, E2bDetail, ENVD_PORT, SandboxApiError, SandboxApiKeyRecord,
     SandboxInstanceRecord, SandboxInstanceState, SandboxPrincipal, SandboxStore, SandboxStoreError,
-    SandboxTemplateSpec, SandboxView, sha256_hex,
+    SandboxTemplateSpec, SandboxView, WarmPoolOwnership, sha256_hex,
 };
 
 use crate::config::E2bSandboxConfig;
@@ -54,14 +54,16 @@ pub const WARM_POOL_KEY_ID: &str = "_warm-pool";
 pub const WARM_POOL_TENANT: &str = "_warm_pool";
 
 fn is_warm_ready(record: &SandboxInstanceRecord) -> bool {
-    record.tenant_id == WARM_POOL_TENANT
-        && record.desired_state == SandboxInstanceState::WarmReady
+    record.tenant_id == WARM_POOL_TENANT && record.desired_state == SandboxInstanceState::WarmReady
 }
 
 /// 创建预算之外的余量：创建方自己的预算就是等 Pod 就绪的上限（`create_ready_timeout`），
 /// 过了它还这么久仍停在创建途中，创建方一定不在了。
 const CREATION_GRACE_SECONDS: i64 = 120;
 const MICROS_PER_SECOND: i64 = 1_000_000;
+/// 温池认领落库后的总预算。温池只是快路径：任何一步卡住都不能把冷启动的预算吃掉。
+const WARM_CLAIM_BUDGET: Duration = Duration::from_secs(5);
+const WARM_CLAIM_TIMEOUT_REASON: &str = "warm claim exceeded its budget";
 
 fn store_error(error: SandboxStoreError) -> SandboxApiError {
     match error {
@@ -90,6 +92,8 @@ pub struct SandboxManager {
     warm_idle_ttl_seconds: i64,
     /// 温池实例的低优先级类；认领后沿用（Pod 的 priorityClassName 不可变）。
     warm_pool_priority_class_name: Option<String>,
+    /// 温池后台收敛的单 owner 门控；create 与认领不受影响。
+    warm_pool_ownership: Arc<dyn WarmPoolOwnership>,
     /// 补池器收到停止信号了：在建的保温实例不再等到就绪（见 [`warm_pool`]）。
     warm_stop: tokio::sync::watch::Sender<bool>,
 }
@@ -116,6 +120,7 @@ impl SandboxManager {
         store: Arc<dyn SandboxStore>,
         k8s: SandboxK8s,
         config: &E2bSandboxConfig,
+        warm_pool_ownership: Arc<dyn WarmPoolOwnership>,
     ) -> Result<Self, String> {
         let cipher = SandboxTokenCipher::new(&config.token_key_hex, "e2b_sandbox")?;
         Ok(Self {
@@ -138,6 +143,7 @@ impl SandboxManager {
             warm_pool_enabled: config.warm_pool_enabled,
             warm_idle_ttl_seconds: config.warm_idle_ttl_seconds.max(60),
             warm_pool_priority_class_name: config.warm_pool_priority_class_name.clone(),
+            warm_pool_ownership,
             warm_stop: tokio::sync::watch::channel(false).0,
         })
     }
@@ -530,8 +536,17 @@ impl SandboxManager {
             for record in records {
                 let pod_status = self.k8s.pod_status(&record.pod_name).await;
                 match pod_status {
-                    // Pod 不存在 → 终态化
+                    // Pod 不存在 → 终态化。刚由另一个副本落库、还没来得及建 Pod 的
+                    // Provisioning/Initializing 仍在创建预算内，不能在这里误删。
                     Ok(None) => {
+                        if matches!(
+                            record.desired_state,
+                            SandboxInstanceState::Provisioning | SandboxInstanceState::Initializing
+                        ) && chrono::Utc::now().timestamp_micros()
+                            <= self.creation_deadline_us(record.created_at_us)
+                        {
+                            continue;
+                        }
                         tracing::info!(sandbox_id = %record.sandbox_id, ?record.desired_state, "recover: pod 不存在，终态化");
                         let _unused = self
                             .store
@@ -774,7 +789,7 @@ impl SandboxManager {
         };
         tracing::info!(sandbox_id = %record.sandbox_id, "e2b warm claim: 从温池认领");
 
-        let claimed = async {
+        let claimed = tokio::time::timeout(WARM_CLAIM_BUDGET, async {
             let status = self
                 .k8s
                 .pod_status(&record.pod_name)
@@ -819,15 +834,15 @@ impl SandboxManager {
                 .await
                 .map_err(store_error)?;
             Ok::<_, SandboxApiError>(())
-        }
+        })
         .await;
 
         match claimed {
-            Ok(()) => Ok(Some(E2bDetail {
+            Ok(Ok(())) => Ok(Some(E2bDetail {
                 sandbox: SandboxView::from_record(&record),
                 envd_access_token: token,
             })),
-            Err(error) => {
+            Ok(Err(error)) => {
                 // 认领后的失败必须回收：实例已带租户数据且置了 Initializing，
                 // 不 kill 会变成无 expires 的僵尸行。
                 tracing::warn!(
@@ -841,6 +856,22 @@ impl SandboxManager {
                 tracing::info!(
                     sandbox_id = %record.sandbox_id,
                     "e2b warm claim 失败，已回收，回落冷启动"
+                );
+                Ok(None)
+            }
+            Err(_) => {
+                // 超时与普通失败走同一收尾：必须先删行再回落，否则 idempotency key
+                // 仍被这条 Initializing 行占着，冷启动会误报 409。
+                tracing::warn!(
+                    sandbox_id = %record.sandbox_id,
+                    reason = WARM_CLAIM_TIMEOUT_REASON,
+                    budget_secs = WARM_CLAIM_BUDGET.as_secs(),
+                    "e2b warm claim 超过预算，回收实例"
+                );
+                let _unused = self.kill_by_record(&record, KillReason::Explicit).await;
+                tracing::info!(
+                    sandbox_id = %record.sandbox_id,
+                    "e2b warm claim 超过预算，已回收，回落冷启动"
                 );
                 Ok(None)
             }
@@ -919,13 +950,17 @@ impl SandboxManager {
                     }
                 }
                 // 温池：排掉不再该保温的（旧修订 / 停用 / 关池），以及被优先级抢占、Pod 已丢失的。
-                // 查询 keep-set 失败时不做 stale 判定，但仍可以查 Pod 存活；绝不因为读不到配置就把池子清空。
-                let keep = match self.warm_keep_set().await {
-                    Ok(keep) => Some(keep),
-                    Err(error) => {
-                        tracing::warn!(error = %error, "e2b reaper: 温池保温清单读取失败，本轮不排旧修订");
-                        None
+                // 只有 owner 才能按本进程配置排旧修订；Pod 丢失是配置无关的事实，所有副本都可以收。
+                let keep = if self.warm_pool_ownership.is_owner() {
+                    match self.warm_keep_set().await {
+                        Ok(keep) => Some(keep),
+                        Err(error) => {
+                            tracing::warn!(error = %error, "e2b reaper: 温池保温清单读取失败，本轮不排旧修订");
+                            None
+                        }
                     }
+                } else {
+                    None
                 };
                 for record in &all_non_terminal {
                     if !is_warm_ready(record) {
@@ -940,7 +975,9 @@ impl SandboxManager {
                             revision = record.template_revision,
                             "e2b reaper: 温池实例已不属于当前保温清单，收走"
                         );
-                        if let Err(error) = self.kill_by_record(record, KillReason::WarmPoolReap).await {
+                        if let Err(error) =
+                            self.kill_by_record(record, KillReason::WarmPoolReap).await
+                        {
                             tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "e2b reaper: 排旧温池实例失败，下轮重试");
                         }
                         continue;
@@ -952,7 +989,9 @@ impl SandboxManager {
                                 sandbox_id = %record.sandbox_id,
                                 "e2b reaper: 温池实例的 Pod 已丢失（可能被优先级抢占），收走"
                             );
-                            if let Err(error) = self.kill_by_record(record, KillReason::WarmPoolReap).await {
+                            if let Err(error) =
+                                self.kill_by_record(record, KillReason::WarmPoolReap).await
+                            {
                                 tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "e2b reaper: 收丢失 Pod 的温池实例失败，下轮重试");
                             }
                         }

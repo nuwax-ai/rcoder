@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use docker_manager::runtime::k8s_sandbox::SandboxK8s;
+use tokio::sync::watch;
 
 /// 假 API server 收到的东西。
 #[derive(Default)]
@@ -15,15 +16,70 @@ pub struct ApiState {
     pub deleted: Vec<String>,
     /// Pod 名 → 请求里的 `spec.priorityClassName`（没有就是 None）。
     pub priority_classes: BTreeMap<String, Option<String>>,
+    /// Pod 名 → 最近一次 PATCH 写下的 activeDeadlineSeconds。
+    pub deadlines: BTreeMap<String, i64>,
+    /// Some = 新建 Pod 统一返回这个 403 原因。
+    pub create_rejection: Option<String>,
+    /// 只拒绝下一次新建 Pod；用于验证一个模板失败不阻断其它模板。
+    pub next_create_rejection: Option<String>,
+    /// true = 之后新建的 Pod 直接是 Running。
+    pub new_pods_running: bool,
 }
+
+struct Gates {
+    hold: watch::Sender<bool>,
+    waiting: watch::Sender<u32>,
+    hold_get: watch::Sender<bool>,
+    get_waiting: watch::Sender<u32>,
+    hold_patch: watch::Sender<bool>,
+    patch_waiting: watch::Sender<u32>,
+}
+
+impl Gates {
+    fn new() -> Self {
+        let (hold, _) = watch::channel(false);
+        let (waiting, _) = watch::channel(0u32);
+        let (hold_get, _) = watch::channel(false);
+        let (get_waiting, _) = watch::channel(0u32);
+        let (hold_patch, _) = watch::channel(false);
+        let (patch_waiting, _) = watch::channel(0u32);
+        Self {
+            hold,
+            waiting,
+            hold_get,
+            get_waiting,
+            hold_patch,
+            patch_waiting,
+        }
+    }
+
+    fn server(&self) -> ServerGates {
+        ServerGates {
+            hold: self.hold.subscribe(),
+            waiting: self.waiting.clone(),
+            hold_get: self.hold_get.subscribe(),
+            get_waiting: self.get_waiting.clone(),
+            hold_patch: self.hold_patch.subscribe(),
+            patch_waiting: self.patch_waiting.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ServerGates {
+    hold: watch::Receiver<bool>,
+    waiting: watch::Sender<u32>,
+    hold_get: watch::Receiver<bool>,
+    get_waiting: watch::Sender<u32>,
+    hold_patch: watch::Receiver<bool>,
+    patch_waiting: watch::Sender<u32>,
+}
+
 pub struct FakeApiServer {
     address: std::net::SocketAddr,
     state: Arc<Mutex<ApiState>>,
     namespace: String,
-    /// `true` = 建 Pod 的请求挂起，直到放开。
-    hold: tokio::sync::watch::Sender<bool>,
-    /// 此刻挂在闸门上的建 Pod 请求数。
-    waiting: tokio::sync::watch::Sender<u32>,
+    gates: Gates,
 }
 
 impl FakeApiServer {
@@ -33,15 +89,13 @@ impl FakeApiServer {
             .expect("bind the fake API server");
         let address = listener.local_addr().expect("local address");
         let state = Arc::new(Mutex::new(ApiState::default()));
-        let (hold, hold_rx) = tokio::sync::watch::channel(false);
-        let (waiting, _) = tokio::sync::watch::channel(0u32);
-        tokio::spawn(serve(listener, state.clone(), hold_rx, waiting.clone()));
+        let gates = Gates::new();
+        tokio::spawn(serve(listener, state.clone(), gates.server()));
         Self {
             address,
             state,
             namespace: namespace.to_string(),
-            hold,
-            waiting,
+            gates,
         }
     }
 
@@ -74,6 +128,28 @@ impl FakeApiServer {
             .cloned()
     }
 
+    pub fn deadline(&self, pod_name: &str) -> Option<i64> {
+        self.state.lock().unwrap().deadlines.get(pod_name).copied()
+    }
+
+    /// 挂起接下来的 Pod 查询，用于认领总预算用例。
+    pub fn hold_pod_status(&self) {
+        self.gates.hold_get.send_replace(true);
+    }
+
+    pub fn release_pod_status(&self) {
+        self.gates.hold_get.send_replace(false);
+    }
+
+    /// 挂起接下来的 Pod 截止时间 PATCH，用于认领总预算用例。
+    pub fn hold_deadline_patch(&self) {
+        self.gates.hold_patch.send_replace(true);
+    }
+
+    pub fn release_deadline_patch(&self) {
+        self.gates.hold_patch.send_replace(false);
+    }
+
     /// 直接放一个 Pod（模拟上一个进程建出来、还在跑的那个）。
     pub fn seed_pod(&self, name: &str) {
         self.state
@@ -83,39 +159,62 @@ impl FakeApiServer {
             .insert(name.to_string(), "Running".to_string());
     }
 
+    /// 让接下来的新建 Pod 请求都返回 403，模拟配额 / 准入拒绝。
+    pub fn reject_pod_creations(&self, reason: &str) {
+        self.state.lock().unwrap().create_rejection = Some(reason.to_string());
+    }
+
+    /// 只拒绝下一次新建 Pod 请求。
+    pub fn reject_next_pod_creation(&self, reason: &str) {
+        self.state.lock().unwrap().next_create_rejection = Some(reason.to_string());
+    }
+
+    pub fn recover_pod_creations(&self) {
+        self.state.lock().unwrap().create_rejection = None;
+    }
+
+    /// 已有与之后新建的 Pod 都按 Running 应答，让补池成功从而清空退避。
+    pub fn pods_become_running(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.new_pods_running = true;
+        for phase in state.pods.values_mut() {
+            *phase = "Running".to_string();
+        }
+    }
+
     /// 接下来的建 Pod 请求都挂起，直到 [`Self::release_pod_creation`]。
     pub fn hold_pod_creation(&self) {
-        self.hold.send_replace(true);
+        self.gates.hold.send_replace(true);
     }
 
     /// 放开被挂起的建 Pod 请求；之后新建的 Pod 照常立即应答。
     pub fn release_pod_creation(&self) {
-        self.hold.send_replace(false);
+        self.gates.hold.send_replace(false);
     }
 
     /// 等到确实有一个建 Pod 的请求挂在闸门上。
     pub async fn wait_until_a_creation_is_held(&self) {
-        let mut waiting = self.waiting.subscribe();
+        let mut waiting = self.gates.waiting.subscribe();
+        let _unused = waiting.wait_for(|waiting| *waiting > 0).await;
+    }
+
+    pub async fn wait_until_a_pod_status_is_held(&self) {
+        let mut waiting = self.gates.get_waiting.subscribe();
+        let _unused = waiting.wait_for(|waiting| *waiting > 0).await;
+    }
+
+    pub async fn wait_until_a_deadline_patch_is_held(&self) {
+        let mut waiting = self.gates.patch_waiting.subscribe();
         let _unused = waiting.wait_for(|waiting| *waiting > 0).await;
     }
 }
 
-async fn serve(
-    listener: tokio::net::TcpListener,
-    state: Arc<Mutex<ApiState>>,
-    hold: tokio::sync::watch::Receiver<bool>,
-    waiting: tokio::sync::watch::Sender<u32>,
-) {
+async fn serve(listener: tokio::net::TcpListener, state: Arc<Mutex<ApiState>>, gates: ServerGates) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             return;
         };
-        tokio::spawn(serve_connection(
-            stream,
-            state.clone(),
-            hold.clone(),
-            waiting.clone(),
-        ));
+        tokio::spawn(serve_connection(stream, state.clone(), gates.clone()));
     }
 }
 
@@ -123,8 +222,7 @@ async fn serve(
 async fn serve_connection(
     stream: tokio::net::TcpStream,
     state: Arc<Mutex<ApiState>>,
-    hold: tokio::sync::watch::Receiver<bool>,
-    waiting: tokio::sync::watch::Sender<u32>,
+    gates: ServerGates,
 ) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -162,8 +260,7 @@ async fn serve_connection(
         let method = parts.next().unwrap_or_default().to_string();
         let path = parts.next().unwrap_or_default().to_string();
         let path = path.split('?').next().unwrap_or(&path).to_string();
-        let (status, reason, payload) =
-            respond(&method, &path, &body, &state, &hold, &waiting).await;
+        let (status, reason, payload) = respond(&method, &path, &body, &state, &gates).await;
 
         let response = format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -178,12 +275,17 @@ async fn serve_connection(
 }
 
 fn pod_json(name: &str, namespace: &str, phase: &str) -> Vec<u8> {
+    let mut status = serde_json::json!({"phase": phase});
+    if phase == "Running" {
+        status["podIP"] = serde_json::json!("10.0.0.1");
+        status["startTime"] = serde_json::json!("2026-11-30T00:00:00Z");
+    }
     serde_json::json!({
         "apiVersion": "v1",
         "kind": "Pod",
         "metadata": {"name": name, "namespace": namespace, "uid": format!("uid-{name}"), "resourceVersion": "1"},
         "spec": {"containers": [{"name": "envd", "image": "envd:test"}]},
-        "status": {"phase": phase},
+        "status": status,
     })
     .to_string()
     .into_bytes()
@@ -203,8 +305,7 @@ async fn respond(
     path: &str,
     body: &[u8],
     state: &Arc<Mutex<ApiState>>,
-    hold: &tokio::sync::watch::Receiver<bool>,
-    waiting: &tokio::sync::watch::Sender<u32>,
+    gates: &ServerGates,
 ) -> (u16, &'static str, Vec<u8>) {
     let namespace = path
         .strip_prefix("/api/v1/namespaces/")
@@ -221,25 +322,51 @@ async fn respond(
             .as_ref()
             .and_then(|pod| pod["metadata"]["name"].as_str().map(str::to_string))
             .unwrap_or_else(|| "unnamed".to_string());
-        let priority_class_name = parsed
-            .as_ref()
-            .and_then(|pod| pod["spec"]["priorityClassName"].as_str().map(str::to_string));
+        let rejection = {
+            let mut state = state.lock().unwrap();
+            state
+                .next_create_rejection
+                .take()
+                .or_else(|| state.create_rejection.clone())
+        };
+        if let Some(reason) = rejection {
+            let payload = serde_json::json!({
+                "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                "message": reason, "reason": "Forbidden", "code": 403,
+            });
+            return (403, "Forbidden", payload.to_string().into_bytes());
+        }
+        let priority_class_name = parsed.as_ref().and_then(|pod| {
+            pod["spec"]["priorityClassName"]
+                .as_str()
+                .map(str::to_string)
+        });
         // 闸门：请求到了先记一笔"在等"；放开之后 Pod 才真正建出来（与真实 API server 一样，应答才算数）。
-        let mut hold = hold.clone();
+        let mut hold = gates.hold.clone();
         if *hold.borrow() {
-            waiting.send_modify(|count| *count += 1);
+            gates.waiting.send_modify(|count| *count += 1);
             let _unused = hold.wait_for(|held| !held).await;
-            waiting.send_modify(|count| *count -= 1);
+            gates.waiting.send_modify(|count| *count -= 1);
         }
         {
             let mut state = state.lock().unwrap();
-            state.pods.insert(name.clone(), "Pending".to_string());
+            let phase = if state.new_pods_running {
+                "Running"
+            } else {
+                "Pending"
+            };
+            state.pods.insert(name.clone(), phase.to_string());
             state.created.push(name.clone());
             state
                 .priority_classes
                 .insert(name.clone(), priority_class_name);
         }
-        return (201, "Created", pod_json(&name, namespace, "Pending"));
+        let phase = if state.lock().unwrap().new_pods_running {
+            "Running"
+        } else {
+            "Pending"
+        };
+        return (201, "Created", pod_json(&name, namespace, phase));
     }
     if method == "GET" && resource == "persistentvolumeclaims" {
         return (
@@ -256,11 +383,44 @@ async fn respond(
     if let Some(name) = resource.strip_prefix("pods/") {
         return match method {
             "GET" => {
+                let mut held = gates.hold_get.clone();
+                if *held.borrow() {
+                    gates.get_waiting.send_modify(|count| *count += 1);
+                    let _unused = held.wait_for(|held| !held).await;
+                    gates.get_waiting.send_modify(|count| *count -= 1);
+                }
                 let phase = state.lock().unwrap().pods.get(name).cloned();
                 match phase {
                     Some(phase) => (200, "OK", pod_json(name, namespace, &phase)),
                     None => not_found("pods", name),
                 }
+            }
+            "PATCH" => {
+                let mut held = gates.hold_patch.clone();
+                if *held.borrow() {
+                    gates.patch_waiting.send_modify(|count| *count += 1);
+                    let _unused = held.wait_for(|held| !held).await;
+                    gates.patch_waiting.send_modify(|count| *count -= 1);
+                }
+                let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
+                let deadline = parsed
+                    .as_ref()
+                    .and_then(|pod| pod["spec"]["activeDeadlineSeconds"].as_i64());
+                if let Some(deadline) = deadline {
+                    state
+                        .lock()
+                        .unwrap()
+                        .deadlines
+                        .insert(name.to_string(), deadline);
+                }
+                let phase = state
+                    .lock()
+                    .unwrap()
+                    .pods
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| "Running".to_string());
+                (200, "OK", pod_json(name, namespace, &phase))
             }
             "DELETE" => {
                 let existed = {

@@ -44,8 +44,6 @@ const CLAIM_BUDGET: Duration = Duration::from_secs(5);
 pub(super) const CLAIM_TIMEOUT_REASON: &str = "warm claim exceeded its budget";
 /// 认领时每个探测最多试几次（探测没打成不算结论）。
 const CLAIM_PROBE_ATTEMPTS: usize = 3;
-/// 补池失败退避的上限。
-const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
 /// 一个模板（的某个修订）要保温到多少个。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,12 +51,6 @@ pub(super) struct WarmTarget {
     pub template_id: String,
     pub revision: i64,
     pub target: usize,
-}
-
-impl WarmTarget {
-    fn key(&self) -> (String, i64) {
-        (self.template_id.clone(), self.revision)
-    }
 }
 
 /// 温池的运行参数，组装时从配置算出来。`targets` 为空 = 没开。

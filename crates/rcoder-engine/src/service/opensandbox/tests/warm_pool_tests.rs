@@ -215,6 +215,14 @@ async fn a_restart_keeps_live_warm_instances_and_fails_the_rest() {
         Some("warm instance lost its pod")
     );
     let starting = h.row("w-starting").await;
+    assert_eq!(
+        starting.desired_state,
+        OpensandboxInstanceState::Pending,
+        "预算内的温池创建可能仍在另一个副本手里"
+    );
+    h.store.overdue_create("w-starting");
+    h.manager.recover().await;
+    let starting = h.row("w-starting").await;
     assert_eq!(starting.desired_state, OpensandboxInstanceState::Failed);
     assert_eq!(
         starting.failure_reason.as_deref(),
@@ -434,6 +442,7 @@ fn warm_pool_misconfiguration_is_rejected_at_assembly() {
             Arc::new(MemoryStore::default()),
             Arc::new(FakeRuntime::default()),
             config,
+            Arc::new(crate::service::test_support::FixedWarmPoolOwnership(true)),
         ) {
             Err(error) => assert!(error.contains(expected), "case {index}: {error}"),
             Ok(_) => panic!("case {index}: 这份配置应当被拒绝"),
@@ -445,6 +454,7 @@ fn warm_pool_misconfiguration_is_rejected_at_assembly() {
         Arc::new(MemoryStore::default()),
         Arc::new(FakeRuntime::default()),
         &Harness::config(8, 1),
+        Arc::new(crate::service::test_support::FixedWarmPoolOwnership(true)),
     )
     .expect("valid config");
     assert!(!plain.warm_pool_enabled());
@@ -452,6 +462,7 @@ fn warm_pool_misconfiguration_is_rejected_at_assembly() {
         Arc::new(MemoryStore::default()),
         Arc::new(FakeRuntime::default()),
         &Harness::warm_config(2),
+        Arc::new(crate::service::test_support::FixedWarmPoolOwnership(true)),
     )
     .expect("valid config");
     assert!(on.warm_pool_enabled());

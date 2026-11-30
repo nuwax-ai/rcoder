@@ -181,6 +181,18 @@ pub enum SandboxStoreError {
     InvalidOperation(String),
 }
 
+/// 温池后台收敛的所有权。只有 owner 可以按本进程配置补池、裁超额或排旧修订；
+/// create 与温池认领不走这道门，owner 不可用时仍须正常回落冷启动。
+#[async_trait::async_trait]
+pub trait WarmPoolOwnership: Send + Sync {
+    fn is_owner(&self) -> bool;
+
+    /// 一次性任务（例如关池后的排水）完成后释放；常驻补池器只在关机时释放。
+    async fn release(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// [`SandboxStore::claim_warm_instance`] 的入参（原子认领温池实例的全部字段，
 /// 借用调用方数据避免克隆）。
 #[derive(Debug, Clone, Copy)]

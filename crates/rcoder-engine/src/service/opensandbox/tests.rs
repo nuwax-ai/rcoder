@@ -9,6 +9,7 @@ mod diagnostics_tests;
 mod fakes;
 mod lifecycle_tests;
 mod metadata_tests;
+mod ownership_tests;
 mod reaper_tests;
 mod warm_claim_tests;
 mod warm_convergence_tests;
@@ -20,7 +21,7 @@ use docker_manager::runtime::k8s_sandbox::{SandboxPodParams, SandboxRuntime};
 use shared_types::sandbox::{
     OpensandboxControl, OpensandboxCreateRequest, OpensandboxDataPlane, OpensandboxError,
     OpensandboxInstanceRecord, OpensandboxInstanceState, OpensandboxRoute, OpensandboxStore,
-    OpensandboxTarget, SandboxPrincipal, sha256_hex,
+    OpensandboxTarget, SandboxPrincipal, WarmPoolOwnership, sha256_hex,
 };
 
 use super::{OpensandboxManager, runtime::OpensandboxRuntime, warm::WARM_POOL_TENANT};
@@ -98,8 +99,13 @@ impl Harness {
     pub async fn with_config(config: OpensandboxSandboxConfig) -> Self {
         let store = Arc::new(MemoryStore::default());
         let runtime = Arc::new(FakeRuntime::default());
-        let manager =
-            OpensandboxManager::new(store.clone(), runtime.clone(), &config).expect("valid config");
+        let manager = OpensandboxManager::new(
+            store.clone(),
+            runtime.clone(),
+            &config,
+            Arc::new(crate::service::test_support::FixedWarmPoolOwnership(true)),
+        )
+        .expect("valid config");
         manager.seed_registry(&config).await.expect("seed");
         Self {
             manager: Arc::new(manager),
@@ -113,7 +119,21 @@ impl Harness {
 
     /// 同一份存储与运行时、换一份配置再组装一个管理器（用例里对照改过的配置项）。
     pub fn reassemble(&self, config: &OpensandboxSandboxConfig) -> OpensandboxManager {
-        OpensandboxManager::new(self.store.clone(), self.runtime.clone(), config)
+        OpensandboxManager::new(
+            self.store.clone(),
+            self.runtime.clone(),
+            config,
+            Arc::new(crate::service::test_support::FixedWarmPoolOwnership(true)),
+        )
+        .expect("valid config")
+    }
+
+    pub fn reassemble_with_ownership(
+        &self,
+        config: &OpensandboxSandboxConfig,
+        ownership: Arc<dyn WarmPoolOwnership>,
+    ) -> OpensandboxManager {
+        OpensandboxManager::new(self.store.clone(), self.runtime.clone(), config, ownership)
             .expect("valid config")
     }
 

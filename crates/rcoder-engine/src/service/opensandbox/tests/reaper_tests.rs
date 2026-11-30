@@ -112,6 +112,16 @@ async fn recover_closes_interrupted_creates_and_instances_that_lost_their_pod() 
     h.manager.recover().await;
 
     let row = h.row(&interrupted.sandbox_id).await;
+    assert_eq!(
+        row.desired_state,
+        OpensandboxInstanceState::Pending,
+        "预算内的创建可能仍在另一个副本手里，重启对账不能收"
+    );
+    assert!(h.runtime.pod_of(&interrupted.sandbox_id).is_some());
+
+    h.store.overdue_create(&interrupted.sandbox_id);
+    h.manager.recover().await;
+    let row = h.row(&interrupted.sandbox_id).await;
     assert_eq!(row.desired_state, OpensandboxInstanceState::Failed);
     assert_eq!(
         row.failure_reason.as_deref(),

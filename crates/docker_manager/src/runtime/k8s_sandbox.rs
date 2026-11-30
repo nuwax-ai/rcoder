@@ -647,10 +647,7 @@ mod tests {
             ..params()
         };
         let spec = sandbox_pod(&params).spec.expect("pod spec");
-        assert_eq!(
-            spec.priority_class_name.as_deref(),
-            Some("nuwax-warm-pool")
-        );
+        assert_eq!(spec.priority_class_name.as_deref(), Some("nuwax-warm-pool"));
     }
 
     #[test]

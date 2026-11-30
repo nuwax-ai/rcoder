@@ -38,7 +38,8 @@ use shared_types::sandbox::{
     OpensandboxDataPlane, OpensandboxDiagnosticContent, OpensandboxDiagnosticContext,
     OpensandboxDiagnosticKind, OpensandboxEndpoint, OpensandboxError, OpensandboxInstanceRecord,
     OpensandboxListQuery, OpensandboxPage, OpensandboxRoute, OpensandboxSandboxView,
-    OpensandboxStore, OpensandboxTarget, SandboxPrincipal, SandboxStoreError, sha256_hex,
+    OpensandboxStore, OpensandboxTarget, SandboxPrincipal, SandboxStoreError, WarmPoolOwnership,
+    sha256_hex,
 };
 
 use crate::config::{OpensandboxSandboxConfig, OpensandboxTemplateSeed};
@@ -61,6 +62,8 @@ pub struct OpensandboxManager {
     allowed_ports: Vec<u16>,
     /// 温池参数；`targets` 为空 = 没开。
     warm: WarmSettings,
+    /// 温池后台收敛的单 owner 门控；create 与认领不受影响。
+    warm_pool_ownership: Arc<dyn WarmPoolOwnership>,
     /// 池子里少了一个（被认领、被回收）时叫醒补池器，马上补，不等下一个周期。
     warm_refill: tokio::sync::Notify,
     /// 补池器收到停止信号了：在建的保温实例不再等到就绪，当场收尾。
@@ -73,6 +76,7 @@ impl OpensandboxManager {
         store: Arc<dyn OpensandboxStore>,
         runtime: Arc<dyn OpensandboxRuntime>,
         config: &OpensandboxSandboxConfig,
+        warm_pool_ownership: Arc<dyn WarmPoolOwnership>,
     ) -> Result<Self, String> {
         let cipher = SandboxTokenCipher::new(&config.token_key_hex, "opensandbox_sandbox")?;
         let keys: Vec<(&str, &str)> = config
@@ -115,6 +119,7 @@ impl OpensandboxManager {
                 .map(|port| *port as u16)
                 .collect(),
             warm,
+            warm_pool_ownership,
             warm_refill: tokio::sync::Notify::new(),
             warm_stop: tokio::sync::watch::channel(false).0,
         })

@@ -48,6 +48,7 @@ fn rejected(config: &OpensandboxSandboxConfig, what: &str) -> String {
         Arc::new(MemoryStore::default()),
         Arc::new(FakeRuntime::default()),
         config,
+        Arc::new(crate::service::test_support::FixedWarmPoolOwnership(true)),
     ) {
         Err(error) => error,
         Ok(_) => panic!("{what}: 这份配置应当被拒绝"),
@@ -179,6 +180,7 @@ fn invalid_configuration_is_rejected_at_assembly() {
             Arc::new(MemoryStore::default()),
             Arc::new(FakeRuntime::default()),
             &Harness::config(5, 1),
+            Arc::new(crate::service::test_support::FixedWarmPoolOwnership(true)),
         )
         .is_ok(),
         "基线配置合法"

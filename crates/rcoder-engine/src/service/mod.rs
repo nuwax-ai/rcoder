@@ -13,6 +13,8 @@ pub mod computer_container_manager;
 pub mod container_manager;
 pub mod container_status_checker;
 pub mod container_sync;
+#[cfg(feature = "kubernetes")]
+mod warm_backoff;
 pub mod workspace_disk;
 
 #[cfg(test)]
@@ -30,3 +32,34 @@ pub mod opensandbox;
 pub mod sandbox_manager;
 #[cfg(feature = "kubernetes")]
 pub mod sandbox_token_cipher;
+
+#[cfg(all(test, feature = "kubernetes"))]
+pub(crate) mod test_support {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use shared_types::sandbox::WarmPoolOwnership;
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct FixedWarmPoolOwnership(pub bool);
+
+    impl WarmPoolOwnership for FixedWarmPoolOwnership {
+        fn is_owner(&self) -> bool {
+            self.0
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub(crate) struct MutableWarmPoolOwnership(AtomicBool);
+
+    impl MutableWarmPoolOwnership {
+        pub(crate) fn set(&self, owner: bool) {
+            self.0.store(owner, Ordering::Release);
+        }
+    }
+
+    impl WarmPoolOwnership for MutableWarmPoolOwnership {
+        fn is_owner(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+}

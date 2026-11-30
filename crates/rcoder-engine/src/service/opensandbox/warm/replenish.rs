@@ -24,53 +24,37 @@ use super::super::{
     MICROS_PER_SECOND, OpensandboxManager, create, now_us, random_id, random_token,
     reaper::Retirement,
 };
-use super::{MAX_BACKOFF, WARM_POOL_TENANT, WarmTarget};
+use super::{WARM_POOL_TENANT, WarmTarget};
+use crate::service::warm_backoff::SpawnBackoff;
+
+#[cfg(test)]
+pub(super) use crate::service::warm_backoff::backoff_delay;
 
 /// 补池失败的退避：按（模板, 修订）记，从补池周期起每次翻倍，封顶 5 分钟；成功一次就清零。
 #[derive(Debug, Default)]
 pub(in crate::service::opensandbox) struct Backoff {
-    failures_and_until: BTreeMap<(String, i64), (u32, tokio::time::Instant)>,
+    inner: SpawnBackoff,
 }
 
 impl Backoff {
     fn blocks(&self, target: &WarmTarget) -> bool {
-        self.failures_and_until
-            .get(&target.key())
-            .is_some_and(|(_, until)| *until > tokio::time::Instant::now())
+        self.inner.blocks(&target.template_id, target.revision)
     }
 
     fn reset(&mut self, target: &WarmTarget) {
-        self.failures_and_until.remove(&target.key());
+        self.inner.reset(&target.template_id, target.revision);
     }
 
     fn slow_down(&mut self, target: &WarmTarget, base: Duration) {
-        let key = target.key();
-        let entry = self
-            .failures_and_until
-            .entry(key)
-            .or_insert((0, tokio::time::Instant::now()));
-        entry.0 = entry.0.saturating_add(1);
-        entry.1 = tokio::time::Instant::now() + backoff_delay(base, entry.0);
+        self.inner
+            .slow_down(&target.template_id, target.revision, base);
     }
 
     /// 这个模板的退避状态：`(连续失败次数, 还要等多久)`；没在退避就是 `None`。
     #[cfg(test)]
     pub(super) fn remaining(&self, target: &WarmTarget) -> Option<(u32, Duration)> {
-        self.failures_and_until
-            .get(&target.key())
-            .map(|(failures, until)| {
-                (
-                    *failures,
-                    until.saturating_duration_since(tokio::time::Instant::now()),
-                )
-            })
+        self.inner.remaining(&target.template_id, target.revision)
     }
-}
-
-/// 第 `failures` 次失败之后等多久：周期 × 2^( failures − 1 )，封顶 5 分钟。
-pub(super) fn backoff_delay(base: Duration, failures: u32) -> Duration {
-    let doubled = base.saturating_mul(1u32 << failures.saturating_sub(1).min(16));
-    doubled.min(MAX_BACKOFF)
 }
 
 /// 某个模板正在保温的实例：系统租户、模板与修订相符、还没被认领（Pending = 正在建，WarmReady = 已就绪）。
@@ -332,13 +316,38 @@ pub(in crate::service::opensandbox) async fn run(
     mut shutdown: tokio::sync::broadcast::Receiver<()>,
 ) {
     if !manager.warm.enabled() {
-        drain_stale(&manager).await;
+        // 关池也要先拿所有权：旧进程还按旧配置补池时，新进程不能现在就把池子收空。
+        tracing::info!("opensandbox warm pool disabled, waiting for ownership before draining");
+        loop {
+            if manager.warm_pool_ownership.is_owner() {
+                drain_stale(&manager).await;
+                let drained = match manager.store.list_non_terminal().await {
+                    Ok(records) => stale(&records, &manager).next().is_none(),
+                    Err(error) => {
+                        tracing::warn!(%error, "opensandbox warm pool disabled, drain verification failed");
+                        false
+                    }
+                };
+                if drained {
+                    if let Err(error) = manager.warm_pool_ownership.release().await {
+                        tracing::warn!(%error, "opensandbox warm pool disabled, release ownership failed");
+                    }
+                    break;
+                }
+                tracing::warn!("opensandbox warm pool disabled, stale warm rows remain; retrying");
+            }
+            tokio::select! {
+                _ = shutdown.recv() => return,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
         tracing::info!("opensandbox warm pool disabled");
         return;
     }
     let mut ticker = tokio::time::interval(manager.warm.replenish_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut backoff = Backoff::default();
+    let mut was_owner = None;
     tracing::info!(
         templates = manager.warm.targets.len(),
         idle_ttl_secs = manager.warm.idle_ttl.as_secs(),
@@ -349,6 +358,14 @@ pub(in crate::service::opensandbox) async fn run(
             _ = ticker.tick() => {}
             _ = manager.warm_refill.notified() => {}
             _ = shutdown.recv() => break,
+        }
+        let owner = manager.warm_pool_ownership.is_owner();
+        if was_owner != Some(owner) {
+            tracing::info!(owner, "opensandbox warm pool ownership changed");
+            was_owner = Some(owner);
+        }
+        if !owner {
+            continue;
         }
         // 一轮进行中来停止信号：叫停在建的保温实例（它们当场收尾），等这一轮收完再退出。
         let round = reconcile(&manager, &mut backoff);

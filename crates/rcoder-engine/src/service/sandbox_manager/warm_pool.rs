@@ -19,6 +19,7 @@ use super::{
     KillReason, SandboxManager, WARM_POOL_KEY_ID, WARM_POOL_TENANT, is_warm_ready, k8s_error,
     random_id, random_token, store_error,
 };
+use crate::service::warm_backoff::SpawnBackoff;
 use docker_manager::runtime::k8s_sandbox::{SandboxPodParams, SandboxRuntime};
 
 use shared_types::sandbox::ENVD_PORT;
@@ -42,20 +43,55 @@ impl SandboxManager {
         interval_seconds: u64,
     ) {
         if !self.warm_pool_enabled {
-            // 上一份配置留下的保温实例不该再占一个闲置窗口：关池时先排干净。
-            self.drain_stale_warm().await;
+            // 关池时先排干净；但另一个进程仍持有池子时不能按本进程配置去收。
+            // 等它退出后接手再排，避免滚动发布里新旧配置互相拆台。
+            tracing::info!("e2b warm pool disabled, waiting for ownership before draining");
+            loop {
+                if self.warm_pool_ownership.is_owner() {
+                    self.drain_stale_warm().await;
+                    let drained = match self.store.list_all_non_terminal().await {
+                        Ok(rows) => !rows.iter().any(is_warm_ready),
+                        Err(error) => {
+                            tracing::warn!(%error, "e2b warm pool disabled, drain verification failed");
+                            false
+                        }
+                    };
+                    if drained {
+                        if let Err(error) = self.warm_pool_ownership.release().await {
+                            tracing::warn!(%error, "e2b warm pool disabled, release ownership failed");
+                        }
+                        break;
+                    }
+                    tracing::warn!("e2b warm pool disabled, stale warm rows remain; retrying");
+                }
+                tokio::select! {
+                    _ = shutdown.recv() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
             tracing::info!("e2b warm pool disabled, replenisher not started");
             return;
         }
-        let mut ticker = tokio::time::interval(Duration::from_secs(interval_seconds.max(10)));
+        let interval = Duration::from_secs(interval_seconds.max(10));
+        let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut backoff = SpawnBackoff::default();
+        let mut was_owner = None;
         loop {
             tokio::select! {
                 _ = ticker.tick() => {}
                 _ = shutdown.recv() => break,
             }
+            let owner = self.warm_pool_ownership.is_owner();
+            if was_owner != Some(owner) {
+                tracing::info!(owner, "e2b warm pool ownership changed");
+                was_owner = Some(owner);
+            }
+            if !owner {
+                continue;
+            }
             // 一轮进行中来停止信号：叫停在建的保温实例（它当场收尾），等这一轮收完再退出。
-            let round = self.replenish_once();
+            let round = self.replenish_round(&mut backoff, interval);
             tokio::pin!(round);
             tokio::select! {
                 _ = &mut round => {}
@@ -71,7 +107,11 @@ impl SandboxManager {
 
     /// 补池器的一轮：排掉不再该保温的，再把每个模板补到目标（在建的也算进水位）。
     /// 一轮里每个模板至多补一个；超过目标的部分裁掉，先收到期最近的。
-    pub(super) async fn replenish_once(&self) {
+    pub(in crate::service::sandbox_manager) async fn replenish_round(
+        &self,
+        backoff: &mut SpawnBackoff,
+        base: Duration,
+    ) {
         // 当前启用、且配置了正数 warm_target 的模板规格。
         let templates = match self.store.list_templates().await {
             Ok(list) => list.into_iter().filter(|t| t.enabled).collect::<Vec<_>>(),
@@ -135,8 +175,7 @@ impl SandboxManager {
                         && record.template_revision == spec.revision
                         && matches!(
                             record.desired_state,
-                            SandboxInstanceState::Provisioning
-                                | SandboxInstanceState::WarmReady
+                            SandboxInstanceState::Provisioning | SandboxInstanceState::WarmReady
                         )
                 })
             };
@@ -150,7 +189,8 @@ impl SandboxManager {
                     .collect();
                 excess.sort_by_key(|record| record.expires_at_us);
                 for record in excess.into_iter().take(level - target) {
-                    if let Err(error) = self.kill_by_record(record, KillReason::WarmPoolReap).await {
+                    if let Err(error) = self.kill_by_record(record, KillReason::WarmPoolReap).await
+                    {
                         tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "warm pool: 裁超额温池实例失败，下轮重试");
                     }
                 }
@@ -159,10 +199,16 @@ impl SandboxManager {
             if level >= target {
                 continue;
             }
+            // 退避只挡"新建"，不挡上面的排水与裁超额：配置变化或并发超额仍要立刻收敛。
+            if backoff.blocks(&spec.template_id, spec.revision) {
+                continue;
+            }
             // 补一个温池实例
             tracing::info!(template = %spec.template_id, level, target, "warm pool: 补池");
             match self.spawn_warm_instance(&spec).await {
-                Ok(WarmSpawn::Ready) => {}
+                Ok(WarmSpawn::Ready) => {
+                    backoff.reset(&spec.template_id, spec.revision);
+                }
                 Ok(WarmSpawn::Closed) => {
                     tracing::info!(
                         template = %spec.template_id,
@@ -171,10 +217,17 @@ impl SandboxManager {
                     return;
                 }
                 Err(error) => {
-                    tracing::warn!(template = %spec.template_id, error = %error.to_string(), "warm pool: 补池失败");
+                    tracing::warn!(template = %spec.template_id, error = %error.to_string(), "warm pool: 补池失败，退避后再试");
+                    backoff.slow_down(&spec.template_id, spec.revision, base);
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn replenish_once(&self) {
+        self.replenish_round(&mut SpawnBackoff::default(), Duration::from_secs(1))
+            .await;
     }
 
     /// 关池时把上一份配置留下的保温实例排干净（keep-set 为空 = 全部旧实例）。

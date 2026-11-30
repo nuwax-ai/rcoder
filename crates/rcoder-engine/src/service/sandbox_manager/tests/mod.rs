@@ -5,8 +5,10 @@
 //! 都是 2026-11-30 在 31.45 上验 OpenSandbox 温池的滚动发布时带出来的：rcoder 关机不等 detached 的后台任务，
 //! 任务手上的半成品会留在库里和集群里（`specs/p1b-e2e/VERIFY-WARM.md` §8.4）。
 
+mod claim_budget_tests;
 mod claim_fallback_tests;
 mod fakes;
+mod ownership_tests;
 mod reaper_tests;
 mod shutdown_tests;
 mod warm_pool_tests;
@@ -16,11 +18,12 @@ use std::time::{Duration, Instant};
 
 use shared_types::sandbox::{
     SandboxInstanceRecord, SandboxInstanceState, SandboxStore, SandboxTemplateSpec,
-    SandboxTemplateSummary,
+    SandboxTemplateSummary, WarmPoolOwnership,
 };
 
 use super::{SandboxManager, WARM_POOL_KEY_ID, WARM_POOL_TENANT};
 use crate::config::E2bSandboxConfig;
+use crate::service::test_support::{FixedWarmPoolOwnership, MutableWarmPoolOwnership};
 use fakes::{FakeApiServer, MemoryStore};
 
 const TOKEN_KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -47,6 +50,38 @@ impl Harness {
         warm_pool_enabled: bool,
         priority_class_name: Option<String>,
     ) -> Self {
+        Self::with_ownership(
+            create_ready_timeout_seconds,
+            warm_pool_enabled,
+            priority_class_name,
+            Arc::new(FixedWarmPoolOwnership(true)),
+        )
+        .await
+    }
+
+    /// 可控所有权：用例可以在运行中模拟 owner 丢失与重新接手。
+    pub async fn with_mutable_ownership(
+        create_ready_timeout_seconds: u64,
+        warm_pool_enabled: bool,
+    ) -> (Self, Arc<MutableWarmPoolOwnership>) {
+        let ownership = Arc::new(MutableWarmPoolOwnership::default());
+        ownership.set(true);
+        let harness = Self::with_ownership(
+            create_ready_timeout_seconds,
+            warm_pool_enabled,
+            None,
+            ownership.clone(),
+        )
+        .await;
+        (harness, ownership)
+    }
+
+    async fn with_ownership(
+        create_ready_timeout_seconds: u64,
+        warm_pool_enabled: bool,
+        priority_class_name: Option<String>,
+        warm_pool_ownership: Arc<dyn WarmPoolOwnership>,
+    ) -> Self {
         let store = Arc::new(MemoryStore::default());
         let api = FakeApiServer::start(NAMESPACE).await;
         let config = E2bSandboxConfig {
@@ -62,7 +97,8 @@ impl Harness {
             templates: Vec::new(),
             ..Default::default()
         };
-        let manager = SandboxManager::new(store.clone(), api.k8s(), &config).expect("valid config");
+        let manager = SandboxManager::new(store.clone(), api.k8s(), &config, warm_pool_ownership)
+            .expect("valid config");
         let harness = Self {
             store,
             api,

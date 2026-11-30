@@ -191,10 +191,7 @@ async fn the_reaper_cleans_up_a_warm_instance_whose_pod_was_preempted() {
     .await;
     stop(shutdown, task).await;
 
-    assert_eq!(
-        state_of(&h, "w-preempted"),
-        SandboxInstanceState::Deleted
-    );
+    assert_eq!(state_of(&h, "w-preempted"), SandboxInstanceState::Deleted);
 }
 
 #[tokio::test]
@@ -213,10 +210,7 @@ async fn the_reaper_keeps_a_warm_instance_whose_pod_is_running() {
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     stop(shutdown, task).await;
 
-    assert_eq!(
-        state_of(&h, "w-healthy"),
-        SandboxInstanceState::WarmReady
-    );
+    assert_eq!(state_of(&h, "w-healthy"), SandboxInstanceState::WarmReady);
     assert!(h.api.pods().contains_key(&pod_name));
     assert!(h.api.deleted().is_empty());
 }
