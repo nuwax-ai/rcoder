@@ -11,8 +11,8 @@ use std::time::Instant;
 use crate::error::{AppError, AppResult};
 use crate::path_safety::safe_zip_entry;
 
-/// 防止压缩炸弹耗尽 Pod 临时盘。上传文件本身最大 1 GiB；解压后允许最多 4 GiB，
-/// 但任一文件仍不得超过 1 GiB。
+/// 防止压缩炸弹耗尽 Pod 临时盘。解压后允许最多 4 GiB，且任一文件不得超过 1 GiB；
+/// 这两项不随上传上限（`config::MAX_UPLOAD_FILE_SIZE_BYTES`）放宽。
 const MAX_EXTRACTED_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_EXTRACTED_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ZIP_ENTRY_COUNT: usize = 100_000;
