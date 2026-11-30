@@ -998,10 +998,7 @@ impl AgentContainerRuntime for DockerRuntime {
     async fn begin_log_directory_reclaim(
         &self,
         candidate: &std::path::Path,
-    ) -> Result<
-        container_runtime_api::ReclaimPermit,
-        container_runtime_api::ReclaimRefused,
-    > {
+    ) -> Result<container_runtime_api::ReclaimPermit, container_runtime_api::ReclaimRefused> {
         log_dir_mounts::begin_reclaim(self, candidate).await
     }
 

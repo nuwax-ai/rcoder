@@ -110,6 +110,9 @@ fn all_rust_policy_routes_everything_to_rust() {
         ts_upstream_port: 60001,
         policy: RoutePolicy::AllRust,
         coordinated_dev_lifecycle: false,
+        computer_domain_requires_rust: true,
+        upstream_response_timeout_secs: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
+        response_body_idle_secs: DEFAULT_RESPONSE_BODY_IDLE_SECS,
     };
     for (path, header) in [
         ("/health", None),
@@ -140,6 +143,9 @@ fn all_ts_policy_routes_everything_to_ts() {
         ts_upstream_port: 41234,
         policy: RoutePolicy::AllTs,
         coordinated_dev_lifecycle: false,
+        computer_domain_requires_rust: true,
+        upstream_response_timeout_secs: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
+        response_body_idle_secs: DEFAULT_RESPONSE_BODY_IDLE_SECS,
     };
     for (path, header) in [
         ("/health", None),
@@ -208,6 +214,9 @@ fn custom_ports_respected() {
         ts_upstream_port: 6001,
         policy: RoutePolicy::TsFirst,
         coordinated_dev_lifecycle: false,
+        computer_domain_requires_rust: true,
+        upstream_response_timeout_secs: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
+        response_body_idle_secs: DEFAULT_RESPONSE_BODY_IDLE_SECS,
     };
     assert_eq!(
         c.upstream_port_for("/api/v1/userapp/dev/start", None),

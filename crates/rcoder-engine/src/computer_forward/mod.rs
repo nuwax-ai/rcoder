@@ -2,14 +2,16 @@
 //!
 //! 架构（plan 文档 computer-rbd-file-server-plan.md §5.1）：
 //! RBD 用户的文件/构建请求不再由 rcoder 挂卷直读，而是转发到该用户 agent
-//! 容器内嵌 file-server（:8086，LocalWorkspaceResolver=/home/user 本地视角）。
+//! 容器的文件入口（:60000 file-server-proxy 分流代理）。入口后面是容器内嵌的
+//! Rust file-server 或 TS nuwax-file-server，由容器里的策略决定谁来服务；两者都按
+//! LocalWorkspaceResolver=/home/user 的本地视角读写该用户的卷。
 //! 本模块提供转发前置的两项纯决策：
 //! - [`resolve_target`]：三级 fallback 定位目标用户（header > query > 路径段）
 //! - [`COMPUTER_PASS_THROUGH_PATHS`]：显式透传清单（守卫测试对齐容器路由文档）
 //!
 //! 转发内核（流式 + hop-by-hop 剥离）复用 `userapp_forward::upstream` 同款
 //! 语义；混住判据（per-agent PVC 存在性 + TTL 缓存）与 wake-on-forward
-//! （ensure STS → 等 Ready ≤8s → 转发, 超时 503+Retry-After）随 P1 接线落地。
+//! （ensure STS → 等 Ready ≤15s + 探活 ≤10s → 转发, 超时 503+Retry-After）随 P1 接线落地。
 
 pub mod intercept;
 pub mod migration_gate;
@@ -19,8 +21,10 @@ pub use intercept::computer_rbd_intercept;
 
 /// computer 域转发透传清单（path 前缀/模板，method 透传不分类）。
 ///
-/// 与 userapp `CONTAINER_PASS_THROUGH_PATHS` 同治理模式：显式枚举。来源 =
-/// plan 文档 §3 逐路由分类表（computer 27 条全量 + static 分享链路终点）。
+/// 与 userapp `CONTAINER_PASS_THROUGH_PATHS` 同治理模式：显式枚举。范围是
+/// file-server 已注册的 computer 路由全量 27 条路径（含 static 分享链路终点）和
+/// git 全族 19 条。与已注册路由双向对齐，由 `http-server` 的
+/// `computer_and_git_routes_close_over_the_rbd_forward_table` 守卫。
 ///
 /// ⚠️ `/api/build/*` **暂不登记**：build 域需按会话维度分流（computer 会话
 /// 转发、web 会话留本地），而接线层当前只判 userapp 让行——web 会话一旦带
@@ -30,11 +34,11 @@ pub use intercept::computer_rbd_intercept;
 /// 不碰用户工作区留本地：`parse-build-error`/`get-log-cache-stats`/
 /// `clear-all-log-cache`（纯计算/进程内缓存）。
 pub const COMPUTER_PASS_THROUGH_PATHS: &[&str] = &[
-    // /api/computer（file-server computer_router 全量, 29）
-    "/api/computer/fs-roots",
-    "/api/computer/fs-children",
-    "/api/computer/fs-mkdir",
-    "/api/computer/fs-rename",
+    // /api/computer（file-server computer 路由全量 27 条路径）
+    "/api/computer/fs/roots",
+    "/api/computer/fs/children",
+    "/api/computer/fs/mkdir",
+    "/api/computer/fs/rename",
     "/api/computer/get-file-list",
     "/api/computer/resolve-file",
     "/api/computer/search-files",
@@ -387,6 +391,31 @@ mod tests {
         // build 族本期整体摘出(web 会话分流判据未实现, 防误转发)
         assert!(!is_pass_through_path("/api/build/build-project"));
         assert!(!is_pass_through_path("/api/build/parse-build-error"));
+    }
+
+    /// 目录浏览四条用的是斜杠形式的已注册路由。这里曾写成连字符（`fs-roots` 等），
+    /// 与路由对不上，永远匹配不上。
+    #[test]
+    fn fs_browser_routes_use_the_registered_slash_paths() {
+        for path in [
+            "/api/computer/fs/roots",
+            "/api/computer/fs/children",
+            "/api/computer/fs/mkdir",
+            "/api/computer/fs/rename",
+        ] {
+            assert!(is_pass_through_path(path), "{path}");
+        }
+        assert!(!is_pass_through_path("/api/computer/fs-roots"));
+        assert!(!is_pass_through_path("/api/computer/fs/other"));
+        // 这四条只带沙箱绝对路径，没有 userId/cId，只能靠 x-user-id 定位
+        assert!(matches!(
+            resolve_target(Some("u_1001"), None, "/api/computer/fs/children"),
+            TargetResolution::Found(_)
+        ));
+        assert_eq!(
+            resolve_target(None, Some("path=/home/user"), "/api/computer/fs/children"),
+            TargetResolution::Absent
+        );
     }
 
     #[test]

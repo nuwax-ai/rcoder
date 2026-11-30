@@ -122,6 +122,24 @@ impl WorkspaceMigrationState {
 /// per-agent workspace PVC 的迁移状态 annotation key。
 pub const WORKSPACE_MIGRATION_ANNOTATION: &str = "rcoder.io/workspace-migration";
 
+/// agent 容器的"绑定用户"环境变量：值为这个容器独占的 per-agent 卷所属的 user_id。
+///
+/// rcoder 只在 per-agent 卷形态 + computer 族时注入；容器内各组件据此切换到
+/// "单用户卷"视角（工作区根就是 `/home/user`，没有 `{user_id}` 这一层）。
+/// 不存在即共享卷形态。
+pub const AGENT_BOUND_USER_ID_ENV: &str = "RCODER_AGENT_BOUND_USER_ID";
+
+/// 读 [`AGENT_BOUND_USER_ID_ENV`]：去掉首尾空白后非空才算绑定了用户。
+///
+/// 容器里判断"我是不是 per-agent 卷形态"的唯一入口——文件服务器切换单用户
+/// 布局、磁盘采样决定采不采，都走这里，不各自解析环境变量。
+pub fn agent_bound_user_id() -> Option<String> {
+    std::env::var(AGENT_BOUND_USER_ID_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 /// 迁移同步模式（rclone sync 的两种档）。
 ///
 /// - `Full`：phase-a 预同步（首轮全量, 限速 `--bwlimit` 防 OSD 写风暴）

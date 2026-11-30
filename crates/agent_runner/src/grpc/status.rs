@@ -215,6 +215,14 @@ pub async fn get_container_status(
         // 用它们推断"agent 活着"会把活着的 agent 显示成已退出。
         let agent_present = AGENT_REGISTRY.contains_project(&req.project_id);
 
+        // 工作区文件系统用量：只有资源查询显式要求（include_workspace_disk）
+        // 且本容器是 per-agent 卷形态时才有。不可用时整个 message 不出现，
+        // 不影响上面的字段。
+        let workspace_disk = crate::service::workspace_disk::sample_workspace_disk(
+            req.include_workspace_disk.unwrap_or(false),
+        )
+        .await;
+
         let response = GetContainerStatusResponse {
             is_active,
             active_tasks,
@@ -234,6 +242,7 @@ pub async fn get_container_status(
             workload_rss_bytes,
             agent_present: Some(agent_present),
             agents,
+            workspace_disk,
         };
 
         debug!(

@@ -16,8 +16,8 @@ use super::container_params::ContainerCreateParams;
 use super::types::{
     AgentPodDiagnostic, AppEventInfo, ContainerLogEntry, ContainerRuntimeError,
     ContainerRuntimeResult, ContainerRuntimeStatus, ContainerSpecSnapshot, DeploymentStatus,
-    ExecResult, LogDirectoryMounts, ReclaimPermit, ReclaimRefused, RemovedContainerInfo, ResourceUsage,
-    RuntimeContainerInfo, StorageResizeOutcome,
+    ExecResult, LogDirectoryMounts, ReclaimPermit, ReclaimRefused, RemovedContainerInfo,
+    ResourceUsage, RuntimeContainerInfo, StorageResizeOutcome,
 };
 
 // mpsc 仍在 lib.rs re-export（`container_runtime_api::mpsc::Receiver` 被 docker_manager /
@@ -922,6 +922,19 @@ pub trait AgentContainerRuntime: Send + Sync {
 // 默认实现: resolve_*=Ok(None), list=Ok(vec![]), ensure/destroy=Ok(()) (Docker / 未实现).
 // ============================================================================
 
+/// rcoder 凭**内存里的缓存**知道的卷布局。
+///
+/// 只用来给日志分类，不代表权威状态：缓存里没有、或者已经过期，就是 `Unknown`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceLayoutHint {
+    /// 已知在 per-agent 卷上（迁移状态是已迁移）。
+    KnownPerAgent,
+    /// 已知还在共享卷上。
+    KnownShared,
+    /// 缓存里没有，或者已经过期。
+    Unknown,
+}
+
 /// Workspace (per-agent / per-app PVC) 解析与生命周期运行时 (Group B)。
 ///
 /// 用于 file-server 经 rcoder 挂根聚合访问 agent 数据 (不启动 agent pod 也能服务),
@@ -1034,6 +1047,48 @@ pub trait WorkspaceRuntime: Send + Sync {
         _service_type: &ServiceType,
     ) -> ContainerRuntimeResult<bool> {
         Ok(false)
+    }
+
+    /// 申请空间：per-agent PVC 的容量（字节），取 `status.capacity.storage`。
+    ///
+    /// 给资源接口的 `disk.provisioned_bytes` 用，只展示。这个调用**只读内存里的
+    /// 缓存**：缓存里没有时返回 `Ok(None)` 并触发一次后台查询，调用本身不发
+    /// I/O、也不等待，所以调用方拿到 `None` 只说明"这一轮还没有"，不代表卷没有
+    /// 容量。K8s 实现；Docker 没有"申请空间"的概念，默认 `Ok(None)`。
+    async fn workspace_provisioned_bytes(
+        &self,
+        _identifier: &str,
+        _service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<Option<u64>> {
+        Ok(None)
+    }
+
+    /// 工作区所在文件系统的统计（Docker Compose：用户目录所在宿主机文件系统的
+    /// 总量、已用、可用，来自一次 statvfs）。
+    ///
+    /// 与 [`Self::workspace_provisioned_bytes`] 同一条规则：只读缓存，没有或
+    /// 过期时返回 `Ok(None)` 并触发一次后台采样，不在调用里等。K8s 不实现
+    /// ——K8s 的磁盘信息来自 agent 容器内的采样，不经过这里。
+    async fn workspace_disk_usage(
+        &self,
+        _identifier: &str,
+        _service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<Option<shared_types::WorkspaceFilesystemUsage>> {
+        Ok(None)
+    }
+
+    /// 这个用户的卷布局，只凭运行时内存里的缓存回答。纯内存操作。
+    ///
+    /// 给日志分类用：agent 没带回磁盘样本时，只有已知在 per-agent 卷上的用户才
+    /// 值得提示一句"磁盘信息不可用"，共享卷用户本来就没有样本。缓存里没有或
+    /// 已过期时返回 [`WorkspaceLayoutHint::Unknown`]——调用方不要为了分类再
+    /// 去查 API。默认 `Unknown`。
+    fn workspace_layout_hint(
+        &self,
+        _identifier: &str,
+        _service_type: &ServiceType,
+    ) -> WorkspaceLayoutHint {
+        WorkspaceLayoutHint::Unknown
     }
 
     /// 跑一轮 rclone 同步（Job 载体: src 共享卷 RO + dst per-agent RBD RW）。

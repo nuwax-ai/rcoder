@@ -153,7 +153,7 @@ pub struct Config {
     pub skill_url_allowed_hosts: Vec<String>,
     /// 全部文件打包下载的压缩前总大小上限，默认 5 GiB。
     pub download_max_file_size_bytes: u64,
-    /// Axum 全局请求体上限；默认且硬上限为 1 GiB。
+    /// Axum 全局请求体上限；默认且硬上限为 4 GiB（同 `upload_max_file_size_bytes`）。
     pub request_body_max_bytes: u64,
 
     // —— 日志缓存 (对齐 nuwax logCacheManager) ——

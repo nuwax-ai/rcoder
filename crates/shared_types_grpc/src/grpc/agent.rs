@@ -558,6 +558,29 @@ pub struct GetContainerStatusRequest {
     /// 是否返回容器内进程明细（默认 false——旧调用方零开销）
     #[prost(bool, optional, tag = "4")]
     pub include_processes: ::core::option::Option<bool>,
+    /// 是否返回工作区文件系统用量（默认 false）。只有资源查询（CPU/内存面板）
+    /// 显式要求时才采样；活跃性探测、孤儿对账等内部调用不填，不承担采样的等待。
+    #[prost(bool, optional, tag = "5")]
+    pub include_workspace_disk: ::core::option::Option<bool>,
+}
+/// 工作区文件系统的一次采样（per-agent 卷的挂载根）。三个数取自同一次 statvfs，
+/// 要么整组有效，要么整个 message 不出现——没有"只带回其中一两个"的形态。
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WorkspaceFilesystemSample {
+    /// 文件系统总量（字节）= f_blocks * f_frsize。比 PVC 申请的容量略小（格式化开销）。
+    #[prost(uint64, tag = "1")]
+    pub total_bytes: u64,
+    /// 文件系统已用（字节）= (f_blocks - f_bfree) * f_frsize，与 `df` 的 Used 同一定义
+    #[prost(uint64, tag = "2")]
+    pub used_bytes: u64,
+    /// 普通用户可用（字节）= f_bavail * f_frsize，与 `df` 的 Avail 同一定义。
+    /// 不等于 total - used：差的是保留块。
+    #[prost(uint64, tag = "3")]
+    pub available_bytes: u64,
+    /// 采样完成时刻（Unix 毫秒）
+    #[prost(int64, tag = "4")]
+    pub sampled_at_unix_ms: i64,
 }
 /// 容器内 agent 执行的聚合（进程组维度，与容器 cgroup 维度分开统计）
 #[allow(clippy::all)]
@@ -653,6 +676,11 @@ pub struct GetContainerStatusResponse {
     /// ——那个接口的 cpu_percent 是服务端差分，外部轮询会干扰它的基线。
     #[prost(message, repeated, tag = "18")]
     pub agents: ::prost::alloc::vec::Vec<AgentExecution>,
+    /// 工作区文件系统用量。仅当请求 include_workspace_disk、且本容器是 per-agent 卷
+    /// 形态、采样成功时出现；message 不存在 = 磁盘信息不可用，观察端显示为空。
+    /// 不影响本响应的其它字段。
+    #[prost(message, optional, tag = "19")]
+    pub workspace_disk: ::core::option::Option<WorkspaceFilesystemSample>,
 }
 /// 容器内单进程快照（资源观测用）
 #[allow(clippy::all)]

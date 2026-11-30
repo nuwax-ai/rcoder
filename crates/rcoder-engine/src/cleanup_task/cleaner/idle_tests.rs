@@ -338,10 +338,7 @@ impl AgentContainerRuntime for Runtime {
     async fn begin_log_directory_reclaim(
         &self,
         _candidate: &std::path::Path,
-    ) -> Result<
-        container_runtime_api::ReclaimPermit,
-        container_runtime_api::ReclaimRefused,
-    > {
+    ) -> Result<container_runtime_api::ReclaimPermit, container_runtime_api::ReclaimRefused> {
         // 与生产契约一致：清单之后的最后一次确认，这里没有创建方，一律放行
         Ok(container_runtime_api::ReclaimPermit::noop())
     }

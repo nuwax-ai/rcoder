@@ -31,6 +31,10 @@ pub struct DockerRuntime {
     /// 日志清理器最近一次取到的那份视图：当时登记表的代次，和按那份清单算好的观察结果。删目录
     /// 之前的最后一次确认靠它知道那份清单还作不作数，见 `log_dir_mounts`
     log_directory_view: std::sync::Mutex<Option<log_dir_mounts::LogDirectoryView>>,
+    /// Docker Compose 的工作区磁盘信息（用户目录所在宿主机文件系统的统计，后台采样，
+    /// 带缓存）。请求路径只读它。
+    pub(super) workspace_disk:
+        crate::runtime::observation_cache::ObservationCache<shared_types::WorkspaceFilesystemUsage>,
 }
 
 impl DockerRuntime {
@@ -41,6 +45,7 @@ impl DockerRuntime {
             list_cache: Self::new_list_cache(),
             log_path_resolver: tokio::sync::OnceCell::new(),
             log_directory_view: std::sync::Mutex::new(None),
+            workspace_disk: crate::runtime::docker_disk_usage::usage_cache(),
         }
     }
 
@@ -58,6 +63,7 @@ impl DockerRuntime {
             list_cache: Self::new_list_cache(),
             log_path_resolver: tokio::sync::OnceCell::from(log_path_resolver),
             log_directory_view: std::sync::Mutex::new(None),
+            workspace_disk: crate::runtime::docker_disk_usage::usage_cache(),
         }
     }
 

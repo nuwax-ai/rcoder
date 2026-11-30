@@ -340,6 +340,9 @@ pub use agent::http_handlers;
 pub use agent::http_service::AgentHttpService;
 pub use agent::rcoder_types::*;
 pub use agent::types::*;
+pub use agent::workspace_disk::{
+    ComputerWorkspaceDisk, WorkspaceDiskSource, WorkspaceFilesystemUsage, used_percent,
+};
 
 // Userapp workspace manifest 类型（极轻量独立 crate，file-server build + app-cli runtime 共用）
 pub use agent::mgmt_types::{

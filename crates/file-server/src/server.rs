@@ -65,10 +65,7 @@ impl FileServerBuilder {
             // 必须走 {root}/{cid} 单层布局 + 归属校验——否则共享双层布局会把
             // 读写分裂到第二棵目录树（下载 404 / 更新写错位置，复审 P1）。
             // rcoder 主进程不设该 env，行为保持共享双层布局不变。
-            let bound_user = std::env::var("RCODER_AGENT_BOUND_USER_ID")
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty());
+            let bound_user = shared_types::agent_bound_user_id();
             match bound_user {
                 Some(bound_user) => Arc::new(LocalWorkspaceResolver::new_single_user(
                     config.project_source_dir.clone(),
