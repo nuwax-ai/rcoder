@@ -1,8 +1,13 @@
 //! 补池器：让每个模板的保温实例保持在目标数量，并把不再该保温的回收掉。
 //!
 //! 每一轮先回收"不再对得上保温清单"的实例（模板升了修订号、从配置里拿掉、停用，或者温池被关掉），
-//! 再给每个模板补到目标数量。水位把"正在建"的实例也算上：建一个要几秒，不算的话下一个周期会重复补。
+//! 再把超过目标数量的收掉，最后给每个模板补到目标数量。
+//! 水位把"正在建"的实例也算上：建一个要几秒，不算的话下一个周期会重复补。
 //! 补池失败按模板退避。
+//!
+//! 超额是这样来的：滚动发布时新旧两个 rcoder 进程短暂并存，各看各的水位、各补各的
+//! （水位写在一个库里，但两边同时读到"缺一个"就都会补）。多出来的如果只靠闲置到期来收，
+//! 每次发布后都要多占一个闲置窗口的资源。
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -222,6 +227,23 @@ pub(super) async fn reconcile(manager: &OpensandboxManager, backoff: &mut Backof
             .iter()
             .filter(|record| is_warming(record, target))
             .count();
+        if level > target.target {
+            // 多出来的收掉，先收到期最近的：它们本来就最该走。
+            let mut excess: Vec<&OpensandboxInstanceRecord> = records
+                .iter()
+                .filter(|record| {
+                    is_warming(record, target)
+                        && record.desired_state == OpensandboxInstanceState::WarmReady
+                })
+                .collect();
+            excess.sort_by_key(|record| record.expires_at_us);
+            for record in excess.into_iter().take(level - target.target) {
+                manager
+                    .revoke_and_finish(record, Retirement::WarmExcess)
+                    .await;
+            }
+            continue;
+        }
         for _ in level..target.target {
             match spawn(manager, target).await {
                 Ok(()) => backoff.reset(target),

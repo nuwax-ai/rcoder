@@ -141,7 +141,8 @@ async fn finish(
 
     // Pod 的截止时间：保温时给的是"闲置窗口 + 存活上限 + 预算 + 余量"（从 Pod 启动起算），
     // 现在下调到"认领时刻 + 存活上限 + 预算 + 余量"。换算成从 Pod 启动起算的秒数就是再加上已经过去的时长；
-    // 它恒不超过保温时的值（闲置期 + 预算内就绪 所花的时间 ≤ 闲置窗口 + 预算 + 余量）。
+    // 它恒不超过保温时的值：能认领的实例，从 Pod 启动到现在至多"就绪耗时（≤ 预算）+ 闲置窗口"，
+    // 而保温时的值还多一段余量。
     let pod_started_us = status
         .start_time_unix
         .map(|seconds| seconds.saturating_mul(MICROS_PER_SECOND))

@@ -471,3 +471,42 @@ fn warm_pool_misconfiguration_is_rejected_at_assembly() {
     .expect("valid config");
     assert!(on.warm_pool_enabled());
 }
+
+/// 滚动发布时两个 rcoder 进程各补各的，池子会超过目标：多出来的立刻收掉（先收到期最近的），
+/// 不占着资源等闲置窗口。
+#[tokio::test]
+async fn an_overfull_pool_is_trimmed_back_to_the_target() {
+    let mut config = Harness::warm_config(2);
+    config.warm_pool.idle_ttl_seconds = 3_600;
+    let h = Harness::with_config(config).await;
+    warm_ready(&h, "w-first", 1).await;
+    warm_ready(&h, "w-second", 1).await;
+    let newest = warm_ready(&h, "w-newest", 1).await;
+    // 再来一个模板升修订号留下的：它不属于"超额"，属于"不再保温"
+    warm_ready(&h, "w-stale", 2).await;
+
+    let mut lower = Harness::warm_config(1);
+    lower.warm_pool.idle_ttl_seconds = 3_600;
+    let manager = Arc::new(h.reassemble(&lower));
+    let mut backoff = Backoff::default();
+    reconcile(&manager, &mut backoff).await;
+
+    let kept = h.row(&newest.sandbox_id).await;
+    assert_eq!(
+        kept.desired_state,
+        OpensandboxInstanceState::WarmReady,
+        "留下的是最新的那个"
+    );
+    for drained in ["w-first", "w-second", "w-stale"] {
+        let after = h.row(drained).await;
+        assert_eq!(
+            after.desired_state,
+            OpensandboxInstanceState::Terminated,
+            "{drained}"
+        );
+        assert_eq!(after.failure_reason, None, "{drained}: 回收不是失败");
+        assert!(h.runtime.pod_of(drained).is_none(), "{drained}: Pod 收走");
+    }
+    assert_eq!(h.runtime.pod_count(), 1);
+    assert_eq!(warm_rows(&h).len(), 1, "水位回到目标，不补");
+}

@@ -6,6 +6,9 @@
 //! - WarmReady 且过了闲置窗口 → 撤销、删 Pod、置 Terminated（没人认领不是失败）；
 //! - Stopping → 删 Pod，然后终态化。
 //!
+//! 温池里"不再该保温"的实例（模板升了修订号、池子超额）由补池器经同一个入口回收
+//! （[`Retirement::WarmStale`] / [`Retirement::WarmExcess`]）。
+//!
 //! 前三类都走 CAS：并发续期 / 销毁 / 认领改了版本号就放弃，不误杀刚续上的实例。
 //! 补池器对"不再该保温"的实例走同一个入口（[`Retirement::WarmStale`]）。
 
@@ -34,6 +37,8 @@ pub(super) enum Retirement {
     WarmIdle,
     /// 保温实例所属的模板修订不再保温（升了修订号、被拿掉、停用，或温池被关掉）。
     WarmStale,
+    /// 池子超过了目标数量：滚动发布时并存的两个进程各补各的，补多了。
+    WarmExcess,
     /// 保温实例丢了 Pod：拿去认领也用不了。
     WarmPodGone,
 }
@@ -41,7 +46,7 @@ pub(super) enum Retirement {
 impl Retirement {
     fn failure_reason(self) -> Option<&'static str> {
         match self {
-            Self::Expired | Self::WarmIdle | Self::WarmStale => None,
+            Self::Expired | Self::WarmIdle | Self::WarmStale | Self::WarmExcess => None,
             Self::CreateOverdue => Some("creation exceeded its budget"),
             Self::CreateInterrupted => Some("creation interrupted by a restart"),
             Self::PodGone => Some("pod is no longer running"),
