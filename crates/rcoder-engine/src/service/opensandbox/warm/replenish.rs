@@ -26,9 +26,6 @@ use super::super::{
 };
 use super::{MAX_BACKOFF, WARM_POOL_TENANT, WarmTarget};
 
-/// 停止信号之后，等当前这一轮收尾的时间是"创建预算 + 这段余量"。
-const STOP_ROUND_GRACE: Duration = Duration::from_secs(5);
-
 /// 补池失败的退避：按（模板, 修订）记，从补池周期起每次翻倍，封顶 5 分钟；成功一次就清零。
 #[derive(Debug, Default)]
 pub(in crate::service::opensandbox) struct Backoff {
@@ -354,20 +351,16 @@ pub(in crate::service::opensandbox) async fn run(
             _ = shutdown.recv() => break,
         }
         // 一轮进行中来停止信号：叫停在建的保温实例（它们当场收尾），等这一轮收完再退出。
-        // 最多再等一个创建预算加余量：卡在库或 K8s 接口上时不无限期拖着进程退出，
-        // 那时在途的行由回收器或下一个进程的重启对账收敛。
         let round = reconcile(&manager, &mut backoff);
         tokio::pin!(round);
         tokio::select! {
             _ = &mut round => {}
             _ = shutdown.recv() => {
                 manager.stop_warm_spawns();
-                let left = STOP_ROUND_GRACE.saturating_add(manager.create_budget);
-                if tokio::time::timeout(left, &mut round).await.is_err() {
-                    tracing::warn!(
-                        "opensandbox warm: 停止信号之后这一轮补池没有收完，在途的保温实例交给回收器与重启对账"
-                    );
-                }
+                // 进程并不等这个任务：rcoder 退出时运行时一关它就没了（31.45 上实测，信号来了约 3 秒进程退出）。
+                // 所以这里不设上限、也不再开新的：收尾要一次 K8s 删除，平时一秒内做完；
+                // 真没做完的在途行，由回收器或下一个进程的重启对账收敛。
+                round.await;
                 break;
             }
         }
