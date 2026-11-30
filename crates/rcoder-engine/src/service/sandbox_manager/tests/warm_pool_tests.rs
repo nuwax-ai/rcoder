@@ -1,4 +1,5 @@
-//! E2B 温池的水位与资源回收：在建的算水位、裁超额、排旧修订、关池排水、优先级、并发认领保护。
+//! E2B 温池的水位与资源回收：上个进程遗留的在建行、裁超额、排旧修订、关池排水、优先级、
+//! 并发认领保护、补池退避。
 
 use std::time::Duration;
 
@@ -27,24 +28,73 @@ async fn seed_warm(
     pod_name
 }
 
+/// 上一个进程被强行结束（当前镜像的入口脚本给 rcoder 发完 TERM 几毫秒就退出），保温实例停在建池途中、
+/// Pod 还排不上。owner 的一轮开始就把它连行带 Pod 收掉，并在同一轮补上——不是让它占一个水位等到
+/// 创建预算到期（31.45 上实测占满五分钟，池子一直差一个）。
 #[tokio::test]
-async fn an_instance_still_starting_counts_toward_the_water_level() {
+async fn a_warm_spawn_abandoned_mid_creation_is_reaped_and_replaced_in_the_same_round() {
     let h = Harness::new(5).await;
-    seed_warm(
-        &h,
-        "w-starting",
-        now_us(),
+    let leftover = warm_row(
+        "w-abandoned",
+        now_us() - 3 * MICROS_PER_SECOND,
         SandboxInstanceState::Provisioning,
-    )
-    .await;
+    );
+    let leftover_pod = leftover.pod_name.clone();
+    h.store.insert(leftover);
+    h.api.seed_pod_phase(&leftover_pod, "Pending");
+    h.api.new_pods_become_running();
 
     h.manager.replenish_once().await;
 
+    assert_eq!(state_of(&h, "w-abandoned"), SandboxInstanceState::Deleted);
     assert!(
-        h.api.created().is_empty(),
-        "在建的已经占了一个水位，不再补第二个"
+        h.api.deleted().contains(&leftover_pod),
+        "遗留的 Pod 也要删，不能留给它跑到自己的截止时间"
     );
-    assert_eq!(h.store.rows().len(), 1);
+    let created = h.api.created();
+    assert_eq!(created.len(), 1, "收掉之后这一轮就把缺的补上");
+    let fresh = h
+        .store
+        .rows()
+        .into_iter()
+        .find(|row| row.sandbox_id != "w-abandoned")
+        .expect("a fresh instance was spawned");
+    assert_eq!(fresh.pod_name, created[0]);
+    assert_eq!(fresh.desired_state, SandboxInstanceState::WarmReady);
+}
+
+/// 保温实例就绪了、行却写不进 WarmReady（写库失败）：Pod 没有人会再推进，当场删掉；行留在
+/// Provisioning，下一轮开头被当作建构途中的遗留收掉并重补，不留一个占到截止时间的孤儿 Pod。
+#[tokio::test]
+async fn a_warm_instance_that_cannot_enter_the_pool_has_its_pod_removed() {
+    let h = Harness::new(5).await;
+    h.api.pods_become_running();
+    h.store.fail_next_warm_transition();
+
+    h.manager.replenish_once().await;
+
+    let stuck = h
+        .store
+        .rows()
+        .into_iter()
+        .find(|row| row.desired_state == SandboxInstanceState::Provisioning)
+        .expect("the row stays Provisioning when the transition cannot be written");
+    assert!(
+        !h.api.pods().contains_key(&stuck.pod_name),
+        "进不了池子的保温实例，Pod 不能留着"
+    );
+    assert_eq!(h.api.created().len(), 1, "这一轮不再多建");
+
+    // 下一轮：遗留的行被收掉，换一个新的进池子
+    h.manager.replenish_once().await;
+    assert_eq!(
+        state_of(&h, &stuck.sandbox_id),
+        SandboxInstanceState::Deleted
+    );
+    assert_eq!(h.api.created().len(), 2);
+    assert!(h.store.rows().iter().any(|row| {
+        row.sandbox_id != stuck.sandbox_id && row.desired_state == SandboxInstanceState::WarmReady
+    }));
 }
 
 #[tokio::test]

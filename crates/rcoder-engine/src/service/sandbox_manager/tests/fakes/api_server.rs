@@ -128,11 +128,12 @@ impl FakeApiServer {
             .cloned()
     }
 
+    /// 最近一次 PATCH 写下的 activeDeadlineSeconds。
     pub fn deadline(&self, pod_name: &str) -> Option<i64> {
         self.state.lock().unwrap().deadlines.get(pod_name).copied()
     }
 
-    /// 挂起接下来的 Pod 查询，用于认领总预算用例。
+    /// 挂起接下来的 Pod 查询，直到 [`Self::release_pod_status`]。
     pub fn hold_pod_status(&self) {
         self.gates.hold_get.send_replace(true);
     }
@@ -141,22 +142,24 @@ impl FakeApiServer {
         self.gates.hold_get.send_replace(false);
     }
 
-    /// 挂起接下来的 Pod 截止时间 PATCH，用于认领总预算用例。
+    /// 挂起接下来的 Pod 截止时间 PATCH，一直挂着：认领总预算的用例靠它证明
+    /// create 能返回是因为预算到了，不是因为 PATCH 回来了。
     pub fn hold_deadline_patch(&self) {
         self.gates.hold_patch.send_replace(true);
     }
 
-    pub fn release_deadline_patch(&self) {
-        self.gates.hold_patch.send_replace(false);
+    /// 直接放一个 Running 的 Pod（模拟上一个进程建出来、还在跑的那个）。
+    pub fn seed_pod(&self, name: &str) {
+        self.seed_pod_phase(name, "Running");
     }
 
-    /// 直接放一个 Pod（模拟上一个进程建出来、还在跑的那个）。
-    pub fn seed_pod(&self, name: &str) {
+    /// 直接放一个指定 phase 的 Pod（`Pending`：建出来了但一直排不上）。
+    pub fn seed_pod_phase(&self, name: &str, phase: &str) {
         self.state
             .lock()
             .unwrap()
             .pods
-            .insert(name.to_string(), "Running".to_string());
+            .insert(name.to_string(), phase.to_string());
     }
 
     /// 让接下来的新建 Pod 请求都返回 403，模拟配额 / 准入拒绝。
@@ -180,6 +183,11 @@ impl FakeApiServer {
         for phase in state.pods.values_mut() {
             *phase = "Running".to_string();
         }
+    }
+
+    /// 只有之后新建的 Pod 直接是 Running；已经在的不动。
+    pub fn new_pods_become_running(&self) {
+        self.state.lock().unwrap().new_pods_running = true;
     }
 
     /// 接下来的建 Pod 请求都挂起，直到 [`Self::release_pod_creation`]。
@@ -406,20 +414,15 @@ async fn respond(
                 let deadline = parsed
                     .as_ref()
                     .and_then(|pod| pod["spec"]["activeDeadlineSeconds"].as_i64());
+                let mut state = state.lock().unwrap();
+                // 与真实 API server 一致：Pod 不在就是 404。
+                let Some(phase) = state.pods.get(name).cloned() else {
+                    return not_found("pods", name);
+                };
                 if let Some(deadline) = deadline {
-                    state
-                        .lock()
-                        .unwrap()
-                        .deadlines
-                        .insert(name.to_string(), deadline);
+                    state.deadlines.insert(name.to_string(), deadline);
                 }
-                let phase = state
-                    .lock()
-                    .unwrap()
-                    .pods
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_else(|| "Running".to_string());
+                drop(state);
                 (200, "OK", pod_json(name, namespace, &phase))
             }
             "DELETE" => {

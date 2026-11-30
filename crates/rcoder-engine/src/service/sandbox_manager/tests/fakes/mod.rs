@@ -29,6 +29,8 @@ pub struct MemoryStore {
     ready_before_next_transition: Mutex<BTreeSet<String>>,
     /// 下一次通用转移之前把这一行认领成用户的 Initializing：模拟并发 create 赢得 CAS。
     claim_before_next_transition: Mutex<BTreeSet<String>>,
+    /// 下一次对保温实例行的通用转移写不进去（不是版本冲突）：模拟写库失败。
+    fail_next_warm_transition: Mutex<bool>,
 }
 
 fn conflict(sandbox_id: &str, expected_revision: i64) -> SandboxStoreError {
@@ -71,6 +73,11 @@ impl MemoryStore {
             .lock()
             .unwrap()
             .insert(sandbox_id.to_string());
+    }
+
+    /// 下一次对保温实例行（系统租户）的通用转移返回"库不可用"，行保持原样。
+    pub fn fail_next_warm_transition(&self) {
+        *self.fail_next_warm_transition.lock().unwrap() = true;
     }
 
     /// 通用转移之前的并发写：被标记的行在这里变成 Ready（版本号 +1），之后的 CAS 撞上它。
@@ -205,6 +212,15 @@ impl SandboxStore for MemoryStore {
         };
         if row.instance_revision != expected_revision {
             return Err(conflict(sandbox_id, expected_revision));
+        }
+        if row.tenant_id == "_warm_pool" {
+            let mut fail = self.fail_next_warm_transition.lock().unwrap();
+            if *fail {
+                *fail = false;
+                return Err(SandboxStoreError::Unavailable(
+                    "injected: the warm-ready transition could not be written".to_string(),
+                ));
+            }
         }
         row.desired_state = new_state;
         row.failure_reason = failure_reason.map(str::to_string);

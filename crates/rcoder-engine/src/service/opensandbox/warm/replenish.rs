@@ -265,9 +265,6 @@ pub(super) async fn reconcile(manager: &OpensandboxManager, backoff: &mut Backof
         if manager.warm_spawns_stopped() {
             return;
         }
-        if backoff.blocks(target) {
-            continue;
-        }
         let level = records
             .iter()
             .filter(|record| is_warming(record, target))
@@ -287,6 +284,10 @@ pub(super) async fn reconcile(manager: &OpensandboxManager, backoff: &mut Backof
                     .revoke_and_finish(record, Retirement::WarmExcess)
                     .await;
             }
+            continue;
+        }
+        // 退避只挡"新建"，不挡上面的排水与裁超额：配置变化或并发超额仍要立刻收敛。
+        if backoff.blocks(target) {
             continue;
         }
         for _ in level..target.target {

@@ -2,10 +2,17 @@
 //!
 //! 补池器每个周期看一次水位，哪个模板缺就补一个（一轮里每个模板至多补一个）。
 //! 收到停止信号时正好在补：在建的那一个当场收尾（删 Pod、行落 Failed），补池器随即退出——
-//! 不然 rcoder 关机不等这个任务，任务被丢在半路，那一行留在 Provisioning、Pod 一直在跑
-//! （`specs/p1b-e2e/VERIFY-WARM.md` §8.4）。组合根在关机时会等它做完（`crates/rcoder` 的 `drain_background_task`）。
+//! 不然那一行留在 Provisioning、Pod 一直在跑（`specs/p1b-e2e/VERIFY-WARM.md` §8.4）。
+//! 组合根在关机时会等它做完（`crates/rcoder` 的 `drain_background_task`）。
+//! **这段收尾要进程真的优雅退出才轮得到**：当前镜像的入口脚本（`start-services.sh`）给 rcoder 发完
+//! TERM 几毫秒就退出，rcoder 随之被 SIGKILL，收尾来不及做。所以下一个 owner 在一轮开始时把
+//! 留在建构途中的保温实例收掉（[`SandboxManager::reap_abandoned_warm_spawns`]），不靠停手收尾。
 //!
 //! 只在"等 Pod 就绪"这一段打断：建 Pod 的请求中途放手的话，Pod 可能随后才落库，那时已经没有人会删它。
+//!
+//! 只有池子的 owner 才补池、裁超额、排旧修订（PG session advisory lock，见 `rcoder-storage` 的
+//! `warm_pool_ownership`）：滚动发布时新旧两个进程的配置可能不一样，各按各的配置收敛同一个池子会互相拆台。
+//! create 与温池认领是逐行的 CAS，不看所有权。
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -16,8 +23,8 @@ use shared_types::sandbox::{
 };
 
 use super::{
-    KillReason, SandboxManager, WARM_POOL_KEY_ID, WARM_POOL_TENANT, is_warm_ready, k8s_error,
-    random_id, random_token, store_error,
+    KillReason, SandboxManager, WARM_POOL_KEY_ID, WARM_POOL_TENANT, is_warm_ready,
+    is_warm_spawn_in_progress, k8s_error, random_id, random_token, store_error,
 };
 use crate::service::warm_backoff::SpawnBackoff;
 use docker_manager::runtime::k8s_sandbox::{SandboxPodParams, SandboxRuntime};
@@ -50,7 +57,9 @@ impl SandboxManager {
                 if self.warm_pool_ownership.is_owner() {
                     self.drain_stale_warm().await;
                     let drained = match self.store.list_all_non_terminal().await {
-                        Ok(rows) => !rows.iter().any(is_warm_ready),
+                        Ok(rows) => !rows
+                            .iter()
+                            .any(|row| is_warm_ready(row) || is_warm_spawn_in_progress(row)),
                         Err(error) => {
                             tracing::warn!(%error, "e2b warm pool disabled, drain verification failed");
                             false
@@ -105,7 +114,7 @@ impl SandboxManager {
         tracing::info!("e2b warm pool replenisher stopped");
     }
 
-    /// 补池器的一轮：排掉不再该保温的，再把每个模板补到目标（在建的也算进水位）。
+    /// 补池器的一轮：先收掉上个进程遗留的在建保温实例，排掉不再该保温的，再把每个模板补到目标。
     /// 一轮里每个模板至多补一个；超过目标的部分裁掉，先收到期最近的。
     pub(in crate::service::sandbox_manager) async fn replenish_round(
         &self,
@@ -136,15 +145,17 @@ impl SandboxManager {
                 }
             }
         }
-        // 每轮一次全量非终态扫描：Provisioning（在建）与 WarmReady 都算水位；
-        // 按租户过滤，避免把用户冷启动的 Provisioning 算进温池。
-        let all = match self.store.list_all_non_terminal().await {
+        // 每轮一次全量非终态扫描；按租户过滤，避免把用户冷启动的 Provisioning 算进温池。
+        let mut all = match self.store.list_all_non_terminal().await {
             Ok(list) => list,
             Err(error) => {
                 tracing::warn!(error = %error, "warm pool: 温池水位扫描失败");
                 return;
             }
         };
+        // 先清掉上个进程留在建构途中的保温实例：不清的话这一轮会以为池子不缺。
+        // 收不掉的留在水位里（下面的 Provisioning 计数），这一轮不会为它再多建一个。
+        self.reap_abandoned_warm_spawns(&mut all).await;
         let keep: BTreeSet<(String, i64)> = specs
             .iter()
             .map(|spec| (spec.template_id.clone(), spec.revision))
@@ -182,8 +193,8 @@ impl SandboxManager {
             let level = matching().count();
             let target = spec.warm_target as usize;
             if level > target {
-                // 多出来的收掉，先收到期最近的。在建的 Provisioning 不裁——它占着水位，
-                // 而且创建方还在推进；裁它属于停手 / 回收器的职责。
+                // 多出来的收掉，先收到期最近的。留在水位里的 Provisioning 是上一手收不掉的遗留，
+                // 下一轮开头会再收，这里不碰。
                 let mut excess: Vec<&SandboxInstanceRecord> = matching()
                     .filter(|record| record.desired_state == SandboxInstanceState::WarmReady)
                     .collect();
@@ -230,15 +241,16 @@ impl SandboxManager {
             .await;
     }
 
-    /// 关池时把上一份配置留下的保温实例排干净（keep-set 为空 = 全部旧实例）。
+    /// 关池时把上一份配置留下的保温实例排干净（keep-set 为空 = 全部旧实例），连同留在建构途中的。
     async fn drain_stale_warm(&self) {
-        let all = match self.store.list_all_non_terminal().await {
+        let mut all = match self.store.list_all_non_terminal().await {
             Ok(list) => list,
             Err(error) => {
                 tracing::warn!(error = %error, "warm pool: 关池排水扫描失败");
                 return;
             }
         };
+        self.reap_abandoned_warm_spawns(&mut all).await;
         for record in &all {
             if !is_warm_ready(record) {
                 continue;
@@ -247,6 +259,39 @@ impl SandboxManager {
                 tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "warm pool: 关池排水失败，下轮由回收器收敛");
             }
         }
+    }
+
+    /// 保温实例停在建池途中：连行带 Pod 收掉，并把它们从这一轮的水位快照里拿掉。
+    ///
+    /// 能建保温实例的只有持锁的补池器，而补池器一轮里把它建到 Ready 或 Failed 才会开始下一轮。
+    /// 所以 owner 在一轮开始时看到的在建保温行，建它的那一个补池器已经放手了：进程被强行结束，
+    /// 来不及收尾（当前镜像的入口脚本收到 TERM 几毫秒就退出）。不等创建预算，当场收掉——
+    /// 不然这条死行要占一个水位五分钟，池子一直差一个。
+    async fn reap_abandoned_warm_spawns(&self, all: &mut Vec<SandboxInstanceRecord>) {
+        let mut reaped = BTreeSet::new();
+        for record in all.iter() {
+            if !is_warm_spawn_in_progress(record) {
+                continue;
+            }
+            tracing::warn!(
+                sandbox_id = %record.sandbox_id,
+                template = %record.template_id,
+                "warm pool: 保温实例停在建池途中，建它的补池器已经放手，收走"
+            );
+            match self
+                .kill_by_record(record, KillReason::CreationAbandoned)
+                .await
+            {
+                // 收掉之后它不再是"在建"（Deleted，或删不掉 Pod 的 CleanupPending），不占水位。
+                Ok(()) => {
+                    reaped.insert(record.sandbox_id.clone());
+                }
+                Err(error) => {
+                    tracing::warn!(sandbox_id = %record.sandbox_id, error = %error.to_string(), "warm pool: 收不掉停在建池途中的保温实例，下轮再试");
+                }
+            }
+        }
+        all.retain(|record| !reaped.contains(&record.sandbox_id));
     }
 
     /// 补池器收到停止信号了：在建的保温实例不再等到就绪。
@@ -298,7 +343,8 @@ impl SandboxManager {
                 .await;
             return Err(k8s_error(error));
         }
-        self.store
+        if let Err(error) = self
+            .store
             .transition_state(
                 &record.sandbox_id,
                 record.instance_revision,
@@ -307,7 +353,18 @@ impl SandboxManager {
                 Some("Running"),
             )
             .await
-            .map_err(store_error)?;
+        {
+            // Pod 就绪了，行却推不动：被别的回收接手了（启动对账、回收器、下一个 owner 的清理），
+            // 或者写库失败。接手方未必来得及删这个 Pod，写库失败时更是没人删——都由这里兜底删一次
+            // （Pod 已经不在就是空操作），不留一个占到截止时间的孤儿。
+            tracing::warn!(
+                sandbox_id = %record.sandbox_id,
+                error = %error.to_string(),
+                "warm pool: 保温实例就绪了却进不了池子，删掉它的 Pod"
+            );
+            let _unused = self.k8s.delete_pod(&record.pod_name).await;
+            return Err(store_error(error));
+        }
         tracing::info!(sandbox_id = %record.sandbox_id, template = %spec.template_id, "warm pool: 实例就绪");
         Ok(WarmSpawn::Ready)
     }

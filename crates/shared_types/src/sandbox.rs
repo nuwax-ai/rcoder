@@ -183,11 +183,14 @@ pub enum SandboxStoreError {
 
 /// 温池后台收敛的所有权。只有 owner 可以按本进程配置补池、裁超额或排旧修订；
 /// create 与温池认领不走这道门，owner 不可用时仍须正常回落冷启动。
+///
+/// 拿不到锁、锁所在的库连不上，都不能让启动失败：这个进程只是不补池。
 #[async_trait::async_trait]
 pub trait WarmPoolOwnership: Send + Sync {
     fn is_owner(&self) -> bool;
 
-    /// 一次性任务（例如关池后的排水）完成后释放；常驻补池器只在关机时释放。
+    /// 放开所有权：之后 [`Self::is_owner`] 恒为 false。关池后的排水做完就放（不必一直占着），
+    /// 常驻的补池器到关机时才放。
     async fn release(&self) -> Result<(), String> {
         Ok(())
     }

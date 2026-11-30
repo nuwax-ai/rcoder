@@ -45,6 +45,9 @@ pub enum KillReason {
     /// 温池回收（裁超额 / 排旧修订 / Pod 已丢失）：重读后必须仍是系统租户的 WarmReady。
     /// 并发的 create 可能已经把它认领成用户的 Initializing，这时放弃，绝不杀用户刚认领的实例。
     WarmPoolReap,
+    /// 创建途中就被丢下：建行过了宽限还没有 Pod，或者保温实例的建池方已经放手。
+    /// 重读后复核仍停在创建途中才动手——创建方慢了一拍做完（行已不在创建途中）时放弃。
+    CreationAbandoned,
 }
 
 /// 温池占位实例的 key_id（seed_registry 注入系统 key 满足外键；secret 是
@@ -57,9 +60,26 @@ fn is_warm_ready(record: &SandboxInstanceRecord) -> bool {
     record.tenant_id == WARM_POOL_TENANT && record.desired_state == SandboxInstanceState::WarmReady
 }
 
+/// 还停在创建途中的行：冷启动与保温实例的行一落就是 Provisioning，Pod 就绪后转 Initializing。
+fn is_creating(record: &SandboxInstanceRecord) -> bool {
+    matches!(
+        record.desired_state,
+        SandboxInstanceState::Provisioning | SandboxInstanceState::Initializing
+    )
+}
+
+/// 保温实例停在建池途中（还没进池子的那一段）。
+fn is_warm_spawn_in_progress(record: &SandboxInstanceRecord) -> bool {
+    record.tenant_id == WARM_POOL_TENANT
+        && record.desired_state == SandboxInstanceState::Provisioning
+}
+
 /// 创建预算之外的余量：创建方自己的预算就是等 Pod 就绪的上限（`create_ready_timeout`），
 /// 过了它还这么久仍停在创建途中，创建方一定不在了。
 const CREATION_GRACE_SECONDS: i64 = 120;
+/// 建了行却没有 Pod，到什么时候算被丢下：建行时刻 + 这段宽限。合法的"建了行还没有 Pod"
+/// 只有一次建 Pod 的请求那么长——滚动发布时另一个 rcoder 进程可能正停在这一步。
+const CREATION_POD_GRACE_SECONDS: i64 = 30;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 /// 温池认领落库后的总预算。温池只是快路径：任何一步卡住都不能把冷启动的预算吃掉。
 const WARM_CLAIM_BUDGET: Duration = Duration::from_secs(5);
@@ -299,7 +319,8 @@ impl SandboxManager {
             }
             // Initializing 不能按创建时刻判断：温池认领来的实例是 WarmReady → Initializing，
             // 它的创建时刻可能早了好几个小时，认领后的 /init 正在进行中。这一类仍然只在
-            // 进程启动时的对账里收敛（那时上一次的认领一定已经结束）。
+            // 进程启动时的对账里收敛（那时上一次的认领一定已经结束）；例外是 Pod 已经没了的，
+            // 见 [`Self::reap_creations_without_pod`]。
             SandboxInstanceState::Initializing
             | SandboxInstanceState::WarmReady
             | SandboxInstanceState::Ready
@@ -307,6 +328,44 @@ impl SandboxManager {
             | SandboxInstanceState::CleanupPending
             | SandboxInstanceState::Deleted
             | SandboxInstanceState::Failed => false,
+        }
+    }
+
+    /// 建了行却没有 Pod 的实例，是不是已经过了宽限：过了就再也没有活着的创建方能把它建出来。
+    fn pod_grace_passed(&self, record: &SandboxInstanceRecord, now_us: i64) -> bool {
+        is_creating(record)
+            && now_us > record.created_at_us + CREATION_POD_GRACE_SECONDS * MICROS_PER_SECOND
+    }
+
+    /// 回收器的一轮里"创建途中却没有 Pod"的行：上一个进程被强行结束留下的（发出去的建 Pod 请求、
+    /// 认领到一半被抢占的保温实例）。启动对账只收当时已经过了宽限的行，之后过宽限的由这里收，
+    /// 不让一条死行一直占着幂等键（带同一个键的重试只会得到 409）。
+    async fn reap_creations_without_pod(&self, records: &[SandboxInstanceRecord], now_us: i64) {
+        for record in records {
+            if self.is_stuck_creating(record) || !self.pod_grace_passed(record, now_us) {
+                continue;
+            }
+            match self.k8s.pod_status(&record.pod_name).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    tracing::warn!(
+                        sandbox_id = %record.sandbox_id,
+                        state = ?record.desired_state,
+                        created_at_us = record.created_at_us,
+                        "e2b reaper: 实例建了行却没有 Pod，早已过了宽限，没人能再把它建出来，收走"
+                    );
+                    if let Err(error) = self
+                        .kill_by_record(record, KillReason::CreationAbandoned)
+                        .await
+                    {
+                        tracing::warn!(sandbox_id = %record.sandbox_id, error = %error.to_string(), "e2b reaper: 回收没有 Pod 的创建行失败，下轮重试");
+                    }
+                }
+                Err(error) => {
+                    // 查不到不等于没了：API 抖动时保留，下一轮再判。
+                    tracing::warn!(sandbox_id = %record.sandbox_id, error = %error.to_string(), "e2b reaper: 查询创建中的 Pod 失败，保留实例");
+                }
+            }
         }
     }
 
@@ -419,6 +478,17 @@ impl SandboxManager {
                     state = ?record.desired_state,
                     tenant_id = %record.tenant_id,
                     "e2b reaper: 实例已不再是温池里的保温实例，放弃回收"
+                );
+                return Ok(());
+            }
+            if let KillReason::CreationAbandoned = reason
+                && !is_creating(&record)
+            {
+                // 处置资格复核：创建方在这中间把创建做完了，或者别的回收已经接手。
+                tracing::info!(
+                    sandbox_id = %record.sandbox_id,
+                    state = ?record.desired_state,
+                    "e2b reaper: 实例已不在创建途中，放弃回收"
                 );
                 return Ok(());
             }
@@ -536,15 +606,20 @@ impl SandboxManager {
             for record in records {
                 let pod_status = self.k8s.pod_status(&record.pod_name).await;
                 match pod_status {
-                    // Pod 不存在 → 终态化。刚由另一个副本落库、还没来得及建 Pod 的
-                    // Provisioning/Initializing 仍在创建预算内，不能在这里误删。
+                    // Pod 不存在 → 终态化。只有一种情况要手下留情：刚落库、建 Pod 的请求还没返回的
+                    // 创建行（滚动发布时另一个 rcoder 进程可能正停在这一步）。这段窗口只有一次请求
+                    // 那么长，过了宽限还没有 Pod 的就是上一个进程留下的，照收；留下的由回收器
+                    // 接着收（`reap_creations_without_pod`），不会一直挂着。
                     Ok(None) => {
-                        if matches!(
-                            record.desired_state,
-                            SandboxInstanceState::Provisioning | SandboxInstanceState::Initializing
-                        ) && chrono::Utc::now().timestamp_micros()
-                            <= self.creation_deadline_us(record.created_at_us)
+                        if is_creating(&record)
+                            && !self
+                                .pod_grace_passed(&record, chrono::Utc::now().timestamp_micros())
                         {
+                            tracing::info!(
+                                sandbox_id = %record.sandbox_id,
+                                ?record.desired_state,
+                                "recover: 创建行刚落库还没有 Pod，可能是另一个进程正在建，先不动"
+                            );
                             continue;
                         }
                         tracing::info!(sandbox_id = %record.sandbox_id, ?record.desired_state, "recover: pod 不存在，终态化");
@@ -949,6 +1024,9 @@ impl SandboxManager {
                         tracing::warn!(sandbox_id = %record.sandbox_id, error = %error.to_string(), "e2b reaper: 回收创建超时的实例失败，下轮重试");
                     }
                 }
+                // 建了行却没有 Pod 的（还没到创建预算的）：进程被强行结束留下的，同样没人推进。
+                self.reap_creations_without_pod(&all_non_terminal, now)
+                    .await;
                 // 温池：排掉不再该保温的（旧修订 / 停用 / 关池），以及被优先级抢占、Pod 已丢失的。
                 // 只有 owner 才能按本进程配置排旧修订；Pod 丢失是配置无关的事实，所有副本都可以收。
                 let keep = if self.warm_pool_ownership.is_owner() {

@@ -35,31 +35,49 @@ pub mod sandbox_token_cipher;
 
 #[cfg(all(test, feature = "kubernetes"))]
 pub(crate) mod test_support {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use shared_types::sandbox::WarmPoolOwnership;
 
+    /// 所有权固定不变：普通的用例都用"我是 owner"。
     #[derive(Debug, Clone, Copy)]
     pub(crate) struct FixedWarmPoolOwnership(pub bool);
 
+    #[async_trait::async_trait]
     impl WarmPoolOwnership for FixedWarmPoolOwnership {
         fn is_owner(&self) -> bool {
             self.0
         }
     }
 
+    /// 所有权可以在运行中切换；另外记下 `release()` 被调过几次。
     #[derive(Debug, Default)]
-    pub(crate) struct MutableWarmPoolOwnership(AtomicBool);
+    pub(crate) struct MutableWarmPoolOwnership {
+        owner: AtomicBool,
+        releases: AtomicUsize,
+    }
 
     impl MutableWarmPoolOwnership {
         pub(crate) fn set(&self, owner: bool) {
-            self.0.store(owner, Ordering::Release);
+            self.owner.store(owner, Ordering::Release);
+        }
+
+        pub(crate) fn releases(&self) -> usize {
+            self.releases.load(Ordering::Acquire)
         }
     }
 
+    #[async_trait::async_trait]
     impl WarmPoolOwnership for MutableWarmPoolOwnership {
         fn is_owner(&self) -> bool {
-            self.0.load(Ordering::Acquire)
+            self.owner.load(Ordering::Acquire)
+        }
+
+        async fn release(&self) -> Result<(), String> {
+            self.releases.fetch_add(1, Ordering::AcqRel);
+            // 真实的锁一放开就不再是 owner 了。
+            self.owner.store(false, Ordering::Release);
+            Ok(())
         }
     }
 }

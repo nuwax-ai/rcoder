@@ -1,6 +1,9 @@
-//! 回收器收掉"创建途中被丢下"的实例：还停在 Provisioning，但早就超过了创建预算——创建它的进程在创建途中
-//! 退出（关机时被掐的补池、超过关机截止时刻的 create）。以前只有进程启动时的对账管这件事，之后留下的没人收：
-//! 回收器的到期扫描不含 Provisioning，Pod 要跑到自己的截止时间才被 K8s 杀掉，那一行还要等下一次重启才终态化。
+//! 回收器收掉"创建途中被丢下"的实例。两种：
+//! - 还停在 Provisioning，但早就超过了创建预算——创建它的进程在创建途中退出（超过关机截止时刻的 create）。
+//!   以前只有进程启动时的对账管这件事，之后留下的没人收：回收器的到期扫描不含 Provisioning，
+//!   Pod 要跑到自己的截止时间才被 K8s 杀掉，那一行还要等下一次重启才终态化。
+//! - 建了行却没有 Pod，过了宽限——发出去的建 Pod 请求随进程一起没了，或者认领到一半 Pod 被抢占。
+//!   启动对账放过宽限之内的（另一个 rcoder 进程可能正在建），之后由回收器收。
 
 use std::time::Duration;
 
@@ -170,6 +173,86 @@ async fn an_instance_still_inside_its_grace_is_left_alone() {
         SandboxInstanceState::Provisioning
     );
     assert!(h.api.pods().contains_key(&aging_pod));
+}
+
+/// 落一行**用户**的实例（冷启动的行就是这种）：创建于 `age_seconds` 之前，不建 Pod。返回它的 Pod 名。
+fn seed_user(
+    h: &Harness,
+    sandbox_id: &str,
+    age_seconds: i64,
+    state: SandboxInstanceState,
+) -> String {
+    h.store.insert(SandboxInstanceRecord {
+        tenant_id: "tenant-a".to_string(),
+        key_id: "key-1".to_string(),
+        idempotency_key: Some(format!("idem-{sandbox_id}")),
+        pod_name: format!("e2b-{sandbox_id}"),
+        ..warm_row(sandbox_id, created_seconds_ago(age_seconds), state)
+    });
+    format!("e2b-{sandbox_id}")
+}
+
+/// 建了行却没有 Pod：上一个进程发完建 Pod 的请求就被强行结束，或者认领到一半 Pod 被抢占。
+/// 启动对账放过宽限之内的，之后由回收器收——不然 Initializing 的行没有任何人收，带着幂等键的
+/// 那一条会让客户端的重试一直 409。
+#[tokio::test]
+async fn the_reaper_abandons_creations_whose_pod_never_appeared() {
+    let h = Harness::new(CREATE_READY_TIMEOUT_SECONDS).await;
+    seed_user(&h, "nopod-prov0001", 60, SandboxInstanceState::Provisioning);
+    seed_user(&h, "nopod-init0001", 60, SandboxInstanceState::Initializing);
+    // 宽限之内：建 Pod 的请求可能还没返回（另一个 rcoder 进程正在建）
+    seed_user(&h, "nopod-young001", 3, SandboxInstanceState::Provisioning);
+    // Pod 还在的创建（排不上，一直 Pending）：不在这条规则里
+    let pending_pod = seed_user(&h, "nopod-pod00001", 60, SandboxInstanceState::Provisioning);
+    h.api.seed_pod_phase(&pending_pod, "Pending");
+
+    let (shutdown, task) = start_reaper(&h);
+    wait_until("the pod-less creations were not reaped", || {
+        ["nopod-prov0001", "nopod-init0001"]
+            .iter()
+            .all(|id| h.row(id).is_some_and(|row| row.desired_state.terminal()))
+    })
+    .await;
+    // 再让它跑两轮：宽限之内的、Pod 还在的都不能动
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    stop(shutdown, task).await;
+
+    for id in ["nopod-prov0001", "nopod-init0001"] {
+        assert_eq!(state_of(&h, id), SandboxInstanceState::Deleted, "{id}");
+    }
+    assert_eq!(
+        state_of(&h, "nopod-young001"),
+        SandboxInstanceState::Provisioning
+    );
+    assert_eq!(
+        state_of(&h, "nopod-pod00001"),
+        SandboxInstanceState::Provisioning
+    );
+    assert!(h.api.pods().contains_key(&pending_pod));
+    assert!(
+        h.api.deleted().is_empty(),
+        "没有 Pod 可删，别的 Pod 也不能误删"
+    );
+}
+
+/// 回收器查到"没有 Pod"、动手之前，这一行已经不在创建途中了（被别的回收接手，或者创建方做完了）：
+/// 版本号变了，重读之后放弃，不能把一个刚就绪的沙箱杀掉。
+#[tokio::test]
+async fn a_pod_less_creation_that_left_the_creating_state_meanwhile_is_not_killed() {
+    let h = Harness::new(CREATE_READY_TIMEOUT_SECONDS).await;
+    seed_user(&h, "nopod-late0001", 60, SandboxInstanceState::Provisioning);
+    h.store.mark_ready_before_next_transition("nopod-late0001");
+
+    let (shutdown, task) = start_reaper(&h);
+    wait_until("the late create was not marked ready", || {
+        h.row("nopod-late0001")
+            .is_some_and(|row| row.desired_state == SandboxInstanceState::Ready)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    stop(shutdown, task).await;
+
+    assert_eq!(state_of(&h, "nopod-late0001"), SandboxInstanceState::Ready);
 }
 
 #[tokio::test]

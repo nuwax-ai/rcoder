@@ -171,6 +171,38 @@ async fn a_failed_spawn_backs_off_and_recovers() {
     assert_eq!(backoff_state_of(&backoff), None);
 }
 
+/// 退避只挡"新建"：退避期间超额的照裁、不再保温的照排——配置变了或并发补多了，要立刻收敛，
+/// 不能等退避过去。
+#[tokio::test]
+async fn a_backed_off_template_still_trims_excess_and_drains_stale() {
+    let h = Harness::warm(2).await;
+    let mut backoff = Backoff::default();
+    h.runtime.create_error("exceeded quota: requesting cpu=1");
+    one_round(&h, &mut backoff).await;
+    assert!(backoff_state_of(&backoff).is_some(), "没建起来，进了退避");
+    h.runtime.recover_create();
+
+    // 池子超过了目标（并存的两个进程各补各的留下的），另有一条旧修订的
+    warm_ready(&h, "w-first", 1).await;
+    warm_ready(&h, "w-second", 1).await;
+    warm_ready(&h, "w-third", 1).await;
+    warm_ready(&h, "w-old", 2).await;
+
+    one_round(&h, &mut backoff).await;
+
+    let kept = warm_rows(&h);
+    assert_eq!(kept.len(), 2, "多出来的那一个裁掉了");
+    assert!(kept.iter().all(|row| row.template_revision == 1));
+    assert_eq!(
+        h.row("w-old").await.desired_state,
+        OpensandboxInstanceState::Terminated
+    );
+    assert!(
+        backoff_state_of(&backoff).is_some(),
+        "这一轮没有新建成功，退避不会被清掉"
+    );
+}
+
 /// 闲置窗口过了没人认领：正常退役（Terminated，不带失败原因），Pod 收走。
 #[tokio::test]
 async fn an_idle_warm_instance_is_retired_when_its_window_passes() {

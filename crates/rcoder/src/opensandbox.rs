@@ -13,38 +13,45 @@ use rcoder_engine::config::StorageBackend;
 #[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
 use rcoder_storage::config::PostgresConfig;
 
-/// OpenSandbox 门面的两个长活任务：专用监听与补池器。回收器不在里面——它一轮很短，
-/// 中途被打断也只是把一行留在"撤销中"，下一个进程的重启对账会接着删。
+/// 关机时等回收器停手的上限。它一轮很短；真卡在一次 K8s 调用上，不值得为它把后面的排空
+/// 都拖过关机的截止时刻——锁照样放开，遗留的半行由下一个进程的重启对账接着收。
+const REAPER_DRAIN_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// OpenSandbox 门面的长活任务：专用监听、补池器、回收器，外加温池的所有权。
 pub(crate) struct OpensandboxTasks {
     listener: tokio::task::JoinHandle<()>,
     replenisher: tokio::task::JoinHandle<()>,
     reaper: tokio::task::JoinHandle<()>,
-    #[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
-    warm_pool_ownership:
-        Option<std::sync::Arc<rcoder_storage::warm_pool_ownership::PgWarmPoolOwnership>>,
+    ownership: Option<std::sync::Arc<dyn shared_types::sandbox::WarmPoolOwnership>>,
 }
 
 impl OpensandboxTasks {
-    /// 关机：先等专用监听排空，再等补池器收尾，共用同一个截止时刻。
+    /// 关机：先等专用监听排空，等补池器收尾，等回收器停手，最后才放开温池的所有权。
     ///
     /// 等补池器是必要的：它收到停止信号时会把在建的保温实例当场收尾（撤销那一行、删 Pod），
     /// 这要一次写库加一次 K8s 调用。不等的话，运行时一关它就没了，那一行要占到创建预算才被回收器收走，
     /// 这期间它算在水位里，池子不补（31.45 上实测：节点忙的时候三秒内做不完）。到截止时刻还没做完不算
     /// 关机失败——那一行由回收器或下一个进程的重启对账收敛。
+    ///
+    /// 所有权放在最后：先放开的话，下一个进程可能在旧进程的回收器还没停手时就按新配置接管，
+    /// 两边又各按各的配置收敛同一个池子。
+    ///
+    /// 这段顺序要进程真的优雅退出才轮得到：当前镜像的入口脚本给 rcoder 发完 TERM 几毫秒就退出，
+    /// rcoder 随之被 SIGKILL，锁靠 PG 在连接断开时释放。
     pub(crate) async fn drain(self, deadline: tokio::time::Instant) -> anyhow::Result<()> {
         let Self {
             mut listener,
             mut replenisher,
             mut reaper,
-            #[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
-            warm_pool_ownership,
+            ownership,
         } = self;
         tokio::time::timeout_at(deadline, &mut listener)
             .await
             .map_err(|_| anyhow::anyhow!("OpenSandbox listener drain timed out"))??;
         match tokio::time::timeout_at(deadline, &mut replenisher).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(
+            // 任务自己出错退出（panic）：不说一声就只剩一个再也不跑的后台任务。
+            Ok(Err(error)) => tracing::error!(
                 %error,
                 "opensandbox_sandbox: the warm pool replenisher ended with an error at shutdown"
             ),
@@ -53,22 +60,25 @@ impl OpensandboxTasks {
                  an in-flight warm instance is left to the reaper or the restart recovery"
             ),
         }
-        if tokio::time::timeout_at(deadline, &mut reaper)
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                "opensandbox_sandbox: the reaper did not finish before the shutdown deadline"
-            );
+        let reaper_deadline = deadline.min(tokio::time::Instant::now() + REAPER_DRAIN_CAP);
+        match tokio::time::timeout_at(reaper_deadline, &mut reaper).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(
+                %error,
+                "opensandbox_sandbox: the reaper ended with an error at shutdown"
+            ),
+            Err(_) => tracing::warn!(
+                "opensandbox_sandbox: the reaper did not stop within {:?}; \
+                 an instance it was retiring is left to the restart recovery",
+                REAPER_DRAIN_CAP
+            ),
         }
-        #[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
-        if let Some(ownership) = warm_pool_ownership {
-            match tokio::time::timeout_at(deadline, ownership.shutdown()).await {
+        if let Some(ownership) = ownership {
+            match tokio::time::timeout_at(deadline, ownership.release()).await {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(
-                    %error,
-                    "opensandbox_sandbox: warm-pool ownership shutdown failed"
-                ),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "opensandbox_sandbox: releasing warm-pool ownership failed")
+                }
                 Err(_) => tracing::warn!(
                     "opensandbox_sandbox: warm-pool ownership did not close before the shutdown deadline"
                 ),
@@ -181,7 +191,8 @@ pub(crate) async fn start(
             .await
             .map_err(|error| anyhow::anyhow!("opensandbox_sandbox: kube discover: {error}"))?;
     let postgres = database_config(config)?;
-    let ownership = Arc::new(
+    // 温池的单 owner 门控：拿不到锁、库连不上都不影响启动，只是这个进程不补池。
+    let ownership: Arc<dyn shared_types::sandbox::WarmPoolOwnership> = Arc::new(
         rcoder_storage::warm_pool_ownership::PgWarmPoolOwnership::opensandbox(postgres.clone()),
     );
     let store = Arc::new(
@@ -229,7 +240,7 @@ pub(crate) async fn start(
         listener,
         replenisher,
         reaper,
-        warm_pool_ownership: Some(ownership),
+        ownership: Some(ownership),
     }))
 }
 
@@ -263,23 +274,54 @@ pub(crate) async fn start(
 
 #[cfg(test)]
 mod tasks_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use super::OpensandboxTasks;
+    use shared_types::sandbox::WarmPoolOwnership;
+
+    use super::{OpensandboxTasks, REAPER_DRAIN_CAP};
+
+    /// 记下 `release()` 被调过几次。
+    #[derive(Default)]
+    struct RecordingOwnership(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl WarmPoolOwnership for RecordingOwnership {
+        fn is_owner(&self) -> bool {
+            true
+        }
+
+        async fn release(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn tasks(
+        replenisher: tokio::task::JoinHandle<()>,
+        reaper: tokio::task::JoinHandle<()>,
+        ownership: Option<Arc<RecordingOwnership>>,
+    ) -> OpensandboxTasks {
+        OpensandboxTasks {
+            listener: tokio::spawn(async {}),
+            replenisher,
+            reaper,
+            ownership: ownership.map(|ownership| ownership as Arc<dyn WarmPoolOwnership>),
+        }
+    }
 
     /// 关机要等补池器把在手的那一轮做完：没做完之前不返回，做完才返回。
     #[tokio::test]
     async fn drain_waits_for_the_replenisher_to_finish() {
         let (release, released) = tokio::sync::oneshot::channel::<()>();
-        let tasks = OpensandboxTasks {
-            listener: tokio::spawn(async {}),
-            replenisher: tokio::spawn(async {
+        let tasks = tasks(
+            tokio::spawn(async move {
                 let _unused = released.await;
             }),
-            reaper: tokio::spawn(async {}),
-            #[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
-            warm_pool_ownership: None,
-        };
+            tokio::spawn(async {}),
+            None,
+        );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let drain = tokio::spawn(tasks.drain(deadline));
         // 监听早就退了；补池器还被挡着，drain 不该自己返回
@@ -298,13 +340,11 @@ mod tasks_tests {
     /// 补池器自己出错退出也一样。
     #[tokio::test]
     async fn drain_gives_up_at_the_deadline_without_failing_the_shutdown() {
-        let stuck = OpensandboxTasks {
-            listener: tokio::spawn(async {}),
-            replenisher: tokio::spawn(std::future::pending()),
-            reaper: tokio::spawn(async {}),
-            #[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
-            warm_pool_ownership: None,
-        };
+        let stuck = tasks(
+            tokio::spawn(std::future::pending()),
+            tokio::spawn(async {}),
+            None,
+        );
         // 先让监听那个任务跑完：这里只考"截止时刻到了、补池器还没完"的情形
         tokio::task::yield_now().await;
         let past = tokio::time::Instant::now();
@@ -313,18 +353,76 @@ mod tasks_tests {
             .await
             .expect("a timed-out replenisher is not a shutdown failure");
 
-        let crashed = OpensandboxTasks {
-            listener: tokio::spawn(async {}),
-            replenisher: tokio::spawn(async { panic!("the replenisher died") }),
-            reaper: tokio::spawn(async {}),
-            #[cfg(all(feature = "kubernetes", feature = "rcoder-pg"))]
-            warm_pool_ownership: None,
-        };
+        let crashed = tasks(
+            tokio::spawn(async { panic!("the replenisher died") }),
+            tokio::spawn(async {}),
+            None,
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
         crashed
             .drain(past)
             .await
             .expect("a crashed replenisher is not a shutdown failure either");
+    }
+
+    /// 温池的所有权要等监听、补池器、回收器都停手才放开：先放开的话，下一个进程可能在旧进程的
+    /// 回收器还没停手时就按新配置接管，两边又各按各的配置收敛同一个池子。
+    #[tokio::test]
+    async fn drain_releases_warm_pool_ownership_only_after_every_task_stopped() {
+        let ownership = Arc::new(RecordingOwnership::default());
+        let (finish_replenisher, replenisher_done) = tokio::sync::oneshot::channel::<()>();
+        let (finish_reaper, reaper_done) = tokio::sync::oneshot::channel::<()>();
+        let tasks = tasks(
+            tokio::spawn(async move {
+                let _unused = replenisher_done.await;
+            }),
+            tokio::spawn(async move {
+                let _unused = reaper_done.await;
+            }),
+            Some(ownership.clone()),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let drain = tokio::spawn(tasks.drain(deadline));
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(ownership.0.load(Ordering::SeqCst), 0, "补池器还在收尾");
+
+        finish_replenisher
+            .send(())
+            .expect("the replenisher is listening");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!drain.is_finished(), "the reaper has not stopped yet");
+        assert_eq!(ownership.0.load(Ordering::SeqCst), 0, "回收器还没停手");
+
+        finish_reaper.send(()).expect("the reaper is listening");
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain returns once the reaper has stopped")
+            .expect("the drain task never panics")
+            .expect("a finished set of tasks drains cleanly");
+        assert_eq!(ownership.0.load(Ordering::SeqCst), 1);
+    }
+
+    /// 回收器卡在一次 K8s 调用上：只等 [`REAPER_DRAIN_CAP`]，不把后面的排空拖过关机的截止时刻；
+    /// 所有权照样放开。
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_reaper_delays_the_handover_by_the_cap_only() {
+        let ownership = Arc::new(RecordingOwnership::default());
+        let tasks = tasks(
+            tokio::spawn(async {}),
+            tokio::spawn(std::future::pending()),
+            Some(ownership.clone()),
+        );
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(60);
+
+        tasks
+            .drain(deadline)
+            .await
+            .expect("a stuck reaper is not a shutdown failure");
+
+        assert_eq!(started.elapsed(), REAPER_DRAIN_CAP);
+        assert_eq!(ownership.0.load(Ordering::SeqCst), 1);
     }
 }
 
