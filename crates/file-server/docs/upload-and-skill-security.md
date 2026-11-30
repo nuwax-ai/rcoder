@@ -6,7 +6,7 @@ file-server 的 multipart 文件不会聚合到内存。文件字段逐块写入
 
 Axum 全局请求体通过 `REQUEST_BODY_MAX_BYTES` 或兼容变量 `REQUEST_BODY_LIMIT` 配置，默认且硬上限同样为 4 GiB。multipart 边界和文本字段也计入请求体，因此单个文件的实际可用大小会略低于 4 GiB。任一上传文件仍会在流式写盘过程中执行独立大小检查。
 
-agent_runner 内嵌形态下，这组 file-server 路由不受 agent_runner 自身接口的 50 MB 请求体上限约束，只按本节的上限执行；file-server-proxy 只做流量分流，不改上限。
+agent_runner 内嵌形态下，这组 file-server 路由不受 agent_runner 自身接口的请求体上限约束，只按本节的上限执行；file-server-proxy 只做流量分流，不改上限。
 
 项目 ZIP、Computer 导入、模板、skill ZIP、单文件、批量文件和附件接口均直接消费临时文件路径。ZIP 下载响应也从临时文件按 64 KiB 分块发送，不再读取整个 ZIP 到内存。
 

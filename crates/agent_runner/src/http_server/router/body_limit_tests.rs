@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum::{Router, body::Body, http::Request, http::StatusCode};
+use bytes::Bytes;
 use dashmap::DashMap;
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
@@ -52,8 +54,11 @@ async fn router_with_file_server(root: &Path, max_file_size: u64) -> Router {
     create_router_with_file_server(test_state(root), file_server_routes)
 }
 
-fn multipart(content: &[u8]) -> Vec<u8> {
-    let mut body = format!(
+/// 一个文件字段（内容为 `size` 个零字节）加必填表单字段的 multipart 请求体。
+/// 文件内容按 1 MiB 分块生成，不整块占内存。
+fn multipart_body(size: usize) -> Body {
+    const CHUNK: usize = 1024 * 1024;
+    let head = format!(
         "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"userId\"\r\n\r\n{USER_ID}\r\n\
          --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"cId\"\r\n\r\n{CID}\r\n\
          --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"filePaths\"\r\n\r\n{FILE_PATH}\r\n\
@@ -61,18 +66,28 @@ fn multipart(content: &[u8]) -> Vec<u8> {
          Content-Type: application/octet-stream\r\n\r\n"
     )
     .into_bytes();
-    body.extend_from_slice(content);
-    body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
-    body
+    let tail = format!("\r\n--{BOUNDARY}--\r\n").into_bytes();
+
+    let chunk_len = CHUNK.min(size).max(1);
+    let (full_chunks, remainder) = (size / chunk_len, size % chunk_len);
+    let chunk = Bytes::from(vec![0_u8; chunk_len]);
+    let mut parts = vec![Bytes::from(head)];
+    parts.extend((0..full_chunks).map(|_| chunk.clone()));
+    if remainder > 0 {
+        parts.push(Bytes::from(vec![0_u8; remainder]));
+    }
+    parts.push(Bytes::from(tail));
+
+    Body::from_stream(futures_util::stream::iter(parts).map(Ok::<_, std::io::Error>))
 }
 
-async fn upload(router: Router, content: &[u8]) -> (StatusCode, serde_json::Value) {
+async fn upload(router: Router, file_size: usize) -> (StatusCode, serde_json::Value) {
     let request = Request::post("/api/computer/upload-files")
         .header(
             "content-type",
             format!("multipart/form-data; boundary={BOUNDARY}"),
         )
-        .body(Body::from(multipart(content)))
+        .body(multipart_body(file_size))
         .expect("build upload request");
     let response = router
         .oneshot(request)
@@ -116,7 +131,7 @@ async fn upload_above_the_agent_body_limit_reaches_the_file_server() {
     let router = router_with_file_server(root.path(), default_limit).await;
 
     let size = AGENT_BODY_LIMIT_BYTES + 1;
-    let (status, json) = upload(router, &vec![0_u8; size]).await;
+    let (status, json) = upload(router, size).await;
 
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json["successCount"], 1, "{json}");
@@ -130,7 +145,7 @@ async fn file_routes_answer_with_the_file_server_limit() {
     let root = tempfile::tempdir().expect("temp root");
     let router = router_with_file_server(root.path(), 16).await;
 
-    let (status, json) = upload(router, &[0_u8; 17]).await;
+    let (status, json) = upload(router, 17).await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     assert!(
@@ -142,23 +157,45 @@ async fn file_routes_answer_with_the_file_server_limit() {
     assert_eq!(stored_file_size(root.path(), FILE_PATH), None);
 }
 
+/// 向 `path` 发一个声明长度为 `content_length` 的 POST；请求体只有两个字节，够走到
+/// 读取 body 的提取器即可。
+async fn declared_body_status(router: &Router, path: &str, content_length: usize) -> StatusCode {
+    let request = Request::post(path)
+        .header("content-type", "application/json")
+        .header("content-length", content_length.to_string())
+        .body(Body::from("{}"))
+        .expect("build request");
+    router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router serves the request")
+        .status()
+}
+
+#[test]
+fn agent_body_limit_is_two_hundred_mebibytes() {
+    assert_eq!(AGENT_BODY_LIMIT_BYTES, 200 * 1024 * 1024);
+}
+
 #[tokio::test]
 async fn agent_json_routes_keep_their_body_limit() {
     let root = tempfile::tempdir().expect("temp root");
     let router = create_router_with_file_server(test_state(root.path()), Router::new());
 
     for path in ["/computer/chat", "/devcomputer/chat", "/chat"] {
-        let request = Request::post(path)
-            .header("content-type", "application/json")
-            .header("content-length", (AGENT_BODY_LIMIT_BYTES + 1).to_string())
-            .body(Body::from("{}"))
-            .expect("build request");
-        let response = router
-            .clone()
-            .oneshot(request)
-            .await
-            .expect("router serves the request");
+        let at_limit = declared_body_status(&router, path, AGENT_BODY_LIMIT_BYTES).await;
+        assert_ne!(
+            at_limit,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{path}: a body at the limit passes the layer"
+        );
 
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        let above_limit = declared_body_status(&router, path, AGENT_BODY_LIMIT_BYTES + 1).await;
+        assert_eq!(
+            above_limit,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{path}: a body above the limit is rejected"
+        );
     }
 }

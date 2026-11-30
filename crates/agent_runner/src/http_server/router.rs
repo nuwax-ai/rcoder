@@ -96,7 +96,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
 }
 
 /// agent_runner 自身接口（chat/status 等 JSON 请求体）的请求体上限。
-const AGENT_BODY_LIMIT_BYTES: usize = 50 * 1024 * 1024;
+const AGENT_BODY_LIMIT_BYTES: usize = 200 * 1024 * 1024;
 
 fn create_router_with_file_server(state: Arc<AppState>, file_server_routes: Router) -> Router {
     use super::handlers::{
