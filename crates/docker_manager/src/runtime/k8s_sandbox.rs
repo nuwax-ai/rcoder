@@ -7,10 +7,13 @@
 //! 会被 kubelet floor 拒绝，实测结论，见 build_config/e2b-sandbox/ENDPOINTS.md §7）。
 //! RuntimeClass（如 kata-clh-runtime-rs）由模板规格透传；模板不可用应在注册表
 //! 层拒绝，而非静默回退 runc。
+//!
+//! 两种沙箱各有一套 runtime profile（[`SandboxRuntime`]），在代码里定义、不从配置读：
 
 use k8s_openapi::api::core::v1::{
-    Container, ContainerPort, PersistentVolumeClaim, PersistentVolumeClaimSpec, Pod,
-    PodSecurityContext, PodSpec, ResourceRequirements, SeccompProfile, Volume, VolumeMount,
+    Capabilities, Container, ContainerPort, PersistentVolumeClaim, PersistentVolumeClaimSpec, Pod,
+    PodCondition, PodSecurityContext, PodSpec, ResourceRequirements, SeccompProfile,
+    SecurityContext, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::{Api, Client, api::ObjectMeta};
@@ -24,7 +27,29 @@ fn err(context: &str, source: impl std::fmt::Display) -> SandboxK8sError {
     SandboxK8sError(format!("{context}: {source}"))
 }
 
+/// execd（OpenSandbox 沙箱里的守护进程）的端口。
+pub const EXECD_PORT: i32 = 44772;
+/// execd 从这个环境变量读访问令牌的 sha256 校验子（值形如 `sha256:<hex>`）。
+const EXECD_ACCESS_TOKEN_ENV: &str = "EXECD_ACCESS_TOKEN";
+const EXECD_TOKEN_HASH_PREFIX: &str = "sha256:";
+/// 标记 Pod 属于哪套沙箱协议；两种沙箱共用一个命名空间时靠它区分。
+const PROTOCOL_LABEL: &str = "sandbox-protocol";
+
+/// 沙箱里守护进程的种类。决定容器名、端口、标签与安全态势。
+#[derive(Debug, Clone)]
+pub enum SandboxRuntime {
+    /// E2B：envd。身份与 capability 交给镜像，见 [`sandbox_pod`] 里的说明。
+    EnvD { port: i32 },
+    /// OpenSandbox：execd 以 uid 1000、零 capability 运行。Pod 里只放访问令牌的 sha256 校验子
+    /// （`EXECD_ACCESS_TOKEN=sha256:<hex>`，execd release-1.3.0-rc.4 起支持）；明文令牌只在 rcoder
+    /// 手里，不出现在 Pod 规格里。
+    /// 整个 Pod 里没有 root 进程——沙箱内进程与 execd 同身份，隔离靠"谁都没有特权"
+    /// 加 execd 自身的 non-dumpable 与 seccomp 底座（P0 在 runc 与 Kata 上实测）。
+    ExecD { access_token_hash: String },
+}
+
 /// 裸沙箱 Pod 的创建参数（由引擎服务从模板规格+请求组装）。
+#[derive(Debug, Clone)]
 pub struct SandboxPodParams {
     pub name: String,
     pub image: String,
@@ -32,13 +57,16 @@ pub struct SandboxPodParams {
     pub runtime_class: Option<String>,
     pub cpu_millicores: i64,
     pub memory_mib: i64,
-    pub envd_port: i32,
+    pub runtime: SandboxRuntime,
     /// Pod 最长存活秒数（activeDeadlineSeconds，不可续期的硬顶）。
     pub max_lifetime_seconds: i64,
-    /// 透传给 envd 进程的容器级环境（M1 通常为空；进程 env 走 envd /init）。
+    /// 透传给守护进程的容器级环境（通常为空；租户的进程 env 不进 Pod）。
     pub env: Vec<(String, String)>,
     /// 卷挂载：(PVC 名称, 容器内挂载路径)。
     pub volume_mounts: Vec<(String, String)>,
+    /// 温池实例的低优先级类；冷启动与用户 Pod 为 None。PriorityClass 必须预先存在，
+    /// 且 rcoder 的 ServiceAccount 要有 `use` 权限，否则 API server 拒绝创建。
+    pub priority_class_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +76,24 @@ pub struct SandboxPodStatus {
     pub pod_uid: Option<String>,
     /// Pod startTime（Unix 秒）；温池认领换算 activeDeadline 用。
     pub start_time_unix: Option<i64>,
+    /// 调度器放不下时的说明（`PodScheduled=False` / `Unschedulable`）；已调度或未上报为 `None`。
+    pub unschedulable: Option<String>,
+}
+
+/// 从 Pod 条件里取"调度不上"的说明（`PodScheduled=False` / `Unschedulable`）。
+/// 条件命中但没有 message 时也给一个固定说明：调用方靠 `Some` 判定"调度不上"。
+fn unschedulable_message(conditions: Option<&[PodCondition]>) -> Option<String> {
+    let condition = conditions?.iter().find(|condition| {
+        condition.type_ == "PodScheduled"
+            && condition.status == "False"
+            && condition.reason.as_deref() == Some("Unschedulable")
+    })?;
+    Some(
+        condition
+            .message
+            .clone()
+            .unwrap_or_else(|| "Unschedulable".to_string()),
+    )
 }
 
 pub struct SandboxK8s {
@@ -57,6 +103,46 @@ pub struct SandboxK8s {
 
 /// 组装裸沙箱 Pod（纯函数，便于单测；创建见 [`SandboxK8s::create_pod`]）。
 fn sandbox_pod(params: &SandboxPodParams) -> Pod {
+    let (app_label, id_label, container_name, port_name, port, container_env, container_security) =
+        match &params.runtime {
+            SandboxRuntime::EnvD { port } => (
+                "e2b-sandbox",
+                "e2b-sandbox-id",
+                "envd",
+                "envd",
+                *port,
+                params.env.clone(),
+                None,
+            ),
+            SandboxRuntime::ExecD { access_token_hash } => (
+                "opensandbox-sandbox",
+                "opensandbox-sandbox-id",
+                "execd",
+                "execd",
+                EXECD_PORT,
+                [
+                    params.env.clone(),
+                    vec![(
+                        EXECD_ACCESS_TOKEN_ENV.to_string(),
+                        format!("{EXECD_TOKEN_HASH_PREFIX}{access_token_hash}"),
+                    )],
+                ]
+                .concat(),
+                Some(SecurityContext {
+                    allow_privilege_escalation: Some(false),
+                    capabilities: Some(Capabilities {
+                        drop: Some(vec!["ALL".to_string()]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            ),
+        };
+    let protocol = match params.runtime {
+        SandboxRuntime::EnvD { .. } => "e2b",
+        SandboxRuntime::ExecD { .. } => "opensandbox",
+    };
+    let is_execd = matches!(params.runtime, SandboxRuntime::ExecD { .. });
     let cpu = format!("{}m", params.cpu_millicores);
     let memory = format!("{}Mi", params.memory_mib);
     // Guaranteed：requests 与 limits 严格同值。
@@ -72,15 +158,16 @@ fn sandbox_pod(params: &SandboxPodParams) -> Pod {
         ..Default::default()
     };
     let container = Container {
-        name: "envd".to_string(),
+        name: container_name.to_string(),
         image: Some(params.image.clone()),
         image_pull_policy: Some("IfNotPresent".to_string()),
         ports: Some(vec![ContainerPort {
-            container_port: params.envd_port,
+            container_port: port,
             protocol: Some("TCP".to_string()),
-            name: Some("envd".to_string()),
+            name: Some(port_name.to_string()),
             ..Default::default()
         }]),
+        security_context: container_security,
         resources: Some(resources),
         volume_mounts: if params.volume_mounts.is_empty() {
             None
@@ -103,8 +190,7 @@ fn sandbox_pod(params: &SandboxPodParams) -> Pod {
             )
         },
         env: Some(
-            params
-                .env
+            container_env
                 .iter()
                 .map(|(key, value)| k8s_openapi::api::core::v1::EnvVar {
                     name: key.clone(),
@@ -140,6 +226,7 @@ fn sandbox_pod(params: &SandboxPodParams) -> Pod {
         },
         containers: vec![container],
         runtime_class_name: params.runtime_class.clone(),
+        priority_class_name: params.priority_class_name.clone(),
         active_deadline_seconds: Some(params.max_lifetime_seconds),
         restart_policy: Some("Never".to_string()),
         // 沙箱里跑的是调用方的任意代码。rcoder 的 ServiceAccount 对 secrets、
@@ -148,14 +235,18 @@ fn sandbox_pod(params: &SandboxPodParams) -> Pod {
         // 全部操作由 rcoder 在外部完成），关掉。
         automount_service_account_token: Some(false),
         // seccomp：显式取 RuntimeDefault（K8s ≥1.27 未指定时的默认值），不依赖
-        // 集群版本。其余加固项**有意不加**：runAsNonRoot / drop ALL capabilities /
-        // allowPrivilegeEscalation=false 会破坏沙箱镜像里以 root 启动、或依赖
-        // sudo 的常见用法，属于产品取舍，不在加固时顺手打开。
+        // 集群版本。
         security_context: Some(PodSecurityContext {
             seccomp_profile: Some(SeccompProfile {
                 type_: "RuntimeDefault".to_string(),
                 localhost_profile: None,
             }),
+            // E2B 的其余加固项**有意不加**：runAsNonRoot / drop ALL capabilities 会破坏
+            // 沙箱镜像里以 root 启动、或依赖 sudo 的常见用法，属于产品取舍。
+            // OpenSandbox 的镜像与 execd 本来就按非 root 运行，整个 Pod 固定为 uid 1000。
+            run_as_user: is_execd.then_some(1000),
+            run_as_group: is_execd.then_some(1000),
+            run_as_non_root: is_execd.then_some(true),
             ..Default::default()
         }),
         ..Default::default()
@@ -164,8 +255,9 @@ fn sandbox_pod(params: &SandboxPodParams) -> Pod {
         metadata: ObjectMeta {
             name: Some(params.name.clone()),
             labels: Some(std::collections::BTreeMap::from([
-                ("app".to_string(), "e2b-sandbox".to_string()),
-                ("e2b-sandbox-id".to_string(), params.name.clone()),
+                ("app".to_string(), app_label.to_string()),
+                (id_label.to_string(), params.name.clone()),
+                (PROTOCOL_LABEL.to_string(), protocol.to_string()),
             ])),
             ..Default::default()
         },
@@ -199,6 +291,11 @@ impl SandboxK8s {
 
     pub fn namespace(&self) -> &str {
         &self.namespace
+    }
+
+    /// 诊断读取（日志、事件）在 [`super::k8s_sandbox_diagnostics`] 里，经这里拿 client 与 namespace。
+    pub(super) fn api_handle(&self) -> (&Client, &str) {
+        (&self.client, &self.namespace)
     }
 
     /// 创建 CephFS PVC（RWX，多沙箱可并发挂载）。
@@ -326,6 +423,10 @@ impl SandboxK8s {
                     .as_ref()
                     .and_then(|status| status.start_time.as_ref())
                     .map(|time| time.0.as_second()),
+                unschedulable: pod
+                    .status
+                    .as_ref()
+                    .and_then(|status| unschedulable_message(status.conditions.as_deref())),
             })),
             Err(kube::Error::Api(response)) if response.code == 404 => Ok(None),
             Err(error) => Err(err("get pod", error)),
@@ -375,10 +476,21 @@ mod tests {
             runtime_class: None,
             cpu_millicores: 1000,
             memory_mib: 1024,
-            envd_port: 49983,
+            runtime: SandboxRuntime::EnvD { port: 49983 },
             max_lifetime_seconds: 300,
             env: Vec::new(),
             volume_mounts: Vec::new(),
+            priority_class_name: None,
+        }
+    }
+
+    fn execd_params() -> SandboxPodParams {
+        SandboxPodParams {
+            image: "opensandbox-sandbox:test".to_string(),
+            runtime: SandboxRuntime::ExecD {
+                access_token_hash: "0123456789abcdef".repeat(4),
+            },
+            ..params()
         }
     }
 
@@ -444,5 +556,197 @@ mod tests {
             resources.requests, resources.limits,
             "Guaranteed：requests 与 limits 严格同值"
         );
+    }
+
+    #[test]
+    fn sandbox_pod_carries_the_protocol_label() {
+        let label = |pod: &Pod| {
+            pod.metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get("sandbox-protocol").cloned())
+        };
+        assert_eq!(label(&sandbox_pod(&params())).as_deref(), Some("e2b"));
+        assert_eq!(
+            label(&sandbox_pod(&execd_params())).as_deref(),
+            Some("opensandbox")
+        );
+    }
+
+    /// OpenSandbox 沙箱：整个 Pod 以 uid 1000、零 capability 运行，令牌只经环境变量交给 execd。
+    /// 这份姿态与 P0 在 runc 与 Kata 上实测过的 Pod 清单一致。
+    #[test]
+    fn opensandbox_pod_runs_execd_unprivileged_with_only_the_token_env() {
+        let pod = sandbox_pod(&execd_params());
+        assert_eq!(pod.metadata.name.as_deref(), Some("sbx-test"));
+        let labels = pod.metadata.labels.as_ref().expect("labels");
+        assert_eq!(
+            labels.get("app").map(String::as_str),
+            Some("opensandbox-sandbox")
+        );
+        assert_eq!(
+            labels.get("opensandbox-sandbox-id").map(String::as_str),
+            Some("sbx-test")
+        );
+        assert!(labels.get("e2b-sandbox-id").is_none());
+
+        let spec = pod.spec.expect("pod spec");
+        assert_eq!(spec.automount_service_account_token, Some(false));
+        assert_eq!(spec.active_deadline_seconds, Some(300));
+        let pod_context = spec.security_context.expect("pod security context");
+        assert_eq!(pod_context.run_as_user, Some(1000));
+        assert_eq!(pod_context.run_as_group, Some(1000));
+        assert_eq!(pod_context.run_as_non_root, Some(true));
+        assert_eq!(
+            pod_context.seccomp_profile.map(|profile| profile.type_),
+            Some("RuntimeDefault".to_string())
+        );
+
+        let container = &spec.containers[0];
+        assert_eq!(container.name, "execd");
+        assert_eq!(container.image.as_deref(), Some("opensandbox-sandbox:test"));
+        let port = &container.ports.as_ref().expect("ports")[0];
+        assert_eq!(
+            (port.name.as_deref(), port.container_port),
+            (Some("execd"), 44772)
+        );
+        let container_context = container
+            .security_context
+            .as_ref()
+            .expect("container security context");
+        assert_eq!(container_context.allow_privilege_escalation, Some(false));
+        assert_eq!(
+            container_context
+                .capabilities
+                .as_ref()
+                .and_then(|capabilities| capabilities.drop.clone()),
+            Some(vec!["ALL".to_string()])
+        );
+        let env: Vec<(&str, &str)> = container
+            .env
+            .iter()
+            .flatten()
+            .filter_map(|var| var.value.as_deref().map(|value| (var.name.as_str(), value)))
+            .collect();
+        // Pod 规格里只有令牌的 sha256 校验子，没有明文
+        assert_eq!(
+            env,
+            [(
+                "EXECD_ACCESS_TOKEN",
+                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            )]
+        );
+        let resources = container.resources.as_ref().expect("resources");
+        assert_eq!(resources.requests, resources.limits);
+    }
+
+    #[test]
+    fn sandbox_pod_sets_the_requested_priority_class() {
+        let params = SandboxPodParams {
+            priority_class_name: Some("nuwax-warm-pool".to_string()),
+            ..params()
+        };
+        let spec = sandbox_pod(&params).spec.expect("pod spec");
+        assert_eq!(spec.priority_class_name.as_deref(), Some("nuwax-warm-pool"));
+    }
+
+    #[test]
+    fn sandbox_pod_omits_the_priority_class_when_not_requested() {
+        let spec = sandbox_pod(&params()).spec.expect("pod spec");
+        assert!(spec.priority_class_name.is_none());
+    }
+
+    #[test]
+    fn opensandbox_pod_keeps_extra_container_env() {
+        let params = SandboxPodParams {
+            env: vec![("TZ".to_string(), "UTC".to_string())],
+            ..execd_params()
+        };
+        let spec = sandbox_pod(&params).spec.expect("pod spec");
+        let names: Vec<&str> = spec.containers[0]
+            .env
+            .iter()
+            .flatten()
+            .map(|var| var.name.as_str())
+            .collect();
+        assert_eq!(names, ["TZ", "EXECD_ACCESS_TOKEN"]);
+    }
+
+    fn condition(
+        kind: &str,
+        status: &str,
+        reason: Option<&str>,
+        message: Option<&str>,
+    ) -> PodCondition {
+        PodCondition {
+            type_: kind.to_string(),
+            status: status.to_string(),
+            reason: reason.map(str::to_string),
+            message: message.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unschedulable_is_reported_only_for_the_scheduling_condition() {
+        let message = unschedulable_message(Some(&[condition(
+            "PodScheduled",
+            "False",
+            Some("Unschedulable"),
+            Some("0/3 nodes are available: 3 Insufficient cpu."),
+        )]));
+        assert_eq!(
+            message.as_deref(),
+            Some("0/3 nodes are available: 3 Insufficient cpu.")
+        );
+        // 已调度、或别的条件为 False（如 readiness 还没过）都不算调度不上
+        assert!(
+            unschedulable_message(Some(&[condition("PodScheduled", "True", None, None)])).is_none()
+        );
+        assert!(
+            unschedulable_message(Some(&[condition(
+                "Ready",
+                "False",
+                Some("ContainersNotReady"),
+                None
+            )]))
+            .is_none()
+        );
+        assert!(unschedulable_message(None).is_none());
+    }
+
+    #[test]
+    fn unschedulable_without_a_message_is_still_reported() {
+        let message = unschedulable_message(Some(&[condition(
+            "PodScheduled",
+            "False",
+            Some("Unschedulable"),
+            None,
+        )]));
+        assert!(message.is_some(), "条件命中就必须报，不能当成正常等待");
+    }
+    /// 引入 runtime profile 之前 E2B 沙箱 Pod 的完整清单（带 Kata、一个卷、一个环境变量）。
+    /// 引入之后 E2B 的 Pod 只多一个标签 `sandbox-protocol=e2b`，其余逐字节不变。
+    #[test]
+    fn e2b_pod_matches_the_pre_profile_manifest_except_the_protocol_label() {
+        let expected: serde_json::Value = serde_json::from_str(r#"{"apiVersion":"v1","kind":"Pod","metadata":{"labels":{"app":"e2b-sandbox","e2b-sandbox-id":"sbx-test"},"name":"sbx-test"},"spec":{"activeDeadlineSeconds":300,"automountServiceAccountToken":false,"containers":[{"env":[{"name":"TZ","value":"UTC"}],"image":"envd:test","imagePullPolicy":"IfNotPresent","name":"envd","ports":[{"containerPort":49983,"name":"envd","protocol":"TCP"}],"resources":{"limits":{"cpu":"1000m","memory":"1024Mi"},"requests":{"cpu":"1000m","memory":"1024Mi"}},"volumeMounts":[{"mountPath":"/data","name":"vol-abc"}]}],"restartPolicy":"Never","runtimeClassName":"kata-clh-runtime-rs","securityContext":{"seccompProfile":{"type":"RuntimeDefault"}},"volumes":[{"name":"vol-abc","persistentVolumeClaim":{"claimName":"e2b-vol-abc"}}]}}"#).expect("pre-profile manifest");
+        let pod = sandbox_pod(&SandboxPodParams {
+            name: "sbx-test".to_string(),
+            image: "envd:test".to_string(),
+            runtime_class: Some("kata-clh-runtime-rs".to_string()),
+            cpu_millicores: 1000,
+            memory_mib: 1024,
+            runtime: SandboxRuntime::EnvD { port: 49983 },
+            max_lifetime_seconds: 300,
+            env: vec![("TZ".to_string(), "UTC".to_string())],
+            volume_mounts: vec![("e2b-vol-abc".to_string(), "/data".to_string())],
+            priority_class_name: None,
+        });
+        let mut actual = serde_json::to_value(&pod).expect("pod json");
+        let labels = actual["metadata"]["labels"]
+            .as_object_mut()
+            .expect("labels");
+        assert_eq!(labels.remove("sandbox-protocol"), Some("e2b".into()));
+        assert_eq!(actual, expected);
     }
 }

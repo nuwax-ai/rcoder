@@ -1,17 +1,18 @@
-//! E2B 兼容沙箱门面 handler（feature `kubernetes`）。
+//! E2B 兼容沙箱门面的控制面 handler 与 wire DTO。
 //!
 //! wire DTO 的字段名与 E2B SDK 期望严格一致（camelCase + ID 大写，如
-//! `sandboxID/envdVersion`）；鉴权由 router/sandbox.rs 的 e2b key 中间件
-//! 完成（`Extension<SandboxApiKeyRecord>`），数据面走 middleware/sandbox_guard。
+//! `sandboxID/envdVersion`）；鉴权由 [`crate::routes`] 的 e2b key 中间件
+//! 完成（`Extension<SandboxPrincipal>`），数据面在 [`crate::guard`]。
+//! handler 只经门面契约（`shared_types::sandbox` 的窄 trait）接触核心。
 use axum::Extension;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use shared_types::sandbox::{SandboxApiKeyRecord, SandboxInstanceRecord, SandboxInstanceState};
-use std::sync::Arc;
+use shared_types::request_locale::from_headers;
+use shared_types::sandbox::{SandboxApiError, SandboxInstanceState, SandboxPrincipal, SandboxView};
+use utoipa::ToSchema;
 
-use crate::router::sandbox::SandboxDeps;
-use rcoder_engine::service::sandbox_manager::{CreateOutcome, SandboxApiError, SandboxManager};
+use crate::routes::SandboxDeps;
 
 fn wire_error(error: SandboxApiError, locale: &str) -> Response {
     let status = match &error {
@@ -36,11 +37,14 @@ fn wire_error(error: SandboxApiError, locale: &str) -> Response {
         }
         other => other.to_string(),
     };
-    let body = serde_json::json!({
-        "code": status.as_u16(),
-        "message": message,
-    });
-    (status, axum::Json(body)).into_response()
+    (
+        status,
+        axum::Json(ErrorBody {
+            code: status.as_u16(),
+            message,
+        }),
+    )
+        .into_response()
 }
 
 fn rfc3339(micros: i64) -> String {
@@ -49,109 +53,134 @@ fn rfc3339(micros: i64) -> String {
         .unwrap_or_default()
 }
 
+/// 门面的错误体。
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct ErrorBody {
+    /// HTTP 状态码。
+    pub code: u16,
+    /// 按错误码与 `Accept-Language` 解析的说明；不带错误码的错误是英文原文。
+    pub message: String,
+}
+
 // E2B 兼容线格式：字段名与官方 API 的 camelCase 保持一致，不做 snake_case 改写。
+/// 创建沙箱的请求体。
 #[allow(non_snake_case)]
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, ToSchema)]
 pub struct CreateSandboxBody {
+    /// 模板 id；缺省为 `base`。也接受别名 `template` / `templateId`。
     #[serde(rename = "templateID", alias = "template", alias = "templateId")]
     pub template: Option<String>,
+    /// 存活 TTL（秒）；缺省用模板默认值，上限取模板与配置中较小者。
     pub timeout: Option<i64>,
+    /// 注入沙箱的环境变量；非字符串的值按 JSON 文本作为变量值。
     #[serde(default)]
+    #[schema(value_type = Object)]
     pub envVars: Option<serde_json::Map<String, serde_json::Value>>,
+    /// 原样保存、查询时回显的元数据。
+    #[schema(value_type = Object)]
     pub metadata: Option<serde_json::Value>,
+    /// 卷挂载，两种形态都接受：`[{"name": "<卷名>", "path": "<挂载点>"}]` 或 `{"<挂载点>": "<卷名>" | {"name": "<卷名>"}}`。
+    /// 形态不对直接报 400，不会静默丢弃。
     #[serde(default)]
+    #[schema(value_type = Object)]
     pub volumeMounts: Option<serde_json::Value>,
 }
 
 // E2B 兼容线格式：字段名与官方 API 的 camelCase 保持一致，不做 snake_case 改写。
+/// 沙箱的线格式。
 #[allow(non_snake_case)]
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, ToSchema)]
 pub struct SandboxWire {
     pub sandboxID: String,
     pub templateID: String,
+    /// 创建响应里是沙箱 id 的前 8 位，其余响应里是 `query`。
     pub clientID: String,
     pub envdVersion: String,
+    /// 明文 envd 访问令牌；列表里为空串。
     pub envdAccessToken: String,
+    /// 官方 wire 里是独立签发的令牌；本实现没有等价物，恒为空串。
     pub trafficAccessToken: String,
+    /// 数据面的对外地址（配置里的 `public_domain`）。
     pub domain: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
     pub metadata: Option<serde_json::Value>,
+    /// RFC3339。
     pub startedAt: String,
+    /// 当前到期时刻（RFC3339）；尚未设置时省略。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endAt: Option<String>,
+    /// CPU 核数；创建响应里省略。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpuCount: Option<i64>,
+    /// 内存（MiB）；创建响应里省略。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memoryMB: Option<i64>,
+    /// `running` 或内部状态名；创建响应里省略。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn wire_from_record(
-    record: &SandboxInstanceRecord,
+/// 模板的线格式。
+#[allow(non_snake_case)]
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct TemplateWire {
+    pub templateID: String,
+    /// 显示名；未设置时为空串。
+    pub name: String,
+    /// 恒为空数组（未实现公开配置）。
+    pub publicConfigs: Vec<serde_json::Value>,
+}
+
+fn wire_from_view(
+    sandbox: &SandboxView,
     token: String,
     client_id: String,
     domain: &str,
 ) -> SandboxWire {
     SandboxWire {
-        sandboxID: record.sandbox_id.clone(),
-        templateID: record.template_id.clone(),
+        sandboxID: sandbox.sandbox_id.clone(),
+        templateID: sandbox.template_id.clone(),
         clientID: client_id,
-        envdVersion: record.envd_version.clone(),
+        envdVersion: sandbox.daemon_version.clone(),
         envdAccessToken: token,
         // 官方 wire 的 trafficAccessToken 是独立签发的令牌；我们没有等价物，
         // 也不得把存储的 token_hash 前缀当令牌回传（哈希片段泄露）。
         trafficAccessToken: String::new(),
         domain: domain.to_string(),
-        metadata: record
+        metadata: sandbox
             .metadata
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok()),
-        startedAt: rfc3339(record.created_at_us),
-        endAt: record.expires_at_us.map(rfc3339),
+        startedAt: rfc3339(sandbox.created_at_us),
+        endAt: sandbox.expires_at_us.map(rfc3339),
         cpuCount: None,
         memoryMB: None,
         state: None,
     }
 }
 
-fn detail_wire(
-    manager: &SandboxManager,
-    record: &SandboxInstanceRecord,
-    domain: &str,
-) -> SandboxWire {
-    let token = manager
-        .decrypt_token(record)
-        .unwrap_or_else(|_| String::new());
-    let mut wire = wire_from_record(record, token, "query".to_string(), domain);
-    wire.cpuCount = Some((record.cpu_millicores / 1000).max(1));
-    wire.memoryMB = Some(record.memory_mib);
-    wire.state = Some(if record.desired_state == SandboxInstanceState::Ready {
+fn detail_wire(sandbox: &SandboxView, token: String, domain: &str) -> SandboxWire {
+    let mut wire = wire_from_view(sandbox, token, "query".to_string(), domain);
+    wire.cpuCount = Some((sandbox.cpu_millicores / 1000).max(1));
+    wire.memoryMB = Some(sandbox.memory_mib);
+    wire.state = Some(if sandbox.state == SandboxInstanceState::Ready {
         "running".to_string()
     } else {
-        record.desired_state.as_str().to_string()
+        sandbox.state.as_str().to_string()
     });
     wire
 }
 
-fn domain_of(manager: &SandboxManager) -> String {
-    manager.public_domain().to_string()
-}
-
-// Err 载荷是 axum Response（≥128 字节）：handler 内以 Result<_, Response> 表达
-// 短路响应是 axum 惯用形态，装箱会扩散到所有调用点。
-#[allow(clippy::result_large_err)]
-async fn manager_of(deps: &SandboxDeps, locale: &str) -> Result<Arc<SandboxManager>, Response> {
-    deps.manager().ok_or_else(|| {
-        wire_error(
-            SandboxApiError::Unavailable(shared_types::error_codes::get_error_message(
-                shared_types::error_codes::ERR_E2B_NOT_ENABLED,
-                locale,
-            )),
+/// 门面未启用（kubernetes feature 关闭，或 e2b_sandbox.enabled=false）时的统一响应。
+fn not_enabled(locale: &str) -> Response {
+    wire_error(
+        SandboxApiError::Unavailable(shared_types::error_codes::get_error_message(
+            shared_types::error_codes::ERR_E2B_NOT_ENABLED,
             locale,
-        )
-    })
+        )),
+        locale,
+    )
 }
 
 /// 解析 `volumeMounts`（两种 wire 形态）→ 挂载清单。Err 载荷是错误码。
@@ -239,21 +268,44 @@ fn parse_idempotency_key(headers: &axum::http::HeaderMap) -> Result<Option<Strin
     Ok(Some(value.to_string()))
 }
 
+/// 创建沙箱
+///
+/// 同步等到 Pod 就绪、envd 初始化完成后才返回；带同一个 `Idempotency-Key` 的重试返回已有实例。
+/// `POST /sandboxes` 是同一路由的别名。
+#[utoipa::path(
+    post,
+    path = "/v2/sandboxes",
+    tag = "e2b-sandbox",
+    operation_id = "e2b_create_sandbox",
+    params(
+        ("X-API-Key" = String, Header, description = "e2b API key（与 rcoder 服务级 key 不混用）"),
+        ("Idempotency-Key" = Option<String>, Header, description = "幂等键，1–255 字符；头存在但不合规时回 400"),
+    ),
+    request_body = CreateSandboxBody,
+    responses(
+        (status = 200, description = "创建成功，或幂等命中已有实例", body = SandboxWire),
+        (status = 400, description = "模板名为空、volumeMounts 形态不对、Idempotency-Key 不合规，或 TTL 不合法 / 超过上限 / 模板不存在", body = ErrorBody),
+        (status = 401, description = "缺少或无效的 X-API-Key，或门面未启用", body = ErrorBody),
+        (status = 409, description = "同一幂等键的创建还在进行中，稍后重试", body = ErrorBody),
+        (status = 415, description = "Content-Type 不是 application/json（纯文本）", body = String),
+        (status = 422, description = "请求体不是合法的 JSON，或字段类型对不上（纯文本）", body = String),
+        (status = 500, description = "创建失败（调度、拉镜像、envd 初始化、存储）；内部细节不外泄", body = ErrorBody),
+    )
+)]
 pub async fn create_sandbox(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<CreateSandboxBody>,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let locale = from_headers(&headers);
+    let Some(e2b) = deps.e2b() else {
+        return not_enabled(locale);
     };
     let template = match body.template.clone().or_else(|| Some("base".to_string())) {
         Some(template) if !template.is_empty() => template,
         _ => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             return wire_error(
                 SandboxApiError::InvalidCode(shared_types::error_codes::ERR_E2B_TEMPLATE_REQUIRED),
                 locale,
@@ -291,73 +343,103 @@ pub async fn create_sandbox(
         volume_mounts,
         idempotency_key,
     };
-    match manager.create(&key, &params).await {
-        Ok(CreateOutcome { record, token }) => {
-            let wire = wire_from_record(
-                &record,
-                token,
-                record.sandbox_id[..8].to_string(),
-                &domain_of(&manager),
+    match e2b.create(&principal, &params).await {
+        Ok(detail) => {
+            let wire = wire_from_view(
+                &detail.sandbox,
+                detail.envd_access_token,
+                detail.sandbox.sandbox_id[..8].to_string(),
+                &deps.public_domain,
             );
             (StatusCode::OK, axum::Json(wire)).into_response()
         }
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
 }
 
+/// 查询沙箱详情
+///
+/// 响应带明文 envd 访问令牌。已终态的实例按不存在处理。
+#[utoipa::path(
+    get,
+    path = "/sandboxes/{sandbox_id}",
+    tag = "e2b-sandbox",
+    operation_id = "e2b_get_sandbox",
+    params(("sandbox_id" = String, Path, description = "沙箱 id"), ("X-API-Key" = String, Header, description = "e2b API key（与 rcoder 服务级 key 不混用）"),),
+    responses(
+        (status = 200, description = "沙箱详情", body = SandboxWire),
+        (status = 401, description = "缺少或无效的 X-API-Key，或门面未启用", body = ErrorBody),
+        (status = 404, description = "沙箱不存在、已销毁，或不属于当前 key 的租户", body = ErrorBody),
+        (status = 500, description = "核心或运行时不可用；内部细节不外泄", body = ErrorBody),
+    )
+)]
 pub async fn get_sandbox(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
     Path(sandbox_id): Path<String>,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let locale = from_headers(&headers);
+    let Some(e2b) = deps.e2b() else {
+        return not_enabled(locale);
     };
-    match manager.get(&key, &sandbox_id).await {
-        Ok(record) => {
-            let wire = detail_wire(&manager, &record, &domain_of(&manager));
+    match e2b.get(&principal, &sandbox_id).await {
+        Ok(detail) => {
+            let wire = detail_wire(
+                &detail.sandbox,
+                detail.envd_access_token,
+                &deps.public_domain,
+            );
             (StatusCode::OK, axum::Json(wire)).into_response()
         }
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
 }
 
+/// 列出当前租户的沙箱
+///
+/// 返回数组。不读 `state` / `limit` 等查询参数，固定最多 100 条非终态实例，条目不带访问令牌。
+#[utoipa::path(
+    get,
+    path = "/v2/sandboxes",
+    tag = "e2b-sandbox",
+    operation_id = "e2b_list_sandboxes",
+    params(("X-API-Key" = String, Header, description = "e2b API key（与 rcoder 服务级 key 不混用）"),),
+    responses(
+        (status = 200, description = "非终态实例，按创建时间倒序；条目的 envdAccessToken 为空串", body = Vec<SandboxWire>),
+        (status = 401, description = "缺少或无效的 X-API-Key，或门面未启用", body = ErrorBody),
+        (status = 500, description = "核心或运行时不可用；内部细节不外泄", body = ErrorBody),
+    )
+)]
 pub async fn list_sandboxes(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let locale = from_headers(&headers);
+    let Some(e2b) = deps.e2b() else {
+        return not_enabled(locale);
     };
     // M1: 无过滤参数；游标经 x-next-token 请求头（edvabe 同款）。
-    let records = match manager.list(&key, None, 100).await {
-        Ok(records) => records,
+    let views = match e2b.list(&principal).await {
+        Ok(views) => views,
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             return wire_error(error, locale);
         }
     };
-    let domain = domain_of(&manager);
-    let items: Vec<serde_json::Value> = records
+    // 列表不下发 token：投影本身不带，这里给空串。
+    let items: Vec<serde_json::Value> = views
         .iter()
-        .map(|record| {
-            let mut wire = detail_wire(&manager, record, &domain);
-            // 列表不泄露 token。
-            wire.envdAccessToken = String::new();
-            wire.trafficAccessToken = String::new();
+        .map(|view| {
+            let wire = detail_wire(view, String::new(), &deps.public_domain);
             serde_json::to_value(&wire).unwrap_or_default()
         })
         .collect();
@@ -365,119 +447,180 @@ pub async fn list_sandboxes(
     (StatusCode::OK, axum::Json(serde_json::Value::Array(items))).into_response()
 }
 
+/// 销毁沙箱
+///
+/// 幂等：对已销毁的沙箱重复调用仍返回 204。
+#[utoipa::path(
+    delete,
+    path = "/sandboxes/{sandbox_id}",
+    tag = "e2b-sandbox",
+    operation_id = "e2b_kill_sandbox",
+    params(("sandbox_id" = String, Path, description = "沙箱 id"), ("X-API-Key" = String, Header, description = "e2b API key（与 rcoder 服务级 key 不混用）"),),
+    responses(
+        (status = 204, description = "已销毁（或此前已销毁）"),
+        (status = 401, description = "缺少或无效的 X-API-Key，或门面未启用", body = ErrorBody),
+        (status = 404, description = "沙箱不存在，或不属于当前 key 的租户", body = ErrorBody),
+        (status = 500, description = "核心或运行时不可用；内部细节不外泄", body = ErrorBody),
+    )
+)]
 pub async fn kill_sandbox(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
     Path(sandbox_id): Path<String>,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let locale = from_headers(&headers);
+    let Some(control) = deps.control() else {
+        return not_enabled(locale);
     };
-    match manager.kill(&key, &sandbox_id).await {
+    match control.kill(&principal, &sandbox_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
+/// `POST /sandboxes/{id}/timeout` 的请求体。
+#[derive(Debug, serde::Deserialize, ToSchema)]
 pub struct TimeoutBody {
+    /// 从当前时刻起的存活秒数。
     pub timeout: i64,
 }
 
+/// 设置沙箱的存活时长
+///
+/// `timeout` 是从当前时刻起的秒数，只对 Ready 的实例有效；不能越过创建时定下的硬顶。
+#[utoipa::path(
+    post,
+    path = "/sandboxes/{sandbox_id}/timeout",
+    tag = "e2b-sandbox",
+    operation_id = "e2b_set_sandbox_timeout",
+    params(("sandbox_id" = String, Path, description = "沙箱 id"), ("X-API-Key" = String, Header, description = "e2b API key（与 rcoder 服务级 key 不混用）"),),
+    request_body = TimeoutBody,
+    responses(
+        (status = 204, description = "已更新到期时刻"),
+        (status = 400, description = "实例不是 Ready、秒数不合法、超过模板上限，或越过硬顶", body = ErrorBody),
+        (status = 401, description = "缺少或无效的 X-API-Key，或门面未启用", body = ErrorBody),
+        (status = 404, description = "沙箱不存在、已销毁，或不属于当前 key 的租户", body = ErrorBody),
+        (status = 409, description = "续期与回收 / 销毁反复冲突，稍后重试", body = ErrorBody),
+        (status = 422, description = "请求体不是合法的 JSON，或字段类型对不上（纯文本）", body = String),
+        (status = 500, description = "核心或运行时不可用；内部细节不外泄", body = ErrorBody),
+    )
+)]
 pub async fn set_timeout(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
     Path(sandbox_id): Path<String>,
     axum::Json(body): axum::Json<TimeoutBody>,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let locale = from_headers(&headers);
+    let Some(e2b) = deps.e2b() else {
+        return not_enabled(locale);
     };
-    match manager.set_timeout(&key, &sandbox_id, body.timeout).await {
+    match e2b.set_timeout(&principal, &sandbox_id, body.timeout).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
 }
 
+/// 连接沙箱
+///
+/// 只对 Ready 的实例成功，响应与详情相同。`POST /sandboxes/{id}/connect` 是同一路由的别名。
+#[utoipa::path(
+    post,
+    path = "/v2/sandboxes/{sandbox_id}/connect",
+    tag = "e2b-sandbox",
+    operation_id = "e2b_connect_sandbox",
+    params(("sandbox_id" = String, Path, description = "沙箱 id"), ("X-API-Key" = String, Header, description = "e2b API key（与 rcoder 服务级 key 不混用）"),),
+    responses(
+        (status = 200, description = "沙箱详情，带明文 envd 访问令牌", body = SandboxWire),
+        (status = 400, description = "实例尚未 Ready", body = ErrorBody),
+        (status = 401, description = "缺少或无效的 X-API-Key，或门面未启用", body = ErrorBody),
+        (status = 404, description = "沙箱不存在、已销毁，或不属于当前 key 的租户", body = ErrorBody),
+        (status = 500, description = "核心或运行时不可用；内部细节不外泄", body = ErrorBody),
+    )
+)]
 pub async fn connect_sandbox(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
     Path(sandbox_id): Path<String>,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let locale = from_headers(&headers);
+    let Some(e2b) = deps.e2b() else {
+        return not_enabled(locale);
     };
-    match manager.get(&key, &sandbox_id).await {
-        Ok(record) if record.desired_state == SandboxInstanceState::Ready => {
-            let wire = detail_wire(&manager, &record, &domain_of(&manager));
+    match e2b.connect(&principal, &sandbox_id).await {
+        Ok(detail) => {
+            let wire = detail_wire(
+                &detail.sandbox,
+                detail.envd_access_token,
+                &deps.public_domain,
+            );
             (StatusCode::OK, axum::Json(wire)).into_response()
         }
-        Ok(_) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-            wire_error(
-                SandboxApiError::InvalidCode(shared_types::error_codes::ERR_E2B_NOT_READY),
-                locale,
-            )
-        }
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
 }
 
+/// 列出模板
+#[utoipa::path(
+    get,
+    path = "/templates",
+    tag = "e2b-template",
+    operation_id = "e2b_list_templates",
+    params(("X-API-Key" = String, Header, description = "e2b API key（与 rcoder 服务级 key 不混用）"),),
+    responses(
+        (status = 200, description = "已启用的模板", body = Vec<TemplateWire>),
+        (status = 401, description = "缺少或无效的 X-API-Key，或门面未启用", body = ErrorBody),
+        (status = 500, description = "核心或运行时不可用；内部细节不外泄", body = ErrorBody),
+    )
+)]
 pub async fn list_templates(
     State(deps): State<SandboxDeps>,
-    Extension(_key): Extension<SandboxApiKeyRecord>,
+    Extension(_principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let locale = from_headers(&headers);
+    let Some(control) = deps.control() else {
+        return not_enabled(locale);
     };
-    match manager.list_templates().await {
+    match control.list_templates().await {
         Ok(templates) => (
             StatusCode::OK,
-            axum::Json(serde_json::json!(
+            axum::Json(
                 templates
                     .into_iter()
-                    .map(|summary| serde_json::json!({
-                        "templateID": summary.template_id,
-                        "name": summary.display_name.unwrap_or_default(),
-                        "publicConfigs": [],
-                    }))
-                    .collect::<Vec<_>>()
-            )),
+                    .map(|summary| TemplateWire {
+                        templateID: summary.template_id,
+                        name: summary.display_name.unwrap_or_default(),
+                        publicConfigs: Vec::new(),
+                    })
+                    .collect::<Vec<_>>(),
+            ),
         )
             .into_response(),
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
 }
 
 pub async fn not_supported(
-    Extension(_key): Extension<SandboxApiKeyRecord>,
+    Extension(_principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+    let locale = from_headers(&headers);
     wire_error(
         SandboxApiError::NotSupported("e2b sandbox M1 does not support this capability"),
         locale,
@@ -486,11 +629,14 @@ pub async fn not_supported(
 
 // ---------- Volume handlers（M5） ----------
 
+/// 创建卷的请求体。
 // E2B 兼容线格式：字段名与官方 API 的 camelCase 保持一致，不做 snake_case 改写。
 #[allow(non_snake_case)]
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, ToSchema)]
 pub struct CreateVolumeBody {
+    /// 卷名，租户内唯一，1–64 字符。
     pub name: String,
+    /// 容量（GiB），缺省 1；上限见配置。
     #[serde(default = "default_volume_size")]
     pub size: i32,
 }
@@ -499,89 +645,136 @@ fn default_volume_size() -> i32 {
     1
 }
 
+/// 卷的线格式。
 // E2B 兼容线格式：字段名与官方 API 的 camelCase 保持一致，不做 snake_case 改写。
 #[allow(non_snake_case)]
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, ToSchema)]
 pub struct VolumeWire {
     pub volumeID: String,
     pub name: String,
     pub sizeGiB: i32,
+    /// RFC3339。
     pub createdAt: String,
 }
 
+/// 创建卷
+///
+/// 先落库再建 PVC，两者之间失败会回滚。
+#[utoipa::path(
+    post,
+    path = "/volumes",
+    tag = "e2b-volume",
+    operation_id = "e2b_create_volume",
+    params(("X-API-Key" = String, Header, description = "e2b API key（与 rcoder 服务级 key 不混用）"),),
+    request_body = CreateVolumeBody,
+    responses(
+        (status = 201, description = "卷已创建", body = VolumeWire),
+        (status = 400, description = "卷名为空或超过 64 字符，或容量不在允许范围内", body = ErrorBody),
+        (status = 401, description = "缺少或无效的 X-API-Key，或门面未启用", body = ErrorBody),
+        (status = 409, description = "同名卷已存在", body = ErrorBody),
+        (status = 422, description = "请求体不是合法的 JSON，或字段类型对不上（纯文本）", body = String),
+        (status = 500, description = "核心或运行时不可用；内部细节不外泄", body = ErrorBody),
+    )
+)]
 pub async fn create_volume(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<CreateVolumeBody>,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let locale = from_headers(&headers);
+    let Some(volumes) = deps.volumes() else {
+        return not_enabled(locale);
     };
-    match manager.create_volume(&key, &body.name, body.size).await {
-        Ok(record) => {
+    match volumes.create(&principal, &body.name, body.size).await {
+        Ok(view) => {
             let wire = VolumeWire {
-                volumeID: record.volume_id,
-                name: record.name,
-                sizeGiB: record.size_gib,
-                createdAt: rfc3339(record.created_at_us),
+                volumeID: view.volume_id,
+                name: view.name,
+                sizeGiB: view.size_gib,
+                createdAt: rfc3339(view.created_at_us),
             };
             (StatusCode::CREATED, axum::Json(wire)).into_response()
         }
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
 }
 
+/// 列出当前租户的卷
+#[utoipa::path(
+    get,
+    path = "/volumes",
+    tag = "e2b-volume",
+    operation_id = "e2b_list_volumes",
+    params(("X-API-Key" = String, Header, description = "e2b API key（与 rcoder 服务级 key 不混用）"),),
+    responses(
+        (status = 200, description = "未删除的卷", body = Vec<VolumeWire>),
+        (status = 401, description = "缺少或无效的 X-API-Key，或门面未启用", body = ErrorBody),
+        (status = 500, description = "核心或运行时不可用；内部细节不外泄", body = ErrorBody),
+    )
+)]
 pub async fn list_volumes(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let locale = from_headers(&headers);
+    let Some(volumes) = deps.volumes() else {
+        return not_enabled(locale);
     };
-    match manager.list_volumes(&key).await {
-        Ok(records) => {
-            let items: Vec<VolumeWire> = records
+    match volumes.list(&principal).await {
+        Ok(views) => {
+            let items: Vec<VolumeWire> = views
                 .into_iter()
-                .map(|r| VolumeWire {
-                    volumeID: r.volume_id,
-                    name: r.name,
-                    sizeGiB: r.size_gib,
-                    createdAt: rfc3339(r.created_at_us),
+                .map(|view| VolumeWire {
+                    volumeID: view.volume_id,
+                    name: view.name,
+                    sizeGiB: view.size_gib,
+                    createdAt: rfc3339(view.created_at_us),
                 })
                 .collect();
             (StatusCode::OK, axum::Json(items)).into_response()
         }
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }
 }
 
+/// 删除卷
+///
+/// 幂等：对已删除的卷重复调用仍返回 204。PVC 删除失败不阻塞，由回收器兜底。
+#[utoipa::path(
+    delete,
+    path = "/volumes/{volume_id}",
+    tag = "e2b-volume",
+    operation_id = "e2b_delete_volume",
+    params(("volume_id" = String, Path, description = "卷 id"), ("X-API-Key" = String, Header, description = "e2b API key（与 rcoder 服务级 key 不混用）"),),
+    responses(
+        (status = 204, description = "已删除（或此前已删除）"),
+        (status = 401, description = "缺少或无效的 X-API-Key，或门面未启用", body = ErrorBody),
+        (status = 404, description = "卷不存在，或不属于当前 key 的租户", body = ErrorBody),
+        (status = 500, description = "核心或运行时不可用；内部细节不外泄", body = ErrorBody),
+    )
+)]
 pub async fn delete_volume(
     State(deps): State<SandboxDeps>,
-    Extension(key): Extension<SandboxApiKeyRecord>,
+    Extension(principal): Extension<SandboxPrincipal>,
     Path(volume_id): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
-    let manager = match manager_of(&deps, locale).await {
-        Ok(manager) => manager,
-        Err(response) => return response,
+    let locale = from_headers(&headers);
+    let Some(volumes) = deps.volumes() else {
+        return not_enabled(locale);
     };
-    match manager.delete_volume(&key, &volume_id).await {
+    match volumes.delete(&principal, &volume_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
-            let locale = crate::handler::utils::locale::get_locale_from_headers(&headers);
+            let locale = from_headers(&headers);
             wire_error(error, locale)
         }
     }

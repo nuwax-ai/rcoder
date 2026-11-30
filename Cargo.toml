@@ -13,6 +13,9 @@ default-members = [
     "crates/rcoder-storage",
     "crates/agent_runner",
     "crates/shared_types",
+    "crates/sandbox-e2b",
+    "crates/sandbox-opensandbox",
+    "crates/sandbox-transport",
     "crates/docker_manager",
     "crates/rcoder-proxy",
     "crates/container-runtime-api",
@@ -193,6 +196,7 @@ procfs = "0.18"
 
 # Additional dependencies for nuwax_parser
 sha2 = "0.11"
+hmac = "0.13"
 hex = "0.4"
 # 并行目录遍历 (work-stealing 线程池), 用于 file-server search-files。
 # 取代手写 BFS: 零 syscall d_type + 多线程并行, dua-cli (gitoxide 作者 Byron 维护) 的核心库。
@@ -321,6 +325,11 @@ shared_types_i18n = { path = "crates/shared_types_i18n" }
 # Custom Page 预览协调器（进程内权威存储 + 契约测试套件；协调服务对象批次 2 接入）
 preview-coordinator = { path = "crates/preview-coordinator" }
 rcoder-storage = { path = "crates/rcoder-storage" }
+# E2B 兼容沙箱门面（协议适配层；核心契约在 shared_types::sandbox，实现在 rcoder-engine）
+sandbox-e2b = { path = "crates/sandbox-e2b" }
+sandbox-opensandbox = { path = "crates/sandbox-opensandbox" }
+# 沙箱数据面的传输层（HTTP 流式反代 + WebSocket 隧道），各协议门面共用
+sandbox-transport = { path = "crates/sandbox-transport" }
 rcoder-engine = { path = "crates/rcoder-engine" }
 rcoder = { path = "crates/rcoder" }
 http-server = { path = "crates/http-server" }

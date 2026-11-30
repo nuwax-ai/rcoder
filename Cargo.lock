@@ -6580,6 +6580,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rustls",
+ "sandbox-e2b",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -11489,6 +11490,8 @@ dependencies = [
  "regex",
  "reqwest",
  "rustls",
+ "sandbox-e2b",
+ "sandbox-opensandbox",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -11589,6 +11592,7 @@ dependencies = [
  "futures-util",
  "garde",
  "hex",
+ "hmac 0.13.0",
  "hotpath",
  "http-body-util",
  "hyper",
@@ -12457,6 +12461,64 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "sandbox-e2b"
+version = "0.1.5"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "percent-encoding",
+ "sandbox-transport",
+ "serde",
+ "serde_json",
+ "shared_types",
+ "tokio",
+ "tower",
+ "tracing",
+ "utoipa",
+]
+
+[[package]]
+name = "sandbox-opensandbox"
+version = "0.1.5"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "percent-encoding",
+ "sandbox-transport",
+ "serde",
+ "serde_json",
+ "shared_types",
+ "tokio",
+ "tower",
+ "tracing",
+ "utoipa",
+]
+
+[[package]]
+name = "sandbox-transport"
+version = "0.1.5"
+dependencies = [
+ "axum",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

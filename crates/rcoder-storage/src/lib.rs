@@ -48,3 +48,9 @@ pub mod userapp_lifecycle;
 pub mod preview_lifecycle;
 #[cfg(feature = "pg")]
 pub mod sandbox_store;
+#[cfg(feature = "pg")]
+pub mod warm_pool_ownership;
+
+// OpenSandbox 兼容沙箱的存储（独立的组件与库）。
+#[cfg(feature = "pg")]
+pub mod opensandbox_store;

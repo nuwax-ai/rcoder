@@ -240,7 +240,11 @@ pub(crate) fn storage_models() -> toasty::ModelSet {
         SandboxTemplateRevision,
         SandboxApiKey,
         SandboxInstance,
-        SandboxVolume
+        SandboxVolume,
+        OpensandboxTemplate,
+        OpensandboxTemplateRevision,
+        OpensandboxApiKey,
+        OpensandboxInstance
     )
 }
 
@@ -551,4 +555,89 @@ pub(crate) struct SandboxVolume {
     pub created_at_us: i64,
     pub updated_at_us: i64,
     pub deleted_at_us: Option<i64>,
+}
+
+// OpenSandbox 兼容沙箱（Component::Opensandbox，独立数据库）。列与 schema/opensandbox-pg-v1.sql
+// 严格一致；记录映射在 src/opensandbox_store.rs。
+
+#[derive(toasty::Model)]
+#[table = "opensandbox_templates"]
+pub(crate) struct OpensandboxTemplate {
+    #[key]
+    pub template_id: String,
+    pub current_revision: i64,
+    pub enabled: bool,
+    pub display_name: Option<String>,
+    pub created_at_us: i64,
+    pub updated_at_us: i64,
+}
+
+#[derive(toasty::Model)]
+#[table = "opensandbox_template_revisions"]
+#[key(template_id, revision)]
+pub(crate) struct OpensandboxTemplateRevision {
+    pub template_id: String,
+    pub revision: i64,
+    pub image: String,
+    pub image_digest: Option<String>,
+    /// 列是 INTEGER——模型必须 i32。
+    pub execd_port: i32,
+    pub runtime_class: Option<String>,
+    pub default_cpu_millicores: i64,
+    pub default_memory_mib: i64,
+    pub max_cpu_millicores: i64,
+    pub max_memory_mib: i64,
+    pub ttl_max_seconds: i64,
+    pub created_at_us: i64,
+}
+
+#[derive(toasty::Model)]
+#[table = "opensandbox_api_keys"]
+pub(crate) struct OpensandboxApiKey {
+    #[key]
+    pub key_id: String,
+    pub tenant_id: String,
+    pub public_prefix: String,
+    #[unique]
+    pub key_hash: String,
+    pub created_at_us: i64,
+}
+
+#[derive(toasty::Model)]
+#[table = "opensandbox_instances"]
+pub(crate) struct OpensandboxInstance {
+    #[key]
+    pub sandbox_id: String,
+    #[index]
+    pub tenant_id: String,
+    /// 温池里还没被认领的实例不挂任何 key（NULL）。
+    pub key_id: Option<String>,
+    pub template_id: String,
+    pub template_revision: i64,
+    pub image: String,
+    pub image_digest: Option<String>,
+    pub runtime_class: Option<String>,
+    pub cpu_millicores: i64,
+    pub memory_mib: i64,
+    /// 列是 INTEGER——模型必须 i32。
+    pub execd_port: i32,
+    #[index]
+    pub desired_state: String,
+    pub instance_revision: i64,
+    pub namespace: String,
+    pub pod_name: String,
+    pub pod_uid: Option<String>,
+    pub execd_token_hash: String,
+    pub encrypted_execd_token: Option<String>,
+    pub revoke_generation: i64,
+    pub env_json: Option<String>,
+    pub metadata_json: Option<String>,
+    pub failure_reason: Option<String>,
+    pub created_at_us: i64,
+    pub updated_at_us: i64,
+    pub ready_at_us: Option<i64>,
+    pub expires_at_us: Option<i64>,
+    pub hard_deadline_us: Option<i64>,
+    pub create_deadline_us: i64,
+    pub terminated_at_us: Option<i64>,
 }

@@ -10,6 +10,30 @@
 //! `SandboxInstanceState` 文档。Guaranteed QoS 是沙箱 Pod 的硬约束
 //! （Burstable 下 envd 的 oom wrapper 会被 kubelet floor 拒绝，实测结论）。
 
+mod facade;
+mod opensandbox;
+mod opensandbox_facade;
+
+pub use facade::{
+    DataPlaneGrant, DataPlaneSelector, E2bDetail, SandboxApiError, SandboxControl,
+    SandboxDataPlane, SandboxE2b, SandboxPrincipal, SandboxView, SandboxVolumeView, SandboxVolumes,
+};
+pub use opensandbox::{
+    ClaimWarm, OpensandboxApiKeyRecord, OpensandboxInstanceRecord, OpensandboxInstanceState,
+    OpensandboxStore, OpensandboxTemplateSpec,
+};
+pub use opensandbox_facade::codes;
+pub use opensandbox_facade::{
+    API_KEY_HEADER, BOOTSTRAP_ONLY_PORT, EXECD_TOKEN_HEADER, OpensandboxControl,
+    OpensandboxCreateRequest, OpensandboxDataPlane, OpensandboxDiagnosticContent,
+    OpensandboxDiagnosticContext, OpensandboxDiagnosticKind, OpensandboxEndpoint, OpensandboxError,
+    OpensandboxListQuery, OpensandboxPage, OpensandboxRoute, OpensandboxSandboxView,
+    OpensandboxTarget, SECURE_ACCESS_HEADER,
+};
+
+/// envd 在 E2B 沙箱里监听的端口，也是 `E2b-Sandbox-Port` 头缺省时的数据面端口。
+pub const ENVD_PORT: i32 = 49983;
+
 use serde::{Deserialize, Serialize};
 
 /// 沙箱实例的期望状态（业务状态机；`observed` 投影由运行时观察填充）。
@@ -155,6 +179,21 @@ pub enum SandboxStoreError {
     Conflict(String),
     #[error("sandbox invalid operation: {0}")]
     InvalidOperation(String),
+}
+
+/// 温池后台收敛的所有权。只有 owner 可以按本进程配置补池、裁超额或排旧修订；
+/// create 与温池认领不走这道门，owner 不可用时仍须正常回落冷启动。
+///
+/// 拿不到锁、锁所在的库连不上，都不能让启动失败：这个进程只是不补池。
+#[async_trait::async_trait]
+pub trait WarmPoolOwnership: Send + Sync {
+    fn is_owner(&self) -> bool;
+
+    /// 放开所有权：之后 [`Self::is_owner`] 恒为 false。关池后的排水做完就放（不必一直占着），
+    /// 常驻的补池器到关机时才放。
+    async fn release(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// [`SandboxStore::claim_warm_instance`] 的入参（原子认领温池实例的全部字段，

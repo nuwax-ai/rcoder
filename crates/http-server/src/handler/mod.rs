@@ -24,8 +24,6 @@ mod permission_handler;
 pub mod pod_handler;
 pub mod proxy_api;
 pub mod proxy_handler_api;
-#[cfg(feature = "kubernetes")]
-pub mod sandbox;
 mod sse_builder;
 pub(crate) mod userapp_agent_target;
 pub mod userapp_terminal_proxy_api;

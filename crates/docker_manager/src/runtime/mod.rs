@@ -93,6 +93,8 @@ pub(crate) mod k8s_resolution;
 #[cfg(feature = "kubernetes")]
 pub mod k8s_sandbox;
 #[cfg(feature = "kubernetes")]
+pub mod k8s_sandbox_diagnostics;
+#[cfg(feature = "kubernetes")]
 pub(crate) mod k8s_service;
 #[cfg(feature = "kubernetes")]
 pub(crate) mod k8s_statefulset;

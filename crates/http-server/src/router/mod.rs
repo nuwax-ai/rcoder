@@ -22,8 +22,6 @@ mod layers;
 mod metrics;
 mod userapp_proxy;
 
-pub mod sandbox;
-
 use std::sync::Arc;
 
 use axum::{
@@ -112,7 +110,7 @@ pub fn create_router(
     state: Arc<AppState>,
     telemetry: Option<Arc<TelemetryGuard>>,
     merged_fs: crate::file_server_embed::MergedFileServer,
-    sandbox_deps: sandbox::SandboxDeps,
+    sandbox_deps: sandbox_e2b::SandboxDeps,
 ) -> Router {
     let mut router = Router::new()
         .merge(health_routes(&state))
@@ -140,10 +138,10 @@ pub fn create_router(
         .merge(crate::router_docs::create_swagger_ui())
         .merge(crate::router_docs::create_scalar_docs());
 
-    // E2B 兼容沙箱控制面（独立 e2b key 鉴权链）
+    // E2B 兼容沙箱控制面（门面在 sandbox-e2b crate，独立 e2b key 鉴权链）
     #[cfg(feature = "kubernetes")]
     {
-        router = router.merge(sandbox::sandbox_routes(sandbox_deps.clone()));
+        router = router.merge(sandbox_e2b::routes(sandbox_deps.clone()));
     }
 
     // 仅在启用 debug feature 时添加调试路由
@@ -179,7 +177,7 @@ pub fn create_router(
     #[cfg(feature = "kubernetes")]
     let app = app.layer(axum::middleware::from_fn_with_state(
         sandbox_deps,
-        crate::middleware::sandbox_guard::e2b_data_plane_guard,
+        sandbox_e2b::data_plane_guard,
     ));
     #[cfg(not(feature = "kubernetes"))]
     let _unused = sandbox_deps;
@@ -239,7 +237,9 @@ mod assembly_guard {
             "computer::computer_routes",
             "userapp_proxy::proxy_api_routes",
             "agent_mgmt::agent_mgmt_routes",
-            "sandbox::sandbox_routes",
+            "sandbox_e2b::routes",
+            // 最外层的数据面守卫同样不能漏挂
+            "sandbox_e2b::data_plane_guard",
         ] {
             assert!(
                 src.contains(family),

@@ -111,6 +111,9 @@ pub struct AppConfig {
     pub userapp_image_drift: UserAppImageDriftConfig,
     #[serde(default)]
     pub e2b_sandbox: E2bSandboxConfig,
+    /// OpenSandbox 兼容门面。段缺失 = 不装配（无监听、无任务、无存储连接）；与 `e2b_sandbox` 互不影响。
+    #[serde(default)]
+    pub opensandbox_sandbox: OpensandboxSandboxConfig,
     /// 存储后端配置（rcoder-pg：memory=纯内存单节点，postgres=PG 持久化）
     #[serde(default)]
     pub storage: StorageConfig,
@@ -185,6 +188,7 @@ impl Default for AppConfig {
             userapp_recycle: UserAppRecycleConfig::default(),
             userapp_image_drift: UserAppImageDriftConfig::default(),
             e2b_sandbox: E2bSandboxConfig::default(),
+            opensandbox_sandbox: OpensandboxSandboxConfig::default(),
             userapp_error_page: None,
             storage: StorageConfig::default(),
             userapp_storage: UserAppStorageConfig::default(),
@@ -207,6 +211,8 @@ pub use loader::{
     load_config_with_args, parse_api_key_config,
 };
 pub use sections::{
-    CleanupConfigSettings, DeployHostConfig, DockerConfig, E2bSandboxConfig, OrphanReconcileMode,
-    ProxyConfig, UserAppImageDriftConfig, UserAppRecycleConfig,
+    CleanupConfigSettings, ConfigSecret, DeployHostConfig, DockerConfig, E2bSandboxConfig,
+    OpensandboxApiKeySeed, OpensandboxCredentialKeySeed, OpensandboxSandboxConfig,
+    OpensandboxTemplateSeed, OrphanReconcileMode, ProxyConfig, UserAppImageDriftConfig,
+    UserAppRecycleConfig,
 };

@@ -34,6 +34,33 @@ pub async fn start_http_server(
     ))
 }
 
+/// 启动沙箱门面的专用监听（OpenSandbox 兼容门面挂在它上面）。与主服务同一个关停信号、
+/// 同样的连接 draining；这个监听上没有 SSE，所以不带 registry。
+/// 端口由调用方先与主服务端口核对过；bind 失败直接返回错误——不让进程带着半个功能启动。
+pub async fn start_sandbox_facade_listener(
+    app: axum::Router,
+    port: u16,
+    shutdown_tx: tokio::sync::broadcast::Sender<()>,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let bind_host = shared_types::service_bind_host();
+    let listener = tokio::net::TcpListener::bind(format!("{}:{}", bind_host, port))
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "sandbox facade listener failed to bind port {}: {}",
+                port,
+                error
+            )
+        })?;
+    info!("Sandbox facade (OpenSandbox) listening on port {}", port);
+    Ok(spawn_http_listener(
+        listener,
+        app,
+        shutdown_tx.subscribe(),
+        None,
+    ))
+}
+
 // 观测接入（dial9）：accept 外层任务与每连接任务均经 rcoder-obs 门面 spawn——
 // feature 关闭时直通原 Tokio API（`tokio::spawn` / `JoinSet::spawn`），零插桩；
 // 开启时记录 wake 因果与 task 生命周期，JoinSet 收集/关停逻辑不变
@@ -485,6 +512,133 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(sender.send_request(request()).await.is_err());
+    }
+
+    /// 专用监听：按给定端口起服务；关停信号一到就不再接新连接，在途请求做完才退出。
+    #[tokio::test]
+    async fn sandbox_facade_listener_serves_then_stops_on_shutdown() {
+        use http_body_util::{BodyExt, Empty};
+        use hyper_util::rt::TokioIo;
+        use std::sync::Arc;
+        use std::time::Duration;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let route = axum::Router::new()
+            .route("/ping", axum::routing::get(|| async { "pong" }))
+            .route(
+                "/slow",
+                axum::routing::get({
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    move || {
+                        let release = release.clone();
+                        async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            "done"
+                        }
+                    }
+                }),
+            );
+        // 先占一个空闲端口再放手，交给被测函数去 bind
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let (shutdown, _rx) = tokio::sync::broadcast::channel(1);
+        let mut server = super::start_sandbox_facade_listener(route, port, shutdown.clone())
+            .await
+            .unwrap();
+        let address = format!("127.0.0.1:{port}");
+
+        let ping = tokio::net::TcpStream::connect(&address).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(ping))
+            .await
+            .unwrap();
+        let client = tokio::spawn(connection);
+        let response = sender
+            .send_request(
+                hyper::Request::builder()
+                    .uri("/ping")
+                    .body(Empty::<hyper::body::Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, "pong");
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // 在途请求跨过关停：做完才退
+        let slow = tokio::net::TcpStream::connect(&address).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(slow))
+            .await
+            .unwrap();
+        let client = tokio::spawn(connection);
+        let response = sender.send_request(
+            hyper::Request::builder()
+                .uri("/slow")
+                .body(Empty::<hyper::body::Bytes>::new())
+                .unwrap(),
+        );
+        tokio::pin!(response);
+        tokio::select! {
+            _ = entered.notified() => {},
+            result = &mut response => panic!("slow request completed before release: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("handler not entered"),
+        }
+        shutdown.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut server)
+                .await
+                .is_err(),
+            "the listener must wait for the admitted request"
+        );
+        release.notify_one();
+        let response = tokio::time::timeout(Duration::from_secs(2), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "done"
+        );
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        // 端口已经放开
+        assert!(tokio::net::TcpStream::connect(&address).await.is_err());
+    }
+
+    /// 同一个端口只能有一个监听：第二次 bind 失败要原样报出来。
+    #[tokio::test]
+    async fn sandbox_facade_listener_reports_a_taken_port() {
+        // 占住同一个绑定地址：监听绑的是 service_bind_host()，换一个地址占同一端口在 Linux 上
+        // 可能绑得上（0.0.0.0 与 127.0.0.1 互不冲突）。
+        let holder_address = format!("{}:0", shared_types::service_bind_host());
+        let holder = tokio::net::TcpListener::bind(&holder_address)
+            .await
+            .unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let (shutdown, _rx) = tokio::sync::broadcast::channel(1);
+        let error = super::start_sandbox_facade_listener(axum::Router::new(), port, shutdown)
+            .await
+            .expect_err("the port is taken");
+        assert!(
+            error.to_string().contains(&format!("bind port {port}")),
+            "{error}"
+        );
     }
 
     /// 模拟 hyper `Kind::Io`：自身文案不含任何关键字，真因在 cause 链里。

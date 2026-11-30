@@ -50,6 +50,9 @@ define_components! {
     // 与 e2b 部署共享同一数据库时，不认识的 component 会让 schema 校验
     // 直接拒绝启动（"unknown database schema component"，31.45 实测）。
     Sandbox => "sandbox",
+    // OpenSandbox 门面：表在独立的数据库里（D3），主库与 E2B 的库都不会有它的 ledger 行。
+    // 仍然要认识它：校验按"这个库里记录了哪些组件"来，不认识的组件会让启动被拒。
+    Opensandbox => "opensandbox",
 }
 
 impl Component {
@@ -69,6 +72,9 @@ impl Component {
             }
             (Self::Sandbox, Backend::Postgres) => {
                 Ok(include_str!("../../schema/sandbox-pg-v1.sql"))
+            }
+            (Self::Opensandbox, Backend::Postgres) => {
+                Ok(include_str!("../../schema/opensandbox-pg-v1.sql"))
             }
             _ => bail!("requested database component is unsupported by this backend"),
         }
@@ -102,6 +108,7 @@ fn latest_version(component: Component) -> i64 {
         Component::Project => 2,
         Component::Preview => 1,
         Component::Sandbox => 1,
+        Component::Opensandbox => 1,
     }
 }
 fn migration_name(component: Component, version: i64) -> &'static str {
