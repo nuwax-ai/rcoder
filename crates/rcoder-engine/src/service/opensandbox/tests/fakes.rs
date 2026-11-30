@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use docker_manager::runtime::k8s_sandbox::{SandboxPodParams, SandboxPodStatus, SandboxRuntime};
 use shared_types::sandbox::{
-    OpensandboxApiKeyRecord, OpensandboxInstanceRecord, OpensandboxInstanceState, OpensandboxStore,
-    OpensandboxTemplateSpec, SandboxStoreError, sha256_hex,
+    ClaimWarm, OpensandboxApiKeyRecord, OpensandboxInstanceRecord, OpensandboxInstanceState,
+    OpensandboxStore, OpensandboxTemplateSpec, SandboxStoreError, sha256_hex,
 };
 
 use super::super::runtime::OpensandboxRuntime;
@@ -283,6 +283,68 @@ impl OpensandboxStore for MemoryStore {
         Ok(row.clone())
     }
 
+    async fn mark_warm_ready(
+        &self,
+        sandbox_id: &str,
+        expected_revision: i64,
+        pod_uid: Option<&str>,
+        idle_expires_at_us: i64,
+    ) -> Result<OpensandboxInstanceRecord, SandboxStoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let Some(row) = rows.get_mut(sandbox_id) else {
+            return Err(conflict(sandbox_id, expected_revision));
+        };
+        if row.instance_revision != expected_revision
+            || row.desired_state != OpensandboxInstanceState::Pending
+        {
+            return Err(conflict(sandbox_id, expected_revision));
+        }
+        row.desired_state = OpensandboxInstanceState::WarmReady;
+        row.instance_revision += 1;
+        row.updated_at_us += 1;
+        row.pod_uid = pod_uid.map(str::to_string);
+        row.expires_at_us = Some(idle_expires_at_us);
+        Ok(row.clone())
+    }
+
+    async fn claim_warm(
+        &self,
+        claim: &ClaimWarm,
+    ) -> Result<OpensandboxInstanceRecord, SandboxStoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        Self::write_before_cas(self, &mut rows, &claim.sandbox_id);
+        let Some(row) = rows.get_mut(&claim.sandbox_id) else {
+            return Err(conflict(&claim.sandbox_id, claim.expected_revision));
+        };
+        if row.instance_revision != claim.expected_revision
+            || row.desired_state != OpensandboxInstanceState::WarmReady
+        {
+            return Err(conflict(&claim.sandbox_id, claim.expected_revision));
+        }
+        row.desired_state = OpensandboxInstanceState::Pending;
+        row.tenant_id = claim.tenant_id.clone();
+        row.key_id = Some(claim.key_id.clone());
+        row.env = claim.env.clone();
+        row.metadata = claim.metadata.clone();
+        row.expires_at_us = Some(claim.expires_at_us);
+        row.hard_deadline_us = Some(claim.hard_deadline_us);
+        row.create_deadline_us = claim.create_deadline_us;
+        row.instance_revision += 1;
+        row.updated_at_us += 1;
+        Ok(row.clone())
+    }
+
+    async fn list_warm_ready(&self) -> Result<Vec<OpensandboxInstanceRecord>, SandboxStoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|row| row.desired_state == OpensandboxInstanceState::WarmReady)
+            .cloned()
+            .collect())
+    }
+
     async fn set_expires(
         &self,
         sandbox_id: &str,
@@ -338,7 +400,9 @@ impl OpensandboxStore for MemoryStore {
         };
         let revocable = matches!(
             row.desired_state,
-            OpensandboxInstanceState::Pending | OpensandboxInstanceState::Running
+            OpensandboxInstanceState::Pending
+                | OpensandboxInstanceState::Running
+                | OpensandboxInstanceState::WarmReady
         );
         if row.instance_revision != expected_revision || !revocable {
             return Err(conflict(sandbox_id, expected_revision));
@@ -463,6 +527,8 @@ pub struct Upload {
 pub struct FakePod {
     pub pod: SandboxPodParams,
     pub created_at: Instant,
+    /// Pod 的启动时刻（Unix 秒），对应 K8s 的 `status.startTime`。
+    pub started_at_unix: i64,
     pub timeline: Timeline,
     pub execd: Execd,
     pub ip: String,
@@ -494,6 +560,8 @@ pub struct FakeState {
     pub uploads: Vec<Upload>,
     /// `Some(status)`：上传一律回这个状态码（默认 200）。
     pub upload_status: Option<u16>,
+    /// 还要失败几次上传：到 0 之后清掉 `upload_status`，之后的上传恢复正常。
+    pub upload_failures: usize,
     /// 诊断读取：Pod 名 → 主容器日志全文（读取时按请求的行数取末尾，与 kubelet 一致）。
     pub logs: BTreeMap<String, String>,
     /// 诊断读取：Pod 名 → 事件行（读取时按请求的条数取开头，与 API 一致）。
@@ -504,6 +572,12 @@ pub struct FakeState {
     pub log_requests: Vec<(String, i64)>,
     /// 收到的事件读取：`(Pod 名, limit)`。
     pub event_requests: Vec<(String, u32)>,
+    /// 收到的 Pod 截止时间下调：`(Pod 名, activeDeadlineSeconds)`。
+    pub deadline_patches: Vec<(String, i64)>,
+    /// 接下来这么多次下调失败（模拟 API server 拒绝）。
+    pub deadline_patch_errors: usize,
+    /// 下调永远不返回（模拟 API server 卡住）。
+    pub hang_deadline_patches: bool,
 }
 
 impl FakeRuntime {
@@ -527,6 +601,11 @@ impl FakeRuntime {
 
     pub fn create_error(&self, error: &str) {
         self.state.lock().unwrap().create_error = Some(error.to_string());
+    }
+
+    /// 撤掉 `create_error`：之后的建 Pod 恢复正常。
+    pub fn recover_create(&self) {
+        self.state.lock().unwrap().create_error = None;
     }
 
     pub fn fail_deletes(&self) {
@@ -558,6 +637,13 @@ impl FakeRuntime {
     /// 让写 env 文件的上传回这个状态码。
     pub fn upload_status(&self, status: u16) {
         self.state.lock().unwrap().upload_status = Some(status);
+    }
+
+    /// 让接下来 `count` 次写 env 文件的上传失败，之后恢复正常（冷启动回落时还要写一次）。
+    pub fn upload_failures(&self, status: u16, count: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.upload_status = Some(status);
+        state.upload_failures = count;
     }
 
     pub fn uploads(&self) -> Vec<Upload> {
@@ -594,6 +680,47 @@ impl FakeRuntime {
     /// 诊断接口请求事件时各要了多少条。
     pub fn event_requests(&self) -> Vec<(String, u32)> {
         self.state.lock().unwrap().event_requests.clone()
+    }
+
+    /// 收到的 Pod 截止时间下调。
+    pub fn deadline_patches(&self) -> Vec<(String, i64)> {
+        self.state.lock().unwrap().deadline_patches.clone()
+    }
+
+    /// 让接下来 `count` 次下调 Pod 截止时间失败。
+    pub fn deadline_patch_errors(&self, count: usize) {
+        self.state.lock().unwrap().deadline_patch_errors = count;
+    }
+
+    /// 让下调 Pod 截止时间的那一步永远不返回。
+    pub fn hang_deadline_patches(&self) {
+        self.state.lock().unwrap().hang_deadline_patches = true;
+    }
+
+    /// 把某个 Pod 的启动时刻往前提 `seconds` 秒（它在池子里闲置了这么久）。
+    pub fn age_pod(&self, sandbox_id: &str, seconds: i64) {
+        let name = format!("osb-{sandbox_id}");
+        self.state
+            .lock()
+            .unwrap()
+            .pods
+            .iter_mut()
+            .find(|pod| pod.pod.name == name)
+            .expect("pod")
+            .started_at_unix -= seconds;
+    }
+
+    /// 改某个已经建好的 Pod 的 execd 姿态（闲置期间它变得不健康了）。
+    pub fn set_execd(&self, sandbox_id: &str, execd: Execd) {
+        let name = format!("osb-{sandbox_id}");
+        self.state
+            .lock()
+            .unwrap()
+            .pods
+            .iter_mut()
+            .find(|pod| pod.pod.name == name)
+            .expect("pod")
+            .execd = execd;
     }
 
     /// 某个沙箱还活着的 Pod。
@@ -642,7 +769,7 @@ impl FakeRuntime {
             phase: phase.to_string(),
             pod_ip: (phase == "Running").then(|| pod.ip.clone()),
             pod_uid: Some(format!("uid-{}", pod.pod.name)),
-            start_time_unix: Some(1),
+            start_time_unix: Some(pod.started_at_unix),
             unschedulable: unschedulable.map(str::to_string),
         })
     }
@@ -669,6 +796,7 @@ impl OpensandboxRuntime for FakeRuntime {
                 ..params.clone()
             },
             created_at: Instant::now(),
+            started_at_unix: chrono::Utc::now().timestamp(),
             timeline: if timeline.is_empty() {
                 vec![(Duration::ZERO, PodPlan::Running)]
             } else {
@@ -695,7 +823,14 @@ impl OpensandboxRuntime for FakeRuntime {
                 .collect(),
             body,
         });
-        Ok(state.upload_status.unwrap_or(200))
+        let status = state.upload_status.unwrap_or(200);
+        if state.upload_failures > 0 {
+            state.upload_failures -= 1;
+            if state.upload_failures == 0 {
+                state.upload_status = None;
+            }
+        }
+        Ok(status)
     }
 
     async fn pod_status(&self, name: &str) -> Result<Option<SandboxPodStatus>, String> {
@@ -727,6 +862,34 @@ impl OpensandboxRuntime for FakeRuntime {
             state.deleted.push(name.to_string());
         }
         Ok(before != state.pods.len())
+    }
+
+    /// 与 K8s 同一条规则：运行中 Pod 的 activeDeadlineSeconds 只能往下调。
+    async fn patch_pod_deadline(&self, name: &str, seconds: i64) -> Result<(), String> {
+        if self.state.lock().unwrap().hang_deadline_patches {
+            return std::future::pending().await;
+        }
+        let mut state = self.state.lock().unwrap();
+        let pod = state
+            .pods
+            .iter()
+            .find(|pod| pod.pod.name == name)
+            .ok_or_else(|| format!("pods \"{name}\" not found"))?;
+        if pod.timeline.last().map(|(_, plan)| *plan) == Some(PodPlan::Vanished) {
+            return Err(format!("pods \"{name}\" not found"));
+        }
+        if state.deadline_patch_errors > 0 {
+            state.deadline_patch_errors -= 1;
+            return Err("the API server rejected the patch".to_string());
+        }
+        let current = pod.pod.max_lifetime_seconds;
+        if seconds > current {
+            return Err(format!(
+                "spec.activeDeadlineSeconds: Invalid value: {seconds}: must be less than or equal to the previous value {current}"
+            ));
+        }
+        state.deadline_patches.push((name.to_string(), seconds));
+        Ok(())
     }
 
     async fn pod_logs(&self, name: &str, tail_lines: i64) -> Result<Option<String>, String> {

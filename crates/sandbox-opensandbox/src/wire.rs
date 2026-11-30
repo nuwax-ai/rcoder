@@ -177,6 +177,9 @@ pub(crate) fn wire_state(state: OpensandboxInstanceState) -> &'static str {
     match state {
         OpensandboxInstanceState::Pending => "Pending",
         OpensandboxInstanceState::Running => "Running",
+        // 还没被认领的保温实例到不了门面（核心按"不存在"处理）。上游没有这个状态名；
+        // 真到了也不杜撰一个，按"还没就绪"回。
+        OpensandboxInstanceState::WarmReady => "Pending",
         OpensandboxInstanceState::Stopping => "Stopping",
         OpensandboxInstanceState::Terminated => "Terminated",
         OpensandboxInstanceState::Failed => "Failed",

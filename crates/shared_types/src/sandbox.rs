@@ -19,8 +19,8 @@ pub use facade::{
     SandboxDataPlane, SandboxE2b, SandboxPrincipal, SandboxView, SandboxVolumeView, SandboxVolumes,
 };
 pub use opensandbox::{
-    OpensandboxApiKeyRecord, OpensandboxInstanceRecord, OpensandboxInstanceState, OpensandboxStore,
-    OpensandboxTemplateSpec,
+    ClaimWarm, OpensandboxApiKeyRecord, OpensandboxInstanceRecord, OpensandboxInstanceState,
+    OpensandboxStore, OpensandboxTemplateSpec,
 };
 pub use opensandbox_facade::codes;
 pub use opensandbox_facade::{

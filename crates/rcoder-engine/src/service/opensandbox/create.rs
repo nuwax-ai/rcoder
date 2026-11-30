@@ -1,7 +1,11 @@
-//! create 全流程：校验 → 落 Pending 行 → 建 Pod → 等调度与运行 → 三步就绪探测 → Running。
+//! create 全流程：校验 → （温池认领）→ 落 Pending 行 → 建 Pod → 等调度与运行 → 三步就绪探测
+//! → 写 env 文件 → Running。
 //!
 //! 整个流程受一个总预算约束（`create_budget`，从进入 create 起算）。预算内没走到 Running
 //! 就回 504 并回收；调度器持续放不下则不等预算耗尽，回 403。
+//!
+//! 温池（[`super::warm`]）复用这里的前半段：`bring_up` 把 Pod 建出来并验证鉴权链之后，
+//! 冷启动落 Running，保温落 WarmReady。
 
 use std::time::{Duration, Instant};
 
@@ -14,18 +18,17 @@ use shared_types::sandbox::{
 use shared_types::sandbox::EXECD_TOKEN_HEADER;
 
 use super::{
-    OpensandboxManager, env_file, internal, lifecycle, log_internal, now_us, pod_params, random_id,
-    random_token, store,
+    MICROS_PER_SECOND, OpensandboxManager, env_file, internal, lifecycle, log_internal, now_us,
+    pod_params, random_id, random_token, store, warm,
 };
 
 /// 钉版 spec：`timeout` 的下限（`oneOf: integer minimum 60 | null`）。
 pub(super) const MIN_TIMEOUT_SECONDS: i64 = 60;
-const MICROS_PER_SECOND: i64 = 1_000_000;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
-const PROBE_INTERVAL: Duration = Duration::from_millis(300);
+pub(super) const PROBE_INTERVAL: Duration = Duration::from_millis(300);
 /// 调度器说明进日志与失败原因，不整段照搬。
 const MAX_SCHEDULER_MESSAGE: usize = 300;
-const INVALID_TOKEN_PROBE: &str = "invalid-token-probe";
+pub(super) const INVALID_TOKEN_PROBE: &str = "invalid-token-probe";
 /// 撞上已有沙箱 id 时的重试次数。
 const ID_ATTEMPTS: usize = 3;
 
@@ -65,7 +68,7 @@ fn ready_timeout(reason: String) -> CreateFailure {
 }
 
 /// 内部错误：细节进日志与行上的原因，对外是固定的 500。
-fn internal_failure(context: String) -> CreateFailure {
+pub(super) fn internal_failure(context: String) -> CreateFailure {
     log_internal(&context);
     CreateFailure {
         error: OpensandboxError::internal(),
@@ -144,13 +147,18 @@ pub(super) async fn create(
         return Err(OpensandboxError::invalid_parameter(reason));
     }
 
+    // 快路径：温池里有现成的实例就直接认领，不再建 Pod（没开温池时什么都不做）。
+    // 没认成也不报错：到这里才开始计冷启动的预算。
+    if let Some(view) = warm::claim(manager, principal, &spec, &request, ttl_seconds).await {
+        return Ok(view);
+    }
+
     let started = Instant::now();
     let now = now_us();
     let execd_token = random_token();
     let record = OpensandboxInstanceRecord {
         sandbox_id: random_id(12),
         tenant_id: principal.tenant_id().to_string(),
-        key_id: principal.key_id().to_string(),
         template_id: spec.template_id.clone(),
         template_revision: spec.revision,
         image: spec.image.clone(),
@@ -165,6 +173,7 @@ pub(super) async fn create(
         // pod_name 稍后按最终的 sandbox_id 生成
         pod_name: String::new(),
         pod_uid: None,
+        key_id: Some(principal.key_id().to_string()),
         execd_token_hash: sha256_hex(&execd_token),
         encrypted_execd_token: Some(
             manager
@@ -202,7 +211,7 @@ pub(super) async fn create(
 
 /// 落 Pending 行。沙箱 id 是随机的：万一撞上已有的行（插入被忽略、读回的是别人的行），
 /// 换一个 id 重来。读回的行以本次的 execd 令牌摘要认领。
-async fn insert_with_unique_id(
+pub(super) async fn insert_with_unique_id(
     manager: &OpensandboxManager,
     mut record: OpensandboxInstanceRecord,
 ) -> Result<OpensandboxInstanceRecord, OpensandboxError> {
@@ -223,6 +232,7 @@ async fn insert_with_unique_id(
     ))
 }
 
+/// 冷启动的后半段：Pod 可用之后写 env 文件，然后发布 Running。
 async fn provision(
     manager: &OpensandboxManager,
     record: &OpensandboxInstanceRecord,
@@ -230,6 +240,43 @@ async fn provision(
     expires_at_us: i64,
     started: Instant,
 ) -> Result<(), CreateFailure> {
+    let (pod_uid, base) = bring_up(manager, record, execd_token, started).await?;
+
+    // 租户 env 要在发布之前就位：返回 Running 之后发来的第一条命令就要看得到它们。
+    if !record.env.is_empty() {
+        write_env_file(manager, record, &base, execd_token).await?;
+    }
+
+    let ready_at = now_us();
+    manager
+        .store
+        .mark_running(
+            &record.sandbox_id,
+            record.instance_revision,
+            pod_uid.as_deref(),
+            ready_at,
+            expires_at_us,
+        )
+        .await
+        .map_err(|error| match error {
+            SandboxStoreError::Conflict(_) => revoked_while_creating(),
+            other => CreateFailure {
+                error: store(other),
+                reason: "failed to record the running state".to_string(),
+            },
+        })
+        .map(|_| ())
+}
+
+/// 把 Pod 建出来并验证 execd 的鉴权链，返回 Pod uid 与 execd 的基地址。
+/// 到这里 Pod 是可用的，但行还是 Pending：之后落什么状态由调用方决定
+/// （冷启动 → Running，保温 → WarmReady）。
+pub(super) async fn bring_up(
+    manager: &OpensandboxManager,
+    record: &OpensandboxInstanceRecord,
+    execd_token: &str,
+    started: Instant,
+) -> Result<(Option<String>, String), CreateFailure> {
     let budget = manager.create_budget;
     let params = pod_params(record, budget);
     if let Err(error) = manager.runtime.create_pod(&params).await {
@@ -360,34 +407,11 @@ async fn provision(
         tokio::time::sleep(PROBE_INTERVAL).await;
     }
 
-    // 租户 env 要在发布之前就位：返回 Running 之后发来的第一条命令就要看得到它们。
-    if !record.env.is_empty() {
-        write_env_file(manager, record, &base, execd_token).await?;
-    }
-
-    let ready_at = now_us();
-    manager
-        .store
-        .mark_running(
-            &record.sandbox_id,
-            record.instance_revision,
-            status.pod_uid.as_deref(),
-            ready_at,
-            expires_at_us,
-        )
-        .await
-        .map_err(|error| match error {
-            SandboxStoreError::Conflict(_) => revoked_while_creating(),
-            other => CreateFailure {
-                error: store(other),
-                reason: "failed to record the running state".to_string(),
-            },
-        })
-        .map(|_| ())
+    Ok((status.pod_uid, base))
 }
 
 /// 创建途中被并发的销毁或回收接管：行上的终态由接管方决定，对外是内部错误。
-fn revoked_while_creating() -> CreateFailure {
+pub(super) fn revoked_while_creating() -> CreateFailure {
     internal_failure("instance was revoked while it was being created".to_string())
 }
 
@@ -405,7 +429,7 @@ async fn superseded(manager: &OpensandboxManager, record: &OpensandboxInstanceRe
 
 /// 把租户 env 写进沙箱里的 `EXECD_ENVS` 文件（格式与路径见 `env_file`）。execd 的上传接口
 /// 成功时回 200 且没有响应体。
-async fn write_env_file(
+pub(super) async fn write_env_file(
     manager: &OpensandboxManager,
     record: &OpensandboxInstanceRecord,
     base: &str,

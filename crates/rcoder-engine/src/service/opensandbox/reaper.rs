@@ -1,11 +1,13 @@
 //! 回收器与重启恢复。
 //!
-//! 回收器每一轮收敛三类实例，一轮之内走到终态：
+//! 回收器每一轮收敛四类实例，一轮之内走到终态：
 //! - Running 且已到期 → 撤销、删 Pod、置 Terminated；
 //! - Pending 且过了创建预算 → 撤销并记下原因（创建方中途死掉，或预算内没走完），落 Failed；
+//! - WarmReady 且过了闲置窗口 → 撤销、删 Pod、置 Terminated（没人认领不是失败）；
 //! - Stopping → 删 Pod，然后终态化。
 //!
-//! 前两类都走 CAS：并发续期 / 销毁改了版本号就放弃，不误杀刚续上的实例。
+//! 前三类都走 CAS：并发续期 / 销毁 / 认领改了版本号就放弃，不误杀刚续上的实例。
+//! 补池器对"不再该保温"的实例走同一个入口（[`Retirement::WarmStale`]）。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,14 +16,46 @@ use shared_types::sandbox::{
     OpensandboxInstanceRecord, OpensandboxInstanceState, SandboxStoreError,
 };
 
-use super::{OpensandboxManager, now_us};
+use super::{OpensandboxManager, now_us, warm};
 
-/// 创建预算耗尽后仍然停在 Pending 的实例，行上留这句原因。
-const OVERDUE_CREATE_REASON: &str = "creation exceeded its budget";
-/// 进程在创建途中重启，实例再也没人推进。
-const INTERRUPTED_CREATE_REASON: &str = "creation interrupted by a restart";
-/// 运行中的实例丢了 Pod（节点故障、被驱逐）：到不了期就没了，按失败收尾。
-const POD_GONE_REASON: &str = "pod is no longer running";
+/// 回收器撤销一个实例的理由。带原因文本的，终态落 Failed 并把原因留在行上；
+/// 不带的是正常退役，终态 Terminated。
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Retirement {
+    /// Running 且已到期。
+    Expired,
+    /// Pending 且过了创建预算：创建方中途死掉，或预算内没走完。
+    CreateOverdue,
+    /// 进程在创建途中重启，实例再也没人推进。
+    CreateInterrupted,
+    /// 运行中的实例丢了 Pod（节点故障、被驱逐）：到不了期就没了，按失败收尾。
+    PodGone,
+    /// 保温实例闲置到期，没人认领。
+    WarmIdle,
+    /// 保温实例所属的模板修订不再保温（升了修订号、被拿掉、停用，或温池被关掉）。
+    WarmStale,
+    /// 保温实例丢了 Pod：拿去认领也用不了。
+    WarmPodGone,
+}
+
+impl Retirement {
+    fn failure_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Expired | Self::WarmIdle | Self::WarmStale => None,
+            Self::CreateOverdue => Some("creation exceeded its budget"),
+            Self::CreateInterrupted => Some("creation interrupted by a restart"),
+            Self::PodGone => Some("pod is no longer running"),
+            Self::WarmPodGone => Some("warm instance lost its pod"),
+        }
+    }
+}
+
+/// 已经过了的到期时刻（没有到期时间的行不算到期）。
+fn is_expired(record: &OpensandboxInstanceRecord, now_us: i64) -> bool {
+    record
+        .expires_at_us
+        .is_some_and(|expires| expires <= now_us)
+}
 
 impl OpensandboxManager {
     /// 一轮收敛。回收循环与用例都调它。
@@ -35,54 +69,93 @@ impl OpensandboxManager {
         };
         let now_us = now_us();
         for record in records {
-            match record.desired_state {
-                OpensandboxInstanceState::Running
-                    if record
-                        .expires_at_us
-                        .is_some_and(|expires| expires <= now_us) =>
-                {
-                    self.revoke_as_reaper(&record, None).await;
+            let retirement = match record.desired_state {
+                OpensandboxInstanceState::Running if is_expired(&record, now_us) => {
+                    Some(Retirement::Expired)
                 }
                 OpensandboxInstanceState::Pending if record.create_deadline_us <= now_us => {
-                    self.revoke_as_reaper(&record, Some(OVERDUE_CREATE_REASON))
-                        .await;
+                    Some(Retirement::CreateOverdue)
                 }
-                OpensandboxInstanceState::Stopping => self.finish_stopping(&record).await,
-                _ => {}
+                OpensandboxInstanceState::WarmReady if is_expired(&record, now_us) => {
+                    Some(Retirement::WarmIdle)
+                }
+                // 还没到期、还在预算内、闲置窗口没过：这一轮不动。
+                OpensandboxInstanceState::Pending
+                | OpensandboxInstanceState::Running
+                | OpensandboxInstanceState::WarmReady => None,
+                OpensandboxInstanceState::Stopping => {
+                    self.finish_stopping(&record).await;
+                    None
+                }
+                // 扫描只给非终态的行；真出现了也没有可收敛的。
+                OpensandboxInstanceState::Terminated | OpensandboxInstanceState::Failed => None,
+            };
+            if let Some(retirement) = retirement {
+                self.revoke_and_finish(&record, retirement).await;
             }
         }
     }
 
     /// 撤销成功就接着删 Pod、终态化，不留到下一轮。
-    async fn revoke_as_reaper(&self, record: &OpensandboxInstanceRecord, reason: Option<&str>) {
+    pub(super) async fn revoke_and_finish(
+        &self,
+        record: &OpensandboxInstanceRecord,
+        retirement: Retirement,
+    ) {
         match self
             .store
-            .revoke(&record.sandbox_id, record.instance_revision, reason)
+            .revoke(
+                &record.sandbox_id,
+                record.instance_revision,
+                retirement.failure_reason(),
+            )
             .await
         {
             Ok(revoked) => {
                 tracing::info!(
                     sandbox_id = %record.sandbox_id,
-                    reason = reason.unwrap_or("expired"),
-                    "opensandbox reaper: 撤销实例"
+                    retirement = ?retirement,
+                    "opensandbox: 回收实例"
                 );
                 self.finish_stopping(&revoked).await;
             }
-            // 版本号变了：并发的续期 / 销毁 / 创建收尾已经动过这一行，以它为准。
+            // 版本号变了：并发的续期 / 销毁 / 认领已经动过这一行，以它为准。
             Err(SandboxStoreError::Conflict(_)) => {
                 tracing::debug!(
                     sandbox_id = %record.sandbox_id,
-                    "opensandbox reaper: 实例已被并发操作更新，放弃这一轮"
+                    retirement = ?retirement,
+                    "opensandbox: 实例已被并发操作更新，放弃这一次回收"
                 );
             }
             Err(error) => {
-                tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "opensandbox reaper: 撤销失败，下一轮重试");
+                tracing::warn!(
+                    sandbox_id = %record.sandbox_id,
+                    retirement = ?retirement,
+                    error = %error,
+                    "opensandbox: 撤销失败，下一轮重试"
+                );
+            }
+        }
+    }
+
+    /// 实例的 Pod 还在跑吗？`Some(false)` = 确定没了；`None` = 查不到，不算证据。
+    async fn pod_is_running(&self, record: &OpensandboxInstanceRecord) -> Option<bool> {
+        match self.runtime.pod_status(&record.pod_name).await {
+            Ok(status) => Some(status.is_some_and(|status| status.phase == "Running")),
+            Err(error) => {
+                // 查不到不等于没了：下次重启再对账，这一轮不动它。
+                tracing::warn!(
+                    sandbox_id = %record.sandbox_id,
+                    error = %error,
+                    "opensandbox recover: 查询 Pod 失败，保留实例"
+                );
+                None
             }
         }
     }
 
     /// 重启恢复：把非终态的行与集群里的 Pod 对账。
-    /// 在 `seed_registry` 之后、回收器启动之前调用。
+    /// 在 `seed_registry` 之后、回收器与补池器启动之前调用。
     pub async fn recover(&self) {
         let records = match self.store.list_non_terminal().await {
             Ok(records) => records,
@@ -93,46 +166,25 @@ impl OpensandboxManager {
         };
         for record in records {
             match record.desired_state {
-                // 创建方的请求早随进程没了：按放弃的创建收尾。
+                // 创建方的请求早随进程没了：按放弃的创建收尾。保温途中重启的也一样。
                 OpensandboxInstanceState::Pending => {
-                    tracing::info!(sandbox_id = %record.sandbox_id, "opensandbox recover: 创建中遇到重启，回收实例");
-                    if let Ok(revoked) = self
-                        .store
-                        .revoke(
-                            &record.sandbox_id,
-                            record.instance_revision,
-                            Some(INTERRUPTED_CREATE_REASON),
-                        )
-                        .await
-                    {
-                        self.finish_stopping(&revoked).await;
-                    }
+                    self.revoke_and_finish(&record, Retirement::CreateInterrupted)
+                        .await;
                 }
                 OpensandboxInstanceState::Stopping => self.finish_stopping(&record).await,
                 OpensandboxInstanceState::Running => {
-                    match self.runtime.pod_status(&record.pod_name).await {
-                        Ok(Some(status)) if status.phase == "Running" => {}
-                        Ok(_) => {
-                            tracing::info!(sandbox_id = %record.sandbox_id, "opensandbox recover: 运行中的实例已没有在跑的 Pod，按失败收尾");
-                            if let Ok(revoked) = self
-                                .store
-                                .revoke(
-                                    &record.sandbox_id,
-                                    record.instance_revision,
-                                    Some(POD_GONE_REASON),
-                                )
-                                .await
-                            {
-                                self.finish_stopping(&revoked).await;
-                            }
-                        }
-                        // 查不到不等于没了：下次重启再对账，这一轮不动它。
-                        Err(error) => {
-                            tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "opensandbox recover: 查询 Pod 失败，保留实例");
-                        }
+                    if self.pod_is_running(&record).await == Some(false) {
+                        self.revoke_and_finish(&record, Retirement::PodGone).await;
                     }
                 }
-                _ => {}
+                // Pod 还在的原样留着，补池器直接接着用；丢了 Pod 的拿去认领也用不了，按失败收尾。
+                OpensandboxInstanceState::WarmReady => {
+                    if self.pod_is_running(&record).await == Some(false) {
+                        self.revoke_and_finish(&record, Retirement::WarmPodGone)
+                            .await;
+                    }
+                }
+                OpensandboxInstanceState::Terminated | OpensandboxInstanceState::Failed => {}
             }
         }
     }
@@ -153,5 +205,10 @@ impl OpensandboxManager {
             self.sweep().await;
         }
         tracing::info!("opensandbox reaper stopped");
+    }
+
+    /// 补池器（tokio 任务体）。温池没开时只把上一份配置留下的保温实例收走就退出。
+    pub async fn run_replenisher(self: Arc<Self>, shutdown: tokio::sync::broadcast::Receiver<()>) {
+        warm::run(self, shutdown).await;
     }
 }

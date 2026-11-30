@@ -135,10 +135,15 @@ pub(crate) async fn start(
         .await
         .map_err(|error| anyhow::anyhow!("opensandbox_sandbox: seed: {error}"))?;
     // 重启对账：创建途中遇到重启的实例、Pod 已经不在的实例，在开始接请求之前收敛。
+    // Pod 还在的保温实例原样留着，补池器接着用。
     manager.recover().await;
     let reaper = Arc::clone(&manager);
     let shutdown_rx = shutdown_tx.subscribe();
     tokio::spawn(reaper.run_reaper(shutdown_rx, settings.reaper_interval_seconds));
+    // 补池器：温池没开时它只把上一份配置留下的保温实例收走就退出。
+    let replenisher = Arc::clone(&manager);
+    let shutdown_rx = shutdown_tx.subscribe();
+    tokio::spawn(replenisher.run_replenisher(shutdown_rx));
 
     let deps = sandbox_opensandbox::OpensandboxDeps::new(OpensandboxCore::new(manager));
     let app = sandbox_opensandbox::routes(deps.clone()).layer(

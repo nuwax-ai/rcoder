@@ -11,12 +11,15 @@ use std::collections::BTreeMap;
 
 use super::SandboxStoreError;
 
-/// 实例的期望状态。对外的状态名与钉版契约的 `SandboxState` 一致（v1 只用到其中五个）。
+/// 实例的期望状态。对外的状态名与钉版契约的 `SandboxState` 一致（温池那一项不对外，见下）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OpensandboxInstanceState {
     /// 创建中：Pod 还没就绪。
     Pending,
     Running,
+    /// 温池里已经就绪、等着被 create 认领的实例。只属于系统租户、不挂任何 API key，
+    /// 对租户的每个请求都表现为不存在；认领后回到 Pending，再进 Running。
+    WarmReady,
     /// 已撤销、等 Pod 删除完成。
     Stopping,
     Terminated,
@@ -28,6 +31,7 @@ impl OpensandboxInstanceState {
         match self {
             Self::Pending => "pending",
             Self::Running => "running",
+            Self::WarmReady => "warm_ready",
             Self::Stopping => "stopping",
             Self::Terminated => "terminated",
             Self::Failed => "failed",
@@ -39,6 +43,7 @@ impl OpensandboxInstanceState {
         match raw {
             "pending" => Some(Self::Pending),
             "running" => Some(Self::Running),
+            "warm_ready" => Some(Self::WarmReady),
             "stopping" => Some(Self::Stopping),
             "terminated" => Some(Self::Terminated),
             "failed" => Some(Self::Failed),
@@ -163,7 +168,8 @@ pub struct OpensandboxApiKeyRecord {
 pub struct OpensandboxInstanceRecord {
     pub sandbox_id: String,
     pub tenant_id: String,
-    pub key_id: String,
+    /// 归属的 API key。`None` = 温池里还没被认领的实例：它不属于任何人，认领时才写进来。
+    pub key_id: Option<String>,
     pub template_id: String,
     pub template_revision: i64,
     pub image: String,
@@ -184,7 +190,8 @@ pub struct OpensandboxInstanceRecord {
     pub encrypted_execd_token: Option<String>,
     /// 撤销代次：销毁 / 恢复时 +1，此前签发的代理凭据全部失效。
     pub revoke_generation: i64,
-    /// 租户 env（JSON 数组 `[["k","v"],…]`）。不进 Pod，由数据面代理在执行请求里注入。
+    /// 租户 env（JSON 数组 `[["k","v"],…]`）。不进 Pod：实例就绪时（冷启动创建后、温池认领后）
+    /// 写进沙箱里的 `EXECD_ENVS` 文件。
     pub env: Vec<(String, String)>,
     /// 租户 metadata（JSON 对象）。
     pub metadata: BTreeMap<String, String>,
@@ -192,13 +199,29 @@ pub struct OpensandboxInstanceRecord {
     pub created_at_us: i64,
     pub updated_at_us: i64,
     pub ready_at_us: Option<i64>,
-    /// `Some(0)` = 已撤销（数据面凭据立即失效）。
+    /// `Some(0)` = 已撤销（数据面凭据立即失效）。温池实例上是闲置到期时刻。
     pub expires_at_us: Option<i64>,
-    /// 不可延长的硬顶；代理凭据的 `exp` 取它。
+    /// 不可延长的硬顶；代理凭据的 `exp` 取它。温池实例上是"闲置窗口 + 模板存活上限"：
+    /// Pod 自己的截止时间由它推出，认领时两者一起换成认领时刻起的值。
     pub hard_deadline_us: Option<i64>,
     /// 创建的总预算；过了它还停在 Pending 的实例由回收器收敛。
     pub create_deadline_us: i64,
     pub terminated_at_us: Option<i64>,
+}
+
+/// 认领温池实例时要写进这一行的租户数据（一条 CAS 全部写入）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimWarm {
+    pub sandbox_id: String,
+    pub expected_revision: i64,
+    pub tenant_id: String,
+    pub key_id: String,
+    pub env: Vec<(String, String)>,
+    pub metadata: BTreeMap<String, String>,
+    pub expires_at_us: i64,
+    pub hard_deadline_us: i64,
+    /// 认领之后的步骤（env 文件、Pod 截止时间、mark_running）要在它之前走完，否则由回收器收敛。
+    pub create_deadline_us: i64,
 }
 
 /// OpenSandbox 存储契约（PG 实现：rcoder-storage；组件 `OpenSandbox`）。
@@ -233,6 +256,22 @@ pub trait OpensandboxStore: Send + Sync {
         &self,
         sandbox_id: &str,
     ) -> Result<Option<OpensandboxInstanceRecord>, SandboxStoreError>;
+    /// 保温的 Pod 就绪：`Pending → WarmReady`，写 pod_uid 与闲置到期时刻。CAS，且只能从 Pending 进入。
+    async fn mark_warm_ready(
+        &self,
+        sandbox_id: &str,
+        expected_revision: i64,
+        pod_uid: Option<&str>,
+        idle_expires_at_us: i64,
+    ) -> Result<OpensandboxInstanceRecord, SandboxStoreError>;
+    /// 认领温池实例：`WarmReady → Pending`，一次写入全部租户数据。CAS，且只能从 WarmReady 进入；
+    /// 版本号变了（被并发的 create 抢先、或已被回收）返回 `Conflict`。
+    async fn claim_warm(
+        &self,
+        claim: &ClaimWarm,
+    ) -> Result<OpensandboxInstanceRecord, SandboxStoreError>;
+    /// 全部 WarmReady 实例。
+    async fn list_warm_ready(&self) -> Result<Vec<OpensandboxInstanceRecord>, SandboxStoreError>;
     /// 进入 Running：写 pod_uid、ready / expires 时间。CAS，且只能从 Pending 进入。
     async fn mark_running(
         &self,
@@ -256,7 +295,7 @@ pub trait OpensandboxStore: Send + Sync {
         expected_revision: i64,
         metadata: &BTreeMap<String, String>,
     ) -> Result<OpensandboxInstanceRecord, SandboxStoreError>;
-    /// 撤销：状态置 Stopping、`expires_at_us=0`、撤销代次 +1。CAS，仅 Pending / Running。
+    /// 撤销：状态置 Stopping、`expires_at_us=0`、撤销代次 +1。CAS，仅 Pending / Running / WarmReady。
     /// `failure_reason` 非空表示这是被放弃的创建：Pod 删除完成后终态落 Failed，否则落 Terminated。
     async fn revoke(
         &self,
@@ -351,6 +390,7 @@ mod tests {
         for state in [
             OpensandboxInstanceState::Pending,
             OpensandboxInstanceState::Running,
+            OpensandboxInstanceState::WarmReady,
             OpensandboxInstanceState::Stopping,
             OpensandboxInstanceState::Terminated,
             OpensandboxInstanceState::Failed,
@@ -370,6 +410,7 @@ mod tests {
         for state in [
             OpensandboxInstanceState::Pending,
             OpensandboxInstanceState::Running,
+            OpensandboxInstanceState::WarmReady,
             OpensandboxInstanceState::Stopping,
         ] {
             assert!(!state.terminal());

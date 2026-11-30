@@ -9,6 +9,8 @@
 //! - 变更顺序 = 先持久化意图再产生外部副作用；Pod 删除结果未知时留在 Stopping，
 //!   由回收器重试，不静默宣称完成。
 //! - 租户 env 经沙箱里的 `EXECD_ENVS` 文件下发（见 [`env_file`]），写完才发布实例。
+//! - 温池（[`warm`]）不改变对外的契约：保温实例没有主，对租户的每个请求都表现为不存在；
+//!   认领是一条 CAS，认领之后的任何失败都回落冷启动。
 
 mod create;
 mod credential;
@@ -17,6 +19,11 @@ mod env_file;
 mod lifecycle;
 mod reaper;
 pub mod runtime;
+mod warm;
+
+const MICROS_PER_SECOND: i64 = 1_000_000;
+/// Pod 的 `activeDeadlineSeconds` 在 hard deadline 之外多留的余量（秒）：给删除留时间。
+const POD_DEADLINE_GRACE_SECONDS: i64 = 120;
 
 #[cfg(test)]
 mod tests;
@@ -38,6 +45,7 @@ use credential::CredentialSigner;
 use docker_manager::runtime::k8s_sandbox::SandboxPodParams;
 use rand::RngExt;
 use runtime::OpensandboxRuntime;
+use warm::WarmSettings;
 
 pub struct OpensandboxManager {
     store: Arc<dyn OpensandboxStore>,
@@ -49,6 +57,10 @@ pub struct OpensandboxManager {
     create_budget: Duration,
     unschedulable_grace: Duration,
     allowed_ports: Vec<u16>,
+    /// 温池参数；`targets` 为空 = 没开。
+    warm: WarmSettings,
+    /// 有实例被认领时叫醒补池器，马上补一个，不等下一个周期。
+    warm_refill: tokio::sync::Notify,
 }
 
 impl OpensandboxManager {
@@ -83,6 +95,7 @@ impl OpensandboxManager {
                 "opensandbox_sandbox.create_budget_seconds must be greater than 0".to_string(),
             );
         }
+        let warm = warm::settings(config)?;
         Ok(Self {
             store,
             runtime,
@@ -97,7 +110,14 @@ impl OpensandboxManager {
                 .iter()
                 .map(|port| *port as u16)
                 .collect(),
+            warm,
+            warm_refill: tokio::sync::Notify::new(),
         })
+    }
+
+    /// 温池开了吗（有模板要保温）。
+    pub fn warm_pool_enabled(&self) -> bool {
+        self.warm.enabled()
     }
 
     /// 幂等种子（配置驱动）。在 `recover` 与回收器启动之前调用。
@@ -178,6 +198,14 @@ fn validate_api_keys(seeds: &[crate::config::OpensandboxApiKeySeed]) -> Result<(
         if seed.key_id.is_empty() || seed.tenant_id.is_empty() || seed.secret.is_empty() {
             return Err(format!(
                 "opensandbox_sandbox.api_keys[{index}]: key_id, tenant_id and secret must not be empty"
+            ));
+        }
+        // 保温实例挂在这个租户名下（不挂任何 key）。真有 API key 配了同一个租户名，
+        // 它就能列出、销毁保温实例。
+        if seed.tenant_id == warm::WARM_POOL_TENANT {
+            return Err(format!(
+                "opensandbox_sandbox.api_keys[{index}]: tenant_id {:?} is reserved for the warm pool",
+                warm::WARM_POOL_TENANT
             ));
         }
         if seeds[..index]
@@ -275,14 +303,19 @@ pub(super) fn random_token() -> String {
         .collect()
 }
 
-/// Pod 的 activeDeadlineSeconds：不可续期的硬顶，再多留创建预算与两分钟余量。
+/// Pod 的 activeDeadlineSeconds：不可续期的硬顶，再多留创建预算与一段余量。
+///
+/// 保温实例的 hard deadline 是"闲置窗口 + 模板存活上限"，所以它的 Pod 在保温时就拿到了
+/// "闲置窗口 + 存活上限 + 预算 + 余量"；认领时再往下调（见 [`warm`]）。
 pub(super) fn pod_lifetime_seconds(
     record: &OpensandboxInstanceRecord,
     create_budget: Duration,
 ) -> i64 {
     let hard_deadline_us = record.hard_deadline_us.unwrap_or(record.create_deadline_us);
     let pod_start_us = record.created_at_us;
-    hard_deadline_us.saturating_sub(pod_start_us) / 1_000_000 + create_budget.as_secs() as i64 + 120
+    hard_deadline_us.saturating_sub(pod_start_us) / MICROS_PER_SECOND
+        + create_budget.as_secs() as i64
+        + POD_DEADLINE_GRACE_SECONDS
 }
 
 /// Pod 规格。访问令牌只以 sha256 校验子进 Pod：execd 拿摘要去验请求头里的明文，

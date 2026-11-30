@@ -111,7 +111,8 @@ pub struct OpensandboxCreateRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpensandboxSandboxView {
     pub id: String,
-    /// 终态的实例对查询表现为不存在，门面不会拿到 Terminated / Failed。
+    /// 终态的实例与温池里还没被认领的实例对查询都表现为不存在，
+    /// 门面不会拿到 Terminated / Failed / WarmReady。
     pub state: OpensandboxInstanceState,
     /// 实际使用的镜像引用。
     pub image: String,

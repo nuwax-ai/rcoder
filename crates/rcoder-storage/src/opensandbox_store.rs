@@ -12,8 +12,8 @@ use crate::db::{
 };
 use futures::future::BoxFuture;
 use shared_types::sandbox::{
-    OpensandboxApiKeyRecord, OpensandboxInstanceRecord, OpensandboxInstanceState, OpensandboxStore,
-    OpensandboxTemplateSpec, SandboxStoreError,
+    ClaimWarm, OpensandboxApiKeyRecord, OpensandboxInstanceRecord, OpensandboxInstanceState,
+    OpensandboxStore, OpensandboxTemplateSpec, SandboxStoreError,
 };
 use toasty::Executor;
 use toasty_core::schema::db::Type;
@@ -402,7 +402,7 @@ impl OpensandboxStore for PgOpensandboxStore {
                 )
                 .bind(&record.sandbox_id)
                 .bind(&record.tenant_id)
-                .bind(&record.key_id)
+                .bind_typed(record.key_id.as_deref(), Type::Text)
                 .bind(&record.template_id)
                 .bind(record.template_revision)
                 .bind(&record.image)
@@ -476,6 +476,88 @@ impl OpensandboxStore for PgOpensandboxStore {
                     return Err(conflict(&sandbox_id, expected_revision));
                 }
                 read_back(tx, &sandbox_id).await
+            })
+        })
+        .await
+    }
+
+    async fn mark_warm_ready(
+        &self,
+        sandbox_id: &str,
+        expected_revision: i64,
+        pod_uid: Option<&str>,
+        idle_expires_at_us: i64,
+    ) -> Result<OpensandboxInstanceRecord, SandboxStoreError> {
+        let sandbox_id = sandbox_id.to_string();
+        let pod_uid = pod_uid.map(str::to_string);
+        self.run(move |tx| {
+            let sandbox_id = sandbox_id.clone();
+            let pod_uid = pod_uid.clone();
+            Box::pin(async move {
+                let count = toasty::sql::statement(
+                    "UPDATE opensandbox_instances SET desired_state='warm_ready',pod_uid=$1,expires_at_us=$2,instance_revision=instance_revision+1,updated_at_us=$2 WHERE sandbox_id=$3 AND instance_revision=$4 AND desired_state='pending'",
+                )
+                .bind_typed(pod_uid.as_deref(), Type::Text)
+                .bind(idle_expires_at_us)
+                .bind(&sandbox_id)
+                .bind(expected_revision)
+                .exec(tx)
+                .await
+                .map_err(unavailable)?;
+                if count != 1 {
+                    return Err(conflict(&sandbox_id, expected_revision));
+                }
+                read_back(tx, &sandbox_id).await
+            })
+        })
+        .await
+    }
+
+    async fn claim_warm(
+        &self,
+        claim: &ClaimWarm,
+    ) -> Result<OpensandboxInstanceRecord, SandboxStoreError> {
+        let claim = claim.clone();
+        let env_json = serde_json::to_string(&claim.env)
+            .map_err(|error| SandboxStoreError::Corrupt(format!("env json: {error}")))?;
+        let metadata_json = serde_json::to_string(&claim.metadata)
+            .map_err(|error| SandboxStoreError::Corrupt(format!("metadata json: {error}")))?;
+        self.run(move |tx| {
+            let claim = claim.clone();
+            Box::pin(async move {
+                let count = toasty::sql::statement(
+                    "UPDATE opensandbox_instances SET desired_state='pending',tenant_id=$1,key_id=$2,env_json=$3,metadata_json=$4,expires_at_us=$5,hard_deadline_us=$6,create_deadline_us=$7,instance_revision=instance_revision+1,updated_at_us=$8 WHERE sandbox_id=$9 AND instance_revision=$10 AND desired_state='warm_ready'",
+                )
+                .bind(&claim.tenant_id)
+                .bind(&claim.key_id)
+                .bind(&env_json)
+                .bind(&metadata_json)
+                .bind(claim.expires_at_us)
+                .bind(claim.hard_deadline_us)
+                .bind(claim.create_deadline_us)
+                .bind(now_us())
+                .bind(&claim.sandbox_id)
+                .bind(claim.expected_revision)
+                .exec(tx)
+                .await
+                .map_err(unavailable)?;
+                if count != 1 {
+                    return Err(conflict(&claim.sandbox_id, claim.expected_revision));
+                }
+                read_back(tx, &claim.sandbox_id).await
+            })
+        })
+        .await
+    }
+
+    async fn list_warm_ready(&self) -> Result<Vec<OpensandboxInstanceRecord>, SandboxStoreError> {
+        self.run(move |tx| {
+            Box::pin(async move {
+                let rows = OpensandboxInstance::filter_by_desired_state("warm_ready")
+                    .exec(tx)
+                    .await
+                    .map_err(unavailable)?;
+                rows.into_iter().map(instance_record).collect()
             })
         })
         .await
@@ -556,7 +638,7 @@ impl OpensandboxStore for PgOpensandboxStore {
                 // expires=0 让数据面凭据立即失效；撤销代次 +1 让此前签发的凭据全部作废。
                 // 原因只在给了的时候改写：用户销毁不带原因，被放弃的创建才带。
                 let count = toasty::sql::statement(
-                    "UPDATE opensandbox_instances SET desired_state='stopping',expires_at_us=0,revoke_generation=revoke_generation+1,instance_revision=instance_revision+1,updated_at_us=$1,failure_reason=COALESCE($4,failure_reason) WHERE sandbox_id=$2 AND instance_revision=$3 AND desired_state IN ('pending','running')",
+                    "UPDATE opensandbox_instances SET desired_state='stopping',expires_at_us=0,revoke_generation=revoke_generation+1,instance_revision=instance_revision+1,updated_at_us=$1,failure_reason=COALESCE($4,failure_reason) WHERE sandbox_id=$2 AND instance_revision=$3 AND desired_state IN ('pending','running','warm_ready')",
                 )
                 .bind(now_us())
                 .bind(&sandbox_id)
@@ -648,7 +730,7 @@ impl OpensandboxStore for PgOpensandboxStore {
         self.run(move |tx| {
             Box::pin(async move {
                 let mut records = Vec::new();
-                for state in ["pending", "running", "stopping"] {
+                for state in ["pending", "running", "warm_ready", "stopping"] {
                     let rows = OpensandboxInstance::filter_by_desired_state(state)
                         .exec(tx)
                         .await

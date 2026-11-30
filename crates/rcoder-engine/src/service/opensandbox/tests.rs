@@ -10,6 +10,8 @@ mod fakes;
 mod lifecycle_tests;
 mod metadata_tests;
 mod reaper_tests;
+mod warm_claim_tests;
+mod warm_pool_tests;
 
 use std::sync::Arc;
 
@@ -20,7 +22,7 @@ use shared_types::sandbox::{
     OpensandboxTarget, SandboxPrincipal, sha256_hex,
 };
 
-use super::{OpensandboxManager, runtime::OpensandboxRuntime};
+use super::{OpensandboxManager, runtime::OpensandboxRuntime, warm::WARM_POOL_TENANT};
 // 替身对同级的用例模块可见：它们经 `super::` 取用。
 use crate::config::{
     OpensandboxApiKeySeed, OpensandboxCredentialKeySeed, OpensandboxSandboxConfig,
@@ -76,6 +78,20 @@ impl Harness {
             unschedulable_grace_seconds,
         ))
         .await
+    }
+
+    /// 开了温池的配置：`osb-base` 保温 `target` 个（`osb-off` 停用、不保温）。
+    /// 创建预算取 8 秒，与认领预算的 5 秒区分得开；补池周期 1 秒，退避看得快。
+    pub fn warm_config(target: u32) -> OpensandboxSandboxConfig {
+        let mut config = Self::config(8, 1);
+        config.warm_pool.enabled = true;
+        config.warm_pool.replenish_interval_seconds = 1;
+        config.templates[0].warm_target = target;
+        config
+    }
+
+    pub async fn warm(target: u32) -> Self {
+        Self::with_config(Self::warm_config(target)).await
     }
 
     pub async fn with_config(config: OpensandboxSandboxConfig) -> Self {
@@ -147,7 +163,7 @@ impl Harness {
             .insert_instance(&OpensandboxInstanceRecord {
                 sandbox_id: sandbox_id.to_string(),
                 tenant_id: tenant.to_string(),
-                key_id: key_id.to_string(),
+                key_id: Some(key_id.to_string()),
                 pod_name,
                 execd_token_hash: sha256_hex(&execd_token),
                 encrypted_execd_token: Some(self.cipher.encrypt(&execd_token).expect("encrypt")),
@@ -221,6 +237,55 @@ impl Harness {
     }
 }
 
+/// 温池里已经就绪的实例，按 id 排序。
+pub(super) fn warm_rows(h: &Harness) -> Vec<OpensandboxInstanceRecord> {
+    let mut rows: Vec<OpensandboxInstanceRecord> = h
+        .store
+        .all_rows()
+        .into_iter()
+        .filter(|row| {
+            row.tenant_id == WARM_POOL_TENANT
+                && row.desired_state == OpensandboxInstanceState::WarmReady
+        })
+        .collect();
+    rows.sort_by(|a, b| a.sandbox_id.cmp(&b.sandbox_id));
+    rows
+}
+
+/// 不经过补池器，直接造一个保温就绪的实例（给认领、回收的用例用）：规格与 Pod 截止时间
+/// 都按补池器建出来的样子。
+pub(super) async fn warm_ready(
+    h: &Harness,
+    sandbox_id: &str,
+    revision: i64,
+) -> OpensandboxInstanceRecord {
+    let execd_token = format!("token-{sandbox_id}");
+    let now = chrono::Utc::now().timestamp_micros();
+    let record = OpensandboxInstanceRecord {
+        tenant_id: WARM_POOL_TENANT.to_string(),
+        key_id: None,
+        template_revision: revision,
+        pod_name: format!("osb-{sandbox_id}"),
+        execd_token_hash: sha256_hex(&execd_token),
+        encrypted_execd_token: Some(h.cipher.encrypt(&execd_token).expect("encrypt")),
+        hard_deadline_us: Some(now + (600 + 3_600) * 1_000_000),
+        ..instance(sandbox_id, WARM_POOL_TENANT, "none")
+    };
+    let params = super::pod_params(&record, h.manager.create_budget);
+    h.runtime.create_pod(&params).await.expect("fake pod");
+    h.store.insert_instance(&record).await.expect("insert");
+    h.store
+        .mark_warm_ready(
+            sandbox_id,
+            1,
+            Some(&format!("uid-{sandbox_id}")),
+            now + 600_000_000,
+        )
+        .await
+        .expect("warm ready");
+    h.row(sandbox_id).await
+}
+
 fn key(key_id: &str, tenant_id: &str, secret: &str) -> OpensandboxApiKeySeed {
     OpensandboxApiKeySeed {
         key_id: key_id.to_string(),
@@ -243,7 +308,7 @@ fn instance(sandbox_id: &str, tenant: &str, key_id: &str) -> OpensandboxInstance
     OpensandboxInstanceRecord {
         sandbox_id: sandbox_id.to_string(),
         tenant_id: tenant.to_string(),
-        key_id: key_id.to_string(),
+        key_id: Some(key_id.to_string()),
         template_id: "osb-base".to_string(),
         template_revision: 1,
         image: IMAGE.to_string(),

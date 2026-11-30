@@ -61,7 +61,7 @@ async fn create_returns_a_running_instance_shaped_by_the_request() {
 
     let row = h.row(&view.id).await;
     assert_eq!(row.tenant_id, "tenant-a");
-    assert_eq!(row.key_id, "key-1");
+    assert_eq!(row.key_id.as_deref(), Some("key-1"));
     assert_eq!(row.revoke_generation, 1);
     assert_eq!(row.env, vec![("K".to_string(), "V".to_string())]);
     assert_eq!(row.expires_at_us, Some(expires.timestamp_micros()));

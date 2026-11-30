@@ -14,6 +14,7 @@ use super::PgOpensandboxStore;
 use crate::pg::test_support;
 
 mod template_seed;
+mod warm_pool;
 
 const NOW: i64 = 1_700_000_000_000_000;
 
@@ -146,7 +147,7 @@ impl Fixture {
         OpensandboxInstanceRecord {
             sandbox_id: sandbox_id.to_string(),
             tenant_id: tenant_id.to_string(),
-            key_id: "key-1".to_string(),
+            key_id: Some("key-1".to_string()),
             template_id: "osb-base".to_string(),
             template_revision: 1,
             image: "image:v1".to_string(),

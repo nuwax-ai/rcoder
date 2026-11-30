@@ -14,6 +14,9 @@ pub trait OpensandboxRuntime: Send + Sync {
     async fn pod_status(&self, name: &str) -> Result<Option<SandboxPodStatus>, String>;
     /// 返回 Pod 是否真的被删了（不存在 = false）。
     async fn delete_pod(&self, name: &str) -> Result<bool, String>;
+    /// 把运行中 Pod 的 `activeDeadlineSeconds` 改成 `seconds`（从 Pod 启动起算）。
+    /// K8s 只允许往下调：往大调会被 API server 拒绝，返回 `Err`。
+    async fn patch_pod_deadline(&self, name: &str, seconds: i64) -> Result<(), String>;
     /// 发一个 GET；返回状态码。连不上、超时都是 `Err`。
     async fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<u16, String>;
     /// 发一个带原始请求体的 POST；返回状态码。连不上、超时都是 `Err`。
@@ -99,6 +102,13 @@ impl OpensandboxRuntime for K8sOpensandboxRuntime {
             .await
             .map_err(|error| format!("{url}: {error}"))?;
         Ok(response.status().as_u16())
+    }
+
+    async fn patch_pod_deadline(&self, name: &str, seconds: i64) -> Result<(), String> {
+        self.k8s
+            .patch_pod_deadline(name, seconds)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn pod_logs(&self, name: &str, tail_lines: i64) -> Result<Option<String>, String> {

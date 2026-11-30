@@ -610,7 +610,8 @@ pub(crate) struct OpensandboxInstance {
     pub sandbox_id: String,
     #[index]
     pub tenant_id: String,
-    pub key_id: String,
+    /// 温池里还没被认领的实例不挂任何 key（NULL）。
+    pub key_id: Option<String>,
     pub template_id: String,
     pub template_revision: i64,
     pub image: String,

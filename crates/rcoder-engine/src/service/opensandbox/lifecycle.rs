@@ -56,6 +56,9 @@ pub(super) async fn authenticate(
 
 /// 按主体读取实例，不限状态（诊断用：已终结的实例也要查得到定位信息）。
 /// 不存在、属于别的租户，一律按不存在处理，不泄露存在性。
+///
+/// 温池里还没被认领的实例也是"不存在"：它挂在系统租户名下、没有主。这里不只看租户名，
+/// 状态本身就不该被任何主体看到——万一哪天有 key 配到了同名的租户上，也拦得住。
 pub(super) async fn tenant_record(
     manager: &OpensandboxManager,
     principal: &SandboxPrincipal,
@@ -67,10 +70,17 @@ pub(super) async fn tenant_record(
         .await
         .map_err(store)?
         .ok_or_else(|| OpensandboxError::not_found(sandbox_id))?;
-    if record.tenant_id != principal.tenant_id() {
+    if record.tenant_id != principal.tenant_id()
+        || record.desired_state == OpensandboxInstanceState::WarmReady
+    {
         return Err(OpensandboxError::not_found(sandbox_id));
     }
     Ok(record)
+}
+
+/// 这一行能出现在某个租户的列表里吗：还没被认领的保温实例不能。
+fn is_listable_for_tenant(record: &OpensandboxInstanceRecord) -> bool {
+    record.desired_state != OpensandboxInstanceState::WarmReady
 }
 
 /// 按主体读取非终态实例。不存在、已终态、属于别的租户，一律按不存在处理，不泄露存在性。
@@ -203,6 +213,7 @@ pub(super) async fn list(
                 .iter()
                 .all(|(key, value)| record.metadata.get(key) == Some(value))
         })
+        .filter(is_listable_for_tenant)
         .collect();
     let total_items = matched.len() as u64;
     let start = (u64::from(query.page.saturating_sub(1))) * u64::from(query.page_size);
@@ -230,6 +241,17 @@ pub(super) async fn kill(
     principal: &SandboxPrincipal,
     sandbox_id: &str,
 ) -> Result<(), OpensandboxError> {
+    revoke_owned(manager, principal, sandbox_id, None).await
+}
+
+/// 按主体撤销一个非终态实例，带 CAS 重试；撤销成功就删 Pod、终态化。
+/// `failure_reason` 非空时终态落 Failed 并留下原因（没走完的创建），否则是租户自己的销毁。
+pub(super) async fn revoke_owned(
+    manager: &OpensandboxManager,
+    principal: &SandboxPrincipal,
+    sandbox_id: &str,
+    failure_reason: Option<&str>,
+) -> Result<(), OpensandboxError> {
     let mut record = owned_record(manager, principal, sandbox_id).await?;
     for attempt in 0..CAS_ATTEMPTS {
         // 撤销中的实例：撤销已落库（凭据已失效），Pod 由回收器收尾。
@@ -238,7 +260,7 @@ pub(super) async fn kill(
         }
         match manager
             .store
-            .revoke(&record.sandbox_id, record.instance_revision, None)
+            .revoke(&record.sandbox_id, record.instance_revision, failure_reason)
             .await
         {
             Ok(revoked) => {
@@ -254,7 +276,9 @@ pub(super) async fn kill(
                     .await
                     .map_err(store)?;
                 let Some(current) = current.filter(|current| {
-                    current.tenant_id == principal.tenant_id() && !current.desired_state.terminal()
+                    current.tenant_id == principal.tenant_id()
+                        && current.desired_state != OpensandboxInstanceState::WarmReady
+                        && !current.desired_state.terminal()
                 }) else {
                     // 重读时实例已经终结（另一次销毁抢了先）：目的已达成。
                     return Ok(());

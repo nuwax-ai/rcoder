@@ -859,6 +859,9 @@ pub struct OpensandboxTemplateSeed {
     pub max_memory_mib: i64,
     /// 存活时长上限（秒），也是实例 hard deadline 的依据。
     pub ttl_max_seconds: i64,
+    /// 温池里为这个模板保持几个已经就绪的实例（按模板默认规格建，一直占着资源）。
+    /// 0 = 不保温；大于 0 需要 `opensandbox_sandbox.warm_pool.enabled = true`。
+    pub warm_target: u32,
 }
 
 impl Default for OpensandboxTemplateSeed {
@@ -877,6 +880,29 @@ impl Default for OpensandboxTemplateSeed {
             max_cpu_millicores: 4000,
             max_memory_mib: 8192,
             ttl_max_seconds: 3600,
+            warm_target: 0,
+        }
+    }
+}
+
+/// OpenSandbox 的温池。开了之后还要在模板上给 `warm_target` 才会真的保温；
+/// 每个保温实例都按 Guaranteed 占着模板默认规格，用不用都占，所以默认不开。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct OpensandboxWarmPoolConfig {
+    pub enabled: bool,
+    /// 保温实例闲置多久没被认领就回收（秒）。下限 60。
+    pub idle_ttl_seconds: i64,
+    /// 补池器的周期（秒）；认领成功之后它会立刻补一轮，不等下一个周期。
+    pub replenish_interval_seconds: u64,
+}
+
+impl Default for OpensandboxWarmPoolConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle_ttl_seconds: 600,
+            replenish_interval_seconds: 10,
         }
     }
 }
@@ -910,6 +936,7 @@ pub struct OpensandboxSandboxConfig {
     pub active_credential_key_id: String,
     pub api_keys: Vec<OpensandboxApiKeySeed>,
     pub templates: Vec<OpensandboxTemplateSeed>,
+    pub warm_pool: OpensandboxWarmPoolConfig,
 }
 
 impl Default for OpensandboxSandboxConfig {
@@ -929,6 +956,7 @@ impl Default for OpensandboxSandboxConfig {
             active_credential_key_id: String::new(),
             api_keys: Vec::new(),
             templates: Vec::new(),
+            warm_pool: OpensandboxWarmPoolConfig::default(),
         }
     }
 }
@@ -955,7 +983,10 @@ mod log_cleanup_tests {
 
 #[cfg(test)]
 mod opensandbox_config_tests {
-    use super::{OpensandboxApiKeySeed, OpensandboxCredentialKeySeed, OpensandboxSandboxConfig};
+    use super::{
+        OpensandboxApiKeySeed, OpensandboxCredentialKeySeed, OpensandboxSandboxConfig,
+        OpensandboxTemplateSeed,
+    };
 
     /// 存量配置文件里没有这一段：照常解析，按"未启用"处理。
     /// 这一条拦的是漏写 `#[serde(default)]`——那会让所有存量部署启动即失败。
@@ -993,6 +1024,27 @@ mod opensandbox_config_tests {
         assert!(section.credential_keys.is_empty());
         assert!(section.api_keys.is_empty());
         assert!(section.templates.is_empty());
+        // 温池默认关闭；默认值与 E2B 的那一套一一对应
+        let warm = section.warm_pool;
+        assert!(!warm.enabled);
+        assert_eq!(
+            (warm.idle_ttl_seconds, warm.replenish_interval_seconds),
+            (600, 10)
+        );
+        assert_eq!(OpensandboxTemplateSeed::default().warm_target, 0);
+    }
+
+    #[test]
+    fn the_warm_pool_section_and_template_targets_parse() {
+        let config: super::super::AppConfig = serde_yaml::from_str(
+            "projects_dir: /tmp/rcoder\nport: 8087\nopensandbox_sandbox:\n  enabled: true\n  endpoint_authority: rcoder.example:8089\n  warm_pool:\n    enabled: true\n    idle_ttl_seconds: 1800\n  templates:\n    - template_id: osb-base\n      image: registry/base:v1\n      warm_target: 2\n",
+        )
+        .unwrap();
+        let section = &config.opensandbox_sandbox;
+        assert!(section.warm_pool.enabled);
+        assert_eq!(section.warm_pool.idle_ttl_seconds, 1800);
+        assert_eq!(section.warm_pool.replenish_interval_seconds, 10);
+        assert_eq!(section.templates[0].warm_target, 2);
     }
 
     /// 配置对象会被整份序列化（落盘、进日志）：密钥与明文 key 不能跟着出去。

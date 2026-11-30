@@ -1,4 +1,7 @@
 -- RCoder OpenSandbox baseline v1. Unreleased baseline; freeze at first release.
+-- 2026-11-30: instance rows gained the warm-ready state and a nullable key (warm pool).
+-- Rewriting this baseline changes its checksum: a database initialized from the previous
+-- text refuses to start and must be dropped and re-created (dev only; never released).
 -- Lives in its own database (component `opensandbox`); the E2B schema is untouched.
 -- Template registry: head row points at immutable revisions; instances denormalize
 -- the revision spec they were created from.
@@ -43,7 +46,7 @@ CREATE TABLE opensandbox_instances (
  cpu_millicores BIGINT NOT NULL CHECK(cpu_millicores>0),
  memory_mib BIGINT NOT NULL CHECK(memory_mib>0),
  execd_port INTEGER NOT NULL CHECK(execd_port>0),
- desired_state TEXT NOT NULL CHECK(desired_state IN ('pending','running','stopping','terminated','failed')),
+ desired_state TEXT NOT NULL CHECK(desired_state IN ('pending','running','warm_ready','stopping','terminated','failed')),
  instance_revision BIGINT NOT NULL DEFAULT 1 CHECK(instance_revision>=1),
  namespace TEXT NOT NULL CHECK(length(namespace)>0),
  pod_name TEXT NOT NULL CHECK(length(pod_name)>0),
