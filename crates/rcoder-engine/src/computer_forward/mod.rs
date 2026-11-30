@@ -21,8 +21,10 @@ pub use intercept::computer_rbd_intercept;
 
 /// computer 域转发透传清单（path 前缀/模板，method 透传不分类）。
 ///
-/// 与 userapp `CONTAINER_PASS_THROUGH_PATHS` 同治理模式：显式枚举。来源 =
-/// plan 文档 §3 逐路由分类表（computer 27 条全量 + static 分享链路终点）。
+/// 与 userapp `CONTAINER_PASS_THROUGH_PATHS` 同治理模式：显式枚举。范围是
+/// file-server 已注册的 computer 路由全量 27 条路径（含 static 分享链路终点）和
+/// git 全族 19 条。与已注册路由双向对齐，由 `http-server` 的
+/// `computer_and_git_routes_close_over_the_rbd_forward_table` 守卫。
 ///
 /// ⚠️ `/api/build/*` **暂不登记**：build 域需按会话维度分流（computer 会话
 /// 转发、web 会话留本地），而接线层当前只判 userapp 让行——web 会话一旦带
@@ -32,11 +34,11 @@ pub use intercept::computer_rbd_intercept;
 /// 不碰用户工作区留本地：`parse-build-error`/`get-log-cache-stats`/
 /// `clear-all-log-cache`（纯计算/进程内缓存）。
 pub const COMPUTER_PASS_THROUGH_PATHS: &[&str] = &[
-    // /api/computer（file-server computer_router 全量, 29）
-    "/api/computer/fs-roots",
-    "/api/computer/fs-children",
-    "/api/computer/fs-mkdir",
-    "/api/computer/fs-rename",
+    // /api/computer（file-server computer 路由全量 27 条路径）
+    "/api/computer/fs/roots",
+    "/api/computer/fs/children",
+    "/api/computer/fs/mkdir",
+    "/api/computer/fs/rename",
     "/api/computer/get-file-list",
     "/api/computer/resolve-file",
     "/api/computer/search-files",
@@ -389,6 +391,31 @@ mod tests {
         // build 族本期整体摘出(web 会话分流判据未实现, 防误转发)
         assert!(!is_pass_through_path("/api/build/build-project"));
         assert!(!is_pass_through_path("/api/build/parse-build-error"));
+    }
+
+    /// 目录浏览四条用的是斜杠形式的已注册路由。这里曾写成连字符（`fs-roots` 等），
+    /// 与路由对不上，永远匹配不上。
+    #[test]
+    fn fs_browser_routes_use_the_registered_slash_paths() {
+        for path in [
+            "/api/computer/fs/roots",
+            "/api/computer/fs/children",
+            "/api/computer/fs/mkdir",
+            "/api/computer/fs/rename",
+        ] {
+            assert!(is_pass_through_path(path), "{path}");
+        }
+        assert!(!is_pass_through_path("/api/computer/fs-roots"));
+        assert!(!is_pass_through_path("/api/computer/fs/other"));
+        // 这四条只带沙箱绝对路径，没有 userId/cId，只能靠 x-user-id 定位
+        assert!(matches!(
+            resolve_target(Some("u_1001"), None, "/api/computer/fs/children"),
+            TargetResolution::Found(_)
+        ));
+        assert_eq!(
+            resolve_target(None, Some("path=/home/user"), "/api/computer/fs/children"),
+            TargetResolution::Absent
+        );
     }
 
     #[test]

@@ -708,6 +708,81 @@ fn primary_userapp_paths_are_fully_handled_by_route_tables() {
     }
 }
 
+/// computer/git 路由与 per-agent RBD 转发清单双向闭包：file-server 文档里每条
+/// `/api/computer`、`/api/git` 路径都要登记进 `COMPUTER_PASS_THROUGH_PATHS`
+/// （漏登记 = RBD 用户的请求留在本地），转发清单每条都要是已注册路由，且它的每个
+/// 方法都要过得了文件入口白名单——转发经容器 :60000 分流代理，`all_rust` 下由它把关。
+/// 清单曾把 `fs/roots` 等四条写成连字符，与路由对不上，没有守卫所以没人发现。
+#[test]
+fn computer_and_git_routes_close_over_the_rbd_forward_table() {
+    use crate::computer_forward::{COMPUTER_PASS_THROUGH_PATHS, is_pass_through_path};
+    use shared_types::file_entry_policy;
+    use std::collections::BTreeMap;
+
+    // OpenAPI 的尾部通配段写作 `{rest}`，axum 路由与转发清单写作 `{*rest}`
+    fn canonical(path: &str) -> String {
+        path.replace("{*", "{")
+    }
+
+    // 把路由模板实例化，入口白名单按具体路径判定
+    fn instantiate(template: &str) -> String {
+        template
+            .split('/')
+            .map(|segment| {
+                if segment.starts_with("{*") {
+                    "a/b.txt"
+                } else if segment.starts_with('{') {
+                    "sample"
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    let document = file_server_document();
+    let mut registered: BTreeMap<&str, &utoipa::openapi::PathItem> = document
+        .paths
+        .paths
+        .iter()
+        .filter(|(path, _)| path.starts_with("/api/computer/") || path.starts_with("/api/git/"))
+        .map(|(path, item)| (path.as_str(), item))
+        .collect();
+    assert!(
+        !registered.is_empty(),
+        "file-server document lists no computer/git routes"
+    );
+
+    for entry in COMPUTER_PASS_THROUGH_PATHS {
+        let document_path = registered
+            .keys()
+            .copied()
+            .find(|path| canonical(path) == canonical(entry))
+            .unwrap_or_else(|| panic!("forward entry is not a registered route: {entry}"));
+        assert!(
+            is_pass_through_path(entry),
+            "forward entry does not match itself: {entry}"
+        );
+        for (method, _operation) in operations_of(registered[document_path]) {
+            let method = axum::http::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+                .expect("documented methods are valid HTTP methods");
+            assert!(
+                file_entry_policy::allows(&method, &instantiate(entry)),
+                "forwarded route is rejected by the file entry: {} {}",
+                method,
+                entry
+            );
+        }
+        registered.remove(document_path);
+    }
+    let unlisted: Vec<&str> = registered.keys().copied().collect();
+    assert!(
+        unlisted.is_empty(),
+        "registered computer/git route is missing from the forward table: {unlisted:?}"
+    );
+}
+
 #[test]
 fn primary_log_contract_uses_stage_facade_and_file_server_keeps_dev_targets() {
     let primary = primary_document();
