@@ -6,16 +6,15 @@ use std::time::{Duration, Instant};
 
 use docker_manager::runtime::k8s_sandbox::SandboxRuntime;
 use shared_types::sandbox::{
-    OpensandboxApiKeyRecord, OpensandboxControl, OpensandboxInstanceRecord,
-    OpensandboxInstanceState, OpensandboxStore, codes, sha256_hex,
+    OpensandboxApiKeyRecord, OpensandboxControl, OpensandboxInstanceState, OpensandboxStore, codes,
+    sha256_hex,
 };
 
-use super::super::pod_params;
-use super::super::runtime::OpensandboxRuntime;
 use super::super::warm::test_support::{backoff_state, reconcile};
 use super::super::warm::{Backoff, WARM_POOL_TENANT};
 use super::{
-    FakeRuntime, Harness, IMAGE, MemoryStore, OpensandboxManager, instance, warm_ready, warm_rows,
+    FakeRuntime, Harness, IMAGE, MemoryStore, OpensandboxManager, still_starting, warm_ready,
+    warm_rows,
 };
 use crate::config::OpensandboxSandboxConfig;
 
@@ -27,31 +26,12 @@ fn changed(mutate: impl FnOnce(&mut OpensandboxSandboxConfig)) -> OpensandboxSan
     config
 }
 
-async fn one_round(h: &Harness, backoff: &mut Backoff) {
+pub(super) async fn one_round(h: &Harness, backoff: &mut Backoff) {
     reconcile(&h.manager, backoff).await;
 }
 
 fn backoff_state_of(backoff: &Backoff) -> Option<(u32, Duration)> {
     backoff_state(backoff, "osb-base", 1)
-}
-
-/// 保温建到一半的样子：系统租户、Pending 行、Pod 已经建出来了。
-async fn still_starting(h: &Harness, sandbox_id: &str) -> OpensandboxInstanceRecord {
-    let execd_token = format!("token-{sandbox_id}");
-    let record = OpensandboxInstanceRecord {
-        tenant_id: WARM_POOL_TENANT.to_string(),
-        key_id: None,
-        pod_name: format!("osb-{sandbox_id}"),
-        execd_token_hash: sha256_hex(&execd_token),
-        encrypted_execd_token: Some(h.cipher.encrypt(&execd_token).expect("encrypt")),
-        ..instance(sandbox_id, WARM_POOL_TENANT, "none")
-    };
-    h.runtime
-        .create_pod(&pod_params(&record, h.manager.create_budget))
-        .await
-        .expect("fake pod");
-    h.store.insert_instance(&record).await.expect("insert");
-    h.row(sandbox_id).await
 }
 
 #[tokio::test]

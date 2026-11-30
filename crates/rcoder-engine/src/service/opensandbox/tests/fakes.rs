@@ -4,7 +4,7 @@
 //! execd 的几种姿态（鉴权正常 / 不应答 / 不校验令牌 / 一律拒绝）。
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use docker_manager::runtime::k8s_sandbox::{SandboxPodParams, SandboxPodStatus, SandboxRuntime};
@@ -582,6 +582,8 @@ pub struct FakeState {
     pub metrics_probes: usize,
     /// 收到的就绪链验令牌探测（`/files/info?path=/`）次数。
     pub readiness_probes: usize,
+    /// `Some`：建 Pod 的请求挂起，直到 [`FakeRuntime::release_creates`]（模拟 K8s API 慢）。
+    held_creates: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl FakeRuntime {
@@ -696,6 +698,18 @@ impl FakeRuntime {
         self.state.lock().unwrap().readiness_probes
     }
 
+    /// 接下来的建 Pod 请求都挂起，直到 [`Self::release_creates`]（模拟 K8s API 慢）。
+    pub fn hold_creates(&self) {
+        self.state.lock().unwrap().held_creates = Some(Arc::new(tokio::sync::Notify::new()));
+    }
+
+    /// 放开被 [`Self::hold_creates`] 挂起的建 Pod 请求；还没走到闸门的请求之后直接过，不再等。
+    pub fn release_creates(&self) {
+        if let Some(gate) = self.state.lock().unwrap().held_creates.take() {
+            gate.notify_one();
+        }
+    }
+
     /// 收到的 Pod 截止时间下调。
     pub fn deadline_patches(&self) -> Vec<(String, i64)> {
         self.state.lock().unwrap().deadline_patches.clone()
@@ -792,6 +806,10 @@ impl FakeRuntime {
 #[async_trait::async_trait]
 impl OpensandboxRuntime for FakeRuntime {
     async fn create_pod(&self, params: &SandboxPodParams) -> Result<(), String> {
+        let gate = self.state.lock().unwrap().held_creates.clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         let mut state = self.state.lock().unwrap();
         if let Some(error) = &state.create_error {
             return Err(error.clone());

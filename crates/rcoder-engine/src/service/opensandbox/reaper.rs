@@ -1,16 +1,16 @@
 //! 回收器与重启恢复。
 //!
-//! 回收器每一轮收敛四类实例，一轮之内走到终态：
+//! 回收器每一轮收敛这几类实例，一轮之内走到终态：
 //! - Running 且已到期 → 撤销、删 Pod、置 Terminated；
 //! - Pending 且过了创建预算 → 撤销并记下原因（创建方中途死掉，或预算内没走完），落 Failed；
 //! - WarmReady 且过了闲置窗口 → 撤销、删 Pod、置 Terminated（没人认领不是失败）；
+//! - WarmReady 但不再该保温（模板升了修订号、被拿掉、温池被关掉）→ 同上，不等闲置窗口；
 //! - Stopping → 删 Pod，然后终态化。
 //!
-//! 温池里"不再该保温"的实例（模板升了修订号、池子超额）由补池器经同一个入口回收
+//! 都走 CAS：并发续期 / 销毁 / 认领改了版本号就放弃，不误杀刚续上的实例。
+//! 补池器收"不再该保温"的与超额的实例也走同一个入口
 //! （[`Retirement::WarmStale`] / [`Retirement::WarmExcess`]）。
-//!
-//! 前三类都走 CAS：并发续期 / 销毁 / 认领改了版本号就放弃，不误杀刚续上的实例。
-//! 补池器对"不再该保温"的实例走同一个入口（[`Retirement::WarmStale`]）。
+//! 池子里的实例每收掉一个，补池器就被叫醒马上去看水位。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,6 +84,12 @@ impl OpensandboxManager {
                 OpensandboxInstanceState::WarmReady if is_expired(&record, now_us) => {
                     Some(Retirement::WarmIdle)
                 }
+                // 不再该保温的（模板升了修订号、被拿掉、温池被关掉）：不等闲置窗口。
+                // 补池器开着的时候每一轮也会收；温池关着的时候补池器只扫一次，之后靠这里——
+                // 上一个进程停手前建的那一个，最多留一个回收周期。
+                OpensandboxInstanceState::WarmReady if !self.warm.keeps(&record) => {
+                    Some(Retirement::WarmStale)
+                }
                 // 还没到期、还在预算内、闲置窗口没过：这一轮不动。
                 OpensandboxInstanceState::Pending
                 | OpensandboxInstanceState::Running
@@ -123,6 +129,11 @@ impl OpensandboxManager {
                     "opensandbox: 回收实例"
                 );
                 self.finish_stopping(&revoked).await;
+                // 池子里少了一个（闲置到期、超额、不再保温、在途的被收）：补池器马上看水位。
+                // 补池器自己在这一轮里收的也会叫醒自己：多扫一轮，水位不变，没有副作用。
+                if record.tenant_id == warm::WARM_POOL_TENANT {
+                    self.warm_slot_freed();
+                }
             }
             // 版本号变了：并发的续期 / 销毁 / 认领已经动过这一行，以它为准。
             Err(SandboxStoreError::Conflict(_)) => {

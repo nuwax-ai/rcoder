@@ -5,6 +5,8 @@
 //!   （带令牌的请求成功、错令牌被拒）。
 //! - 实例行先于 Pod 存在，并带创建预算 `create_deadline_us`：进程在创建途中死掉，
 //!   回收器按它收敛，不留孤儿 Pod。
+//! - 补池器收到停止信号时把在建的保温实例当场收尾，而且只在 Pod 建出来之后才收：建 Pod 的请求
+//!   中途放手的话，Pod 可能随后才落库，没有人会再删它。
 //! - 销毁先撤销（撤销代次 +1、到期时间置 0），后删 Pod：撤销一落库，此前签发的代理凭据全部失效。
 //! - 变更顺序 = 先持久化意图再产生外部副作用；Pod 删除结果未知时留在 Stopping，
 //!   由回收器重试，不静默宣称完成。
@@ -59,8 +61,10 @@ pub struct OpensandboxManager {
     allowed_ports: Vec<u16>,
     /// 温池参数；`targets` 为空 = 没开。
     warm: WarmSettings,
-    /// 有实例被认领时叫醒补池器，马上补一个，不等下一个周期。
+    /// 池子里少了一个（被认领、被回收）时叫醒补池器，马上补，不等下一个周期。
     warm_refill: tokio::sync::Notify,
+    /// 补池器收到停止信号了：在建的保温实例不再等到就绪，当场收尾。
+    warm_stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl OpensandboxManager {
@@ -112,6 +116,7 @@ impl OpensandboxManager {
                 .collect(),
             warm,
             warm_refill: tokio::sync::Notify::new(),
+            warm_stop: tokio::sync::watch::channel(false).0,
         })
     }
 

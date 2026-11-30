@@ -1,15 +1,17 @@
 //! 温池：每个模板保持若干个"已经就绪、还没有主"的实例，create 命中时直接认领，不再等 Pod 启动。
 //!
 //! 设计稿：`specs/opensandbox-warm-pool/WARM-POOL.md`。要点：
-//! - 保温实例走与冷启动**同一条** [`super::create::bring_up`]（建 Pod → 等调度 → 验证 execd 的鉴权链），
-//!   成功后进 `WarmReady` 而不是 `Running`。它只属于系统租户、不挂任何 API key，Pod 里没有任何租户数据，
-//!   对租户的每个请求都表现为不存在；用一次就销毁，不回收复用。
+//! - 保温实例走与冷启动**同一段**代码建出来（[`super::create::start_pod`] 建 Pod、
+//!   [`super::create::wait_ready`] 等调度并验证 execd 的鉴权链），成功后进 `WarmReady` 而不是 `Running`。
+//!   它只属于系统租户、不挂任何 API key，Pod 里没有任何租户数据，对租户的每个请求都表现为不存在；
+//!   用一次就销毁，不回收复用。
 //! - 认领是一条 CAS（`WarmReady → Pending`，一次写全租户数据），之后才做有副作用的事：Pod 截止时间、
 //!   env 文件、再验一遍鉴权链、`mark_running`。任一步失败就回收这个实例、回落冷启动（[`claim`]）。
 //! - K8s 只允许把运行中 Pod 的 `activeDeadlineSeconds` 往下调：保温时按"闲置窗口 + 模板存活上限"给足，
 //!   认领时下调到"认领时刻 + 生命周期"。
-//! - 闲置到期由回收器收；模板升了修订号、从配置里拿掉或者温池被关掉时，补池器立刻回收旧的。
+//! - 闲置到期由回收器收；模板升了修订号、从配置里拿掉或者温池被关掉时，立刻回收旧的。
 //! - 补池失败按模板退避：节点放不下的时候不能每一轮都去试、每一轮都留一条 Failed 的行（[`replenish`]）。
+//! - 池子里少了一个（认领、认领失败、回收）就叫醒补池器；补池器收到停止信号时把在建的那一个当场收尾。
 
 mod claim;
 mod replenish;
@@ -80,10 +82,35 @@ impl WarmSettings {
     }
 
     /// 这一列温池实例还该留着吗：它所属的（模板, 修订）仍在保温清单里。
-    fn keeps(&self, record: &OpensandboxInstanceRecord) -> bool {
+    pub(super) fn keeps(&self, record: &OpensandboxInstanceRecord) -> bool {
         self.targets.iter().any(|target| {
             target.template_id == record.template_id && target.revision == record.template_revision
         })
+    }
+}
+
+impl OpensandboxManager {
+    /// 池子里少了一个（被认领、认领失败、被回收）：叫醒补池器马上看水位，不等下一个周期。
+    pub(super) fn warm_slot_freed(&self) {
+        self.warm_refill.notify_one();
+    }
+
+    /// 补池器收到停止信号了：在建的保温实例不再等到就绪。
+    pub(super) fn stop_warm_spawns(&self) {
+        self.warm_stop.send_replace(true);
+    }
+
+    /// 停止信号发出过没有：发过的话补池器不再开新的。
+    pub(super) fn warm_spawns_stopped(&self) -> bool {
+        *self.warm_stop.borrow()
+    }
+
+    /// 停止信号来了就完成的 future；已经发过就立刻完成。
+    pub(super) fn warm_stop_signal(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut stop = self.warm_stop.subscribe();
+        async move {
+            let _unused = stop.wait_for(|&stopped| stopped).await;
+        }
     }
 }
 
@@ -199,6 +226,8 @@ pub(super) async fn claim(
                     "opensandbox warm: 认领超时，收回实例失败；行上带着创建预算，由回收器收敛"
                 );
             }
+            // 认领到的那一个回不了池子。
+            manager.warm_slot_freed();
             tracing::warn!(
                 template = %spec.template_id,
                 budget_secs = CLAIM_BUDGET.as_secs(),

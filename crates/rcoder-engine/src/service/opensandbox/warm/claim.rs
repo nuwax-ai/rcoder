@@ -86,7 +86,7 @@ pub(super) async fn claim_eligible(
                     "opensandbox warm: 认领保温实例"
                 );
                 // 池子缺了一个：让补池器马上补，不等下一个周期。
-                manager.warm_refill.notify_one();
+                manager.warm_slot_freed();
                 Some(view)
             }
             Err(failure) => {
@@ -96,6 +96,8 @@ pub(super) async fn claim_eligible(
                     "opensandbox warm: 认领后的步骤失败，回收这个实例并回落冷启动"
                 );
                 let _unused = manager.fail_create(&record, failure).await;
+                // 这个实例回不了池子：同样要补。
+                manager.warm_slot_freed();
                 None
             }
         };
@@ -199,18 +201,14 @@ async fn finish(
     Ok(lifecycle::view(&record))
 }
 
-/// 与冷启动相同的两步：带令牌的只读请求成功、错令牌被拒。探测没打成（超时、连接被拒）不算结论，
-/// 重试几次；总时长由调用方的 `CLAIM_BUDGET` 兜底。
-///
-/// 用 `GET /files/info?path=/` 而不是冷启动那里的 `/metrics`：execd 的 `/metrics` 恒定要 1 秒
-/// （采样一段时间的 CPU 用量），放在认领路径上就吃掉了温池省下来的大半时间；`/files/info` 几毫秒，
-/// 鉴权与 `/metrics` 是同一道（31.45 实测：带令牌 200，不带或带错 401）。
+/// 与冷启动相同的两步（同一个接口，见 `create::READINESS_PROBE_PATH`）：带令牌的只读请求成功、
+/// 错令牌被拒。探测没打成（超时、连接被拒）不算结论，重试几次；总时长由调用方的 `CLAIM_BUDGET` 兜底。
 async fn reverify(
     manager: &OpensandboxManager,
     base: &str,
     execd_token: &str,
 ) -> Result<(), CreateFailure> {
-    let probe = format!("{base}files/info?path=/");
+    let probe = create::readiness_probe(base);
     let mut attempt = 0;
     loop {
         attempt += 1;

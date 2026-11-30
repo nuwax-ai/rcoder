@@ -11,6 +11,7 @@ mod lifecycle_tests;
 mod metadata_tests;
 mod reaper_tests;
 mod warm_claim_tests;
+mod warm_convergence_tests;
 mod warm_pool_tests;
 
 use std::sync::Arc;
@@ -283,6 +284,26 @@ pub(super) async fn warm_ready(
         )
         .await
         .expect("warm ready");
+    h.row(sandbox_id).await
+}
+
+/// 保温建到一半的样子：系统租户、Pending 行、Pod 已经建出来了（补池器的请求还在等就绪，
+/// 或者创建它的进程已经没了）。
+pub(super) async fn still_starting(h: &Harness, sandbox_id: &str) -> OpensandboxInstanceRecord {
+    let execd_token = format!("token-{sandbox_id}");
+    let record = OpensandboxInstanceRecord {
+        tenant_id: WARM_POOL_TENANT.to_string(),
+        key_id: None,
+        pod_name: format!("osb-{sandbox_id}"),
+        execd_token_hash: sha256_hex(&execd_token),
+        encrypted_execd_token: Some(h.cipher.encrypt(&execd_token).expect("encrypt")),
+        ..instance(sandbox_id, WARM_POOL_TENANT, "none")
+    };
+    h.runtime
+        .create_pod(&super::pod_params(&record, h.manager.create_budget))
+        .await
+        .expect("fake pod");
+    h.store.insert_instance(&record).await.expect("insert");
     h.row(sandbox_id).await
 }
 

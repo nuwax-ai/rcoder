@@ -4,7 +4,7 @@
 //! 整个流程受一个总预算约束（`create_budget`，从进入 create 起算）。预算内没走到 Running
 //! 就回 504 并回收；调度器持续放不下则不等预算耗尽，回 403。
 //!
-//! 温池（[`super::warm`]）复用这里的前半段：`bring_up` 把 Pod 建出来并验证鉴权链之后，
+//! 温池（[`super::warm`]）复用这里的前半段：建 Pod（[`start_pod`]）并验证鉴权链（[`wait_ready`]）之后，
 //! 冷启动落 Running，保温落 WarmReady。
 
 use std::time::{Duration, Instant};
@@ -287,8 +287,22 @@ pub(super) async fn bring_up(
     execd_token: &str,
     started: Instant,
 ) -> Result<(Option<String>, String), CreateFailure> {
-    let budget = manager.create_budget;
-    let params = pod_params(record, budget);
+    start_pod(manager, record).await?;
+    wait_ready(manager, record, execd_token, started).await
+}
+
+/// 第一段：把 Pod 建出来。
+///
+/// 建 Pod 的这段时间里实例可能已被销毁：行不再是创建方落下的那一版 Pending，
+/// 这个 Pod 一建出来就没人认领，立刻收回。
+///
+/// 这一段不打断：建 Pod 的请求发出去之后放手，Pod 可能随后才落库，那时已经没有人会删它。
+/// 补池器的停止信号在第二段才生效（见 [`super::warm`]）。
+pub(super) async fn start_pod(
+    manager: &OpensandboxManager,
+    record: &OpensandboxInstanceRecord,
+) -> Result<(), CreateFailure> {
+    let params = pod_params(record, manager.create_budget);
     if let Err(error) = manager.runtime.create_pod(&params).await {
         tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "opensandbox create: pod 创建失败");
         let quota_rejection = is_quota_rejection(&error);
@@ -307,8 +321,6 @@ pub(super) async fn bring_up(
             }
         });
     }
-    // 建 Pod 的这段时间里实例可能已被销毁：行不再是创建方落下的那一版 Pending，
-    // 这个 Pod 一建出来就没人认领，立刻收回。
     if superseded(manager, record).await {
         if let Err(error) = manager.runtime.delete_pod(&record.pod_name).await {
             tracing::warn!(
@@ -319,7 +331,18 @@ pub(super) async fn bring_up(
         }
         return Err(revoked_while_creating());
     }
+    Ok(())
+}
 
+/// 第二段：等 Pod 跑起来，再验证 execd 的鉴权链（带令牌的请求成功、错令牌被拒）。
+/// 返回 Pod uid 与 execd 的基地址。
+pub(super) async fn wait_ready(
+    manager: &OpensandboxManager,
+    record: &OpensandboxInstanceRecord,
+    execd_token: &str,
+    started: Instant,
+) -> Result<(Option<String>, String), CreateFailure> {
+    let budget = manager.create_budget;
     let mut unschedulable_since: Option<Instant> = None;
     let (status, pod_ip) = loop {
         if started.elapsed() >= budget {
