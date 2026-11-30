@@ -578,6 +578,8 @@ pub struct FakeState {
     pub deadline_patch_errors: usize,
     /// 下调永远不返回（模拟 API server 卡住）。
     pub hang_deadline_patches: bool,
+    /// 收到的 `/metrics` 探测次数（真实 execd 上这个接口恒定要 1 秒）。
+    pub metrics_probes: usize,
 }
 
 impl FakeRuntime {
@@ -680,6 +682,11 @@ impl FakeRuntime {
     /// 诊断接口请求事件时各要了多少条。
     pub fn event_requests(&self) -> Vec<(String, u32)> {
         self.state.lock().unwrap().event_requests.clone()
+    }
+
+    /// 收到的 `/metrics` 探测次数。
+    pub fn metrics_probes(&self) -> usize {
+        self.state.lock().unwrap().metrics_probes
     }
 
     /// 收到的 Pod 截止时间下调。
@@ -952,6 +959,9 @@ impl OpensandboxRuntime for FakeRuntime {
         .ok_or_else(|| "connection refused".to_string())?;
         if Self::plan_of(&pod) == PodPlan::Vanished {
             return Err("connection refused".to_string());
+        }
+        if url.ends_with("/metrics") {
+            self.state.lock().unwrap().metrics_probes += 1;
         }
         {
             let mut state = self.state.lock().unwrap();

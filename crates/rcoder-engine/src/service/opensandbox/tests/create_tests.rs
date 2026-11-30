@@ -118,6 +118,8 @@ async fn create_returns_a_running_instance_shaped_by_the_request() {
             .is_some_and(|stored| !stored.contains(plaintext.as_str())),
         "行上只落密文"
     );
+    // 就绪链用 /metrics 验令牌：一次带令牌、一次错令牌
+    assert_eq!(h.runtime.metrics_probes(), 2);
 }
 
 #[tokio::test]

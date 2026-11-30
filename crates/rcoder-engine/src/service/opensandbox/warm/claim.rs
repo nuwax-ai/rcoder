@@ -201,18 +201,22 @@ async fn finish(
 
 /// 与冷启动相同的两步：带令牌的只读请求成功、错令牌被拒。探测没打成（超时、连接被拒）不算结论，
 /// 重试几次；总时长由调用方的 `CLAIM_BUDGET` 兜底。
+///
+/// 用 `GET /files/info?path=/` 而不是冷启动那里的 `/metrics`：execd 的 `/metrics` 恒定要 1 秒
+/// （采样一段时间的 CPU 用量），放在认领路径上就吃掉了温池省下来的大半时间；`/files/info` 几毫秒，
+/// 鉴权与 `/metrics` 是同一道（31.45 实测：带令牌 200，不带或带错 401）。
 async fn reverify(
     manager: &OpensandboxManager,
     base: &str,
     execd_token: &str,
 ) -> Result<(), CreateFailure> {
-    let metrics = format!("{base}metrics");
+    let probe = format!("{base}files/info?path=/");
     let mut attempt = 0;
     loop {
         attempt += 1;
         match manager
             .runtime
-            .get(&metrics, &[(EXECD_TOKEN_HEADER, execd_token)])
+            .get(&probe, &[(EXECD_TOKEN_HEADER, execd_token)])
             .await
         {
             Ok(200) => break,
@@ -239,10 +243,7 @@ async fn reverify(
         attempt += 1;
         match manager
             .runtime
-            .get(
-                &metrics,
-                &[(EXECD_TOKEN_HEADER, create::INVALID_TOKEN_PROBE)],
-            )
+            .get(&probe, &[(EXECD_TOKEN_HEADER, create::INVALID_TOKEN_PROBE)])
             .await
         {
             Ok(401) => return Ok(()),
