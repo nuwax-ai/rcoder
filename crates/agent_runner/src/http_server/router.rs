@@ -219,8 +219,9 @@ fn create_router_with_file_server(state: Arc<AppState>, file_server_routes: Rout
         Router::new()
     };
 
-    // 50MB 请求体上限只挂 agent_runner 自身路由（chat/status 等 JSON 接口）。
-    // 内嵌 file-server 的路由按它自己的 request_body_max_bytes 执行，不进这层。
+    // agent_runner 自身路由（chat/status 等 JSON 接口）受 AGENT_BODY_LIMIT_BYTES 约束。
+    // 内嵌 file-server 的路由不进这层：上传上限由 file-server 配置的
+    // request_body_max_bytes 决定，与 rcoder 主 pod 里的同组路由一致。
     let agent_routes = Router::new()
         .merge(computer_routes)
         .merge(devcomputer_routes)
