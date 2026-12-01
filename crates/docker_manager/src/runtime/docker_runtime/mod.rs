@@ -40,12 +40,13 @@ pub struct DockerRuntime {
 impl DockerRuntime {
     /// Create a new DockerRuntime wrapping the given DockerManager
     pub fn new(inner: Arc<DockerManager>) -> Self {
+        let workspace_disk = workspace_disk_cache(&inner);
         Self {
             inner,
             list_cache: Self::new_list_cache(),
             log_path_resolver: tokio::sync::OnceCell::new(),
             log_directory_view: std::sync::Mutex::new(None),
-            workspace_disk: crate::runtime::docker_disk_usage::usage_cache(),
+            workspace_disk,
         }
     }
 
@@ -58,12 +59,13 @@ impl DockerRuntime {
         inner: Arc<DockerManager>,
         log_path_resolver: crate::HostPathResolver,
     ) -> Self {
+        let workspace_disk = workspace_disk_cache(&inner);
         Self {
             inner,
             list_cache: Self::new_list_cache(),
             log_path_resolver: tokio::sync::OnceCell::from(log_path_resolver),
             log_directory_view: std::sync::Mutex::new(None),
-            workspace_disk: crate::runtime::docker_disk_usage::usage_cache(),
+            workspace_disk,
         }
     }
 
@@ -85,6 +87,17 @@ impl DockerRuntime {
             .time_to_live(Duration::from_secs(15))
             .build()
     }
+}
+
+/// Docker Compose 的工作区磁盘统计：用户目录从创建 computer 沙箱的同一个工作区根算起。
+fn workspace_disk_cache(
+    manager: &DockerManager,
+) -> crate::runtime::observation_cache::ObservationCache<shared_types::WorkspaceFilesystemUsage> {
+    crate::runtime::docker_disk_usage::usage_cache(
+        crate::runtime::docker_disk_usage::computer_workspace_root(
+            &manager.config.multi_image_config,
+        ),
+    )
 }
 
 /// Userapp 容器/Deployment 命名（单一来源，与 K8s 侧 `KubernetesRuntime::app_deployment_name` 对称）。

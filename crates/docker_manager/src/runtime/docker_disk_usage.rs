@@ -5,6 +5,8 @@
 //! 的就是那块盘自己的总量、已用、可用——与宿主机上 `df <用户目录>` 相同，由这台
 //! 宿主机上的所有沙箱共用，不是某个用户自己的用量。
 //!
+//! 用户目录从创建 computer 沙箱的同一个工作区根算起：容器看到的是哪块盘，就报哪块盘。
+//!
 //! 三个数来自同一次 `statvfs`：只读文件系统自己记的计数，不遍历文件，不产生
 //! 磁盘负载。
 //!
@@ -38,9 +40,23 @@ const MAX_CONCURRENT_FS_READS: usize = 8;
 static FS_READ_PERMITS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_FS_READS)));
 
-/// 生产用的统计缓存。
-pub(crate) fn usage_cache() -> ObservationCache<WorkspaceFilesystemUsage> {
-    Sampler::production().cache()
+/// 生产用的统计缓存。`workspace_root` 取 [`computer_workspace_root`]。
+pub(crate) fn usage_cache(
+    workspace_root: Option<PathBuf>,
+) -> ObservationCache<WorkspaceFilesystemUsage> {
+    Sampler {
+        root: WorkspaceRoot::Deployed(workspace_root),
+        budget: SAMPLE_BUDGET,
+    }
+    .cache()
+}
+
+/// 创建 computer 沙箱时挂进容器的那个工作区根（rcoder 容器里的路径）：和建容器读同一份
+/// 服务配置，定制的部署才不会去统计内置默认位置。服务没有配置就是内置默认值（`None`）。
+pub(super) fn computer_workspace_root(images: &shared_types::MultiImageConfig) -> Option<PathBuf> {
+    images
+        .get_service_config(&ServiceType::ComputerAgentRunner)
+        .map(|config| PathBuf::from(config.effective_workspace_resolution_path()))
 }
 
 /// 请求路径：在范围内就读缓存，否则 `None`。只做内存操作。
@@ -58,19 +74,36 @@ pub(super) fn usage_for(
 /// 一轮统计需要的全部输入。
 #[derive(Clone)]
 struct Sampler {
-    /// 工作区根。`None` = 按部署形态解析。
-    workspace_root: Option<PathBuf>,
+    root: WorkspaceRoot,
     budget: Duration,
 }
 
-impl Sampler {
-    fn production() -> Self {
-        Self {
-            workspace_root: None,
-            budget: SAMPLE_BUDGET,
-        }
-    }
+/// 用户目录从哪个根算起。
+#[derive(Clone)]
+enum WorkspaceRoot {
+    /// 部署里的工作区根，rcoder 容器里的路径；`None` = 内置默认值。
+    Deployed(Option<PathBuf>),
+    /// 测试直接给的路径，原样用。
+    #[cfg(test)]
+    Given(PathBuf),
+}
 
+impl WorkspaceRoot {
+    /// 用户的工作区目录，rcoder 容器里的路径。
+    fn container_dir(&self, user_id: &str) -> PathBuf {
+        match self {
+            #[cfg(test)]
+            Self::Given(root) => root.clone(),
+            Self::Deployed(Some(root)) => root.clone(),
+            Self::Deployed(None) => {
+                Path::new(shared_types::paths::COMPUTER_WORKSPACE_ROOT).to_path_buf()
+            }
+        }
+        .join(user_id)
+    }
+}
+
+impl Sampler {
     fn cache(&self) -> ObservationCache<WorkspaceFilesystemUsage> {
         let sampler = self.clone();
         ObservationCache::new(
@@ -132,13 +165,13 @@ impl Sampler {
 
     /// 用户的工作区目录，rcoder 进程视角。只解析，不创建。
     async fn workspace_dir(&self, user_id: &str) -> ContainerRuntimeResult<PathBuf> {
-        if let Some(root) = &self.workspace_root {
-            return Ok(root.join(user_id));
-        }
-        let container_path = Path::new(shared_types::paths::COMPUTER_WORKSPACE_ROOT).join(user_id);
+        let container_path = self.root.container_dir(user_id);
         // deploy-host 形态：rcoder 跑在宿主机上，容器里的路径要换成宿主机路径。
+        // 测试直接给的已经是本机路径，不映射。
         #[cfg(feature = "deploy-host")]
-        if shared_types::is_deploy_host() {
+        if let WorkspaceRoot::Deployed(_) = self.root
+            && shared_types::is_deploy_host()
+        {
             return crate::path::resolve_container_path_to_host(&container_path)
                 .await
                 .map_err(|error| ContainerRuntimeError::DockerError(error.to_string()));
@@ -178,9 +211,18 @@ async fn sample_filesystem(
 /// ```
 ///
 /// 可用不等于总量减已用：差的是保留块。
+/// 先按目录打开，再对这个描述符读计数：`statvfs` 对普通文件同样读得到它所在的文件
+/// 系统。用户目录的位置上若是个普通文件，那就不是工作区，读出来的数不能当它交出去。
 #[cfg(unix)]
 fn filesystem_bytes(directory: &Path) -> std::io::Result<FilesystemBytes> {
-    let stat = rustix::fs::statvfs(directory).map_err(std::io::Error::from)?;
+    use rustix::fs::{Mode, OFlags};
+    let directory = rustix::fs::open(
+        directory,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    let stat = rustix::fs::fstatvfs(&directory).map_err(std::io::Error::from)?;
     bytes_from_counts(stat.f_blocks, stat.f_bfree, stat.f_bavail, stat.f_frsize)
 }
 

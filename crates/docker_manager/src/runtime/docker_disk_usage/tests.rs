@@ -224,6 +224,40 @@ fn a_symlinked_directory_reports_the_filesystem_it_points_to() {
     assert!(through_the_link.available.abs_diff(directly.available) <= directly.total / 1000);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_regular_file_where_the_workspace_should_be_is_not_a_workspace() {
+    let root = TempDir::new().unwrap();
+    let file = root.path().join("u_1");
+    std::fs::write(&file, b"not a directory").unwrap();
+
+    let error = filesystem_bytes(&file)
+        .expect_err("a regular file has a filesystem, but it is not the workspace");
+
+    assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory, "{error}");
+}
+
+/// 用户目录的位置上是个普通文件：`statvfs` 对它同样读得到所在文件系统的数，但那不是工作区，
+/// 不能当成一次成功的采样交出去。
+#[tokio::test]
+async fn a_regular_file_in_place_of_the_user_directory_never_publishes_a_sample() {
+    let _serial = PERMIT_TESTS.lock().await;
+    let root = TempDir::new().unwrap();
+    std::fs::write(root.path().join("u_1"), b"not a directory").unwrap();
+    let cache = cache_over(root.path(), Duration::from_secs(2));
+
+    // 一次成功的采样几毫秒就发布；这里盯的时间远多于它。
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        assert_eq!(
+            usage_for(&cache, "u_1", &ServiceType::ComputerAgentRunner).unwrap(),
+            None,
+            "a regular file must be an absent value, like a missing directory"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 // ---- 读取卡住 ----
 
 #[tokio::test]
@@ -367,10 +401,95 @@ async fn stuck_file_system_reads_are_capped() {
 
 fn cache_over(root: &Path, budget: Duration) -> ObservationCache<WorkspaceFilesystemUsage> {
     Sampler {
-        workspace_root: Some(root.to_path_buf()),
+        root: WorkspaceRoot::Given(root.to_path_buf()),
         budget,
     }
     .cache()
+}
+
+// ---- 用户目录从哪个根算起 ----
+
+#[test]
+fn the_user_directory_is_found_under_the_root_containers_are_created_with() {
+    let deployed = |root: Option<&str>| WorkspaceRoot::Deployed(root.map(PathBuf::from));
+    assert_eq!(
+        deployed(Some("/app/alternate-computer-workspace")).container_dir("u_1"),
+        Path::new("/app/alternate-computer-workspace/u_1")
+    );
+    assert_eq!(
+        deployed(None).container_dir("u_1"),
+        Path::new("/app/computer-project-workspace/u_1"),
+        "without a configured root the built-in default is used"
+    );
+    assert_eq!(
+        WorkspaceRoot::Given(PathBuf::from("/tmp/workspaces")).container_dir("u_1"),
+        Path::new("/tmp/workspaces/u_1")
+    );
+}
+
+#[test]
+fn the_root_comes_from_the_computer_service_configuration() {
+    let mut images = shared_types::create_default_multi_image_config();
+    assert_eq!(
+        computer_workspace_root(&images),
+        Some(PathBuf::from(
+            images
+                .get_service_config(&ServiceType::ComputerAgentRunner)
+                .expect("the default configuration has the computer service")
+                .effective_workspace_resolution_path()
+        ))
+    );
+
+    let mut computer = images
+        .get_service_config(&ServiceType::ComputerAgentRunner)
+        .cloned()
+        .expect("the default configuration has the computer service");
+    computer.workspace_resolution_path = Some("/app/alternate-computer-workspace".into());
+    images.set_service_config(ServiceType::ComputerAgentRunner, computer);
+    assert_eq!(
+        computer_workspace_root(&images),
+        Some(PathBuf::from("/app/alternate-computer-workspace"))
+    );
+
+    let without_computer = shared_types::MultiImageConfig {
+        services: images
+            .services
+            .iter()
+            .filter(|(key, _)| {
+                key.as_str() != ServiceType::ComputerAgentRunner.container_family_key()
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        ..images
+    };
+    assert_eq!(computer_workspace_root(&without_computer), None);
+}
+
+/// 建容器用的工作区根配置在别处时，统计的也是那个位置（deploy-host 形态下容器路径还要
+/// 换成宿主机路径，那条映射不在这条用例里）。
+#[cfg(not(feature = "deploy-host"))]
+#[tokio::test]
+async fn the_deployed_root_decides_which_filesystem_is_reported() {
+    let _serial = PERMIT_TESTS.lock().await;
+    let root = TempDir::new().unwrap();
+    std::fs::create_dir(root.path().join("u_1")).unwrap();
+    let cache = usage_cache(Some(root.path().to_path_buf()));
+
+    assert_eq!(
+        usage_for(&cache, "u_1", &ServiceType::ComputerAgentRunner).unwrap(),
+        None
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while usage_for(&cache, "u_1", &ServiceType::ComputerAgentRunner)
+        .unwrap()
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the sample taken under the configured root should be published"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
