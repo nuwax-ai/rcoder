@@ -53,11 +53,11 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
     path = "/computer/pod/restart-all",
     request_body(content = RestartAllPodsRequest, description = "批量重启请求；全部字段可省略"),
     params(
-        ("dry_run" = Option<bool>, Query, description = "只出计划、不重启任何容器；默认 true"),
-        ("only_drifted" = Option<bool>, Query, description = "只处理镜像与当前配置不一致的工作负载；默认 true"),
-        ("service_types" = Option<Vec<String>>, Query, description = "处理范围（服务类型名），可重复或逗号分隔；空表示 computer-agent-runner 与 userapp-builder"),
+        ("dry_run" = Option<bool>, Query, description = "只出计划、不重启任何容器；默认 true。接受 JSON 布尔、true/false、整数（非零为真）；其它值（如 0.5）返回 400"),
+        ("only_drifted" = Option<bool>, Query, description = "只处理镜像与当前配置不一致的工作负载；默认 true。取值规则同 dry_run"),
+        ("service_types" = Option<Vec<String>>, Query, description = "处理范围（服务类型名），可重复或逗号分隔；空表示 computer-agent-runner 与 userapp-builder。给了值却全是空白返回 400"),
         ("limit" = Option<usize>, Query, description = "本次最多重启几个工作负载；0 表示不限"),
-        ("identifiers" = Option<Vec<String>>, Query, description = "只处理这些标识（computer 族为 user_id，userapp-builder 为 app_id），可重复或逗号分隔；空表示不过滤")
+        ("identifiers" = Option<Vec<String>>, Query, description = "只处理这些标识（computer 族为 user_id，userapp-builder 为 app_id），可重复或逗号分隔；空表示不过滤。给了值却全是空白返回 400，不当成不过滤")
     ),
     responses(
         (status = 200, description = "计划（dry_run）或执行结果", body = HttpResult<RestartAllPodsResponse>),

@@ -5,8 +5,9 @@
 //! 计划里的资源限制是照着旧实例反推并预演过的，照着它停旧建新，停掉的是新实例，建回去的是旧规格。
 //! 所以每个工作负载在拿到独占准入之后、停旧实例之前重读一次：对不上就不动它，留给下一次调用。
 //!
-//! 复核要在独占准入之下做才有意义：别的 rcoder 操作（ensure、chat、单个重启、闲置回收）都要先拿
-//! 同一个工作负载的准入，读到的现场就是接下来要停的那个。读不到现场也不停：宁可不重启这一个。
+//! 复核要在独占准入之下做才有意义：会重建这个工作负载的常规操作（ensure、chat、单个重启、闲置回收、
+//! 另一次批量重启）都要先拿同一个工作负载的准入，读到的现场就是接下来要停的那个。RBD 迁移编排不拿
+//! 这把准入，与它并发时这次重启可能按失败报。读不到现场也不停：宁可不重启这一个。
 
 use std::sync::Arc;
 
@@ -97,7 +98,11 @@ impl Stale {
 #[derive(Debug)]
 pub(super) enum Abort {
     Restart(AppError),
-    Declined(Stale),
+    /// `observed` 是重读到的现场（工作负载已经不在就是 `None`）：报告里按它写现状。
+    Declined {
+        stale: Stale,
+        observed: Option<Box<ManagedWorkload>>,
+    },
 }
 
 impl From<AppError> for Abort {
@@ -135,7 +140,10 @@ impl Review {
             .find(|workload| workload.name == self.planned.name);
         match verify(&self.planned, current.as_ref(), self.only_drifted) {
             Ok(()) => Ok(request),
-            Err(stale) => Err(Abort::Declined(stale)),
+            Err(stale) => Err(Abort::Declined {
+                stale,
+                observed: current.map(Box::new),
+            }),
         }
     }
 }

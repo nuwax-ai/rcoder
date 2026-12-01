@@ -226,8 +226,8 @@ struct RecordingRestarter {
     failures: Mutex<BTreeSet<String>>,
     /// 这些标识的重启「实际生效了，但调用报错」（例如调用超时，重建其实已完成）。
     misreported: Mutex<BTreeSet<String>>,
-    /// 这些标识的重启在独占准入之下复核时被叫停（现场与计划对不上）。
-    declined: Mutex<BTreeMap<String, Stale>>,
+    /// 这些标识的重启在独占准入之下复核时被叫停（现场与计划对不上），连同复核时读到的现场。
+    declined: Mutex<BTreeMap<String, (Stale, Option<ManagedWorkload>)>>,
     effect: Mutex<Effect>,
 }
 
@@ -255,11 +255,11 @@ impl RecordingRestarter {
             .extend(identifiers.iter().map(|id| (*id).to_string()));
     }
 
-    fn decline(&self, identifier: &str, stale: Stale) {
+    fn decline(&self, identifier: &str, stale: Stale, observed: Option<ManagedWorkload>) {
         self.declined
             .lock()
             .unwrap()
-            .insert(identifier.to_string(), stale);
+            .insert(identifier.to_string(), (stale, observed));
     }
 
     fn misreport_for(&self, identifiers: &[&str]) {
@@ -338,8 +338,11 @@ impl execute::Restarter for RecordingRestarter {
             .pod_id
             .clone()
             .unwrap_or_else(|| request.user_id.clone());
-        if let Some(stale) = self.declined.lock().unwrap().remove(&identifier) {
-            return AgentRestart::Declined(stale);
+        if let Some((stale, observed)) = self.declined.lock().unwrap().remove(&identifier) {
+            return AgentRestart::Declined {
+                stale,
+                observed: observed.map(Box::new),
+            };
         }
         self.requests.lock().unwrap().push(request);
         if self.misreported.lock().unwrap().contains(&identifier) {
@@ -781,7 +784,7 @@ async fn a_restart_declined_under_admission_is_reported_as_skipped() {
         drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
     ])
     .await;
-    fixture.restarter.decline(USER, Stale::LimitsChanged);
+    fixture.restarter.decline(USER, Stale::LimitsChanged, None);
 
     let response = fixture.execute().await.unwrap();
 
@@ -811,6 +814,34 @@ async fn a_restart_declined_under_admission_is_reported_as_skipped() {
     );
 }
 
+/// 被叫停的那个，报告里的现状写复核时的样子：别的操作已经把它重建成当前镜像，就不能再写有漂移。
+#[tokio::test]
+async fn a_declined_workload_is_reported_as_it_is_now() {
+    let fixture = Fixture::new(vec![
+        drifted_computer(USER, "2026-11-01T00:00:00Z"),
+        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
+    ])
+    .await;
+    let aligned = ManagedWorkload {
+        image: NEW_IMAGE.into(),
+        ..drifted_computer(USER, "2026-11-01T00:00:00Z")
+    };
+    fixture
+        .restarter
+        .decline(USER, Stale::Aligned, Some(aligned));
+
+    let response = fixture.execute().await.unwrap();
+
+    let declined = item(&response, USER);
+    assert!(!declined.drifted, "{declined:?}");
+    assert_eq!(declined.current_image, NEW_IMAGE);
+    assert_eq!(declined.action, execute::ACTION_SKIP_ALIGNED);
+    assert!(declined.result.is_none());
+    // 汇总按复核时的样子数：被叫停的这个不算有漂移，另一个按它重启前的样子算。
+    assert_eq!(response.summary.drifted, 1);
+    assert_eq!(response.summary.skipped, 1);
+}
+
 /// 被叫停的那一个没有重启，不占 `limit` 的名额。
 #[tokio::test]
 async fn a_declined_restart_does_not_use_up_the_limit() {
@@ -819,7 +850,7 @@ async fn a_declined_restart_does_not_use_up_the_limit() {
         drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
     ])
     .await;
-    fixture.restarter.decline(USER, Stale::Aligned);
+    fixture.restarter.decline(USER, Stale::Aligned, None);
 
     let response = fixture
         .run(&RestartAllPodsRequest {
@@ -906,11 +937,6 @@ async fn a_blank_identifier_filter_never_widens_into_a_full_restart() {
         .expect_err("a blank filter is rejected");
     assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
     assert!(fixture.restarter.requests().is_empty());
-    assert_eq!(
-        fixture.runtime.listings(),
-        0,
-        "nothing is listed for an invalid request"
-    );
 
     // 真的没给值：照常是全部 drifted 工作负载。
     let response = fixture.execute().await.unwrap();
@@ -1100,6 +1126,16 @@ async fn invalid_requests_are_rejected_before_anything_is_listed() {
             r#"{"service_types": " , "}"#,
             "service_types was given but contains no non-blank value",
         ),
+        (
+            "",
+            r#"{"dry_run": false, "identifier": "7"}"#,
+            "unknown field `identifier`",
+        ),
+        (
+            "?dry_run=false&identifer=7",
+            "",
+            "unknown field `identifer`",
+        ),
     ] {
         let (status, body) = call(
             fixture.state.clone(),
@@ -1118,6 +1154,38 @@ async fn invalid_requests_are_rejected_before_anything_is_listed() {
         );
     }
     assert_eq!(fixture.runtime.listings(), 0);
+}
+
+/// 键名拼错的筛选条件不能被悄悄丢掉：丢掉就等于不限制，点名一个工作负载的请求会变成全部。
+#[tokio::test]
+async fn a_misspelled_filter_key_is_rejected_instead_of_dropping_the_filter() {
+    let fixture = Fixture::new(vec![
+        drifted_computer(USER, "2026-11-01T00:00:00Z"),
+        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
+    ])
+    .await;
+
+    let (status, body) = call(
+        fixture.state.clone(),
+        Request::post("/restart-all")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"dry_run": false, "identifier": "7"}"#))
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown field `identifier`")),
+        "{body}"
+    );
+    assert_eq!(fixture.runtime.listings(), 0, "拒绝发生在读清单之前");
+    assert!(
+        fixture.runtime.lock().iter().all(ManagedWorkload::drifted),
+        "两个工作负载都没有被动过"
+    );
 }
 
 #[tokio::test]

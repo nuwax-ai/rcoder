@@ -91,7 +91,11 @@ where
 }
 
 /// 批量重启请求。全部字段可省略；不带任何参数调用等于只看计划。
+///
+/// 不认识的键一律拒绝：拼写错误的筛选条件（`identifier` 而不是 `identifiers`）如果被悄悄丢掉，
+/// 点名几个工作负载的请求就成了全部。
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RestartAllPodsRequest {
     /// 只出计划、不重启任何容器；默认 true。接受 JSON 布尔、`true`/`false`、整数（非零为真），
     /// 其它值（如 `0.5`）按 400 拒绝
@@ -164,7 +168,8 @@ pub struct RestartAllPodsItem {
     /// skip_spec_unverifiable（无法保证 limits 不变）、skip_limit（超出本次数量）、
     /// skip_invalid（身份信息不完整）、skip_gone（动手之前复核时工作负载已经不在）、
     /// skip_changed（动手之前复核时现场与计划对不上：换了身份或改了 limits）。
-    /// skip_aligned / skip_stopped 也可能出自动手之前的复核，原因写在 `reason` 里
+    /// skip_aligned / skip_stopped 也可能出自动手之前的复核，原因写在 `reason` 里；
+    /// 因复核被叫停的条目，`running` / `current_image` / `drifted` / `limits` 写的是复核时的现场
     pub action: String,
     /// 被跳过的原因；只有 skip_* 时有
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -189,6 +194,24 @@ impl RestartAllPodsItem {
             reason: None,
             result: None,
         }
+    }
+
+    /// 按重读到的现场改写"现状"四项（是否在跑、镜像、是否漂移、limits）。
+    ///
+    /// 计划之后现场变了的那个，报告里写此刻的样子，不写计划时的快照：否则会出现
+    /// `drifted: true` 配 `skip_aligned` 这种自相矛盾的条目，`summary.drifted` 也跟着数错。
+    /// 工作负载已经不在了就是没在跑。
+    pub(super) fn showing(mut self, current: Option<&ManagedWorkload>) -> Self {
+        match current {
+            Some(current) => {
+                self.running = current.running();
+                self.current_image = current.image.clone();
+                self.drifted = current.drifted();
+                self.limits = current.limits.clone();
+            }
+            None => self.running = false,
+        }
+        self
     }
 
     pub(super) fn skipped(mut self, action: &str, reason: impl Into<String>) -> Self {

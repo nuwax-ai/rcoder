@@ -51,8 +51,11 @@ const BUILDER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub(super) enum AgentRestart {
     /// 停旧建新已经发出；成败在结果里。
     Attempted(Result<Box<HttpResult<RestartPodResponse>>, AppError>),
-    /// 独占准入之下复核时现场与计划对不上，没有动它。
-    Declined(Stale),
+    /// 独占准入之下复核时现场与计划对不上，没有动它；`observed` 是复核时读到的现场。
+    Declined {
+        stale: Stale,
+        observed: Option<Box<ManagedWorkload>>,
+    },
 }
 
 /// 一次重启怎么发出去。生产实现走 `/computer/pod/restart` 的同一段逻辑；测试替换它。
@@ -96,7 +99,7 @@ impl Restarter for LiveRestarter {
         match outcome {
             Ok(response) => AgentRestart::Attempted(Ok(Box::new(response))),
             Err(Abort::Restart(error)) => AgentRestart::Attempted(Err(error)),
-            Err(Abort::Declined(stale)) => AgentRestart::Declined(stale),
+            Err(Abort::Declined { stale, observed }) => AgentRestart::Declined { stale, observed },
         }
     }
 
@@ -189,12 +192,14 @@ pub(super) async fn run(
                 .await
             {
                 AgentRestart::Attempted(result) => Outcome::Agent(result),
-                AgentRestart::Declined(stale) => {
+                AgentRestart::Declined { stale, observed } => {
                     // 现场已经和计划对不上：没有动它，也就不算一次重启，名额让给后面的。
                     let (action, reason) = stale.describe();
                     info!(name = %workload.name, %action, %reason, "skip: the workload no longer matches the plan");
                     budget = budget.map(|left| left + 1);
-                    report.items.push(item.skipped(action, reason));
+                    report
+                        .items
+                        .push(item.showing(observed.as_deref()).skipped(action, reason));
                     continue;
                 }
             }

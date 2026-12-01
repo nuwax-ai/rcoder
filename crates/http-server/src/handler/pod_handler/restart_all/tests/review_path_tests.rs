@@ -1,7 +1,8 @@
 //! 独占准入之下的复核走真实重启路径：轮到这个工作负载时现场已经和计划对不上，就不停旧、不建新，
 //! 报告里写明原因。清单第一次（出计划）交出之后被改掉，模拟计划做完之后别的操作动了这个工作负载。
 //!
-//! 这些用例都在复核处结束，走不到建新，不需要可写的 `/app`。
+//! 被叫停的在复核处就结束；放行的那两条会走到停旧（建新在没有可写 `/app` 的平台上失败，断言只看停旧）。
+//! 所以这些用例在 macOS 上也能跑。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,7 +40,12 @@ async fn execute(state: Arc<AppState>, body: &str) -> (StatusCode, serde_json::V
 }
 
 /// 执行一次，断言这个工作负载因为复核被跳过：动作与原因如约定，没有重启结果，没有动它。
-async fn assert_declined(fixture: &RealPathFixture, action: &str, reason: &str) {
+/// 返回它的报告项。
+async fn assert_declined(
+    fixture: &RealPathFixture,
+    action: &str,
+    reason: &str,
+) -> serde_json::Value {
     let (status, body) = execute(fixture.state.clone(), EXECUTE).await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -62,6 +68,7 @@ async fn assert_declined(fixture: &RealPathFixture, action: &str, reason: &str) 
         "{body}"
     );
     assert_untouched(fixture);
+    item.clone()
 }
 
 /// 计划之后别的操作把这个工作负载重建成了当前镜像：默认只重启有漂移的，它已经不用重启了。
@@ -74,12 +81,15 @@ async fn a_workload_aligned_by_another_operation_after_the_plan_is_left_alone() 
             workload.image = workload.desired_image.clone();
         });
 
-    assert_declined(
+    let item = assert_declined(
         &fixture,
         execute::ACTION_SKIP_ALIGNED,
         "aligned by another operation after the plan was made",
     )
     .await;
+    // 现状写复核时的样子，不是计划时的快照。
+    assert_eq!(item["drifted"], false, "{item}");
+    assert_eq!(item["current_image"], NEW_IMAGE, "{item}");
 }
 
 /// 计划之后 limits 变了：计划里预演过的资源限制不再适用，不能照着它把实例建回去。
@@ -94,12 +104,13 @@ async fn a_workload_whose_limits_changed_after_the_plan_is_left_alone() {
                 .insert("memory".to_string(), "4Gi".to_string());
         });
 
-    assert_declined(
+    let item = assert_declined(
         &fixture,
         execute::ACTION_SKIP_CHANGED,
         "the limits changed after the plan was made; run again to restart it with its current limits",
     )
     .await;
+    assert_eq!(item["limits"]["memory"], "4Gi", "{item}");
 }
 
 /// 同名的工作负载换了一批身份：计划里的请求是照着旧身份拼的，不能拿去停新实例。
@@ -129,12 +140,13 @@ async fn a_workload_scaled_to_zero_after_the_plan_is_left_alone() {
             workload.replicas = 0;
         });
 
-    assert_declined(
+    let item = assert_declined(
         &fixture,
         execute::ACTION_SKIP_STOPPED,
         "scaled to 0 after the plan was made; the next start applies the current template",
     )
     .await;
+    assert_eq!(item["running"], false, "{item}");
 }
 
 #[tokio::test]
@@ -142,12 +154,13 @@ async fn a_workload_removed_after_the_plan_is_not_resurrected() {
     let fixture = real_path_fixture().await;
     fixture.inventory.remove_after_next_listing(USER);
 
-    assert_declined(
+    let item = assert_declined(
         &fixture,
         execute::ACTION_SKIP_GONE,
         "the workload was removed after the plan was made; the next start applies the current template",
     )
     .await;
+    assert_eq!(item["running"], false, "{item}");
 }
 
 /// 复核发生在拿到独占准入之后：另一个操作持着这个工作负载的准入时改了它，批量重启排到它之后
@@ -187,6 +200,7 @@ async fn the_workload_is_re_read_after_acquiring_admission() {
         item["reason"], "aligned by another operation after the plan was made",
         "{body}"
     );
+    assert_eq!(item["drifted"], false, "{body}");
     assert_untouched(&fixture);
 }
 
