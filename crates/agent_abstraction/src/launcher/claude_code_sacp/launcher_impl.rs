@@ -178,6 +178,16 @@ impl<N: SessionNotifier + 'static> SacpClaudeCodeLauncher<N> {
             .resolved_model_env
             .as_ref()
             .map(|env| env.default_model.clone());
+        // 自定义环境可能把模型地址覆盖成直连入口；保留本次注册的代理基址，供预检判断最终请求
+        // 是否真的走这条代理路由。直连模式或没有模型环境时没有代理基址。
+        let proxy_route_base_url = if self.model_env_resolver.uses_proxy_credentials() {
+            resolved_command
+                .resolved_model_env
+                .as_ref()
+                .map(|env| env.base_url.clone())
+        } else {
+            None
+        };
         let finalized_env = finalize_subprocess_env(
             resolved_command,
             &project_id,
@@ -258,6 +268,7 @@ impl<N: SessionNotifier + 'static> SacpClaudeCodeLauncher<N> {
                 )),
                 _ => None,
             },
+            proxy_route_base_url: proxy_route_base_url.as_deref(),
             service_uuid: service_uuid.as_deref(),
             cancel_token: cancel_token.clone(),
         });

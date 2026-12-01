@@ -23,7 +23,7 @@ use super::model_probe::{
 use super::state::{ModelOutcome, PrecheckSnapshot, StartupPrecheckState};
 use super::target::{
     CooldownKey, ModelEnvSnapshot, ModelProbeSkip, ModelProbeTarget, ProbeProtocol, UrlRule,
-    proxy_upstream_fingerprint, resolve,
+    proxy_upstream_fingerprint, request_uses_base, resolve,
 };
 use super::task::{SharedRuntime, shared_runtime};
 use super::{StartupPrecheck, StartupPrecheckParams};
@@ -468,6 +468,25 @@ fn proxy_upstream_fingerprint_tracks_the_real_target_and_auth_mode() {
             Some("chat")
         )
     );
+}
+
+#[test]
+fn request_uses_base_requires_the_same_origin_and_route_prefix() {
+    let target = openai_target("http://proxy.local/api/uuid", "m", "ak");
+    assert!(request_uses_base(&target, "http://proxy.local/api/uuid"));
+    assert!(request_uses_base(&target, "http://proxy.local/api/uuid/"));
+    assert!(!request_uses_base(&target, "http://proxy.local/api/other"));
+    assert!(!request_uses_base(
+        &target,
+        "http://other-proxy.local/api/uuid"
+    ));
+    assert!(!request_uses_base(&target, ""));
+
+    let with_query = openai_target("http://proxy.local/api/uuid?tenant=demo", "m", "ak");
+    assert!(request_uses_base(
+        &with_query,
+        "http://proxy.local/api/uuid"
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -1265,6 +1284,7 @@ fn precheck_params<'a>(
         env,
         proxy_api_key: None,
         proxy_upstream_fingerprint: None,
+        proxy_route_base_url: None,
         service_uuid: None,
         cancel_token: cancel_token.clone(),
     }
@@ -3657,6 +3677,85 @@ async fn review_r5_a_non_http_url_has_consistent_build_failure_priority() {
         without_key,
         Some(ModelOutcome::Failed(ModelFailure::UnbuildableRequest))
     );
+}
+
+// ---------------------------------------------------------------------------
+// 回归：Codex 复审 183c2cd5 指出的三处（修复前本节前三个用例都失败）
+// ---------------------------------------------------------------------------
+
+/// 最终环境覆盖成直连地址时，缓存身份要用实际发送的直连密钥，不能继续用 launcher 注册的代理密钥
+#[tokio::test]
+async fn review_r6_direct_override_must_use_the_sent_credential_for_cooldown() {
+    let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+    let runtime = runtime_with(Duration::from_secs(2));
+    let upstream_key = "registered-proxy-credential";
+    let service_uuid = "e8335180-2cb7-4768-b28e-27e3a0357efc";
+    let cancel = CancellationToken::new();
+    for key in ["direct-override-first", "direct-override-second"] {
+        let mut vars = agent_env(&format!("http://127.0.0.1:9999/api/{service_uuid}"));
+        vars.insert("OPENCODE_OPENAI_API_BASE".to_owned(), server.base_url());
+        vars.insert("OPENCODE_OPENAI_API_KEY".to_owned(), key.to_owned());
+        let proxy_route = format!("http://127.0.0.1:9999/api/{service_uuid}");
+        let mut params = precheck_params(&vars, &cancel);
+        params.proxy_api_key = Some(upstream_key);
+        params.proxy_route_base_url = Some(&proxy_route);
+        params.service_uuid = Some(service_uuid);
+        params.proxy_upstream_fingerprint = Some(proxy_upstream_fingerprint(
+            "http://proxy-upstream.invalid/v1",
+            upstream_key,
+            Some("openai"),
+            true,
+            None,
+        ));
+        let mut precheck =
+            StartupPrecheck::spawn(params, Some(Arc::clone(&runtime)), Duration::from_secs(4));
+        finished(&mut precheck).await;
+        assert_eq!(precheck.state.snapshot().model, Some(ModelOutcome::Ok));
+    }
+    let keys: Vec<String> = server
+        .requests()
+        .into_iter()
+        .map(|request| request.headers["authorization"].clone())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "Bearer direct-override-first",
+            "Bearer direct-override-second"
+        ]
+    );
+}
+
+/// 缺主机的 base URL 不能从后面拼接的接口路径借到主机
+#[test]
+fn review_r6_a_hostless_base_must_not_get_a_host_from_the_request_suffix() {
+    let vars = agent_env("http://");
+    let target = resolve(&ModelEnvSnapshot::from_env(&vars)).unwrap();
+    assert!(reqwest::Url::parse(&target.base_url).is_err());
+    if let Ok(request) = target.request_target() {
+        panic!(
+            "request suffix supplied a host: {}{}",
+            request.origin, request.path_and_query
+        );
+    }
+}
+
+/// 含 userinfo 但整体无法解析的地址只记录解析错误，不回显原始地址里的密码
+#[tokio::test]
+async fn review_r6_a_bad_url_with_userinfo_only_reports_the_parse_error() {
+    let env = agent_env("http://local-user:fixture-url-only-secret@[bad-host]/v1");
+    let (outcome, logs) = probe_with_logs(&env).await;
+    assert_eq!(
+        outcome,
+        Some(ModelOutcome::Failed(ModelFailure::UnbuildableRequest))
+    );
+    let event = model_line(&logs);
+    assert!(
+        !event.contains("fixture-url-only-secret"),
+        "malformed URL userinfo entered the emitted diagnostic: {event}"
+    );
+    assert!(event.contains("base_url=(unparseable base URL)"), "{event}");
+    assert!(event.contains("invalid model base URL"), "{event}");
 }
 
 // ---------------------------------------------------------------------------

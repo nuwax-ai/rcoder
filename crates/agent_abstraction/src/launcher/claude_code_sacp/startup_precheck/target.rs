@@ -250,20 +250,45 @@ impl ModelProbeTarget {
     }
 }
 
-/// 用同一套规则判断地址能不能成为预检的 HTTP 目标：先按 SDK 的方式拼字符串，再要求
-/// 解析结果是带主机的 http / https 地址。`build` 的优先级判断和实际请求共用它。
+/// 用同一套规则判断地址能不能成为预检的 HTTP 目标：先要求显式配置的 base URL 本身是带主机的
+/// http / https 地址，再按 SDK 的方式拼接口路径。`build` 的优先级判断和实际请求共用它。
 fn parse_http_url(rule: UrlRule, base_url: &str) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(&agent_url(rule, base_url)).map_err(|error| error.to_string())?;
-    if !matches!(url.scheme(), "http" | "https") {
+    let base = reqwest::Url::parse(base_url)
+        .map_err(|error| format!("invalid model base URL: {error}"))?;
+    if !matches!(base.scheme(), "http" | "https") {
         return Err(format!(
             "unsupported URL scheme `{}`: the probe only speaks http and https",
-            url.scheme()
+            base.scheme()
         ));
     }
-    if !url.has_host() {
-        return Err("the model URL has no host".to_owned());
+    if !base.has_host() {
+        return Err("the model base URL has no host".to_owned());
     }
-    Ok(url)
+    reqwest::Url::parse(&agent_url(rule, base_url)).map_err(|error| error.to_string())
+}
+
+/// 最终请求是否仍走本次注册的代理基址。只有 origin 和路径前缀都匹配才成立；自定义环境把
+/// 地址覆盖到直连入口时，即使 launcher 仍启用了代理，也不能套用代理密钥和上游指纹。
+pub(super) fn request_uses_base(target: &ModelProbeTarget, base_url: &str) -> bool {
+    if base_url.is_empty() {
+        return false;
+    }
+    let (Ok(expected), Ok(actual)) = (reqwest::Url::parse(base_url), target.request_target())
+    else {
+        return false;
+    };
+    if expected.origin().ascii_serialization() != actual.origin {
+        return false;
+    }
+    let prefix = expected.path().trim_end_matches('/');
+    if prefix.is_empty() {
+        return true;
+    }
+    let path = actual.path_and_query.split('?').next().unwrap_or_default();
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// 与 SDK 相同的字符串拼接
@@ -543,8 +568,9 @@ fn carries_credentials(base_url: &str) -> bool {
 
 /// 代理实际使用的上游身份指纹。与 `rcoder-proxy` 的 `handle_api_proxy_upstream` 一致：
 /// 真实地址去掉尾部斜杠，真实密钥，以及最终鉴权方式（`api_protocol` 不是 openai 就用
-/// Anthropic 的 `x-api-key`，否则用 Bearer）。`wire_api` 也纳入，避免请求转换方式不同的配置
-/// 共用结果。UUID 不参与：同一配置换 UUID 仍应命中冷却。
+/// Anthropic 的 `x-api-key`，否则用 Bearer）。`wire_api` 也纳入；当前 `rcoder-proxy` 的 API
+/// 代理路由本身不读它（它在另一条 `model_probe` 链路里使用），保留它只会保守地少命中。
+/// UUID 不参与：同一配置换 UUID 仍应命中冷却。
 pub(crate) fn proxy_upstream_fingerprint(
     base_url: &str,
     api_key: &str,

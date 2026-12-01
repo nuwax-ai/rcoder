@@ -94,6 +94,9 @@ pub(crate) struct StartupPrecheckParams<'a> {
     /// 代理模式下真实上游配置的指纹（地址、密钥、鉴权方式和 wire_api）；直连模式传 None。
     /// 没拿到有效代理配置时也是 None，此时冷却不归一化 service UUID。
     pub(crate) proxy_upstream_fingerprint: Option<u64>,
+    /// 本次启动注册的代理基址（已替换 service UUID）。最终请求命中它时才套用代理身份；
+    /// 自定义环境覆盖成直连地址时为 None 或不匹配。
+    pub(crate) proxy_route_base_url: Option<&'a str>,
     pub(crate) service_uuid: Option<&'a str>,
     /// agent 的取消令牌：agent 停止、被取消或退出时预检随之结束
     pub(crate) cancel_token: CancellationToken,
@@ -128,6 +131,7 @@ impl StartupPrecheck {
             env,
             proxy_api_key,
             proxy_upstream_fingerprint,
+            proxy_route_base_url,
             service_uuid,
             cancel_token,
         } = params;
@@ -140,6 +144,7 @@ impl StartupPrecheck {
             model_env: ModelEnvSnapshot::from_env(env),
             proxy_api_key: proxy_api_key.map(str::to_owned),
             proxy_upstream_fingerprint,
+            proxy_route_base_url: proxy_route_base_url.map(str::to_owned),
             service_uuid: service_uuid.map(str::to_owned),
             cancel_token,
             state: Arc::clone(&state),
@@ -212,6 +217,7 @@ struct PrecheckContext {
     model_env: ModelEnvSnapshot,
     proxy_api_key: Option<String>,
     proxy_upstream_fingerprint: Option<u64>,
+    proxy_route_base_url: Option<String>,
     service_uuid: Option<String>,
     cancel_token: CancellationToken,
     state: Arc<StartupPrecheckState>,
@@ -272,10 +278,22 @@ async fn probe_model(context: &PrecheckContext) {
             return;
         }
     };
-    let credential = context
-        .proxy_api_key
+    let uses_proxy_route = context
+        .proxy_route_base_url
         .as_deref()
-        .unwrap_or(target.api_key.as_str());
+        .is_some_and(|base_url| target::request_uses_base(&target, base_url));
+    let (credential, service_uuid, upstream_identity) = if uses_proxy_route {
+        (
+            context
+                .proxy_api_key
+                .as_deref()
+                .unwrap_or(target.api_key.as_str()),
+            context.service_uuid.as_deref(),
+            context.proxy_upstream_fingerprint,
+        )
+    } else {
+        (target.api_key.as_str(), None, None)
+    };
     let runtime = match &context.runtime {
         Some(runtime) => Arc::clone(runtime),
         None => match shared_runtime(&PROBE_RUNTIME, ModelProbeRuntime::production).await {
@@ -293,12 +311,7 @@ async fn probe_model(context: &PrecheckContext) {
         },
     };
     let Some((source, report)) = runtime
-        .probe(
-            &target,
-            credential,
-            context.service_uuid.as_deref(),
-            context.proxy_upstream_fingerprint,
-        )
+        .probe(&target, credential, service_uuid, upstream_identity)
         .await
     else {
         context

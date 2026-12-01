@@ -70,9 +70,15 @@ pub(super) fn model(
     let sent = request
         .as_ref()
         .map_or("unbuildable", |request| request.path_and_query.as_str());
+    // 地址本身无法解析时不再回显原文：userinfo 或查询串里可能带着凭据，解析错误已经记在 detail
+    let base_url = if request.is_some() {
+        target.base_url.as_str()
+    } else {
+        "(unparseable base URL)"
+    };
     let endpoint = format!(
         "protocol={protocol}, base_url={}, model={}, request={}",
-        redact(&target.base_url, &target.api_key),
+        redact(base_url, &target.api_key),
         redact(&target.model, &target.api_key),
         redact(sent, &target.api_key)
     );
