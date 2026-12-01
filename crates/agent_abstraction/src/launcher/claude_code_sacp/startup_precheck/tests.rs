@@ -17,13 +17,14 @@ use tokio_util::sync::CancellationToken;
 use super::cooldown::{ModelProbeCooldown, ProbeSource};
 use super::inotify::{InotifyFailureKind, InotifyOutcome};
 use super::model_probe::{
-    ModelFailure, ModelProbeReport, ModelProbeRuntime, build_probe_client, probe_once, redact,
+    ModelFailure, ModelProbeReport, ModelProbeRuntime, RequestTargetError, build_probe_client,
+    classify_transport, cut, probe_once, redact, retarget,
 };
 use super::state::{ModelOutcome, PrecheckSnapshot, StartupPrecheckState};
 use super::target::{
     CooldownKey, ModelEnvSnapshot, ModelProbeSkip, ModelProbeTarget, ProbeProtocol, resolve,
 };
-use super::task::shared_runtime;
+use super::task::{SharedRuntime, shared_runtime};
 use super::{StartupPrecheck, StartupPrecheckParams};
 
 const OPENAI_COMPLETION_OK: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
@@ -209,6 +210,15 @@ fn skip_reasons_say_what_is_missing() {
         ModelProbeSkip::NoEndpoint.as_str(),
         "no model endpoint in agent env"
     );
+    assert_eq!(
+        ModelProbeSkip::CredentialsInBaseUrl {
+            protocol: ProbeProtocol::Anthropic,
+            base_url_env: "ANTHROPIC_BASE_URL",
+        }
+        .as_str(),
+        "the base URL for anthropic carries a username or password (ANTHROPIC_BASE_URL); \
+         the precheck does not probe such an address"
+    );
 }
 
 #[test]
@@ -354,6 +364,8 @@ enum Reply {
     Redirect(u16, String),
     /// 回 401，body 原样回显请求的 Authorization 头
     EchoAuthorization,
+    /// 回指定的状态码、正文和 Content-Type（正文需要在运行时拼出来时用）
+    Raw(u16, String, &'static str),
     /// 收下请求后一直不应答
     Hang,
     /// 收下请求后等信号，再回一个成功的对话补全
@@ -410,21 +422,40 @@ async fn serve(listener: TcpListener, reply: Reply, requests: Arc<Mutex<Vec<Reco
             // 先记账再处置：测试要能看见“已收到、还没回”的请求
             let echoed_authorization = request.headers.get("authorization").cloned();
             requests.lock().unwrap().push(request);
-            let (status, body, location) = match reply {
-                Reply::Status(status, body) => (status, body.to_owned(), None),
-                Reply::Redirect(status, target) => (status, String::new(), Some(target)),
-                Reply::EchoAuthorization => (401, echoed_authorization.unwrap_or_default(), None),
+            let (status, body, location, content_type) = match reply {
+                Reply::Status(status, body) => (status, body.to_owned(), None, "application/json"),
+                Reply::Raw(status, body, content_type) => (status, body, None, content_type),
+                Reply::Redirect(status, target) => {
+                    (status, String::new(), Some(target), "application/json")
+                }
+                Reply::EchoAuthorization => (
+                    401,
+                    echoed_authorization.unwrap_or_default(),
+                    None,
+                    "application/json",
+                ),
                 Reply::HoldUntil(release) => {
                     let permit = release.acquire().await.unwrap();
                     drop(permit);
-                    (200, OPENAI_COMPLETION_OK.to_owned(), None)
+                    (
+                        200,
+                        OPENAI_COMPLETION_OK.to_owned(),
+                        None,
+                        "application/json",
+                    )
                 }
                 Reply::Hang => std::future::pending().await,
                 Reply::Close => return,
             };
-            if write_response(&mut stream, status, &body, location.as_deref())
-                .await
-                .is_err()
+            if write_response(
+                &mut stream,
+                status,
+                &body,
+                location.as_deref(),
+                content_type,
+            )
+            .await
+            .is_err()
             {
                 return;
             }
@@ -488,11 +519,12 @@ async fn write_response(
     status: u16,
     body: &str,
     location: Option<&str>,
+    content_type: &str,
 ) -> io::Result<()> {
     let location_header =
         location.map_or_else(String::new, |target| format!("Location: {target}\r\n"));
     let response = format!(
-        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{location_header}Connection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{location_header}Connection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(response.as_bytes()).await
@@ -729,6 +761,25 @@ fn redact_flattens_and_truncates_the_detail() {
     // 中文按字符而不是字节截断，不会切出半个字
     let cjk = redact(&"错".repeat(300), "");
     assert_eq!(cjk.chars().count(), 201);
+}
+
+#[test]
+fn cut_keeps_a_key_that_straddles_the_cut_whole_so_redaction_can_remove_it() {
+    let key = "sk-abcdef";
+    // 截断点落在密钥中间：把整个密钥留下来，脱敏才认得出来
+    assert_eq!(cut("prefix sk-abcdef suffix", 12, key), "prefix sk-abcdef");
+    assert_eq!(cut("prefix sk-abcdef suffix", 10, key), "prefix sk-abcdef");
+    assert_eq!(
+        redact(&cut("prefix sk-abcdef suffix", 10, key), key),
+        "prefix [redacted]"
+    );
+    // 只是恰好以密钥开头的字符结尾：不是密钥，照常截断
+    assert_eq!(cut("data usage", 4, "ak"), "data");
+    assert_eq!(cut("xx sk-ab", 7, key), "xx sk-a");
+    // 截断点前是完整的密钥：本来就能被脱敏，不动
+    assert_eq!(cut("sk-abcdef!", 9, key), "sk-abcdef");
+    // 多字节字符不会被切出半个
+    assert_eq!(cut("中文密钥", 2, key), "中文");
 }
 
 #[tokio::test]
@@ -1834,7 +1885,7 @@ async fn the_anthropic_compatible_provider_is_probed_on_messages() {
 /// 进程内共享的客户端要在阻塞线程池里构建（读系统根证书是同步 I/O），且只构建一次
 #[tokio::test]
 async fn the_shared_runtime_is_built_on_the_blocking_pool_and_only_once() {
-    static CELL: tokio::sync::OnceCell<Arc<ModelProbeRuntime>> = tokio::sync::OnceCell::const_new();
+    static CELL: std::sync::OnceLock<SharedRuntime> = std::sync::OnceLock::new();
     static BUILT_ON: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
     static BUILDS: AtomicUsize = AtomicUsize::new(0);
 
@@ -2032,9 +2083,9 @@ async fn openai_compatible_requests_spell_the_output_cap_like_the_agent() {
 }
 
 /// 有的网关在密钥无效时也回 200，把错误放在正文里（实测某家的 Responses 端点如此）。rig 只报
-/// “解析失败”，排查要看的正文由传输层留下来；服务端回显的密钥同样要脱敏
+/// “解析失败”，错误字段要从正文里取；服务端回显的密钥同样要脱敏
 #[tokio::test]
-async fn a_reply_that_is_not_a_completion_shows_its_body_in_the_detail() {
+async fn an_unexpected_reply_shows_its_error_fields_with_the_key_redacted() {
     let server = MockServer::start(Reply::Status(
         200,
         r#"{"code":401,"msg":"令牌已过期或验证不正确 ak-top-secret","success":false}"#,
@@ -2049,7 +2100,7 @@ async fn a_reply_that_is_not_a_completion_shows_its_body_in_the_detail() {
     );
     let line = model_line(&sink);
     assert!(
-        line.contains("detail=\"HTTP 200 OK, body: {\"code\":401,\"msg\":\"令牌已过期或验证不正确"),
+        line.contains("detail=\"HTTP 200 OK, code=401 msg=令牌已过期或验证不正确 [redacted]"),
         "{line}"
     );
     assert!(line.contains("也回 200"), "{line}");
@@ -2067,6 +2118,402 @@ async fn an_openai_compatible_base_url_ending_in_v1_is_used_as_is() {
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].path, "/v1/chat/completions");
+}
+
+// ---------------------------------------------------------------------------
+// 回归：Codex 复审 872b4215 指出的三处（修复前 a_key_cut_*、only_error_fields_*、
+// the_probe_requests_*、the_log_names_*、cancelling_the_first_waiter_* 都失败）
+// ---------------------------------------------------------------------------
+
+/// 按 `OPENCODE_MODEL` 的 provider 前缀配上对应的地址和密钥变量
+fn provider_env(opencode_model: &str, base_url: &str) -> HashMap<String, String> {
+    let mut env = HashMap::from([("OPENCODE_MODEL".to_owned(), opencode_model.to_owned())]);
+    if opencode_model.starts_with("openai-compatible/") || opencode_model.starts_with("openai/") {
+        env.insert("OPENAI_BASE_URL".to_owned(), base_url.to_owned());
+        env.insert("OPENAI_API_KEY".to_owned(), "ak".to_owned());
+    } else {
+        env.insert("ANTHROPIC_BASE_URL".to_owned(), base_url.to_owned());
+        env.insert("ANTHROPIC_API_KEY".to_owned(), "sk-ant".to_owned());
+    }
+    env
+}
+
+/// 日志片段先截断、后脱敏时，跨过截断点的密钥替换不到，残段会随空白压缩进入最终日志
+#[tokio::test]
+async fn a_key_cut_by_the_log_limit_never_reaches_the_log() {
+    let key = "sk-ant-0123456789-abcdefghijklmnopqrstuvwxyz-9876543";
+    // 350 个空格把密钥推到 400 字符的截断点上：片段里只有它的前半段
+    let body = format!(r#"{{"msg":"{}{key}"}}"#, " ".repeat(350));
+    let server = MockServer::start(Reply::Raw(200, body, "application/json")).await;
+    let env = agent_env_with_key(&server.base_url(), key);
+    let (outcome, sink) = probe_with_logs(&env).await;
+
+    assert_eq!(
+        outcome,
+        Some(ModelOutcome::Failed(ModelFailure::UnexpectedResponse))
+    );
+    let events = sink.precheck_events();
+    for prefix in [&key[..20], &key[20..40]] {
+        assert!(
+            !events.iter().any(|event| event.message.contains(prefix)),
+            "a fragment of the key reached the log: {events:?}"
+        );
+    }
+}
+
+/// “不是对话补全”的应答只把白名单里的错误字段写进 detail；正文其余内容可能是任何东西，
+/// 不整段抄进日志
+#[tokio::test]
+async fn only_error_fields_of_an_unexpected_reply_reach_the_log() {
+    for (body, content_type, expected) in [
+        (
+            r#"{"code":500,"msg":"404 NOT_FOUND","success":false,"echo":"withheld-text"}"#.to_owned(),
+            "application/json",
+            vec!["HTTP 200 OK, code=500 msg=404 NOT_FOUND"],
+        ),
+        (
+            r#"{"error":{"type":"rate_limit_error","code":"1302","message":"slow down"},"debug":"withheld-text"}"#
+                .to_owned(),
+            "application/json",
+            vec![
+                "error.type=rate_limit_error",
+                "error.code=1302",
+                "error.message=slow down",
+            ],
+        ),
+        (
+            r#"{"data":"withheld-text","usage":{"input":1}}"#.to_owned(),
+            "application/json",
+            vec!["JSON object without error fields (keys: data, usage)"],
+        ),
+        (
+            "<html><title>withheld-text</title><body>withheld-text</body></html>".to_owned(),
+            "text/html",
+            vec!["bytes of text/html, not a JSON object"],
+        ),
+    ] {
+        let server = MockServer::start(Reply::Raw(200, body, content_type)).await;
+        let env = agent_env(&server.base_url());
+        let (outcome, sink) = probe_with_logs(&env).await;
+
+        assert_eq!(
+            outcome,
+            Some(ModelOutcome::Failed(ModelFailure::UnexpectedResponse)),
+            "{content_type}"
+        );
+        let line = model_line(&sink);
+        for part in expected {
+            assert!(line.contains(part), "{part} missing: {line}");
+        }
+        assert!(!line.contains("withheld-text"), "{line}");
+    }
+}
+
+/// 跳转目标由服务端给出，可能带着凭据、查询串或 fragment：日志只留协议、主机和路径
+#[tokio::test]
+async fn a_redirect_location_is_logged_without_credentials_query_or_fragment() {
+    let target = MockServer::start(Reply::Status(200, ANTHROPIC_MESSAGE_OK)).await;
+    let entry = MockServer::start(Reply::Redirect(
+        307,
+        format!(
+            "https://user:password@{}/v2/messages?token=withheld-token#frag",
+            target.addr
+        ),
+    ))
+    .await;
+    let env = provider_env("anthropic/m", &entry.base_url());
+    // 走生产入口：不跟随跳转的是生产客户端的配置
+    let cancel_token = CancellationToken::new();
+    let (outcome, sink) = with_test_tracing(false, async {
+        let mut precheck = StartupPrecheck::start(precheck_params(&env, &cancel_token));
+        finished(&mut precheck).await;
+        precheck.state.snapshot().model
+    })
+    .await;
+
+    assert_eq!(
+        outcome,
+        Some(ModelOutcome::Failed(ModelFailure::Redirect(307)))
+    );
+    let line = model_line(&sink);
+    assert!(
+        line.contains(&format!("https://{}/v2/messages", target.addr)),
+        "{line}"
+    );
+    for withheld in ["user:password", "token=", "withheld-token", "#frag"] {
+        assert!(
+            !line.contains(withheld),
+            "{withheld} reached the log: {line}"
+        );
+    }
+    assert!(target.requests().is_empty());
+}
+
+/// agent 的 SDK 拼请求地址的方式是：去掉地址末尾的一个斜杠，直接接上接口路径，再按 URL 解析
+/// （`anthropic-compatible` 由 nuwaxcode 先补 `/v1`）。地址里有查询串、fragment、多个尾斜杠、
+/// 非 ASCII 路径时，这样拼出来的目标并不直观，预检必须请求同一个。期望值按同一规则用 Node 的
+/// URL 解析算出。
+#[tokio::test]
+async fn the_probe_requests_exactly_what_the_agent_sdk_would() {
+    let mut mismatches = Vec::new();
+    for (opencode_model, base, expected) in [
+        (
+            "openai-compatible/m",
+            "/api/v1//",
+            "/api/v1//chat/completions",
+        ),
+        (
+            "openai-compatible/m",
+            "/gateway?tenant=demo",
+            "/gateway?tenant=demo/chat/completions",
+        ),
+        ("openai-compatible/m", "/v1#frag", "/v1"),
+        (
+            "openai-compatible/m",
+            "/模型/v1",
+            "/%E6%A8%A1%E5%9E%8B/v1/chat/completions",
+        ),
+        ("openai/m", "/api/v1//", "/api/v1//responses"),
+        ("anthropic/m", "/anthropic//", "/anthropic//messages"),
+        (
+            "anthropic/m",
+            "/gateway?tenant=demo",
+            "/gateway?tenant=demo/messages",
+        ),
+        (
+            "anthropic-compatible/m",
+            "/anthropic//",
+            "/anthropic//v1/messages",
+        ),
+        (
+            "anthropic-compatible/m",
+            "/anthropic/v1//",
+            "/anthropic/v1//v1/messages",
+        ),
+        (
+            "anthropic-compatible/m",
+            "/anthropic/messages",
+            "/anthropic/messages/v1/messages",
+        ),
+    ] {
+        let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+        let env = provider_env(opencode_model, &format!("{}{base}", server.base_url()));
+        let target = resolve(&ModelEnvSnapshot::from_env(&env)).unwrap();
+        let report = probe_once(&target, &client_with(Duration::from_secs(2))).await;
+        let sent: Vec<String> = server.requests().into_iter().map(|r| r.path).collect();
+        if sent != [expected] {
+            mismatches.push(format!(
+                "{opencode_model} @ {base}: expected {expected}, sent {sent:?} ({:?})",
+                report.failure.map(|failure| failure.kind)
+            ));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// 日志里的请求地址就是实际发出的那个；`anthropic/` 的路径提示也用同一个地址
+#[tokio::test]
+async fn the_log_names_the_request_that_was_actually_sent() {
+    let server = MockServer::start(Reply::Status(404, r#"{"error":"not found"}"#)).await;
+    let env = provider_env(
+        "anthropic/m",
+        &format!("{}/gateway?tenant=demo", server.base_url()),
+    );
+    let (outcome, sink) = probe_with_logs(&env).await;
+
+    assert_eq!(outcome, Some(ModelOutcome::Failed(ModelFailure::NotFound)));
+    let sent = server.requests()[0].path.clone();
+    assert_eq!(sent, "/gateway?tenant=demo/messages");
+    let line = model_line(&sink);
+    assert!(line.contains(&format!("request={sent},")), "{line}");
+    assert!(
+        line.contains(&format!("{}{sent}", server.base_url())),
+        "the path hint must name the request that was sent: {line}"
+    );
+}
+
+/// 第一个等待方被取消（预检随 agent 结束）时，构建照常完成并留下，下一个启动不能再构建一次
+#[tokio::test]
+async fn cancelling_the_first_waiter_does_not_rebuild_the_shared_runtime() {
+    static CELL: std::sync::OnceLock<SharedRuntime> = std::sync::OnceLock::new();
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+    /// (构建已开始, 放行构建)
+    static GATE: (Mutex<(bool, bool)>, std::sync::Condvar) =
+        (Mutex::new((false, false)), std::sync::Condvar::new());
+
+    fn build() -> ModelProbeRuntime {
+        BUILDS.fetch_add(1, Ordering::SeqCst);
+        let (lock, signal) = &GATE;
+        let mut state = lock.lock().unwrap();
+        state.0 = true;
+        signal.notify_all();
+        while !state.1 {
+            state = signal.wait(state).unwrap();
+        }
+        ModelProbeRuntime::for_tests(client_with(Duration::from_secs(2)), cooldown())
+    }
+
+    let first = tokio::spawn(shared_runtime(&CELL, build));
+    // 等构建真正开始（在阻塞线程里），再取消第一个等待方
+    wait_until("the build to start", || GATE.0.lock().unwrap().0).await;
+    first.abort();
+    assert!(first.await.is_err(), "the first waiter is cancelled");
+    // 让那次构建跑完
+    {
+        let mut state = GATE.0.lock().unwrap();
+        state.1 = true;
+        GATE.1.notify_all();
+    }
+
+    let second = tokio::time::timeout(Duration::from_secs(5), shared_runtime(&CELL, build))
+        .await
+        .expect("the second waiter gets the result")
+        .unwrap();
+    let third = shared_runtime(&CELL, build).await.unwrap();
+    assert!(Arc::ptr_eq(&second, &third));
+    assert_eq!(
+        BUILDS.load(Ordering::SeqCst),
+        1,
+        "cancelling a waiter must not make the next start build the client again"
+    );
+}
+
+/// 构建任务 panic：等待的启动都拿到这个失败，构建只发生一次
+#[tokio::test]
+async fn a_panicking_build_is_reported_to_every_waiter_and_not_retried() {
+    static CELL: std::sync::OnceLock<SharedRuntime> = std::sync::OnceLock::new();
+    static PANICS: AtomicUsize = AtomicUsize::new(0);
+
+    fn build() -> ModelProbeRuntime {
+        PANICS.fetch_add(1, Ordering::SeqCst);
+        panic!("client construction failed on purpose");
+    }
+
+    let (first, second) = tokio::join!(shared_runtime(&CELL, build), shared_runtime(&CELL, build));
+
+    assert_eq!(PANICS.load(Ordering::SeqCst), 1);
+    for error in [first.err(), second.err()] {
+        let Some(error) = error else {
+            panic!("a failed build must be reported");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("client construction failed on purpose"),
+            "{error}"
+        );
+    }
+}
+
+/// 地址里带着用户名或密码：预检无法从环境变量确定 agent 会怎么请求这种地址，跳过而不是猜；
+/// 日志里也不回显地址
+#[tokio::test]
+async fn a_base_url_with_credentials_is_skipped_and_not_probed() {
+    let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+    let env = agent_env(&format!("https://user:hunter2-secret@{}", server.addr));
+    let (outcome, sink) = probe_with_logs(&env).await;
+
+    assert_eq!(
+        outcome,
+        Some(ModelOutcome::Skipped(
+            ModelProbeSkip::CredentialsInBaseUrl {
+                protocol: ProbeProtocol::OpenAiCompatible,
+                base_url_env: "OPENCODE_OPENAI_API_BASE / OPENCODE_API_BASE / OPENAI_BASE_URL",
+            }
+        ))
+    );
+    assert!(server.requests().is_empty());
+    let line = model_line(&sink);
+    assert!(line.contains("carries a username or password"), "{line}");
+    assert!(
+        !line.contains("hunter2-secret") && !line.contains("user:"),
+        "the address must not be echoed: {line}"
+    );
+}
+
+/// 不是 http / https 的地址发不出请求：归为请求构造失败
+#[tokio::test]
+async fn a_base_url_with_an_unsupported_scheme_is_reported_before_any_request() {
+    let report = probe_once(
+        &openai_target("ftp://example.com/v1", "m", "ak"),
+        &client_with(Duration::from_secs(2)),
+    )
+    .await;
+
+    let failure = report.failure.expect("an ftp address cannot be probed");
+    assert_eq!(failure.kind, ModelFailure::UnbuildableRequest);
+    assert!(
+        failure.detail.contains("unsupported URL scheme"),
+        "{}",
+        failure.detail
+    );
+}
+
+/// 密钥出现在 JSON 的键名里：列键名时把它整串留下，随后被脱敏
+#[tokio::test]
+async fn a_key_that_appears_as_a_json_key_name_is_redacted() {
+    let key = "ak-top-secret-long-key-value";
+    let server = MockServer::start(Reply::Raw(
+        200,
+        format!(r#"{{"{key}":1,"x":2}}"#),
+        "application/json",
+    ))
+    .await;
+    let env = agent_env_with_key(&server.base_url(), key);
+    let (_, sink) = probe_with_logs(&env).await;
+
+    let line = model_line(&sink);
+    assert!(line.contains("keys: [redacted], x"), "{line}");
+    assert!(!line.contains(key), "{line}");
+}
+
+/// rig 拼出的请求没有协议和主机时，agent 的请求路径放不上去：报错而不是发一个地址不对的请求
+#[test]
+fn a_request_without_scheme_or_authority_cannot_be_retargeted() {
+    use rig_core::http_client::{Bytes, Request};
+
+    let mut request = Request::get("/relative/only").body(Bytes::new()).unwrap();
+    assert!(retarget(&mut request, "/v1/messages").is_err());
+    let mut request = Request::get("https://models.example.com/v1")
+        .body(Bytes::new())
+        .unwrap();
+    assert!(retarget(&mut request, "/gateway?tenant=demo/messages").is_ok());
+    assert_eq!(
+        request.uri(),
+        "https://models.example.com/gateway?tenant=demo/messages"
+    );
+    assert!(std::error::Error::source(&RequestTargetError).is_none());
+}
+
+/// rig 把过长的错误正文截在 64 KiB 之后才交给预检。截断点落在被服务端回显的密钥中间时，
+/// 留下的前半段替换不掉，同样会随空白压缩进入日志
+#[tokio::test]
+async fn a_key_cut_by_the_error_body_limit_never_reaches_the_log() {
+    let key = "sk-ant-0123456789-abcdefghijklmnopqrstuvwxyz-9876543";
+    // 64 KiB 的上限切在密钥的第 30 个字符之后
+    let body = format!(
+        r#"{{"message":"{}{key}"}}"#,
+        " ".repeat(64 * 1024 - 14 - 30)
+    );
+    let server = MockServer::start(Reply::Raw(401, body, "application/json")).await;
+    let env = agent_env_with_key(&server.base_url(), key);
+    let (outcome, sink) = probe_with_logs(&env).await;
+
+    assert_eq!(outcome, Some(ModelOutcome::Failed(ModelFailure::Auth(401))));
+    let events = sink.precheck_events();
+    for prefix in [&key[..20], &key[..8]] {
+        assert!(
+            !events.iter().any(|event| event.message.contains(prefix)),
+            "a fragment of the key reached the log: {events:?}"
+        );
+    }
+}
+
+/// 这样的请求根本发不出去：归为“请求构造失败”，不是“其它错误”
+#[test]
+fn a_request_that_cannot_be_retargeted_is_a_request_build_failure() {
+    let error = rig_core::http_client::Error::permanent(RequestTargetError);
+    assert_eq!(classify_transport(&error), ModelFailure::UnbuildableRequest);
 }
 
 // ---------------------------------------------------------------------------

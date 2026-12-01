@@ -2,10 +2,14 @@
 //!
 //! 只做诊断——探测的结论只决定日志级别、排查提示和超时报错里的原因码，不影响 agent 启动。
 //! 请求经 rig-core 的 provider 客户端发出，打的接口和请求体都与 agent 自己发的一致：接口怎么选
-//! 见 [`ProbeProtocol`]（`anthropic` provider 的路径由下面的传输层改写）；底层是带连接/总超时、
-//! 不跟随跳转的专用 reqwest 客户端。
+//! 见 [`ProbeProtocol`]，请求的地址由 [`ModelProbeTarget::request_target`] 算出、由下面的传输层
+//! 换上去；底层是带连接/总超时、不跟随跳转的专用 reqwest 客户端。
+//!
+//! 写进日志的服务端文本都经过 [`redact`]：先去掉密钥、压成单行，最后才截断。在那之前截断过的
+//! 文本要过 [`cut`]，免得截断点落在密钥中间留下残段。
 
 use std::borrow::Cow;
+use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -34,8 +38,6 @@ pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// 日志里保留的原始错误长度上限
 const DETAIL_MAX_CHARS: usize = 200;
-/// 传输层留下的应答正文长度上限
-const REPLY_SNIPPET_MAX_CHARS: usize = 400;
 
 /// `openai-compatible/` 按通用网关的约定发请求，与 agent 用的 AI SDK openai-compatible provider
 /// 一致：`{地址}/chat/completions`，输出上限写 `max_tokens`。rig 默认的官方 OpenAI 方言会按
@@ -158,7 +160,7 @@ impl ModelFailure {
             }
             Self::HttpStatus(_) => "模型接口返回了非 2xx 且不属于常规错误的状态码，详见 detail。",
             Self::UnexpectedResponse => {
-                "模型接口有响应，但内容不是合法的对话补全结果（detail 是应答正文的开头）。有的网关在密钥无效、模型或路径不存在时也回 200，把错误放在正文里：请对照正文核对 api_key、模型名和 base_url 指向的接口；也可能是中间代理改写了响应。"
+                "模型接口有响应，但内容不是合法的对话补全结果（detail 里是应答中的错误字段）。有的网关在密钥无效、模型或路径不存在时也回 200，把错误放在正文里：请对照 detail 核对 api_key、模型名和 base_url 指向的接口；也可能是中间代理改写了响应。"
             }
             Self::UnbuildableRequest => {
                 "模型请求还没发出去就构造失败：base_url 不是合法的 URL，或密钥里含有不能放进请求头的字符。请检查模型配置的 base_url 和 api_key。"
@@ -191,25 +193,34 @@ pub(super) async fn probe_once(
     http: &reqwest::Client,
 ) -> ModelProbeReport {
     let started = Instant::now();
+    let request_target = match target.request_target() {
+        Ok(request_target) => request_target,
+        Err(reason) => {
+            return ModelProbeReport {
+                failure: Some(ModelProbeFailure {
+                    kind: ModelFailure::UnbuildableRequest,
+                    detail: redact(&reason, &target.api_key),
+                }),
+                elapsed: started.elapsed(),
+                measured_at: SystemTime::now(),
+            };
+        }
+    };
     let request = CompletionRequest::new(PROBE_PROMPT).max_tokens(PROBE_MAX_TOKENS);
     let api_key = target.api_key.as_str();
-    let base_url = target.base_url.as_str();
+    // rig 只负责按协议拼出请求头和请求体：地址给它协议和主机，路径与查询串换成 agent 实际请求的
+    let origin = request_target.origin.as_str();
     let model = target.model.as_str();
     let transport = ProbeTransport {
         inner: ReqwestClient::from(http.clone()),
-        messages_path: match target.protocol {
-            ProbeProtocol::Anthropic => messages_path_of(base_url),
-            ProbeProtocol::OpenAiCompatible
-            | ProbeProtocol::OpenAiResponses
-            | ProbeProtocol::AnthropicCompatible => None,
-        },
+        path_and_query: request_target.path_and_query,
         last_reply: Arc::default(),
     };
     let last_reply = Arc::clone(&transport.last_reply);
     let outcome = match target.protocol {
         ProbeProtocol::OpenAiCompatible => {
             OpenAIConfig::with_key(&OPENAI_COMPATIBLE_DIALECT, api_key)
-                .with_base_url(base_url)
+                .with_base_url(origin)
                 .connect(transport)
                 .chat(model)
                 .call(request)
@@ -217,24 +228,16 @@ pub(super) async fn probe_once(
         }
         ProbeProtocol::OpenAiResponses => {
             OpenAIConfig::with_key(&OFFICIAL_OPENAI_DIALECT, api_key)
-                .with_base_url(base_url)
+                .with_base_url(origin)
                 .with_route(Route::Responses)
                 .connect(transport)
                 .completion(model)
                 .call(request)
                 .await
         }
-        ProbeProtocol::AnthropicCompatible => {
+        ProbeProtocol::AnthropicCompatible | ProbeProtocol::Anthropic => {
             AnthropicConfig::new(api_key)
-                .with_base_url(base_url)
-                .connect(transport)
-                .completion(model)
-                .call(request)
-                .await
-        }
-        ProbeProtocol::Anthropic => {
-            AnthropicConfig::new(api_key)
-                .with_base_url(base_url)
+                .with_base_url(origin)
                 .connect(transport)
                 .completion(model)
                 .call(request)
@@ -248,11 +251,11 @@ pub(super) async fn probe_once(
                 kind,
                 last_reply.lock().ok().and_then(|mut slot| slot.take()),
             ) {
-                // rig 的解析错误里没有正文；有的网关把错误放在 200 的正文里，正文才是排查要看的
+                // rig 的解析错误里没有正文；有的网关把错误放在 200 的正文里，错误字段要从正文里取
                 (ModelFailure::UnexpectedResponse, Some(reply)) => {
-                    format!("HTTP {}, body: {}", reply.status, reply.body)
+                    describe_unexpected(&reply, api_key)
                 }
-                (_, _) => describe(&error),
+                (_, _) => describe(&error, api_key),
             };
             ModelProbeFailure {
                 kind,
@@ -279,11 +282,16 @@ fn classify(error: &ProviderError) -> ModelFailure {
     }
 }
 
-fn classify_transport(transport: &http_client::Error) -> ModelFailure {
+pub(super) fn classify_transport(transport: &http_client::Error) -> ModelFailure {
     match transport {
-        http_client::Error::Transient(source) | http_client::Error::Permanent(source) => source
-            .downcast_ref::<reqwest::Error>()
-            .map_or(ModelFailure::Other, classify_reqwest),
+        http_client::Error::Transient(source) | http_client::Error::Permanent(source) => {
+            if source.is::<RequestTargetError>() {
+                return ModelFailure::UnbuildableRequest;
+            }
+            source
+                .downcast_ref::<reqwest::Error>()
+                .map_or(ModelFailure::Other, classify_reqwest)
+        }
         other => other
             .non_success_status()
             .map_or(ModelFailure::Other, |status| {
@@ -320,7 +328,7 @@ fn io_error_kind_in_chain(error: &reqwest::Error) -> Option<std::io::ErrorKind> 
     None
 }
 
-fn describe(error: &ProviderError) -> String {
+fn describe(error: &ProviderError, secret: &str) -> String {
     if let Some(status) = error.provider_response_status() {
         if status.is_redirection() {
             let location = error
@@ -328,7 +336,8 @@ fn describe(error: &ProviderError) -> String {
                 .and_then(|headers| headers.get("location"))
                 .and_then(|value| value.to_str().ok())
                 .map(str::trim)
-                .filter(|location| !location.is_empty());
+                .filter(|location| !location.is_empty())
+                .map(safe_location);
             return location.map_or_else(
                 || format!("HTTP {status}"),
                 |location| format!("HTTP {status} Location: {location}"),
@@ -339,7 +348,16 @@ fn describe(error: &ProviderError) -> String {
             .provider_response_body()
             .map(str::trim)
             .filter(|body| !body.is_empty())
-            .map_or_else(|| format!("HTTP {status}"), str::to_owned);
+            .map_or_else(
+                || format!("HTTP {status}"),
+                |body| match body.split_once(RIG_BODY_TRUNCATED_MARKER) {
+                    Some((kept, _)) => format!(
+                        "{}{RIG_BODY_TRUNCATED_MARKER}",
+                        drop_key_remnant(kept.trim_end(), secret)
+                    ),
+                    None => body.to_owned(),
+                },
+            );
     }
     match error {
         ProviderError::Http(transport) => describe_transport(transport),
@@ -434,51 +452,49 @@ pub(super) fn build_probe_client() -> Result<reqwest::Client, reqwest::Error> {
 
 /// 探测的传输层：包住生产的 reqwest 客户端，做两件事。
 ///
-/// - 记下最近一次应答的状态和正文开头。接口回 200 但内容不是对话补全时，rig 的错误里没有正文，
-///   而排查要看的正是它（有的网关把错误放在 200 的正文里）。
-/// - `messages_path` 有值时（`anthropic` provider），把请求改到 agent 实际请求的路径。nuwaxcode 原样
-///   使用 `ANTHROPIC_BASE_URL` 拼 `/messages`，rig 固定请求 `{地址}/v1/messages`；地址不带 `/v1` 时
-///   agent 404 而预检报 ok 的误判就出在这里。
+/// - 把请求的路径和查询串换成 agent 实际请求的（[`ModelProbeTarget::request_target`]）。rig 拼地址
+///   的规则和 agent 的 SDK 并不相同：尾斜杠去几个、查询串和 fragment 怎么接、`anthropic/` 根本
+///   不补 `/v1`。地址只给它协议和主机，路径以这边算出来的为准。
+/// - 记下最近一次应答。接口回 200 但内容不是对话补全时，rig 的错误里没有正文，而错误字段要从
+///   正文里取（有的网关把错误放在 200 的正文里）。
 #[derive(Clone)]
 struct ProbeTransport {
     inner: ReqwestClient,
-    /// agent 实际请求的路径；其它协议为 None。地址不是合法 URL 时也是 None：请求原样放行，
-    /// 由 rig 报告构造失败
-    messages_path: Option<String>,
+    /// agent 实际请求的路径和查询串
+    path_and_query: String,
     last_reply: Arc<Mutex<Option<RecordedReply>>>,
 }
 
 #[derive(Clone)]
 struct RecordedReply {
     status: http_client::StatusCode,
-    /// 正文的开头，按字符截断
-    body: String,
+    /// 响应头 Content-Type 的原文；写进日志前截短
+    content_type: Option<String>,
+    /// 应答正文的原样字节
+    body: http_client::Bytes,
 }
 
 impl HttpClientExt for ProbeTransport {
     fn send(
         &self,
-        req: Request<http_client::Bytes>,
+        mut req: Request<http_client::Bytes>,
     ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
     {
         let transport = self.clone();
         async move {
-            let response = transport
-                .inner
-                .send(
-                    with_path(req, transport.messages_path.as_deref())
-                        .map_err(http_client::Error::permanent)?,
-                )
-                .await?;
+            retarget(&mut req, &transport.path_and_query).map_err(http_client::Error::permanent)?;
+            let response = transport.inner.send(req).await?;
             // 应答体是惰性的：先读完记下，再原样放回去给 rig 解析。探测的应答只有几十个 token。
             let (parts, body) = response.into_parts();
             let bytes = body.await?;
             let reply = RecordedReply {
                 status: parts.status,
-                body: String::from_utf8_lossy(&bytes)
-                    .chars()
-                    .take(REPLY_SNIPPET_MAX_CHARS)
-                    .collect(),
+                content_type: parts
+                    .headers
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned),
+                body: bytes.clone(),
             };
             if let Ok(mut slot) = transport.last_reply.lock() {
                 *slot = Some(reply);
@@ -499,51 +515,188 @@ impl HttpClientExt for ProbeTransport {
 
     fn send_streaming(
         &self,
-        req: Request<http_client::Bytes>,
+        mut req: Request<http_client::Bytes>,
     ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
         let inner = self.inner.clone();
-        let path = self.messages_path.clone();
+        let path_and_query = self.path_and_query.clone();
         async move {
-            inner
-                .send_streaming(
-                    with_path(req, path.as_deref()).map_err(http_client::Error::permanent)?,
-                )
-                .await
+            retarget(&mut req, &path_and_query).map_err(http_client::Error::permanent)?;
+            inner.send_streaming(req).await
         }
     }
 }
 
-/// agent 实际请求的 Messages 路径：地址去掉尾部斜杠再拼 `/messages`；地址不是合法 URL 时为 None
-fn messages_path_of(base_url: &str) -> Option<String> {
-    let url = reqwest::Url::parse(base_url).ok()?;
-    Some(format!("{}/messages", url.path().trim_end_matches('/')))
+/// 把请求的路径和查询串换成 agent 实际请求的，协议与主机不动。请求缺了协议或主机时失败：
+/// 那样拼出来的是一个相对地址，发出去就不知道打到哪里了。
+pub(super) fn retarget(
+    req: &mut Request<http_client::Bytes>,
+    path_and_query: &str,
+) -> Result<(), RequestTargetError> {
+    let mut uri = req.uri().clone().into_parts();
+    let builder = match (uri.scheme.take(), uri.authority.take()) {
+        (Some(scheme), Some(authority)) => Uri::builder()
+            .scheme(scheme)
+            .authority(authority)
+            .path_and_query(path_and_query),
+        _ => return Err(RequestTargetError),
+    };
+    // 路径来自解析成功的 URL，走到这里的构造失败同样按“地址放不上去”处理
+    builder
+        .build()
+        .map(|uri| *req.uri_mut() = uri)
+        .map_err(|_| RequestTargetError)
 }
 
-/// 把请求的路径换成 `path`，保留查询串。错误是 URI 构造失败的原因
-fn with_path(
-    mut req: Request<http_client::Bytes>,
-    path: Option<&str>,
-) -> Result<Request<http_client::Bytes>, impl std::error::Error + Send + Sync + 'static> {
-    let Some(path) = path else {
-        return Ok(req);
-    };
-    let query = req
-        .uri()
-        .query()
-        .map_or(String::new(), |query| format!("?{query}"));
-    let mut parts = req.uri().clone().into_parts();
-    let mut builder = Uri::builder();
-    if let Some(scheme) = parts.scheme.take() {
-        builder = builder.scheme(scheme);
+/// 请求的地址换不上：rig 拼出的请求没有协议或主机，agent 的请求路径放不上去
+#[derive(Debug)]
+pub(super) struct RequestTargetError;
+
+impl fmt::Display for RequestTargetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the request rig built has no scheme or authority")
     }
-    if let Some(authority) = parts.authority.take() {
-        builder = builder.authority(authority);
+}
+
+impl std::error::Error for RequestTargetError {}
+
+/// rig 解析不了的应答。只写状态和正文里的错误字段：正文其余内容可能是任何东西（错误页、别的
+/// 接口的数据），不进日志；而有的网关把错误放在 200 的正文里，所以不能只看状态码。
+fn describe_unexpected(reply: &RecordedReply, secret: &str) -> String {
+    match UnexpectedBody::of(&reply.body, secret) {
+        UnexpectedBody::ErrorFields(fields) => format!("HTTP {}, {fields}", reply.status),
+        UnexpectedBody::Object(keys) => format!(
+            "HTTP {}, body is a JSON object without error fields (keys: {})",
+            reply.status,
+            keys.join(", ")
+        ),
+        UnexpectedBody::Other(bytes) => format!(
+            "HTTP {}, body: {bytes} bytes of {}, not a JSON object",
+            reply.status,
+            reply.content_type.as_deref().map_or_else(
+                || "no content type".to_owned(),
+                |value| cut(value, 60, secret),
+            )
+        ),
     }
-    builder
-        .path_and_query(format!("{path}{query}"))
-        .build()
-        .map(|uri| {
-            *req.uri_mut() = uri;
-            req
-        })
+}
+
+/// rig 解析不了的应答正文，按能安全写进日志的程度分类
+enum UnexpectedBody {
+    /// JSON 对象，在常见键名下带着错误字段
+    ErrorFields(String),
+    /// JSON 对象，但没有这些字段：只留键名
+    Object(Vec<String>),
+    /// 其它（HTML 错误页、数组、空正文……）：只留字节数
+    Other(usize),
+}
+
+/// 服务端常用来放错误原因的键名；只有这些键的字符串和数字值会进日志
+const ERROR_FIELD_NAMES: [&str; 6] = ["type", "code", "message", "msg", "error", "detail"];
+const NESTED_ERROR_FIELD_NAMES: [&str; 3] = ["type", "code", "message"];
+/// 列出多少个键名
+const MAX_LISTED_KEYS: usize = 8;
+
+impl UnexpectedBody {
+    fn of(body: &[u8], secret: &str) -> Self {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+            return Self::Other(body.len());
+        };
+        let Some(object) = value.as_object() else {
+            return Self::Other(body.len());
+        };
+        let mut fields = Vec::new();
+        for name in ERROR_FIELD_NAMES {
+            if let Some(text) = object.get(name).and_then(scalar_text) {
+                fields.push(format!("{name}={text}"));
+            }
+        }
+        if let Some(error) = object.get("error").and_then(serde_json::Value::as_object) {
+            for name in NESTED_ERROR_FIELD_NAMES {
+                if let Some(text) = error.get(name).and_then(scalar_text) {
+                    fields.push(format!("error.{name}={text}"));
+                }
+            }
+        }
+        if !fields.is_empty() {
+            return Self::ErrorFields(fields.join(" "));
+        }
+        Self::Object(
+            object
+                .keys()
+                .take(MAX_LISTED_KEYS)
+                .map(|key| cut(key, 24, secret))
+                .collect(),
+        )
+    }
+}
+
+/// 字符串和数字原样取出；别的类型不进日志
+fn scalar_text(value: &serde_json::Value) -> Option<Cow<'_, str>> {
+    match value {
+        serde_json::Value::String(text) => Some(Cow::Borrowed(text)),
+        serde_json::Value::Number(number) => Some(Cow::Owned(number.to_string())),
+        _ => None,
+    }
+}
+
+/// 按字符截断服务端给的文本。
+///
+/// 截断点恰好落在一个密钥中间时，把这个密钥完整地留在待截文本里：之后的脱敏只认整串密钥，
+/// 留一半就等于把残段写进日志。文本只是恰好以密钥开头的几个字符结尾时不算，照常截断。
+pub(super) fn cut(text: &str, max_chars: usize, secret: &str) -> String {
+    let mut end = text
+        .char_indices()
+        .nth(max_chars)
+        .map_or(text.len(), |(index, _)| index);
+    // 跨过截断点的密钥一定从截断点之前、密钥长度减一字节的窗口里开始
+    let mut window = end.saturating_sub(secret.len().saturating_sub(1));
+    while !text.is_char_boundary(window) {
+        window += 1;
+    }
+    if let Some(start) = text[window..]
+        .find(secret)
+        .map(|offset| window + offset)
+        .filter(|start| *start < end)
+    {
+        end = start + secret.len();
+    }
+    text[..end].to_owned()
+}
+
+/// rig-reqwest 把过长的错误正文截在这个标记之前；之后的脱敏只认整串密钥
+const RIG_BODY_TRUNCATED_MARKER: &str = "[Response body truncated after 64 KiB]";
+
+/// 去掉文本末尾恰好是密钥前缀的那一段。用在被别处截断过的文本上：截断点落在密钥中间时，
+/// 留下的前半段替换不掉，会原样进日志。文本只是恰好以密钥开头的字符结尾时也会被削掉，
+/// 只发生在超过 64 KiB 的错误正文上。
+fn drop_key_remnant(text: &str, secret: &str) -> String {
+    let remnant = secret
+        .char_indices()
+        .skip(1)
+        .map(|(offset, _)| offset)
+        .filter(|offset| text.ends_with(&secret[..*offset]))
+        .max()
+        .unwrap_or(0);
+    text[..text.len() - remnant].to_owned()
+}
+
+/// 跳转目标只留协议、主机和路径。它由服务端给出：userinfo 和查询串可能带着凭据，fragment
+/// 不会发给服务端。
+fn safe_location(location: &str) -> String {
+    if let Ok(url) = reqwest::Url::parse(location) {
+        return format!("{}{}", url.origin().ascii_serialization(), url.path());
+    }
+    // 相对地址：没有协议和主机可解析，按字符串去掉查询串和 fragment
+    let without_tail = location.split(['?', '#']).next().unwrap_or_default();
+    match without_tail
+        .strip_prefix("//")
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(authority, path)| {
+            authority
+                .rsplit_once('@')
+                .map(|(_, host)| format!("//{host}/{path}"))
+        }) {
+        Some(without_credentials) => without_credentials,
+        None => without_tail.to_owned(),
+    }
 }

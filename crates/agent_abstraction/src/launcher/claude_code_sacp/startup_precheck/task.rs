@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use opentelemetry::trace::TraceContextExt as _;
-use tokio::sync::OnceCell;
+use tokio::sync::SetOnce;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, debug, info_span, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
@@ -17,21 +17,52 @@ use super::report::{self, LogScope};
 use super::state::{ModelOutcome, StartupPrecheckState};
 use super::target::{self, ModelEnvSnapshot};
 
-/// 模型探测用的 HTTP 客户端和冷却缓存全进程共用一份
-static PROBE_RUNTIME: OnceCell<Arc<ModelProbeRuntime>> = OnceCell::const_new();
+/// 一次构建的结果。失败（构建任务 panic）同样留下：同一个进程里不再重复构建。
+type Built = Result<Arc<ModelProbeRuntime>, Arc<tokio::task::JoinError>>;
 
-/// 取进程内共享的探测运行时，首次调用时构建。
-///
-/// 构建 reqwest 客户端要同步读系统根证书，所以放到阻塞线程池里做，不让它占着异步 worker；
-/// 同时到来的启动异步等同一份结果。等待方被取消（预检随 agent 结束）只是不再等，构建照常
-/// 跑完，下次再用。
+/// 进程内共享的探测运行时：构建一次，所有启动共用。
+#[derive(Default)]
+pub(super) struct SharedRuntime {
+    /// 构建结果，由负责构建的任务写入；写入后常驻
+    built: SetOnce<Built>,
+    /// 第一个到达的调用方负责启动构建
+    started: std::sync::OnceLock<()>,
+}
+
+impl SharedRuntime {
+    /// 取构建结果，必要时先启动构建。
+    ///
+    /// 构建 reqwest 客户端要同步读系统根证书，所以放到阻塞线程池里做，不占异步 worker。
+    /// 构建由一个不跟随任何等待方的任务负责完成：预检随 agent 结束时等待方被取消，只是不再等，
+    /// 构建照常跑完并留给下一次启动。等待方只等结果、不参与构建，同时到达或中途取消的启动都
+    /// 不会让构建重来一遍。等待仍在预检自己的取消和总超时之内。
+    pub(super) async fn get(
+        &'static self,
+        build: fn() -> ModelProbeRuntime,
+    ) -> Result<Arc<ModelProbeRuntime>, Arc<tokio::task::JoinError>> {
+        if self.started.set(()).is_ok() {
+            tokio::spawn(async move {
+                let built = tokio::task::spawn_blocking(build)
+                    .await
+                    .map(Arc::new)
+                    .map_err(Arc::new);
+                // 只有这一个任务写入；set 失败只可能是重复写入，那时后来者被丢弃
+                let _set = self.built.set(built);
+            });
+        }
+        self.built.wait().await.clone()
+    }
+}
+
+/// 模型探测用的 HTTP 客户端和冷却缓存全进程共用一份
+static PROBE_RUNTIME: std::sync::OnceLock<SharedRuntime> = std::sync::OnceLock::new();
+
+/// 取进程内共享的探测运行时，首次调用时构建
 pub(super) async fn shared_runtime(
-    cell: &'static OnceCell<Arc<ModelProbeRuntime>>,
+    slot: &'static std::sync::OnceLock<SharedRuntime>,
     build: fn() -> ModelProbeRuntime,
-) -> Result<Arc<ModelProbeRuntime>, tokio::task::JoinError> {
-    cell.get_or_try_init(|| async { tokio::task::spawn_blocking(build).await.map(Arc::new) })
-        .await
-        .cloned()
+) -> Result<Arc<ModelProbeRuntime>, Arc<tokio::task::JoinError>> {
+    slot.get_or_init(SharedRuntime::default).get(build).await
 }
 
 pub(crate) struct StartupPrecheckParams<'a> {

@@ -14,6 +14,10 @@
 //! - `anthropic/<模型>`：Messages，地址原样使用，`POST {ANTHROPIC_BASE_URL}/messages`，密钥
 //!   `ANTHROPIC_API_KEY`。同样一个不带 `/v1` 的地址，这两个 provider 请求的路径并不相同。
 //!
+//! 请求地址是 SDK 拼字符串拼出来的，不是从 URL 的路径部分推的：先去掉地址末尾的一个斜杠，直接
+//! 接上接口路径，最后交给 URL 解析。地址带查询串或 fragment 时，接口路径会拼进查询串或 fragment
+//! 里；预检请求同一个地址（见 [`ModelProbeTarget::request_target`]）。
+//!
 //! 其它 provider（`xai`、`deepseek` 等读各自的密钥变量）预检不会探测，明确跳过，不按环境变量
 //! 去猜：猜错时打的是 agent 根本不用的入口，结论与 agent 无关。地址没配时同样跳过，不去猜
 //! 官方默认地址。没有 `OPENCODE_MODEL` 时（claude-code-acp 这类只认 `ANTHROPIC_*` 的 agent），
@@ -181,6 +185,62 @@ impl fmt::Debug for ModelProbeTarget {
     }
 }
 
+/// agent 实际发出的那个请求用到的地址，拆成两份
+pub(super) struct RequestTarget {
+    /// 协议、主机和端口。rig 只用它们拼出一个请求，路径随后换成 `path_and_query`
+    pub(super) origin: String,
+    /// agent 实际请求的路径和查询串，如 `/api/anthropic/v1/messages`、`/gateway?tenant=demo/messages`
+    pub(super) path_and_query: String,
+}
+
+impl ModelProbeTarget {
+    /// 按 nuwaxcode 和它用的 AI SDK 拼地址的规则，算出 agent 实际请求的地址。预检发的请求和
+    /// 日志里的地址都出自这里。
+    ///
+    /// SDK 是字符串拼接：去掉地址末尾的一个斜杠，直接接上接口路径，再交给 URL 解析
+    /// （`@ai-sdk/anthropic`、`@ai-sdk/openai`、`@ai-sdk/openai-compatible` 都是这个顺序）。
+    /// 只有 `anthropic-compatible` 多一步：nuwaxcode 先给不以 `/v1` 或 `/v1/` 结尾的地址补上
+    /// `/v1`。地址不是带主机的 http / https 地址时返回错误原文。
+    pub(super) fn request_target(&self) -> Result<RequestTarget, String> {
+        let url = reqwest::Url::parse(&agent_url(self.protocol, &self.base_url))
+            .map_err(|error| error.to_string())?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(format!(
+                "unsupported URL scheme `{}`: the probe only speaks http and https",
+                url.scheme()
+            ));
+        }
+        let path_and_query = match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_owned(),
+        };
+        Ok(RequestTarget {
+            origin: url.origin().ascii_serialization(),
+            path_and_query,
+        })
+    }
+}
+
+/// 与 SDK 相同的字符串拼接
+fn agent_url(protocol: ProbeProtocol, base_url: &str) -> String {
+    // SDK 的 withoutTrailingSlash 只去一个
+    let base = base_url.strip_suffix('/').unwrap_or(base_url);
+    match protocol {
+        ProbeProtocol::OpenAiCompatible => format!("{base}/chat/completions"),
+        ProbeProtocol::OpenAiResponses => format!("{base}/responses"),
+        ProbeProtocol::Anthropic => format!("{base}/messages"),
+        // nuwaxcode 对原始值做判断：不以 `/v1` 或 `/v1/` 结尾才补，补完再交给 SDK
+        ProbeProtocol::AnthropicCompatible => {
+            let rooted = if base_url.ends_with("/v1") || base_url.ends_with("/v1/") {
+                base_url.to_owned()
+            } else {
+                format!("{}/v1", base_url.strip_suffix('/').unwrap_or(base_url))
+            };
+            format!("{}/messages", rooted.strip_suffix('/').unwrap_or(&rooted))
+        }
+    }
+}
+
 /// agent 环境里没有可探测的模型接口的原因
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ModelProbeSkip {
@@ -193,6 +253,11 @@ pub(crate) enum ModelProbeSkip {
     },
     /// `OPENCODE_MODEL` 选了预检不探测的 provider：读别的密钥变量，地址无法从环境变量确定
     UnsupportedProvider(String),
+    /// 地址里带着用户名或密码。预检无法从环境变量确定 agent 会怎么请求这种地址，不猜
+    CredentialsInBaseUrl {
+        protocol: ProbeProtocol,
+        base_url_env: &'static str,
+    },
 }
 
 impl ModelProbeSkip {
@@ -209,6 +274,15 @@ impl ModelProbeSkip {
             ),
             Self::UnsupportedProvider(provider) => format!(
                 "OPENCODE_MODEL selects provider `{provider}`, which the precheck does not probe"
+            ),
+            Self::CredentialsInBaseUrl {
+                protocol,
+                base_url_env,
+            } => format!(
+                "the base URL for {} carries a username or password ({}); the precheck does not \
+                 probe such an address",
+                protocol.as_str(),
+                base_url_env
             ),
         }
     }
@@ -315,11 +389,24 @@ fn build(
     if model.is_empty() {
         return Err(ModelProbeSkip::NoEndpoint);
     }
+    let base_url = base_url.trim();
+    if carries_credentials(base_url) {
+        return Err(ModelProbeSkip::CredentialsInBaseUrl {
+            protocol,
+            base_url_env,
+        });
+    }
     Ok(ModelProbeTarget {
         protocol,
-        base_url: base_url.trim().to_owned(),
+        base_url: base_url.to_owned(),
         model: model.to_owned(),
         api_key: api_key.unwrap_or_default().to_owned(),
+    })
+}
+
+fn carries_credentials(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        !url.username().is_empty() || url.password().is_some_and(|password| !password.is_empty())
     })
 }
 

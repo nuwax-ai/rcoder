@@ -64,10 +64,17 @@ pub(super) fn model(
     let protocol = target.protocol.as_str();
     let elapsed = report.elapsed.as_millis();
     let source = describe_source(source);
+    // 请求发到了哪里：与实际发出的请求出自同一份计算。地址里有查询串或 fragment 时，
+    // 它和 base_url 的对应关系并不直观，单靠 base_url 看不出来
+    let request = target.request_target().ok();
+    let sent = request
+        .as_ref()
+        .map_or("unbuildable", |request| request.path_and_query.as_str());
     let endpoint = format!(
-        "protocol={protocol}, base_url={}, model={}",
+        "protocol={protocol}, base_url={}, model={}, request={}",
         redact(&target.base_url, &target.api_key),
-        redact(&target.model, &target.api_key)
+        redact(&target.model, &target.api_key),
+        redact(sent, &target.api_key)
     );
     match &report.failure {
         None => {
@@ -81,14 +88,17 @@ pub(super) fn model(
                 (
                     ProbeProtocol::Anthropic,
                     ModelFailure::NotFound | ModelFailure::UnexpectedResponse,
-                ) => format!(
-                    "{}{}",
-                    failure.kind.hint(),
-                    anthropic_path_rule_hint(&redact(
-                        &format!("{}/messages", target.base_url.trim_end_matches('/')),
-                        &target.api_key,
-                    ))
-                ),
+                ) => {
+                    let agent_url = request.as_ref().map_or_else(
+                        || target.base_url.clone(),
+                        |request| format!("{}{}", request.origin, request.path_and_query),
+                    );
+                    format!(
+                        "{}{}",
+                        failure.kind.hint(),
+                        anthropic_path_rule_hint(&redact(&agent_url, &target.api_key))
+                    )
+                }
                 (
                     ProbeProtocol::OpenAiCompatible
                     | ProbeProtocol::OpenAiResponses
