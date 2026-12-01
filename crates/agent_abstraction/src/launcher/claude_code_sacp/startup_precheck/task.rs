@@ -1,10 +1,11 @@
 //! 预检任务的启动与生命周期。
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use opentelemetry::trace::TraceContextExt as _;
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, debug, info_span, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
@@ -17,8 +18,21 @@ use super::state::{ModelOutcome, StartupPrecheckState};
 use super::target::{self, ModelEnvSnapshot};
 
 /// 模型探测用的 HTTP 客户端和冷却缓存全进程共用一份
-static PROBE_RUNTIME: LazyLock<Arc<ModelProbeRuntime>> =
-    LazyLock::new(|| Arc::new(ModelProbeRuntime::production()));
+static PROBE_RUNTIME: OnceCell<Arc<ModelProbeRuntime>> = OnceCell::const_new();
+
+/// 取进程内共享的探测运行时，首次调用时构建。
+///
+/// 构建 reqwest 客户端要同步读系统根证书，所以放到阻塞线程池里做，不让它占着异步 worker；
+/// 同时到来的启动异步等同一份结果。等待方被取消（预检随 agent 结束）只是不再等，构建照常
+/// 跑完，下次再用。
+pub(super) async fn shared_runtime(
+    cell: &'static OnceCell<Arc<ModelProbeRuntime>>,
+    build: fn() -> ModelProbeRuntime,
+) -> Result<Arc<ModelProbeRuntime>, tokio::task::JoinError> {
+    cell.get_or_try_init(|| async { tokio::task::spawn_blocking(build).await.map(Arc::new) })
+        .await
+        .cloned()
+}
 
 pub(crate) struct StartupPrecheckParams<'a> {
     pub(crate) project_id: &'a str,
@@ -197,7 +211,9 @@ async fn probe_model(context: &PrecheckContext) {
     let target = match target::resolve(&context.model_env) {
         Ok(target) => target,
         Err(reason) => {
-            context.state.record_model(ModelOutcome::Skipped(reason));
+            context
+                .state
+                .record_model(ModelOutcome::Skipped(reason.clone()));
             report::model_skipped(&context.scope(), reason);
             return;
         }
@@ -207,9 +223,20 @@ async fn probe_model(context: &PrecheckContext) {
         .as_deref()
         .unwrap_or(target.api_key.as_str());
     let runtime = match &context.runtime {
-        Some(runtime) => runtime,
-        // 共享的那份在这里第一次用到才构建：读系统根证书是阻塞 IO，不能放在启动路径上
-        None => &PROBE_RUNTIME,
+        Some(runtime) => Arc::clone(runtime),
+        None => match shared_runtime(&PROBE_RUNTIME, ModelProbeRuntime::production).await {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                context
+                    .state
+                    .record_model(ModelOutcome::Failed(ModelFailure::ProbeUnavailable));
+                report::model_unavailable(
+                    &context.scope(),
+                    &format!("probe runtime initialization failed: {error}"),
+                );
+                return;
+            }
+        },
     };
     let Some((source, report)) = runtime
         .probe(&target, credential, context.service_uuid.as_deref())

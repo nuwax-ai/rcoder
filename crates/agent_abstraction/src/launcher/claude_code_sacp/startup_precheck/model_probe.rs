@@ -1,7 +1,8 @@
 //! 模型探测：按 agent 实际使用的协议发一次最小的对话补全，并把失败归类。
 //!
 //! 只做诊断——探测的结论只决定日志级别、排查提示和超时报错里的原因码，不影响 agent 启动。
-//! 请求经 rig-core 的 provider 客户端发出，传输层是带连接/总超时的专用 reqwest 客户端。
+//! 请求经 rig-core 的 provider 客户端发出，传输层是带连接/总超时、不跟随跳转的专用 reqwest
+//! 客户端（原因见 [`build_probe_client`]）。
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -68,6 +69,8 @@ pub(crate) enum ModelFailure {
     NotFound,
     /// 429：限流
     RateLimited,
+    /// 3xx：接口要求跳转到别的地址。探测不跟随跳转，所以没有验证跳转后的接口
+    Redirect(u16),
     /// 其它 4xx / 5xx
     HttpStatus(u16),
     /// 接口有响应，但内容不是合法的对话补全结果
@@ -88,7 +91,9 @@ impl ModelFailure {
             Self::Connect => "connect_failed".to_owned(),
             Self::Timeout => "timeout".to_owned(),
             Self::Dns => "dns_failed".to_owned(),
-            Self::Auth(status) | Self::HttpStatus(status) => format!("HTTP {status}"),
+            Self::Auth(status) | Self::HttpStatus(status) | Self::Redirect(status) => {
+                format!("HTTP {status}")
+            }
             Self::NotFound => "HTTP 404".to_owned(),
             Self::RateLimited => "HTTP 429".to_owned(),
             Self::UnexpectedResponse => "unexpected_response".to_owned(),
@@ -120,6 +125,9 @@ impl ModelFailure {
             Self::RateLimited => {
                 "模型接口限流（HTTP 429）。请稍后重试，或检查该密钥的配额与并发限制。"
             }
+            Self::Redirect(_) => {
+                "模型接口返回 3xx，要求跳转到另一个地址。探测不跟随跳转——跟随会把密钥带到别的地址——所以这次没有验证跳转后的接口；请把 base_url 改成跳转后的最终地址（见 detail 里的 Location）。"
+            }
             Self::HttpStatus(400..=499) => {
                 "模型接口返回 4xx：地址是通的，请求被服务端拒绝（常见原因是探测请求的参数不被这个接口接受）。这不代表 agent 的请求一定失败，需结合 agent stderr 判断。"
             }
@@ -147,8 +155,9 @@ impl ModelFailure {
             401 | 403 => Self::Auth(status),
             404 => Self::NotFound,
             429 => Self::RateLimited,
+            300..=399 => Self::Redirect(status),
             400..=599 => Self::HttpStatus(status),
-            // 带着 2xx/3xx 的“错误”：接口应答了，但应答不是一个对话补全结果
+            // 带着 2xx 的“错误”：接口应答成功，但内容不是一个对话补全结果
             _ => Self::UnexpectedResponse,
         }
     }
@@ -248,6 +257,18 @@ fn io_error_kind_in_chain(error: &reqwest::Error) -> Option<std::io::ErrorKind> 
 
 fn describe(error: &ProviderError) -> String {
     if let Some(status) = error.provider_response_status() {
+        if status.is_redirection() {
+            let location = error
+                .provider_response_headers()
+                .and_then(|headers| headers.get("location"))
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|location| !location.is_empty());
+            return location.map_or_else(
+                || format!("HTTP {status}"),
+                |location| format!("HTTP {status} Location: {location}"),
+            );
+        }
         // 服务端的错误体最有信息量（如 {"error":{"message":...}}）；没有则只留状态码
         return error
             .provider_response_body()
@@ -336,8 +357,11 @@ impl ModelProbeRuntime {
     }
 }
 
-fn build_probe_client() -> Result<reqwest::Client, reqwest::Error> {
+pub(super) fn build_probe_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
+        // 诊断请求一律不跟随跳转：reqwest 跨源跳转只摘掉 Authorization / Cookie 这几个头，
+        // Anthropic 的 x-api-key 不在其中，跟着走等于把密钥发给另一个地址。3xx 当作结论记录。
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .build()

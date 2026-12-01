@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,11 +16,14 @@ use tokio_util::sync::CancellationToken;
 
 use super::cooldown::{ModelProbeCooldown, ProbeSource};
 use super::inotify::{InotifyFailureKind, InotifyOutcome};
-use super::model_probe::{ModelFailure, ModelProbeReport, ModelProbeRuntime, probe_once, redact};
+use super::model_probe::{
+    ModelFailure, ModelProbeReport, ModelProbeRuntime, build_probe_client, probe_once, redact,
+};
 use super::state::{ModelOutcome, PrecheckSnapshot, StartupPrecheckState};
 use super::target::{
     CooldownKey, ModelEnvSnapshot, ModelProbeSkip, ModelProbeTarget, ProbeProtocol, resolve,
 };
+use super::task::shared_runtime;
 use super::{StartupPrecheck, StartupPrecheckParams};
 
 const OPENAI_COMPLETION_OK: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
@@ -61,16 +65,15 @@ fn opencode_model_prefix_selects_the_openai_compatible_endpoint() {
     assert_eq!(target.base_url, "http://10.0.0.1:9000/api/proxy/model");
     assert_eq!(target.model, "deepseek-v4.1-flash-1017");
     assert_eq!(target.api_key, "ak-openai");
-    assert!(!target.protocol_guessed);
 }
 
 #[test]
 fn opencode_model_prefix_selects_the_anthropic_endpoint() {
     let target = resolve(&production_like_env("anthropic/claude-sonnet-5")).unwrap();
     assert_eq!(target.protocol, ProbeProtocol::Anthropic);
+    assert_eq!(target.base_url, "http://10.0.0.1:9000/api/proxy/model");
     assert_eq!(target.model, "claude-sonnet-5");
     assert_eq!(target.api_key, "ak-anthropic");
-    assert!(!target.protocol_guessed);
 }
 
 /// 模型名自己带斜杠（OpenRouter 等）时只去掉最外层的 provider 前缀
@@ -83,9 +86,9 @@ fn only_the_provider_prefix_is_stripped_from_the_model_name() {
     assert_eq!(target.model, "anthropic/claude-sonnet-5");
 }
 
-/// claude-code-acp 的环境：只有 ANTHROPIC_*，协议同样确定
+/// claude-code-acp 的环境：只有 ANTHROPIC_*，没有 OPENCODE_MODEL
 #[test]
-fn anthropic_only_env_resolves_without_guessing() {
+fn anthropic_only_env_resolves_without_opencode_model() {
     let target = resolve(&env(&[
         ("ANTHROPIC_BASE_URL", "https://models.example.com"),
         ("ANTHROPIC_API_KEY", "sk-ant"),
@@ -96,43 +99,137 @@ fn anthropic_only_env_resolves_without_guessing() {
     assert_eq!(target.base_url, "https://models.example.com");
     assert_eq!(target.model, "claude-sonnet-5");
     assert_eq!(target.api_key, "sk-ant");
-    assert!(!target.protocol_guessed);
 }
 
+/// 没有 OPENCODE_MODEL 就不知道 agent 用哪个入口：两族都配、或只有 OpenAI 一族，都不探测
 #[test]
-fn openai_only_env_resolves_without_guessing() {
+fn without_opencode_model_only_an_anthropic_only_env_is_probed() {
+    assert_eq!(
+        resolve(&env(&[
+            ("ANTHROPIC_BASE_URL", "http://10.0.0.1:1"),
+            ("ANTHROPIC_API_KEY", "k"),
+            ("ANTHROPIC_MODEL", "m"),
+            ("OPENAI_BASE_URL", "http://10.0.0.1:2"),
+            ("OPENAI_API_KEY", "k2"),
+        ]))
+        .err(),
+        Some(ModelProbeSkip::NoEndpoint)
+    );
+    assert_eq!(
+        resolve(&env(&[
+            ("OPENAI_BASE_URL", "http://10.0.0.1:2"),
+            ("OPENAI_API_KEY", "k2"),
+        ]))
+        .err(),
+        Some(ModelProbeSkip::NoEndpoint)
+    );
+}
+
+/// nuwaxcode 读地址和密钥各有优先级（provider.ts），预检必须按同一顺序取值，
+/// 否则打的是 agent 根本不用的入口
+#[test]
+fn opencode_openai_api_base_wins_over_the_generic_openai_env() {
     let target = resolve(&env(&[
-        ("OPENAI_BASE_URL", "http://127.0.0.1:8080/v1"),
-        ("OPENAI_API_KEY", "ak"),
-        ("OPENCODE_MODEL", "qwen-max"),
+        ("OPENCODE_MODEL", "openai-compatible/m"),
+        ("OPENCODE_OPENAI_API_BASE", "http://10.0.0.1:9001/v1"),
+        ("OPENCODE_OPENAI_API_KEY", "opencode-key"),
+        ("OPENCODE_API_BASE", "http://10.0.0.1:9002/v1"),
+        ("OPENCODE_API_KEY", "alias-key"),
+        ("OPENAI_BASE_URL", "http://10.0.0.1:9003/v1"),
+        ("OPENAI_API_KEY", "generic-key"),
     ]))
     .unwrap();
-    assert_eq!(target.protocol, ProbeProtocol::OpenAiCompatible);
-    assert_eq!(target.model, "qwen-max");
-    assert!(!target.protocol_guessed);
+
+    assert_eq!(target.base_url, "http://10.0.0.1:9001/v1");
+    assert_eq!(target.api_key, "opencode-key");
 }
 
-/// 两族都在、模型名没有可识别前缀：按 OpenAI 兼容探测，但标记为猜测
 #[test]
-fn both_families_without_a_known_prefix_are_probed_as_guessed_openai_compatible() {
-    let target = resolve(&production_like_env("deepseek-chat")).unwrap();
-    assert_eq!(target.protocol, ProbeProtocol::OpenAiCompatible);
-    assert_eq!(target.model, "deepseek-chat");
-    assert!(target.protocol_guessed);
+fn opencode_api_base_wins_over_openai_base_url() {
+    let target = resolve(&env(&[
+        ("OPENCODE_MODEL", "openai-compatible/m"),
+        ("OPENCODE_API_BASE", "http://10.0.0.1:9002/v1"),
+        ("OPENCODE_API_KEY", "alias-key"),
+        ("OPENAI_BASE_URL", "http://10.0.0.1:9003/v1"),
+        ("OPENAI_API_KEY", "generic-key"),
+    ]))
+    .unwrap();
+
+    assert_eq!(target.base_url, "http://10.0.0.1:9002/v1");
+    assert_eq!(target.api_key, "alias-key");
+}
+
+#[test]
+fn anthropic_compatible_provider_reads_its_own_env_first() {
+    let target = resolve(&env(&[
+        ("OPENCODE_MODEL", "anthropic-compatible/m"),
+        ("OPENCODE_ANTHROPIC_API_BASE", "http://10.0.0.1:9001"),
+        ("OPENCODE_ANTHROPIC_API_KEY", "opencode-key"),
+        ("ANTHROPIC_BASE_URL", "http://10.0.0.1:9003"),
+        ("ANTHROPIC_API_KEY", "generic-key"),
+    ]))
+    .unwrap();
+
+    assert_eq!(target.protocol, ProbeProtocol::Anthropic);
+    assert_eq!(target.base_url, "http://10.0.0.1:9001");
+    assert_eq!(target.api_key, "opencode-key");
+}
+
+/// `openai` provider 走 Responses API，`xai`、`deepseek` 等读各自的密钥变量：预检不探测，
+/// 也不按环境变量去猜一个入口
+#[test]
+fn a_provider_the_precheck_cannot_probe_is_skipped_not_guessed() {
+    for model in [
+        "openai/gpt-5",
+        "xai/grok-4",
+        "deepseek/deepseek-chat",
+        "openai",
+    ] {
+        let provider = model.split('/').next().unwrap().to_owned();
+        assert_eq!(
+            resolve(&production_like_env(model)).err(),
+            Some(ModelProbeSkip::UnsupportedProvider(provider)),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn skip_reasons_say_what_is_missing() {
+    assert_eq!(
+        ModelProbeSkip::UnsupportedProvider("openai".to_owned()).as_str(),
+        "OPENCODE_MODEL selects provider `openai`, which the precheck does not probe"
+    );
+    let missing = ModelProbeSkip::BaseUrlMissing {
+        protocol: ProbeProtocol::OpenAiCompatible,
+        base_url_env: "OPENCODE_OPENAI_API_BASE / OPENCODE_API_BASE / OPENAI_BASE_URL",
+    };
+    assert_eq!(
+        missing.as_str(),
+        "OPENCODE_MODEL selects openai-compatible but its base URL is unset \
+         (checked in order: OPENCODE_OPENAI_API_BASE / OPENCODE_API_BASE / OPENAI_BASE_URL)"
+    );
+    assert_eq!(
+        ModelProbeSkip::NoEndpoint.as_str(),
+        "no model endpoint in agent env"
+    );
 }
 
 #[test]
 fn missing_pieces_report_why_nothing_is_probed() {
-    // 选了协议但没配对应的 base_url
+    const OPENAI_BASE_URL_ENV: &str =
+        "OPENCODE_OPENAI_API_BASE / OPENCODE_API_BASE / OPENAI_BASE_URL";
+    // 选了 provider，但它的地址变量一个都没配
     assert_eq!(
         resolve(&env(&[
             ("OPENAI_API_KEY", "ak"),
             ("OPENCODE_MODEL", "openai-compatible/m"),
         ]))
         .err(),
-        Some(ModelProbeSkip::BaseUrlMissing(
-            ProbeProtocol::OpenAiCompatible
-        ))
+        Some(ModelProbeSkip::BaseUrlMissing {
+            protocol: ProbeProtocol::OpenAiCompatible,
+            base_url_env: OPENAI_BASE_URL_ENV,
+        })
     );
     assert_eq!(
         resolve(&env(&[
@@ -140,23 +237,38 @@ fn missing_pieces_report_why_nothing_is_probed() {
             ("OPENCODE_MODEL", "anthropic/m"),
         ]))
         .err(),
-        Some(ModelProbeSkip::BaseUrlMissing(ProbeProtocol::Anthropic))
+        Some(ModelProbeSkip::BaseUrlMissing {
+            protocol: ProbeProtocol::Anthropic,
+            base_url_env: "ANTHROPIC_BASE_URL",
+        })
     );
-    // 有地址没有模型名
-    assert_eq!(
-        resolve(&env(&[("OPENAI_BASE_URL", "http://127.0.0.1:8080")])).err(),
-        Some(ModelProbeSkip::NoEndpoint)
-    );
-    // 什么都没配；空白值等同于没配
-    assert_eq!(resolve(&env(&[])).err(), Some(ModelProbeSkip::NoEndpoint));
+    // 空白值等同于没配
     assert_eq!(
         resolve(&env(&[
             ("OPENAI_BASE_URL", "  "),
             ("OPENCODE_MODEL", "openai-compatible/  "),
         ]))
         .err(),
+        Some(ModelProbeSkip::BaseUrlMissing {
+            protocol: ProbeProtocol::OpenAiCompatible,
+            base_url_env: OPENAI_BASE_URL_ENV,
+        })
+    );
+    // 有地址没有模型名
+    assert_eq!(
+        resolve(&env(&[
+            ("OPENAI_BASE_URL", "http://127.0.0.1:8080"),
+            ("OPENCODE_MODEL", "openai-compatible/  "),
+        ]))
+        .err(),
         Some(ModelProbeSkip::NoEndpoint)
     );
+    assert_eq!(
+        resolve(&env(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:8080")])).err(),
+        Some(ModelProbeSkip::NoEndpoint)
+    );
+    // 什么都没配
+    assert_eq!(resolve(&env(&[])).err(), Some(ModelProbeSkip::NoEndpoint));
 }
 
 #[test]
@@ -164,9 +276,12 @@ fn debug_output_of_secret_bearing_types_never_shows_the_key() {
     let key = "ak-top-secret-0001";
     let snapshot = env(&[
         ("OPENAI_API_KEY", key),
-        ("OPENCODE_MODEL", "m"),
+        ("OPENCODE_MODEL", "openai-compatible/m"),
         ("OPENAI_BASE_URL", "http://10.0.0.1:9000/v1"),
         ("ANTHROPIC_API_KEY", key),
+        ("OPENCODE_OPENAI_API_KEY", key),
+        ("OPENCODE_API_KEY", key),
+        ("OPENCODE_ANTHROPIC_API_KEY", key),
     ]);
     let target = resolve(&snapshot).unwrap();
     assert_eq!(target.api_key, key);
@@ -228,6 +343,8 @@ struct RecordedRequest {
 #[derive(Clone)]
 enum Reply {
     Status(u16, &'static str),
+    /// 回一个跳转状态码，`Location` 指向另一个地址
+    Redirect(u16, String),
     /// 回 401，body 原样回显请求的 Authorization 头
     EchoAuthorization,
     /// 收下请求后一直不应答
@@ -286,18 +403,22 @@ async fn serve(listener: TcpListener, reply: Reply, requests: Arc<Mutex<Vec<Reco
             // 先记账再处置：测试要能看见“已收到、还没回”的请求
             let echoed_authorization = request.headers.get("authorization").cloned();
             requests.lock().unwrap().push(request);
-            let (status, body) = match reply {
-                Reply::Status(status, body) => (status, body.to_owned()),
-                Reply::EchoAuthorization => (401, echoed_authorization.unwrap_or_default()),
+            let (status, body, location) = match reply {
+                Reply::Status(status, body) => (status, body.to_owned(), None),
+                Reply::Redirect(status, target) => (status, String::new(), Some(target)),
+                Reply::EchoAuthorization => (401, echoed_authorization.unwrap_or_default(), None),
                 Reply::HoldUntil(release) => {
                     let permit = release.acquire().await.unwrap();
                     drop(permit);
-                    (200, OPENAI_COMPLETION_OK.to_owned())
+                    (200, OPENAI_COMPLETION_OK.to_owned(), None)
                 }
                 Reply::Hang => std::future::pending().await,
                 Reply::Close => return,
             };
-            if write_response(&mut stream, status, &body).await.is_err() {
+            if write_response(&mut stream, status, &body, location.as_deref())
+                .await
+                .is_err()
+            {
                 return;
             }
             stream.shutdown().await.ok();
@@ -355,12 +476,30 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
     })
 }
 
-async fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
+async fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &str,
+    location: Option<&str>,
+) -> io::Result<()> {
+    let location_header =
+        location.map_or_else(String::new, |target| format!("Location: {target}\r\n"));
     let response = format!(
-        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{location_header}Connection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(response.as_bytes()).await
+}
+
+/// 入口服务对任何请求回 `status`，`Location` 指向另一个回放服务（端口不同，即跨源）。
+async fn redirect_pair(status: u16, reply: Reply) -> (MockServer, MockServer) {
+    let target = MockServer::start(reply).await;
+    let entry = MockServer::start(Reply::Redirect(
+        status,
+        format!("{}/v1/final", target.base_url()),
+    ))
+    .await;
+    (entry, target)
 }
 
 async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
@@ -796,6 +935,7 @@ fn every_failure_has_a_distinct_reason_code_and_a_hint() {
         ModelFailure::Auth(401),
         ModelFailure::NotFound,
         ModelFailure::RateLimited,
+        ModelFailure::Redirect(307),
         ModelFailure::HttpStatus(400),
         ModelFailure::HttpStatus(502),
         ModelFailure::UnexpectedResponse,
@@ -817,6 +957,8 @@ fn every_failure_has_a_distinct_reason_code_and_a_hint() {
     assert_eq!(codes.len(), unique, "reason codes must not collide");
     assert_eq!(ModelFailure::Auth(401).code(), "HTTP 401");
     assert_eq!(ModelFailure::Timeout.code(), "timeout");
+    assert_eq!(ModelFailure::Redirect(307).code(), "HTTP 307");
+    assert!(ModelFailure::Redirect(307).hint().contains("不跟随跳转"));
 }
 
 fn precheck_params<'a>(
@@ -1494,4 +1636,202 @@ fn inotify_probe_creates_and_releases_an_instance_on_linux() {
 #[test]
 fn inotify_probe_is_skipped_where_inotify_does_not_exist() {
     assert_eq!(super::inotify::probe(), InotifyOutcome::Skipped);
+}
+
+// ---------------------------------------------------------------------------
+// 回归：Codex 复审 edfbd4fc 指出的三处（修复前 a_redirect_* 与变量优先级用例都失败）
+// ---------------------------------------------------------------------------
+
+const REDIRECT_STATUSES: [u16; 5] = [301, 302, 303, 307, 308];
+
+/// 诊断请求不跟随跳转。reqwest 跨源跳转只摘掉 Authorization / Cookie 这几个头，Anthropic 的
+/// x-api-key 不在其中：跟随 307 等于把密钥发给另一个地址。走生产入口，被测的是生产客户端的配置。
+#[tokio::test]
+async fn a_redirect_is_reported_and_never_followed_for_anthropic() {
+    for status in REDIRECT_STATUSES {
+        let (entry, target) = redirect_pair(status, Reply::Status(200, ANTHROPIC_MESSAGE_OK)).await;
+        let env = HashMap::from([
+            ("ANTHROPIC_BASE_URL".to_owned(), entry.base_url()),
+            (
+                "ANTHROPIC_API_KEY".to_owned(),
+                "sk-ant-top-secret".to_owned(),
+            ),
+            ("ANTHROPIC_MODEL".to_owned(), "m".to_owned()),
+        ]);
+        let mut precheck = StartupPrecheck::start(precheck_params(&env, &CancellationToken::new()));
+        finished(&mut precheck).await;
+
+        assert!(
+            target.requests().is_empty(),
+            "{status}: the redirect target was reached: {:?}",
+            target.requests()
+        );
+        assert_eq!(
+            precheck.state.snapshot().model,
+            Some(ModelOutcome::Failed(ModelFailure::Redirect(status))),
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_is_reported_and_never_followed_for_openai_compatible() {
+    for status in REDIRECT_STATUSES {
+        let (entry, target) = redirect_pair(status, Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+        let env = agent_env_with_key(&entry.base_url(), "ak-top-secret");
+        let mut precheck = StartupPrecheck::start(precheck_params(&env, &CancellationToken::new()));
+        finished(&mut precheck).await;
+
+        assert!(
+            target.requests().is_empty(),
+            "{status}: the redirect target was reached: {:?}",
+            target.requests()
+        );
+        assert_eq!(
+            precheck.state.snapshot().model,
+            Some(ModelOutcome::Failed(ModelFailure::Redirect(status))),
+            "{status}"
+        );
+    }
+}
+
+/// 3xx 的 detail 带上接口要求跳转去的地址，排查人不用再自己发一次请求去看
+#[tokio::test]
+async fn a_redirect_failure_names_the_requested_location() {
+    let (entry, target) = redirect_pair(307, Reply::Status(200, ANTHROPIC_MESSAGE_OK)).await;
+    let entry_url = entry.base_url();
+    let target_url = format!("{}/v1/final", target.base_url());
+    let target_to_probe = resolve(&env(&[
+        ("ANTHROPIC_BASE_URL", &entry_url),
+        ("ANTHROPIC_API_KEY", "sk-ant-top-secret"),
+        ("ANTHROPIC_MODEL", "m"),
+    ]))
+    .unwrap();
+
+    let report = probe_once(&target_to_probe, &build_probe_client().unwrap()).await;
+
+    let Some(failure) = report.failure else {
+        panic!("a 307 must be reported as a failure, got {report:?}");
+    };
+    assert_eq!(failure.kind, ModelFailure::Redirect(307));
+    assert!(failure.detail.contains(&target_url), "{}", failure.detail);
+    assert!(
+        !failure.detail.contains("sk-ant-top-secret"),
+        "{}",
+        failure.detail
+    );
+}
+
+/// `openai` provider 走 Responses API：明确跳过，两个入口都不会收到请求
+#[tokio::test]
+async fn the_openai_provider_is_skipped_and_nothing_is_requested() {
+    let openai_entry = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+    let anthropic_entry = MockServer::start(Reply::Status(200, ANTHROPIC_MESSAGE_OK)).await;
+    let env = HashMap::from([
+        ("OPENAI_BASE_URL".to_owned(), openai_entry.base_url()),
+        ("OPENAI_API_KEY".to_owned(), "ak-openai".to_owned()),
+        ("OPENCODE_MODEL".to_owned(), "openai/gpt-5".to_owned()),
+        ("ANTHROPIC_BASE_URL".to_owned(), anthropic_entry.base_url()),
+        ("ANTHROPIC_API_KEY".to_owned(), "ak-anthropic".to_owned()),
+    ]);
+    let mut precheck = StartupPrecheck::start(precheck_params(&env, &CancellationToken::new()));
+    finished(&mut precheck).await;
+
+    assert_eq!(
+        precheck.state.snapshot().model,
+        Some(ModelOutcome::Skipped(ModelProbeSkip::UnsupportedProvider(
+            "openai".to_owned()
+        )))
+    );
+    assert!(openai_entry.requests().is_empty());
+    assert!(anthropic_entry.requests().is_empty());
+}
+
+/// 优先级链要落到实际发出的请求上：旧地址（回 401）不能被打到，密钥要用优先级最高的那个
+#[tokio::test]
+async fn the_env_priority_chain_decides_which_endpoint_is_really_probed() {
+    let preferred = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+    let stale = MockServer::start(Reply::Status(401, r#"{"error":"stale"}"#)).await;
+    let env = HashMap::from([
+        ("OPENCODE_OPENAI_API_BASE".to_owned(), preferred.base_url()),
+        (
+            "OPENCODE_OPENAI_API_KEY".to_owned(),
+            "opencode-key".to_owned(),
+        ),
+        ("OPENAI_BASE_URL".to_owned(), stale.base_url()),
+        ("OPENAI_API_KEY".to_owned(), "generic-key".to_owned()),
+        (
+            "OPENCODE_MODEL".to_owned(),
+            "openai-compatible/m".to_owned(),
+        ),
+    ]);
+    let mut precheck = StartupPrecheck::start(precheck_params(&env, &CancellationToken::new()));
+    finished(&mut precheck).await;
+
+    assert_eq!(precheck.state.snapshot().model, Some(ModelOutcome::Ok));
+    assert!(stale.requests().is_empty(), "{:?}", stale.requests());
+    let preferred_requests = preferred.requests();
+    assert_eq!(preferred_requests.len(), 1);
+    assert_eq!(
+        preferred_requests[0]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer opencode-key")
+    );
+}
+
+/// `anthropic-compatible` provider：地址、密钥读它自己的变量，协议是 Messages
+#[tokio::test]
+async fn the_anthropic_compatible_provider_is_probed_on_messages() {
+    let server = MockServer::start(Reply::Status(200, ANTHROPIC_MESSAGE_OK)).await;
+    let env = HashMap::from([
+        ("OPENCODE_ANTHROPIC_API_BASE".to_owned(), server.base_url()),
+        (
+            "OPENCODE_ANTHROPIC_API_KEY".to_owned(),
+            "opencode-key".to_owned(),
+        ),
+        (
+            "OPENCODE_MODEL".to_owned(),
+            "anthropic-compatible/m".to_owned(),
+        ),
+    ]);
+    let mut precheck = StartupPrecheck::start(precheck_params(&env, &CancellationToken::new()));
+    finished(&mut precheck).await;
+
+    assert_eq!(precheck.state.snapshot().model, Some(ModelOutcome::Ok));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/messages");
+    assert_eq!(
+        requests[0].headers.get("x-api-key").map(String::as_str),
+        Some("opencode-key")
+    );
+}
+
+/// 进程内共享的客户端要在阻塞线程池里构建（读系统根证书是同步 I/O），且只构建一次
+#[tokio::test]
+async fn the_shared_runtime_is_built_on_the_blocking_pool_and_only_once() {
+    static CELL: tokio::sync::OnceCell<Arc<ModelProbeRuntime>> = tokio::sync::OnceCell::const_new();
+    static BUILT_ON: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+    fn build() -> ModelProbeRuntime {
+        *BUILT_ON.lock().unwrap() = Some(std::thread::current().id());
+        BUILDS.fetch_add(1, Ordering::SeqCst);
+        ModelProbeRuntime::for_tests(client_with(Duration::from_secs(2)), cooldown())
+    }
+
+    // current_thread 运行时：下面的异步代码都跑在调用线程上
+    let calling_thread = std::thread::current().id();
+    let (first, second) = tokio::join!(shared_runtime(&CELL, build), shared_runtime(&CELL, build));
+
+    let runtime = first.unwrap();
+    assert!(Arc::ptr_eq(&runtime, &second.unwrap()));
+    assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
+    assert_ne!(
+        *BUILT_ON.lock().unwrap(),
+        Some(calling_thread),
+        "the client must not be built on the async calling thread"
+    );
 }

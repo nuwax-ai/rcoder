@@ -61,14 +61,7 @@ pub(super) fn model(
     source: ProbeSource,
     report: &ModelProbeReport,
 ) {
-    let protocol = if target.protocol_guessed {
-        format!(
-            "{}(guessed: agent env 同时配置了 OpenAI 和 Anthropic 两族变量)",
-            target.protocol.as_str()
-        )
-    } else {
-        target.protocol.as_str().to_owned()
-    };
+    let protocol = target.protocol.as_str();
     let elapsed = report.elapsed.as_millis();
     let source = describe_source(source);
     let endpoint = format!(

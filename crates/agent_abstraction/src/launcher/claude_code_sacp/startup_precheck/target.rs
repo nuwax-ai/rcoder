@@ -1,9 +1,19 @@
 //! 探测目标：从 agent 的最终环境变量里找出它实际会使用的模型接口。
 //!
-//! nuwaxcode 按 `OPENCODE_MODEL` 的 provider 前缀选协议：`openai-compatible/<模型>` 走
-//! `OPENAI_BASE_URL` 下的 Chat Completions，`anthropic/<模型>` 走 `ANTHROPIC_BASE_URL` 下的
-//! Messages；claude-code-acp 只认 `ANTHROPIC_*`。因此只配置了一族变量时协议同样确定。
-//! 两族都配置、模型名又没有可识别的前缀时无法区分，按 OpenAI 兼容探测并标记为猜测。
+//! nuwaxcode 按 `OPENCODE_MODEL` 第一段的 provider 选接口，地址和密钥按各 provider 自己的
+//! 优先级读环境变量（`packages/opencode/src/provider/provider.ts`）：
+//!
+//! - `openai-compatible/<模型>`：Chat Completions。地址 `OPENCODE_OPENAI_API_BASE` →
+//!   `OPENCODE_API_BASE` → `OPENAI_BASE_URL`，密钥 `OPENCODE_OPENAI_API_KEY` →
+//!   `OPENCODE_API_KEY` → `OPENAI_API_KEY`；
+//! - `anthropic-compatible/<模型>`：Messages。地址 `OPENCODE_ANTHROPIC_API_BASE` →
+//!   `ANTHROPIC_BASE_URL`，密钥 `OPENCODE_ANTHROPIC_API_KEY` → `ANTHROPIC_API_KEY`；
+//! - `anthropic/<模型>`：Messages。`ANTHROPIC_BASE_URL` / `ANTHROPIC_API_KEY`。
+//!
+//! 其它 provider（`openai` 走 Responses API，`xai`、`deepseek` 等读各自的密钥变量）预检不会
+//! 探测，明确跳过，不按环境变量去猜：猜错时打的是 agent 根本不用的入口，结论与 agent 无关。
+//! 没有 `OPENCODE_MODEL` 时（claude-code-acp 这类只认 `ANTHROPIC_*` 的 agent），只有单独配置了
+//! Anthropic 一族才探测。
 
 use std::collections::HashMap;
 use std::fmt;
@@ -15,10 +25,23 @@ use super::super::types::{
 };
 use crate::launcher::model_env::SERVICE_UUID_PLACEHOLDER;
 
-/// `OPENCODE_MODEL` 里选择 OpenAI 兼容协议的 provider 前缀
+const ENV_OPENCODE_OPENAI_API_BASE: &str = "OPENCODE_OPENAI_API_BASE";
+const ENV_OPENCODE_OPENAI_API_KEY: &str = "OPENCODE_OPENAI_API_KEY";
+const ENV_OPENCODE_API_BASE: &str = "OPENCODE_API_BASE";
+const ENV_OPENCODE_API_KEY: &str = "OPENCODE_API_KEY";
+const ENV_OPENCODE_ANTHROPIC_API_BASE: &str = "OPENCODE_ANTHROPIC_API_BASE";
+const ENV_OPENCODE_ANTHROPIC_API_KEY: &str = "OPENCODE_ANTHROPIC_API_KEY";
+
+/// `OPENCODE_MODEL` 第一段：Chat Completions
 const OPENAI_COMPATIBLE_PROVIDER: &str = "openai-compatible";
-/// `OPENCODE_MODEL` 里选择 Anthropic Messages 协议的 provider 前缀
+/// `OPENCODE_MODEL` 第一段：Messages，读通用的 `ANTHROPIC_*`
 const ANTHROPIC_PROVIDER: &str = "anthropic";
+/// `OPENCODE_MODEL` 第一段：Messages，读 nuwaxcode 自己的 `OPENCODE_ANTHROPIC_API_*`
+const ANTHROPIC_COMPATIBLE_PROVIDER: &str = "anthropic-compatible";
+
+const OPENAI_COMPATIBLE_BASE_URL_ENV: &str =
+    "OPENCODE_OPENAI_API_BASE / OPENCODE_API_BASE / OPENAI_BASE_URL";
+const ANTHROPIC_COMPATIBLE_BASE_URL_ENV: &str = "OPENCODE_ANTHROPIC_API_BASE / ANTHROPIC_BASE_URL";
 
 /// agent 环境变量里与模型接口有关的几项。预检任务只拿这份快照，不持有整张环境表。
 #[derive(Default, PartialEq, Eq)]
@@ -29,9 +52,15 @@ pub(super) struct ModelEnvSnapshot {
     anthropic_base_url: Option<String>,
     anthropic_api_key: Option<String>,
     anthropic_model: Option<String>,
+    opencode_openai_api_base: Option<String>,
+    opencode_openai_api_key: Option<String>,
+    opencode_api_base: Option<String>,
+    opencode_api_key: Option<String>,
+    opencode_anthropic_api_base: Option<String>,
+    opencode_anthropic_api_key: Option<String>,
 }
 
-// 手写 Debug：派生实现会把两把密钥原样打出来。
+// 手写 Debug：派生实现会把四把密钥原样打出来。
 impl fmt::Debug for ModelEnvSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ModelEnvSnapshot")
@@ -41,6 +70,21 @@ impl fmt::Debug for ModelEnvSnapshot {
             .field("anthropic_base_url", &self.anthropic_base_url)
             .field("anthropic_api_key", &set_or_not(&self.anthropic_api_key))
             .field("anthropic_model", &self.anthropic_model)
+            .field("opencode_openai_api_base", &self.opencode_openai_api_base)
+            .field(
+                "opencode_openai_api_key",
+                &set_or_not(&self.opencode_openai_api_key),
+            )
+            .field("opencode_api_base", &self.opencode_api_base)
+            .field("opencode_api_key", &set_or_not(&self.opencode_api_key))
+            .field(
+                "opencode_anthropic_api_base",
+                &self.opencode_anthropic_api_base,
+            )
+            .field(
+                "opencode_anthropic_api_key",
+                &set_or_not(&self.opencode_anthropic_api_key),
+            )
             .finish()
     }
 }
@@ -67,6 +111,12 @@ impl ModelEnvSnapshot {
             anthropic_base_url: non_empty(ENV_ANTHROPIC_BASE_URL),
             anthropic_api_key: non_empty(ENV_ANTHROPIC_API_KEY),
             anthropic_model: non_empty(ENV_ANTHROPIC_MODEL),
+            opencode_openai_api_base: non_empty(ENV_OPENCODE_OPENAI_API_BASE),
+            opencode_openai_api_key: non_empty(ENV_OPENCODE_OPENAI_API_KEY),
+            opencode_api_base: non_empty(ENV_OPENCODE_API_BASE),
+            opencode_api_key: non_empty(ENV_OPENCODE_API_KEY),
+            opencode_anthropic_api_base: non_empty(ENV_OPENCODE_ANTHROPIC_API_BASE),
+            opencode_anthropic_api_key: non_empty(ENV_OPENCODE_ANTHROPIC_API_KEY),
         }
     }
 }
@@ -96,8 +146,6 @@ pub(super) struct ModelProbeTarget {
     pub(super) base_url: String,
     pub(super) model: String,
     pub(super) api_key: String,
-    /// 两族变量都在、模型名没有可识别的 provider 前缀：协议是猜的
-    pub(super) protocol_guessed: bool,
 }
 
 impl fmt::Debug for ModelProbeTarget {
@@ -107,126 +155,142 @@ impl fmt::Debug for ModelProbeTarget {
             .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("api_key", &"[redacted]")
-            .field("protocol_guessed", &self.protocol_guessed)
             .finish()
     }
 }
 
-/// agent 环境里找不到可探测的模型接口的原因
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// agent 环境里没有可探测的模型接口的原因
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ModelProbeSkip {
-    /// 有地址但没有模型名，或者两族变量都没有地址
+    /// 什么都没配，或者有地址但没有模型名
     NoEndpoint,
-    /// `OPENCODE_MODEL` 选了这一族，但没配对应的 base_url
-    BaseUrlMissing(ProbeProtocol),
+    /// `OPENCODE_MODEL` 选了这一族，但对应的地址变量一个都没配
+    BaseUrlMissing {
+        protocol: ProbeProtocol,
+        base_url_env: &'static str,
+    },
+    /// `OPENCODE_MODEL` 选了预检不探测的 provider：走别的协议，或读别的密钥变量
+    UnsupportedProvider(String),
 }
 
 impl ModelProbeSkip {
-    pub(super) fn as_str(self) -> &'static str {
+    pub(super) fn as_str(&self) -> String {
         match self {
-            Self::NoEndpoint => "no model endpoint in agent env",
-            Self::BaseUrlMissing(protocol) => match protocol {
-                ProbeProtocol::OpenAiCompatible => {
-                    "OPENCODE_MODEL selects openai-compatible but OPENAI_BASE_URL is unset"
-                }
-                ProbeProtocol::Anthropic => {
-                    "OPENCODE_MODEL selects anthropic but ANTHROPIC_BASE_URL is unset"
-                }
-            },
+            Self::NoEndpoint => "no model endpoint in agent env".to_owned(),
+            Self::BaseUrlMissing {
+                protocol,
+                base_url_env,
+            } => format!(
+                "OPENCODE_MODEL selects {} but its base URL is unset (checked in order: {})",
+                protocol.as_str(),
+                base_url_env
+            ),
+            Self::UnsupportedProvider(provider) => format!(
+                "OPENCODE_MODEL selects provider `{provider}`, which the precheck does not probe"
+            ),
         }
     }
 }
 
 pub(super) fn resolve(env: &ModelEnvSnapshot) -> Result<ModelProbeTarget, ModelProbeSkip> {
-    let ModelEnvSnapshot {
-        openai_base_url,
-        openai_api_key,
-        opencode_model,
-        anthropic_base_url,
-        anthropic_api_key,
-        anthropic_model,
-    } = env;
-    let (selected_provider, selected_model) = opencode_model
-        .as_deref()
-        .map_or((None, None), split_provider_prefix);
-
-    // OPENCODE_MODEL 的 provider 前缀明确选了协议：以它为准
-    match selected_provider {
-        Some(OPENAI_COMPATIBLE_PROVIDER) => {
-            return build(
-                ProbeProtocol::OpenAiCompatible,
-                openai_base_url.as_deref(),
-                selected_model,
-                openai_api_key,
-                false,
-            );
-        }
-        Some(ANTHROPIC_PROVIDER) => {
-            return build(
-                ProbeProtocol::Anthropic,
-                anthropic_base_url.as_deref(),
-                selected_model,
-                anthropic_api_key,
-                false,
-            );
-        }
-        // 其它 provider 或没有前缀：只取它的模型名，协议按配置了哪一族变量判定
-        Some(_) | None => {}
+    match env.opencode_model.as_deref() {
+        Some(model) => resolve_nuwaxcode_provider(env, model),
+        None => resolve_without_opencode_model(env),
     }
+}
 
-    match (openai_base_url.as_deref(), anthropic_base_url.as_deref()) {
-        (Some(base_url), None) => build(
+fn resolve_nuwaxcode_provider(
+    env: &ModelEnvSnapshot,
+    model: &str,
+) -> Result<ModelProbeTarget, ModelProbeSkip> {
+    // 与 nuwaxcode 的 parseModel 一致：第一段是 provider，其余（可含斜杠）是模型名
+    let (provider, model_id) = model.trim().split_once('/').unwrap_or((model.trim(), ""));
+    match provider {
+        OPENAI_COMPATIBLE_PROVIDER => build(
             ProbeProtocol::OpenAiCompatible,
-            Some(base_url),
-            selected_model,
-            openai_api_key,
-            false,
+            first_set([
+                &env.opencode_openai_api_base,
+                &env.opencode_api_base,
+                &env.openai_base_url,
+            ]),
+            model_id,
+            first_set([
+                &env.opencode_openai_api_key,
+                &env.opencode_api_key,
+                &env.openai_api_key,
+            ]),
+            OPENAI_COMPATIBLE_BASE_URL_ENV,
         ),
-        (None, Some(base_url)) => build(
+        ANTHROPIC_COMPATIBLE_PROVIDER => build(
+            ProbeProtocol::Anthropic,
+            first_set([&env.opencode_anthropic_api_base, &env.anthropic_base_url]),
+            model_id,
+            first_set([&env.opencode_anthropic_api_key, &env.anthropic_api_key]),
+            ANTHROPIC_COMPATIBLE_BASE_URL_ENV,
+        ),
+        ANTHROPIC_PROVIDER => build(
+            ProbeProtocol::Anthropic,
+            env.anthropic_base_url.as_deref(),
+            model_id,
+            env.anthropic_api_key.as_deref(),
+            ENV_ANTHROPIC_BASE_URL,
+        ),
+        other => Err(ModelProbeSkip::UnsupportedProvider(other.to_owned())),
+    }
+}
+
+fn resolve_without_opencode_model(
+    env: &ModelEnvSnapshot,
+) -> Result<ModelProbeTarget, ModelProbeSkip> {
+    match (
+        env.anthropic_base_url.as_deref(),
+        env.openai_base_url.as_deref(),
+    ) {
+        // 只配了 Anthropic 一族：agent 只可能用它（claude-code-acp 读 ANTHROPIC_*）
+        (Some(base_url), None) => build(
             ProbeProtocol::Anthropic,
             Some(base_url),
-            anthropic_model.as_deref().or(selected_model),
-            anthropic_api_key,
-            false,
+            env.anthropic_model.as_deref().unwrap_or_default(),
+            env.anthropic_api_key.as_deref(),
+            ENV_ANTHROPIC_BASE_URL,
         ),
-        (Some(base_url), Some(_)) => build(
-            ProbeProtocol::OpenAiCompatible,
-            Some(base_url),
-            selected_model,
-            openai_api_key,
-            true,
-        ),
-        (None, None) => Err(ModelProbeSkip::NoEndpoint),
+        // 两族都配、或只有 OpenAI 一族：没有 OPENCODE_MODEL 就不知道 agent 用哪个入口、模型名是什么
+        (Some(_), Some(_)) | (None, Some(_)) | (None, None) => Err(ModelProbeSkip::NoEndpoint),
     }
+}
+
+/// 优先级链里第一个有值的变量
+fn first_set<const N: usize>(values: [&Option<String>; N]) -> Option<&str> {
+    values
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .find(|value| !value.trim().is_empty())
 }
 
 fn build(
     protocol: ProbeProtocol,
     base_url: Option<&str>,
-    model: Option<&str>,
-    api_key: &Option<String>,
-    protocol_guessed: bool,
+    model: &str,
+    api_key: Option<&str>,
+    base_url_env: &'static str,
 ) -> Result<ModelProbeTarget, ModelProbeSkip> {
-    let model = model.map(str::trim).filter(|model| !model.is_empty());
-    match (base_url, model) {
-        (Some(base_url), Some(model)) => Ok(ModelProbeTarget {
+    let Some(base_url) = base_url else {
+        return Err(ModelProbeSkip::BaseUrlMissing {
             protocol,
-            base_url: base_url.trim().to_owned(),
-            model: model.to_owned(),
-            api_key: api_key.clone().unwrap_or_default(),
-            protocol_guessed,
-        }),
-        (Some(_), None) => Err(ModelProbeSkip::NoEndpoint),
-        (None, _) => Err(ModelProbeSkip::BaseUrlMissing(protocol)),
+            base_url_env,
+        });
+    };
+    let model = model.trim();
+    if model.is_empty() {
+        return Err(ModelProbeSkip::NoEndpoint);
     }
-}
-
-/// 把 `<provider>/<模型>` 拆成 provider 与模型名；没有斜杠时整体都是模型名。
-fn split_provider_prefix(model: &str) -> (Option<&str>, Option<&str>) {
-    match model.trim().split_once('/') {
-        Some((provider, rest)) if !rest.trim().is_empty() => (Some(provider), Some(rest)),
-        _ => (None, Some(model.trim())),
-    }
+    Ok(ModelProbeTarget {
+        protocol,
+        base_url: base_url.trim().to_owned(),
+        model: model.to_owned(),
+        api_key: api_key.unwrap_or_default().to_owned(),
+    })
 }
 
 /// 冷却键：协议、地址、模型名和密钥身份都相同的探测在窗口内复用结果。
