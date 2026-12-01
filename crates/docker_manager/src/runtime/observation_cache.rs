@@ -25,7 +25,8 @@
 //! 在任务还没结束时先消失，同一个键就会同时跑两个任务。
 //!
 //! 后台任务体异常退出（panic）时不会发布结果，由看着它的那个任务替它记一次失败：
-//! 这个键进入退避，而不是下一次读原样重来。
+//! 这个键进入退避，而不是下一次读原样重来。在途登记和后台名额也从头到尾由看着的
+//! 那个任务拿着，记完这一次才放：查询自己退出（包括 panic）不会让它们提前空出来。
 
 use std::collections::HashSet;
 use std::fmt;
@@ -345,26 +346,25 @@ impl<T: Clone + Send + Sync + 'static> Inner<T> {
         let store = self.store.clone();
         let loader = Arc::clone(&self.loader);
         let closing = Closing::subscribe(&self.closing);
-        let key = key.to_string();
-        let watched = (store.clone(), key.clone());
-        let attempt = runtime.spawn(async move {
-            // 两个 guard 都活到任务体结束：查询真正返回之前，这个键一直算在途，
-            // 名额也一直被占着。
+        let attempt = {
+            let key = key.to_string();
+            runtime.spawn(async move { loader(key, closing).await })
+        };
+        // 登记和名额由看着查询的这个任务拿着，结果发布之后才放。任务体 panic 展开时
+        // 它们不会跟着提前放掉：否则退避写进去之前，同键的请求还能再放一个任务进去。
+        // 看着它的这个任务只拿可写的 `Store`，不拿 `Inner`。
+        let watched = (store, key.to_string());
+        runtime.spawn(async move {
+            // 两个 guard 都活到这个任务体结束。
             let _registration = registration;
             let _permit = permit;
-            let result = loader(key.clone(), closing).await;
-            store.publish(&key, result);
-        });
-        // 任务体 panic 展开时，guard 会随展开释放，但发布这一步不会执行。看着它的
-        // 这个任务只拿可写的 `Store`，不拿 `Inner`。
-        runtime.spawn(async move {
             let (store, key) = watched;
-            if let Err(error) = attempt.await {
-                store.publish(
-                    &key,
-                    Err(format!("the background load did not complete: {error}")),
-                );
-            }
+            let result = match attempt.await {
+                Ok(result) => result,
+                Err(error) => Err(format!("the background load did not complete: {error}")),
+            };
+            // 成功值和退避都在摘登记之前写：之后来的请求在同一个临界区里复查，一定看得到。
+            store.publish(&key, result);
         });
         true
     }

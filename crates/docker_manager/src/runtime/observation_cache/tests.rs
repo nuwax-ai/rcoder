@@ -494,6 +494,90 @@ async fn a_panicking_load_gives_up_its_registration_and_permit_and_backs_off() {
     assert!(!f.cache.in_backoff("a"));
 }
 
+/// 取"现在"的时候可以停一次的时钟：把看护任务卡在写退避的中途，看这个时候同键的
+/// 请求还能不能再放一个任务进去。
+struct PausingClock {
+    now: Mutex<Instant>,
+    /// 置位后第一次取"现在"停住，放行之后不再停。
+    armed: Mutex<bool>,
+    /// 停住时发一个信号。
+    paused: std::sync::mpsc::Sender<()>,
+    /// 放行的信号。
+    released: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl PausingClock {
+    /// 时钟、"已停住"的接收端、放行的发送端。
+    fn new() -> (
+        Arc<Self>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (paused, seen) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let clock = Arc::new(Self {
+            now: Mutex::new(Instant::now()),
+            armed: Mutex::new(false),
+            paused,
+            released: Mutex::new(released),
+        });
+        (clock, seen, release)
+    }
+
+    fn pause_next_now(&self) {
+        *self.armed.lock().unwrap() = true;
+    }
+}
+
+impl Clock for PausingClock {
+    fn now(&self) -> Instant {
+        let pause = std::mem::replace(&mut *self.armed.lock().unwrap(), false);
+        if pause {
+            let _ = self.paused.send(());
+            // 停住的是看护任务所在的线程，所以这条用例要跑在多线程运行时上。
+            let _ = self.released.lock().unwrap().recv();
+        }
+        *self.now.lock().unwrap()
+    }
+}
+
+/// 加载器 panic 之后、看护任务把这次失败记成退避之前，这个键仍然算在途、名额仍然占着。
+/// 两件事之间若先放了登记，同键的请求就能趁退避还没写进去再放一个任务进去，再 panic 一次。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panicking_load_stays_registered_until_its_failure_is_recorded() {
+    let loader = TestLoader::new();
+    let (clock, seen, release) = PausingClock::new();
+    let cache =
+        ObservationCache::with_clock(RefreshPolicy::standard(1), loader.loader(), clock.clone());
+    loader.panics.store(true, Ordering::SeqCst);
+
+    assert_eq!(cache.get("a"), None);
+    dispatched_to(&loader, 1, "cold read").await;
+    // 接下来取"现在"的是看护任务在写退避，把它停在那里。
+    clock.pause_next_now();
+    loader.release(1);
+    seen.recv_timeout(Duration::from_secs(10))
+        .expect("the watching task should stop while recording the failure");
+
+    assert!(
+        !cache.in_backoff("a"),
+        "the failure has not been recorded yet"
+    );
+    assert!(
+        cache.in_flight("a"),
+        "the key stays registered until its failure is recorded"
+    );
+    assert!(
+        !cache.inner.try_refresh("a"),
+        "no second load may be admitted before the failure is recorded"
+    );
+
+    let _ = release.send(());
+    assert!(until(|| cache.in_backoff("a")).await);
+    assert!(until(|| cache.in_flight_count() == 0).await);
+    assert_eq!(loader.calls(), ["a"]);
+}
+
 /// 调用方读到的快照已经够旧（该刷新了），但它在登记之前，另一个任务刚好把这个键
 /// 刷新完：登记时的复查要看得到新值，不再多查一次。
 #[tokio::test]
