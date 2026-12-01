@@ -7,9 +7,12 @@
 //! 任何事；外部/钉住镜像保留；同一 app 冷却期内不重复尝试；对齐后仍失败
 //! 只记录，不循环改模板。
 //!
-//! 对齐的依据必须来自当前模板：拉取失败的业务容器镜像与 Deployment 模板里
-//! 的镜像一致才动手。滚动发布到一半时，旧 ReplicaSet 的 Pod 挂在同一个
-//! Deployment UID 下按旧镜像失败，那不是当前模板拉不动，不能拿它去改模板。
+//! 对齐的依据必须来自当前模板，四件事都成立才动手：模板已交给控制器滚过
+//! （没在暂停、控制器观察到了当前 generation）；触发 Pod 所属 ReplicaSet
+//! 是 Deployment 的当前修订；业务容器拉取失败的镜像与模板里的一致；
+//! 此刻仍在拉取失败。滚动发布到一半时，旧 ReplicaSet 的 Pod 挂在同一个
+//! Deployment UID 下失败——按旧镜像也好、只改配置或拉取凭据的同镜像滚动
+//! 也好——都不是当前模板拉不动，不能拿它去改模板。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -17,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use futures_util::StreamExt as _;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::Api;
 use kube::runtime::watcher;
 use kube::runtime::watcher::Config as WatcherConfig;
@@ -78,6 +82,40 @@ fn pod_app_image(pod: &Pod) -> Option<&str> {
         .iter()
         .find(|container| container.name == APP_CONTAINER_NAME)
         .and_then(|container| container.image.as_deref())
+}
+
+/// Deployment 控制器维护的修订号注解：Deployment 上的是当前模板的修订，
+/// 每个 ReplicaSet 上的是它自己那一版。
+const REVISION_ANNOTATION: &str = "deployment.kubernetes.io/revision";
+
+fn revision_annotation(metadata: &ObjectMeta) -> Option<&str> {
+    metadata
+        .annotations
+        .as_ref()?
+        .get(REVISION_ANNOTATION)
+        .map(String::as_str)
+}
+
+/// 当前模板已经交给控制器滚过：控制器观察到了当前 generation，且没有在
+/// 暂停。模板刚改、或者暂停时暂存的模板，都还没有按它建的 ReplicaSet，
+/// Deployment 的修订号注解这时仍指着旧的。
+fn template_is_rolled_out(deployment: &Deployment) -> bool {
+    let paused = deployment
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.paused)
+        .unwrap_or(false);
+    !paused
+        && matches!(
+            (
+                deployment.metadata.generation,
+                deployment
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.observed_generation),
+            ),
+            (Some(generation), Some(observed)) if observed >= generation
+        )
 }
 
 /// 启动漂移观察任务。返回句柄由调用方并入后台任务治理。
@@ -303,32 +341,50 @@ async fn recover_drifted_app(
         );
         return Ok(RecoveryOutcome::Skipped);
     }
-    // 写前复查触发 Pod：三件事都成立才是「当前模板拉不动」的证据。
+    // 写前复查触发 Pod：以下都成立才是「当前模板拉不动」的证据。
+    // - 模板已交给控制器滚过：否则修订号注解还指着旧 ReplicaSet，根本
+    //   没有按当前模板建的 Pod 可查，这一关不用读 Pod。
     // - owner 链仍指向当前 deployment（第八轮复审 P1）：换代后旧触发不作数。
+    // - Pod 所属 ReplicaSet 是当前修订：Deployment UID 跨多次滚动不变，只核
+    //   UID 挡不住旧 ReplicaSet 的 Pod。发布到一半时它们还在失败、新模板尚未
+    //   Ready，照它们去改模板，覆盖的是刚发布的版本。
+    // - 失败的镜像就是当前模板里的镜像。
     // - 业务容器此刻仍拉取失败：窗口期间自愈/被人工修复则不对齐。
-    // - 失败的镜像就是当前模板里的镜像：Deployment UID 跨多次滚动不变，
-    //   只核 UID 挡不住旧 ReplicaSet 的 Pod。发布到一半时它们还按旧镜像
-    //   失败、新模板尚未 Ready，照它们去改模板，覆盖的是刚发布的版本。
     if !triggering_pod_name.is_empty() {
+        if !template_is_rolled_out(&deployment) {
+            tracing::info!(
+                app = %app_id,
+                "[IMAGE_DRIFT_WATCH] deployment template is not rolled out yet; skipping alignment"
+            );
+            return Ok(RecoveryOutcome::Skipped);
+        }
+        let deployment_revision = revision_annotation(&deployment.metadata);
         let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
         match pods.get(triggering_pod_name).await {
             Ok(current) => {
                 // owner 链是 Pod → ReplicaSet → Deployment（实测修正：直接比
                 // pod owner 与 Deployment uid 必然不匹配，会把所有对齐挡掉）。
-                let owner_matches =
-                    match resolve_owner_uid(client.clone(), namespace, &current).await {
-                        Some(owner_uid) => {
-                            deployment.metadata.uid.as_deref() == Some(owner_uid.as_str())
-                        }
-                        None => false,
-                    };
+                let chain = resolve_owner_chain(client.clone(), namespace, &current).await;
+                let owner_matches = chain.as_ref().is_some_and(|chain| {
+                    deployment.metadata.uid.as_deref() == Some(chain.deployment_uid.as_str())
+                });
+                let on_current_revision = chain
+                    .as_ref()
+                    .and_then(|chain| chain.replica_set_revision.as_deref())
+                    .zip(deployment_revision)
+                    .is_some_and(|(pod_revision, current)| pod_revision == current);
                 let fails_on_template_image =
                     pod_app_image(&current) == Some(template_image.as_str());
-                if !owner_matches || !fails_on_template_image || !is_image_pull_failure(&current) {
+                if !owner_matches
+                    || !on_current_revision
+                    || !fails_on_template_image
+                    || !is_image_pull_failure(&current)
+                {
                     tracing::info!(
                         app = %app_id,
                         pod = triggering_pod_name,
                         owner_matches,
+                        on_current_revision,
                         fails_on_template_image,
                         "[IMAGE_DRIFT_WATCH] trigger pod is not evidence for the current template; skipping alignment"
                     );
@@ -386,8 +442,20 @@ async fn recover_drifted_app(
     Ok(RecoveryOutcome::Aligned)
 }
 
-/// 沿 Pod → ReplicaSet → Deployment 解析最终 owner UID（None = 链断/非受管形态）。
-async fn resolve_owner_uid(client: kube::Client, namespace: &str, pod: &Pod) -> Option<String> {
+/// 触发 Pod 的 owner 链：Pod → ReplicaSet → Deployment。
+struct OwnerChain {
+    /// controller Deployment 的 UID。
+    deployment_uid: String,
+    /// Pod 所属 ReplicaSet 的修订号注解，缺失为 None。
+    replica_set_revision: Option<String>,
+}
+
+/// 解析触发 Pod 的 owner 链（None = 链断/非受管形态）。
+async fn resolve_owner_chain(
+    client: kube::Client,
+    namespace: &str,
+    pod: &Pod,
+) -> Option<OwnerChain> {
     use k8s_openapi::api::apps::v1::ReplicaSet;
     let controller = pod
         .metadata
@@ -418,11 +486,16 @@ async fn resolve_owner_uid(client: kube::Client, namespace: &str, pod: &Pod) -> 
             return None;
         }
     };
-    replica_set?
+    let replica_set = replica_set?;
+    let deployment_uid = replica_set
         .metadata
         .owner_references
         .as_ref()?
         .iter()
         .find(|reference| reference.controller.unwrap_or(false) && reference.kind == "Deployment")
-        .map(|reference| reference.uid.clone())
+        .map(|reference| reference.uid.clone())?;
+    Some(OwnerChain {
+        deployment_uid,
+        replica_set_revision: revision_annotation(&replica_set.metadata).map(str::to_owned),
+    })
 }
