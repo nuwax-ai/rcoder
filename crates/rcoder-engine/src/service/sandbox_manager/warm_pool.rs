@@ -16,7 +16,9 @@
 //!
 //! 所有权在每个会改池子的动作之前都再看一眼，不只是一轮开头：一轮可能跑好几分钟，中间锁会话断了、
 //! 另一个进程接了手，这一轮剩下的排水、裁超额、补池就不再发起，留给接手的那一个（[`SandboxManager::owns_pool_for`]）。
-//! 已经发出去的那一步（收到一半的回收、等到一半的建池）照常做完。
+//! 已经发出去的回收做到底。等到一半的建池本进程不打断，但接手的 owner 下一轮开头会把它当遗留的收掉
+//! （见 [`SandboxManager::reap_abandoned_warm_spawns`]），不会留着它。发现失锁要等到下一次保活探测
+//! （约 5 秒），这段时间里本进程仍按 owner 行事。
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -258,7 +260,9 @@ impl SandboxManager {
     }
 
     /// 关池时把上一份配置留下的保温实例排干净（keep-set 为空 = 全部旧实例），连同留在建构途中的。
-    /// 返回这一轮排完时还是不是 owner：排到一半丢了所有权就不往下排了，剩下的留给接手的那个进程。
+    ///
+    /// 返回这一轮里有没有被所有权检查拦下：`false` = 排到一半丢了所有权，剩下的没排，留给接手的那个进程。
+    /// `true` 不代表此刻还是 owner——最后一次回收之后才丢的、扫描本身失败的，都返回 `true`，调用方自己再看一眼。
     async fn drain_stale_warm(&self) -> bool {
         let mut all = match self.store.list_all_non_terminal().await {
             Ok(list) => list,
@@ -285,13 +289,14 @@ impl SandboxManager {
     }
 
     /// 保温实例停在建池途中：连行带 Pod 收掉，并把它们从这一轮的水位快照里拿掉。
-    /// 返回还是不是 owner（同 [`Self::drain_stale_warm`]）。
+    /// 返回有没有被所有权检查拦下（同 [`Self::drain_stale_warm`]）。
     ///
     /// 能建保温实例的只有持锁的补池器，而补池器一轮里把它建到 Ready 或 Failed 才会开始下一轮。
-    /// 所以 owner 在一轮开始时看到的在建保温行，一定是别的进程留下的：进程被强行结束、来不及收尾
-    /// （当前镜像的入口脚本收到 TERM 几毫秒就退出）；或者它那一轮还没跑完就丢了所有权——那种情况下
-    /// 它等不到 Pod 就按失败收尾，不再往下做。不等创建预算，当场收掉——不然这条行要占一个水位五分钟，
-    /// 池子一直差一个。
+    /// 所以 owner 在一轮开始时看到的在建保温行，一定不是本进程建的：要么是进程被强行结束、来不及收尾
+    /// 留下的（当前镜像的入口脚本收到 TERM 几毫秒就退出）；要么是丢了所有权的那一个补池器还停在等 Pod 就绪——
+    /// 它发现失锁之前已经把这个建池发出去了，这里分不清也不用分，照样收（它那一轮之后不会再往下做；
+    /// 它会等到自己的创建预算到期，收尾的写库撞上已经终结的行，什么也改不了）。不等创建预算，当场收掉——
+    /// 不然这条行要占一个水位五分钟，池子一直差一个。
     async fn reap_abandoned_warm_spawns(&self, all: &mut Vec<SandboxInstanceRecord>) -> bool {
         let mut reaped = BTreeSet::new();
         let mut still_owner = true;
@@ -306,7 +311,7 @@ impl SandboxManager {
             tracing::warn!(
                 sandbox_id = %record.sandbox_id,
                 template = %record.template_id,
-                "warm pool: 保温实例停在建池途中，建它的补池器已经放手，收走"
+                "warm pool: 保温实例停在建池途中，不是本进程在建的，收走"
             );
             match self
                 .kill_by_record(record, KillReason::CreationAbandoned)

@@ -317,6 +317,35 @@ async fn a_pass_that_loses_ownership_midway_leaves_the_other_abandoned_spawn_alo
     assert!(h.api.created().is_empty());
 }
 
+/// 最后一个实例收完之后、放开所有权之前锁丢了：不放开（锁已经不是自己的，放开会动到新的 owner），
+/// 等重新成为 owner、确认排干净再放开。
+#[tokio::test]
+async fn a_disabled_pool_drain_does_not_release_ownership_lost_after_the_last_kill() {
+    let (h, ownership) = Harness::with_mutable_ownership(5, false).await;
+    warm(&h, "w-off-only", 1, now_us()).await;
+    lose_ownership_after_the_first_kill(&h, &ownership);
+
+    let (_shutdown, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let task = tokio::spawn(h.manager.clone().run_pool_replenisher(shutdown_rx, 10));
+    wait_until("the only warm instance was drained", || {
+        state_of(&h, "w-off-only") == SandboxInstanceState::Deleted
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        ownership.releases(),
+        0,
+        "排干净了，但锁在放开之前丢了：不能替新的 owner 放开它"
+    );
+
+    ownership.set(true);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the owner confirms the drain and exits")
+        .expect("the replenisher never panics");
+    assert_eq!(ownership.releases(), 1, "重新成为 owner 之后才放开");
+}
+
 /// 回收器的一轮进行中丢了所有权：按保温清单排旧修订的动作不再发起；Pod 丢了是配置无关的事实，照收。
 #[tokio::test]
 async fn a_reaper_pass_that_loses_ownership_midway_stops_draining_but_still_collects_lost_pods() {

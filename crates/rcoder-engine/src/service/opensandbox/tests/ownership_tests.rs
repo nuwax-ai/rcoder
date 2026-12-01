@@ -278,6 +278,45 @@ async fn a_disabled_pool_drain_that_loses_ownership_midway_waits_to_own_the_pool
     drop(shutdown);
 }
 
+/// 最后一个实例收完之后、放开所有权之前锁丢了：不放开（锁已经不是自己的，放开会动到新的 owner），
+/// 等重新成为 owner、确认排干净再放开。
+#[tokio::test]
+async fn a_disabled_pool_drain_does_not_release_ownership_lost_after_the_last_kill() {
+    let h = Harness::warm(1).await;
+    warm_ready(&h, "w-off-only", 1).await;
+    let mut off = Harness::warm_config(0);
+    off.warm_pool.enabled = false;
+    let ownership = Arc::new(MutableWarmPoolOwnership::default());
+    let manager = h.reassemble_with_ownership(&off, ownership.clone());
+    ownership.set(true);
+    lose_ownership_after_the_first_kill(&h, &ownership);
+
+    let (shutdown, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let task = tokio::spawn(Arc::new(manager).run_replenisher(shutdown_rx));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.row("w-off-only").await.desired_state != OpensandboxInstanceState::Terminated {
+        assert!(
+            Instant::now() < deadline,
+            "the only warm instance was not drained"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        ownership.releases(),
+        0,
+        "排干净了，但锁在放开之前丢了：不能替新的 owner 放开它"
+    );
+
+    ownership.set(true);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the owner confirms the drain and exits")
+        .expect("the replenisher never panics");
+    assert_eq!(ownership.releases(), 1, "重新成为 owner 之后才放开");
+    drop(shutdown);
+}
+
 /// 启动对账不能收预算内的 Pending：滚动发布时它可能是另一个活着的进程正在建的（用户的 create）。
 /// 过了预算的照收，回收器也会收。
 #[tokio::test]

@@ -11,10 +11,12 @@
 //!
 //! 收到停止信号时，正在建的那个当场收尾，不给下一个进程留一条"创建中"的行：
 //! 那样的行要占到创建预算才被收，这期间它算在水位里，池子不补。
-
+//!
 //! 只有池子的 owner 才按本进程配置排水、裁超额、补池（PG session advisory lock）。所有权在每个会改池子的
 //! 动作之前都再看一眼，不只是一轮开头：一轮可能跑好几分钟，中间锁会话断了、另一个进程接了手，这一轮剩下的
-//! 就不再发起，留给接手的那一个。已经发出去的那一步（收到一半的回收、等到一半的建池）照常做完。
+//! 就不再发起，留给接手的那一个。已经发出去的回收做到底；等到一半的建池会建完（水位把它算在内，
+//! 接手的一方不会为它多建），之后由 owner 按自己的配置决定留不留。发现失锁要等到下一次保活探测（约 5 秒），
+//! 这段时间里本进程仍按 owner 行事。
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -234,7 +236,8 @@ fn stale<'a>(
     })
 }
 
-/// 这一步还能不能按本进程配置动池子（见模块说明）：丢了就停，已经发出去的那一步做完。
+/// 这一步还能不能按本进程配置动池子（见模块说明）：丢了就停，已经发出去的回收做到底。
+/// 标记比锁本身晚一个保活周期，那段时间里仍会按 owner 行事。
 fn owns_pool_for(manager: &OpensandboxManager, action: &str) -> bool {
     let owner = manager.warm_pool_ownership.is_owner();
     if !owner {
@@ -247,7 +250,9 @@ fn owns_pool_for(manager: &OpensandboxManager, action: &str) -> bool {
 }
 
 /// 不再该保温的实例立刻回收：镜像升级的时候不该让旧镜像再占一个闲置窗口。
-/// 返回排完时还是不是 owner：排到一半丢了所有权就不往下排了，剩下的留给接手的那个进程。
+///
+/// 返回这一轮里有没有被所有权检查拦下：`false` = 排到一半丢了所有权，剩下的没排，留给接手的那个进程。
+/// `true` 不代表此刻还是 owner——最后一次回收之后才丢的、扫描本身失败的，都返回 `true`，调用方自己再看一眼。
 async fn drain_stale(manager: &OpensandboxManager) -> bool {
     let records = match manager.store.list_non_terminal().await {
         Ok(records) => records,
