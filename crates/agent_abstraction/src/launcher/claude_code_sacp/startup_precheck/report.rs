@@ -11,7 +11,7 @@ use tracing::{info, warn};
 use super::cooldown::ProbeSource;
 use super::inotify::InotifyOutcome;
 use super::model_probe::{ModelFailure, ModelProbeReport, redact};
-use super::target::{ModelProbeSkip, ModelProbeTarget};
+use super::target::{ModelProbeSkip, ModelProbeTarget, ProbeProtocol, anthropic_path_rule_hint};
 
 /// 让每条预检日志都能归到这次请求和这个 agent 进程上
 pub(super) struct LogScope<'a> {
@@ -76,7 +76,27 @@ pub(super) fn model(
             );
         }
         Some(failure) => {
-            let hint = failure.kind.hint();
+            // “地址原样使用”的 `anthropic` provider 拿不到 Messages 应答时，先把两条路径规则讲清楚
+            let hint = match (target.protocol, failure.kind) {
+                (
+                    ProbeProtocol::Anthropic,
+                    ModelFailure::NotFound | ModelFailure::UnexpectedResponse,
+                ) => format!(
+                    "{}{}",
+                    failure.kind.hint(),
+                    anthropic_path_rule_hint(&redact(
+                        &format!("{}/messages", target.base_url.trim_end_matches('/')),
+                        &target.api_key,
+                    ))
+                ),
+                (
+                    ProbeProtocol::OpenAiCompatible
+                    | ProbeProtocol::OpenAiResponses
+                    | ProbeProtocol::AnthropicCompatible,
+                    _,
+                )
+                | (ProbeProtocol::Anthropic, _) => failure.kind.hint().to_owned(),
+            };
             warn!(
                 "[DIAG] agent startup precheck: model_probe=failed({}), {endpoint}, elapsed={elapsed}ms, {source}, detail=\"{}\", {scope}。提示：{hint}",
                 failure.kind.code(),

@@ -28,6 +28,7 @@ use super::{StartupPrecheck, StartupPrecheckParams};
 
 const OPENAI_COMPLETION_OK: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
 const ANTHROPIC_MESSAGE_OK: &str = r#"{"type":"message","id":"msg_1","model":"m","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"text","text":"hi"}]}"#;
+const OPENAI_RESPONSES_OK: &str = r#"{"id":"resp_1","object":"response","created_at":0,"status":"completed","model":"m","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hi","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}"#;
 const COOLDOWN: Duration = Duration::from_millis(400);
 
 // ---------------------------------------------------------------------------
@@ -86,7 +87,8 @@ fn only_the_provider_prefix_is_stripped_from_the_model_name() {
     assert_eq!(target.model, "anthropic/claude-sonnet-5");
 }
 
-/// claude-code-acp 的环境：只有 ANTHROPIC_*，没有 OPENCODE_MODEL
+/// claude-code-acp 的环境：只有 ANTHROPIC_*，没有 OPENCODE_MODEL。Claude Code 请求的是
+/// `{地址}/v1/messages`，与 `anthropic-compatible` 同一条路径
 #[test]
 fn anthropic_only_env_resolves_without_opencode_model() {
     let target = resolve(&env(&[
@@ -95,7 +97,7 @@ fn anthropic_only_env_resolves_without_opencode_model() {
         ("ANTHROPIC_MODEL", "claude-sonnet-5"),
     ]))
     .unwrap();
-    assert_eq!(target.protocol, ProbeProtocol::Anthropic);
+    assert_eq!(target.protocol, ProbeProtocol::AnthropicCompatible);
     assert_eq!(target.base_url, "https://models.example.com");
     assert_eq!(target.model, "claude-sonnet-5");
     assert_eq!(target.api_key, "sk-ant");
@@ -170,21 +172,15 @@ fn anthropic_compatible_provider_reads_its_own_env_first() {
     ]))
     .unwrap();
 
-    assert_eq!(target.protocol, ProbeProtocol::Anthropic);
+    assert_eq!(target.protocol, ProbeProtocol::AnthropicCompatible);
     assert_eq!(target.base_url, "http://10.0.0.1:9001");
     assert_eq!(target.api_key, "opencode-key");
 }
 
-/// `openai` provider 走 Responses API，`xai`、`deepseek` 等读各自的密钥变量：预检不探测，
-/// 也不按环境变量去猜一个入口
+/// `xai`、`deepseek` 等读各自密钥变量的 provider：预检不探测，也不按环境变量去猜一个入口
 #[test]
 fn a_provider_the_precheck_cannot_probe_is_skipped_not_guessed() {
-    for model in [
-        "openai/gpt-5",
-        "xai/grok-4",
-        "deepseek/deepseek-chat",
-        "openai",
-    ] {
+    for model in ["xai/grok-4", "deepseek/deepseek-chat", "xai"] {
         let provider = model.split('/').next().unwrap().to_owned();
         assert_eq!(
             resolve(&production_like_env(model)).err(),
@@ -240,6 +236,17 @@ fn missing_pieces_report_why_nothing_is_probed() {
         Some(ModelProbeSkip::BaseUrlMissing {
             protocol: ProbeProtocol::Anthropic,
             base_url_env: "ANTHROPIC_BASE_URL",
+        })
+    );
+    assert_eq!(
+        resolve(&env(&[
+            ("ANTHROPIC_API_KEY", "ak"),
+            ("OPENCODE_MODEL", "anthropic-compatible/m"),
+        ]))
+        .err(),
+        Some(ModelProbeSkip::BaseUrlMissing {
+            protocol: ProbeProtocol::AnthropicCompatible,
+            base_url_env: "OPENCODE_ANTHROPIC_API_BASE / ANTHROPIC_BASE_URL",
         })
     );
     // 空白值等同于没配
@@ -608,6 +615,8 @@ async fn http_failures_are_classified_by_status() {
         let failure = report.failure.expect("a non-2xx reply is a failure");
         assert_eq!(failure.kind, expected, "status {status}");
         assert!(failure.detail.contains("nope"), "{}", failure.detail);
+        // 失败不重试：模型接口是客户的真实接口，一次探测只能有一个请求
+        assert_eq!(server.requests().len(), 1, "status {status}");
     }
 }
 
@@ -735,7 +744,7 @@ async fn the_anthropic_protocol_posts_to_messages_with_the_api_key_header() {
         ("ANTHROPIC_MODEL", "claude-sonnet-5"),
     ]))
     .unwrap();
-    assert_eq!(target.protocol, ProbeProtocol::Anthropic);
+    assert_eq!(target.protocol, ProbeProtocol::AnthropicCompatible);
 
     let report = probe_once(&target, &client_with(Duration::from_secs(2))).await;
     assert_eq!(report.failure, None);
@@ -1722,28 +1731,41 @@ async fn a_redirect_failure_names_the_requested_location() {
     );
 }
 
-/// `openai` provider 走 Responses API：明确跳过，两个入口都不会收到请求
+/// `openai` provider 走 Responses API：`POST {OPENAI_BASE_URL}/responses`，Bearer 密钥。
+/// 这个 provider 不读 `OPENCODE_API_BASE`：给它一个回 401 的地址，确认不会被用到
 #[tokio::test]
-async fn the_openai_provider_is_skipped_and_nothing_is_requested() {
-    let openai_entry = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+async fn the_openai_provider_is_probed_on_responses() {
+    let responses_entry = MockServer::start(Reply::Status(200, OPENAI_RESPONSES_OK)).await;
+    let unused_alias = MockServer::start(Reply::Status(401, r#"{"error":"stale"}"#)).await;
     let anthropic_entry = MockServer::start(Reply::Status(200, ANTHROPIC_MESSAGE_OK)).await;
     let env = HashMap::from([
-        ("OPENAI_BASE_URL".to_owned(), openai_entry.base_url()),
+        (
+            "OPENAI_BASE_URL".to_owned(),
+            format!("{}/api/v1", responses_entry.base_url()),
+        ),
         ("OPENAI_API_KEY".to_owned(), "ak-openai".to_owned()),
+        ("OPENCODE_API_BASE".to_owned(), unused_alias.base_url()),
+        ("OPENCODE_API_KEY".to_owned(), "ak-alias".to_owned()),
         ("OPENCODE_MODEL".to_owned(), "openai/gpt-5".to_owned()),
         ("ANTHROPIC_BASE_URL".to_owned(), anthropic_entry.base_url()),
         ("ANTHROPIC_API_KEY".to_owned(), "ak-anthropic".to_owned()),
     ]);
-    let mut precheck = StartupPrecheck::start(precheck_params(&env, &CancellationToken::new()));
-    finished(&mut precheck).await;
+    let (outcome, sink) = probe_with_logs(&env).await;
 
+    assert_eq!(outcome, Some(ModelOutcome::Ok));
+    assert!(model_line(&sink).contains("protocol=openai,"));
+    let requests = responses_entry.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/api/v1/responses");
     assert_eq!(
-        precheck.state.snapshot().model,
-        Some(ModelOutcome::Skipped(ModelProbeSkip::UnsupportedProvider(
-            "openai".to_owned()
-        )))
+        requests[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer ak-openai")
     );
-    assert!(openai_entry.requests().is_empty());
+    let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body["model"], "gpt-5");
+    assert_eq!(body["max_output_tokens"], 16, "{}", requests[0].body);
+    assert!(requests[0].body.contains("hi"), "{}", requests[0].body);
+    assert!(unused_alias.requests().is_empty());
     assert!(anthropic_entry.requests().is_empty());
 }
 
@@ -1834,4 +1856,335 @@ async fn the_shared_runtime_is_built_on_the_blocking_pool_and_only_once() {
         Some(calling_thread),
         "the client must not be built on the async calling thread"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 请求路径与请求体必须与 agent 的一致（按 nuwaxcode 的 provider.ts 逐条对照）
+// ---------------------------------------------------------------------------
+
+/// `OPENCODE_MODEL=anthropic/<模型>` 的 agent 环境：只配 ANTHROPIC_*
+fn anthropic_provider_env(base_url: &str, opencode_model: &str) -> HashMap<String, String> {
+    HashMap::from([
+        ("OPENCODE_MODEL".to_owned(), opencode_model.to_owned()),
+        ("ANTHROPIC_BASE_URL".to_owned(), base_url.to_owned()),
+        (
+            "ANTHROPIC_API_KEY".to_owned(),
+            "sk-ant-top-secret".to_owned(),
+        ),
+    ])
+}
+
+/// 用生产的解析、探测和日志对一个环境跑一遍预检，返回模型结论和预检日志
+async fn probe_with_logs(env: &HashMap<String, String>) -> (Option<ModelOutcome>, LogSink) {
+    let cancel_token = CancellationToken::new();
+    let (outcome, sink) = with_test_tracing(false, async {
+        let mut precheck = StartupPrecheck::spawn(
+            precheck_params(env, &cancel_token),
+            Some(runtime_with(Duration::from_secs(2))),
+            Duration::from_secs(5),
+        );
+        finished(&mut precheck).await;
+        precheck.state.snapshot().model
+    })
+    .await;
+    (outcome, sink)
+}
+
+fn model_line(sink: &LogSink) -> String {
+    sink.precheck_events()
+        .into_iter()
+        .find(|event| event.message.contains("model_probe="))
+        .map(|event| event.message)
+        .expect("a model line")
+}
+
+/// nuwaxcode 的 `anthropic` provider 把 `ANTHROPIC_BASE_URL` 原样拼上 `/messages` 发请求
+/// （`anthropic-compatible` 才补 `/v1`）。预检必须打同一条路径：agent 在 `/messages` 上 404 时，
+/// 预检不能因为 `/v1/messages` 通就报 ok。
+#[tokio::test]
+async fn the_anthropic_provider_is_probed_at_base_url_plus_messages() {
+    let server = MockServer::start(Reply::Status(200, ANTHROPIC_MESSAGE_OK)).await;
+    let env = anthropic_provider_env(
+        &format!("{}/api/anthropic", server.base_url()),
+        "anthropic/m",
+    );
+    let (outcome, _) = probe_with_logs(&env).await;
+
+    assert_eq!(outcome, Some(ModelOutcome::Ok));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/api/anthropic/messages");
+    assert_eq!(
+        requests[0].headers.get("x-api-key").map(String::as_str),
+        Some("sk-ant-top-secret")
+    );
+}
+
+/// 地址已经以 `/v1` 结尾（可带尾部斜杠）：agent 和预检请求的都是 `{地址}/messages`
+#[tokio::test]
+async fn an_anthropic_provider_base_url_ending_in_v1_is_used_as_is() {
+    for suffix in ["/api/anthropic/v1", "/api/anthropic/v1/"] {
+        let server = MockServer::start(Reply::Status(200, ANTHROPIC_MESSAGE_OK)).await;
+        let env = anthropic_provider_env(&format!("{}{suffix}", server.base_url()), "anthropic/m");
+        let (outcome, _) = probe_with_logs(&env).await;
+
+        assert_eq!(outcome, Some(ModelOutcome::Ok), "{suffix}");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "{suffix}");
+        assert_eq!(requests[0].path, "/api/anthropic/v1/messages", "{suffix}");
+    }
+}
+
+/// `anthropic-compatible`：地址缺 `/v1` 时 agent 和预检都补上
+#[tokio::test]
+async fn an_anthropic_compatible_base_url_without_v1_gets_v1_appended() {
+    let server = MockServer::start(Reply::Status(200, ANTHROPIC_MESSAGE_OK)).await;
+    let env = HashMap::from([
+        (
+            "OPENCODE_MODEL".to_owned(),
+            "anthropic-compatible/m".to_owned(),
+        ),
+        (
+            "ANTHROPIC_BASE_URL".to_owned(),
+            format!("{}/api/anthropic", server.base_url()),
+        ),
+        (
+            "ANTHROPIC_API_KEY".to_owned(),
+            "sk-ant-top-secret".to_owned(),
+        ),
+    ]);
+    let (outcome, sink) = probe_with_logs(&env).await;
+
+    assert_eq!(outcome, Some(ModelOutcome::Ok));
+    assert_eq!(server.requests()[0].path, "/api/anthropic/v1/messages");
+    assert!(model_line(&sink).contains("protocol=anthropic-compatible,"));
+}
+
+/// `anthropic/` 在 `/messages` 上 404：提示要说清两种前缀的路径规则和改法
+#[tokio::test]
+async fn a_404_on_the_anthropic_provider_explains_the_two_path_rules() {
+    let server = MockServer::start(Reply::Status(404, r#"{"error":"not found"}"#)).await;
+    let env = anthropic_provider_env(
+        &format!("{}/api/anthropic", server.base_url()),
+        "anthropic/m",
+    );
+    let (outcome, sink) = probe_with_logs(&env).await;
+
+    assert_eq!(outcome, Some(ModelOutcome::Failed(ModelFailure::NotFound)));
+    let line = model_line(&sink);
+    for part in [
+        "model_probe=failed(HTTP 404)",
+        "protocol=anthropic,",
+        "/api/anthropic/messages",
+        "anthropic-compatible/",
+    ] {
+        assert!(line.contains(part), "{part} missing: {line}");
+    }
+    assert!(!line.contains("sk-ant-top-secret"), "{line}");
+}
+
+/// 有的网关对不存在的路径回 200，应答体里才是错误（实测某家的 Anthropic 地址如此）。
+/// `anthropic/` 下拿到不是 Messages 的应答，同样指向那两条路径规则
+#[tokio::test]
+async fn a_non_message_reply_on_the_anthropic_provider_explains_the_two_path_rules() {
+    let server = MockServer::start(Reply::Status(
+        200,
+        r#"{"code":500,"msg":"404 NOT_FOUND","success":false}"#,
+    ))
+    .await;
+    let env = anthropic_provider_env(
+        &format!("{}/api/anthropic", server.base_url()),
+        "anthropic/m",
+    );
+    let (outcome, sink) = probe_with_logs(&env).await;
+
+    assert_eq!(
+        outcome,
+        Some(ModelOutcome::Failed(ModelFailure::UnexpectedResponse))
+    );
+    assert!(model_line(&sink).contains("anthropic-compatible/"));
+}
+
+/// agent 用的 AI SDK openai-compatible provider 把输出上限写成 `max_tokens`。rig 的官方 OpenAI
+/// 方言会把它改成 `max_completion_tokens`，通用网关不一定认
+#[tokio::test]
+async fn openai_compatible_requests_spell_the_output_cap_like_the_agent() {
+    for model in ["deepseek-v4.1-flash-1017", "o3-mini", "gpt-5"] {
+        let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+        let mut env = agent_env(&server.base_url());
+        env.insert(
+            "OPENCODE_MODEL".to_owned(),
+            format!("openai-compatible/{model}"),
+        );
+        let (outcome, _) = probe_with_logs(&env).await;
+
+        assert_eq!(outcome, Some(ModelOutcome::Ok), "{model}");
+        let requests = server.requests();
+        let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(body["max_tokens"], 16, "{model}: {}", requests[0].body);
+        assert!(
+            body.get("max_completion_tokens").is_none(),
+            "{model}: {}",
+            requests[0].body
+        );
+        assert_eq!(requests[0].path, "/chat/completions", "{model}");
+    }
+}
+
+/// 有的网关在密钥无效时也回 200，把错误放在正文里（实测某家的 Responses 端点如此）。rig 只报
+/// “解析失败”，排查要看的正文由传输层留下来；服务端回显的密钥同样要脱敏
+#[tokio::test]
+async fn a_reply_that_is_not_a_completion_shows_its_body_in_the_detail() {
+    let server = MockServer::start(Reply::Status(
+        200,
+        r#"{"code":401,"msg":"令牌已过期或验证不正确 ak-top-secret","success":false}"#,
+    ))
+    .await;
+    let env = agent_env_with_key(&server.base_url(), "ak-top-secret");
+    let (outcome, sink) = probe_with_logs(&env).await;
+
+    assert_eq!(
+        outcome,
+        Some(ModelOutcome::Failed(ModelFailure::UnexpectedResponse))
+    );
+    let line = model_line(&sink);
+    assert!(
+        line.contains("detail=\"HTTP 200 OK, body: {\"code\":401,\"msg\":\"令牌已过期或验证不正确"),
+        "{line}"
+    );
+    assert!(line.contains("也回 200"), "{line}");
+    assert!(!line.contains("ak-top-secret"), "{line}");
+}
+
+/// 地址以 `/v1` 结尾（照网关文档填的常见形态）：原样使用，`{地址}/chat/completions`
+#[tokio::test]
+async fn an_openai_compatible_base_url_ending_in_v1_is_used_as_is() {
+    let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+    let env = agent_env(&format!("{}/v1", server.base_url()));
+    let (outcome, _) = probe_with_logs(&env).await;
+
+    assert_eq!(outcome, Some(ModelOutcome::Ok));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/chat/completions");
+}
+
+// ---------------------------------------------------------------------------
+// 真实模型端点（默认忽略）
+// ---------------------------------------------------------------------------
+
+/// `ok` / `failed(<原因码>)` / `skipped(<原因>)` / `pending`
+fn model_outcome_code(outcome: &Option<ModelOutcome>) -> String {
+    match outcome {
+        None => "pending".to_owned(),
+        Some(ModelOutcome::Ok) => "ok".to_owned(),
+        Some(ModelOutcome::Failed(failure)) => format!("failed({})", failure.code()),
+        Some(ModelOutcome::Skipped(reason)) => format!("skipped({})", reason.as_str()),
+    }
+}
+
+/// 对真实模型端点跑一遍预检，逐条打印 `[DIAG]` 日志行。默认忽略：要花用户的额度，也需要真实配置。
+///
+/// `RCODER_PRECHECK_LIVE_TARGETS` 指向一个 JSON 数组，每项是
+/// `{"id": "…", "env": {agent 的环境变量}, "expect": "ok" 或 "failed(<原因码>)"}`；
+/// `expect` 可省略，省略时只打印结论。可选的 `RCODER_PRECHECK_LIVE_ONLY` 是逗号分隔的 id，
+/// 只跑其中几条。文件里是真实密钥，不要放进仓库。没设这个变量时明确失败。
+#[tokio::test]
+#[ignore = "spends real model quota; needs RCODER_PRECHECK_LIVE_TARGETS"]
+async fn live_probe_against_real_endpoints() {
+    let path = std::env::var("RCODER_PRECHECK_LIVE_TARGETS")
+        .expect("RCODER_PRECHECK_LIVE_TARGETS must name a JSON file of cases");
+    let only: Vec<String> = std::env::var("RCODER_PRECHECK_LIVE_ONLY")
+        .map(|list| list.split(',').map(str::trim).map(str::to_owned).collect())
+        .unwrap_or_default();
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+    let cases: Vec<serde_json::Value> = serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("{path} is not a JSON array: {error}"));
+    assert!(!cases.is_empty(), "{path} has no cases");
+
+    let mut seen = Vec::new();
+    let mut mismatches = Vec::new();
+    for case in &cases {
+        let id = case["id"].as_str().unwrap_or("<unnamed>").to_owned();
+        if !only.is_empty() && !only.contains(&id) {
+            continue;
+        }
+        seen.push(id.clone());
+        let env: HashMap<String, String> = case["env"]
+            .as_object()
+            .map(|object| {
+                object
+                    .iter()
+                    .map(|(key, value)| {
+                        (key.clone(), value.as_str().unwrap_or_default().to_owned())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // 每条用例用自己的冷却。生产那份按（协议、地址、模型、密钥）复用 30 秒内的结果，
+        // 只差一个字段的相邻用例会读到上一条的结论。
+        let runtime = Arc::new(ModelProbeRuntime::for_tests(
+            build_probe_client().unwrap(),
+            ModelProbeCooldown::new(Duration::ZERO),
+        ));
+        let cancel_token = CancellationToken::new();
+        let started = Instant::now();
+        let (outcome, sink) = with_test_tracing(false, async {
+            let mut precheck = StartupPrecheck::spawn(
+                precheck_params(&env, &cancel_token),
+                Some(runtime),
+                Duration::from_secs(25),
+            );
+            let task = precheck.task.as_mut().expect("the precheck task handle");
+            tokio::time::timeout(Duration::from_secs(40), &mut *task)
+                .await
+                .expect("the live probe ends within its budget")
+                .unwrap();
+            precheck.state.snapshot().model
+        })
+        .await;
+
+        println!(
+            "=== {id}: model_probe={} ({} ms)",
+            model_outcome_code(&outcome),
+            started.elapsed().as_millis()
+        );
+        for event in sink.precheck_events() {
+            if event.message.contains("model_probe=") {
+                println!("    {} {}", event.level, event.message);
+            }
+        }
+
+        let events = sink.precheck_events();
+        for (name, value) in &env {
+            if name.ends_with("_API_KEY") && !value.is_empty() {
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| event.message.contains(value.as_str())),
+                    "{id}: the api key reached the precheck log"
+                );
+            }
+        }
+        if let Some(expect) = case["expect"].as_str()
+            && model_outcome_code(&outcome) != expect
+        {
+            mismatches.push(format!(
+                "{id}: expected {expect}, got {}",
+                model_outcome_code(&outcome)
+            ));
+        }
+    }
+    let wanted = if only.is_empty() {
+        cases.len()
+    } else {
+        only.len()
+    };
+    assert_eq!(
+        seen.len(),
+        wanted,
+        "every requested id must exist: {seen:?}"
+    );
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
