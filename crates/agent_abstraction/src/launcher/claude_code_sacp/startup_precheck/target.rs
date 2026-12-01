@@ -238,14 +238,7 @@ impl ModelProbeTarget {
     /// （`@ai-sdk/anthropic`、`@ai-sdk/openai`、`@ai-sdk/openai-compatible` 都是这个顺序）。
     /// 地址原值拼不出带主机的 http / https 地址时返回错误原文——agent 那边同样是请求发不出去。
     pub(super) fn request_target(&self) -> Result<RequestTarget, String> {
-        let url = reqwest::Url::parse(&agent_url(self.url_rule, &self.base_url))
-            .map_err(|error| error.to_string())?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(format!(
-                "unsupported URL scheme `{}`: the probe only speaks http and https",
-                url.scheme()
-            ));
-        }
+        let url = parse_http_url(self.url_rule, &self.base_url)?;
         let path_and_query = match url.query() {
             Some(query) => format!("{}?{query}", url.path()),
             None => url.path().to_owned(),
@@ -255,6 +248,22 @@ impl ModelProbeTarget {
             path_and_query,
         })
     }
+}
+
+/// 用同一套规则判断地址能不能成为预检的 HTTP 目标：先按 SDK 的方式拼字符串，再要求
+/// 解析结果是带主机的 http / https 地址。`build` 的优先级判断和实际请求共用它。
+fn parse_http_url(rule: UrlRule, base_url: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(&agent_url(rule, base_url)).map_err(|error| error.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "unsupported URL scheme `{}`: the probe only speaks http and https",
+            url.scheme()
+        ));
+    }
+    if !url.has_host() {
+        return Err("the model URL has no host".to_owned());
+    }
+    Ok(url)
 }
 
 /// 与 SDK 相同的字符串拼接
@@ -293,8 +302,8 @@ pub(crate) enum ModelProbeSkip {
         protocol: ProbeProtocol,
         base_url_env: &'static str,
     },
-    /// 只靠环境变量时 agent 没有可用的密钥：SDK 发请求前就报缺少密钥，或 provider 根本不加载。
-    /// 密钥会不会从别处来（nuwaxcode 的配置、auth loader）预检看不到，所以是跳过而不是失败
+    /// 预检无法从启动配置确定凭据：SDK 可能报缺少密钥，或 provider 根本不加载。
+    /// 子进程还可能继承父进程环境，Claude Code 也可能使用其它凭据来源，所以这是跳过而不是失败
     NoApiKey { key_env: &'static str },
 }
 
@@ -323,7 +332,9 @@ impl ModelProbeSkip {
                 base_url_env
             ),
             Self::NoApiKey { key_env } => {
-                format!("the agent has no API key to authenticate with ({key_env})")
+                format!(
+                    "the precheck cannot determine a credential from the launch configuration ({key_env})"
+                )
             }
         }
     }
@@ -494,16 +505,18 @@ fn build(
             base_url_env,
         });
     }
-    // 地址本身发不出请求时，报“请求构造失败”比任何“跳过”都更有用，所以不在下面几条里拦
-    if agent_url(url_rule, base_url)
-        .parse::<reqwest::Url>()
-        .is_err()
-    {
+    // 地址本身发不出请求时，报“请求构造失败”比任何“跳过”都更有用，所以不在下面几条里拦。
+    // 已知密钥必须保留：后面的日志还要用它处理原始地址和模型名。
+    if parse_http_url(url_rule, base_url).is_err() {
+        let api_key = match credential {
+            Credential::Known(api_key) => api_key,
+            Credential::Missing => String::new(),
+        };
         return Ok(ModelProbeTarget {
             protocol,
             base_url: base_url.to_owned(),
             model: model.to_owned(),
-            api_key: String::new(),
+            api_key,
             url_rule,
         });
     }
@@ -528,11 +541,34 @@ fn carries_credentials(base_url: &str) -> bool {
     })
 }
 
-/// 冷却键：协议、地址规则、地址、模型名和密钥身份都相同的探测在窗口内复用结果。
+/// 代理实际使用的上游身份指纹。与 `rcoder-proxy` 的 `handle_api_proxy_upstream` 一致：
+/// 真实地址去掉尾部斜杠，真实密钥，以及最终鉴权方式（`api_protocol` 不是 openai 就用
+/// Anthropic 的 `x-api-key`，否则用 Bearer）。`wire_api` 也纳入，避免请求转换方式不同的配置
+/// 共用结果。UUID 不参与：同一配置换 UUID 仍应命中冷却。
+pub(crate) fn proxy_upstream_fingerprint(
+    base_url: &str,
+    api_key: &str,
+    api_protocol: Option<&str>,
+    requires_openai_auth: bool,
+    wire_api: Option<&str>,
+) -> u64 {
+    let use_anthropic_auth = api_protocol
+        .map(|protocol| protocol.to_lowercase() != "openai")
+        .unwrap_or(!requires_openai_auth);
+    let mut hasher = DefaultHasher::new();
+    base_url.trim_end_matches('/').hash(&mut hasher);
+    api_key.hash(&mut hasher);
+    use_anthropic_auth.hash(&mut hasher);
+    wire_api.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 冷却键：协议、地址规则、地址、模型名、密钥身份和代理上游身份都相同的探测在窗口内复用结果。
 ///
 /// 地址规则必须在键里：同一个 provider、同一个地址，补不补 `/v1` 是两个不同的请求目标。
-/// 密钥只以哈希指纹参与比较，不保存明文。地址里代理模式专属的 service_uuid 被抹回占位符，
-/// 这样同一上游的连续启动（每次 uuid 都不同）仍能命中冷却。
+/// 代理模式还会把服务 UUID 对应的真实上游指纹纳入键；UUID 本身只在能确认上游配置时抹成占位符，
+/// 这样同一上游的连续启动仍能命中冷却，切换真实上游则不会复用旧结果。拿不到上游配置时不归一化
+/// UUID，按实际探测地址隔离。密钥只以哈希指纹参与比较，不保存明文。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct CooldownKey {
     protocol: ProbeProtocol,
@@ -540,6 +576,7 @@ pub(super) struct CooldownKey {
     base_url: String,
     model: String,
     credential: u64,
+    upstream: Option<u64>,
 }
 
 impl CooldownKey {
@@ -547,10 +584,14 @@ impl CooldownKey {
         target: &ModelProbeTarget,
         credential_identity: &str,
         service_uuid: Option<&str>,
+        upstream_identity: Option<u64>,
     ) -> Self {
-        let base_url = match service_uuid.filter(|uuid| !uuid.is_empty()) {
-            Some(uuid) => target.base_url.replace(uuid, SERVICE_UUID_PLACEHOLDER),
-            None => target.base_url.clone(),
+        let base_url = match (
+            service_uuid.filter(|uuid| !uuid.is_empty()),
+            upstream_identity,
+        ) {
+            (Some(uuid), Some(_)) => target.base_url.replace(uuid, SERVICE_UUID_PLACEHOLDER),
+            _ => target.base_url.clone(),
         };
         Self {
             protocol: target.protocol,
@@ -558,6 +599,7 @@ impl CooldownKey {
             base_url,
             model: target.model.clone(),
             credential: credential_fingerprint(credential_identity),
+            upstream: upstream_identity,
         }
     }
 }

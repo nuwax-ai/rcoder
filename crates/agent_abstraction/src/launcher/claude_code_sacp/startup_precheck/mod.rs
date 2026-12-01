@@ -33,10 +33,11 @@ pub(super) use inotify::{InotifyFailureKind, InotifyOutcome};
 #[cfg(test)]
 pub(super) use state::ModelOutcome;
 pub(super) use state::{PrecheckSnapshot, StartupPrecheckState};
+pub(crate) use target::proxy_upstream_fingerprint;
 pub(super) use task::{StartupPrecheck, StartupPrecheckParams};
 
 /// 预检的总预算。模型请求自身的 20 秒超时（`model_probe::REQUEST_TIMEOUT`）在它之内，
 /// 所以正常情况下永远走不到这里，它只是兜底。
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(25);
-/// 同一（协议、地址、模型、密钥身份）在这个窗口内复用最近一次模型探测结果
+/// 同一（协议、地址规则、地址、模型、密钥身份、代理上游身份）在这个窗口内复用最近一次模型探测结果
 const MODEL_PROBE_COOLDOWN: Duration = Duration::from_secs(30);

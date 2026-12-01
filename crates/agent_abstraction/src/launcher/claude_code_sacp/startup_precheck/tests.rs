@@ -23,7 +23,7 @@ use super::model_probe::{
 use super::state::{ModelOutcome, PrecheckSnapshot, StartupPrecheckState};
 use super::target::{
     CooldownKey, ModelEnvSnapshot, ModelProbeSkip, ModelProbeTarget, ProbeProtocol, UrlRule,
-    resolve,
+    proxy_upstream_fingerprint, resolve,
 };
 use super::task::{SharedRuntime, shared_runtime};
 use super::{StartupPrecheck, StartupPrecheckParams};
@@ -216,7 +216,7 @@ fn skip_reasons_say_what_is_missing() {
             key_env: "ANTHROPIC_API_KEY",
         }
         .as_str(),
-        "the agent has no API key to authenticate with (ANTHROPIC_API_KEY)"
+        "the precheck cannot determine a credential from the launch configuration (ANTHROPIC_API_KEY)"
     );
     assert_eq!(
         ModelProbeSkip::CredentialsInBaseUrl {
@@ -348,17 +348,39 @@ fn cooldown_key_normalizes_the_agent_uuid_and_fingerprints_the_credential() {
     ]))
     .unwrap();
     // 直连模式：环境里的密钥就是身份；地址里没有 uuid，原样保留
-    let direct = CooldownKey::new(&proxy_a, "ak-1", None);
-    assert_eq!(direct, CooldownKey::new(&proxy_a, "ak-1", None));
-    assert_ne!(direct, CooldownKey::new(&proxy_a, "ak-2", None));
-    // 代理模式：每个 agent 的地址不同、环境里只有占位密钥；抹掉 uuid、改用真实上游密钥后，
-    // 同一上游的两次启动落在同一个冷却键上，不同上游则不会
-    let upstream_a = CooldownKey::new(&proxy_a, "real-key-1", Some("uuid-a"));
-    let upstream_b = CooldownKey::new(&proxy_b, "real-key-1", Some("uuid-b"));
+    let direct = CooldownKey::new(&proxy_a, "ak-1", None, None);
+    assert_eq!(direct, CooldownKey::new(&proxy_a, "ak-1", None, None));
+    assert_ne!(direct, CooldownKey::new(&proxy_a, "ak-2", None, None));
+    // 代理模式：UUID 不同但真实上游配置相同，仍命中同一个冷却键
+    let upstream = proxy_upstream_fingerprint(
+        "http://upstream.example/v1",
+        "real-key-1",
+        Some("openai"),
+        true,
+        None,
+    );
+    let upstream_a = CooldownKey::new(&proxy_a, "real-key-1", Some("uuid-a"), Some(upstream));
+    let upstream_b = CooldownKey::new(&proxy_b, "real-key-1", Some("uuid-b"), Some(upstream));
     assert_eq!(upstream_a, upstream_b);
+    let other_upstream = proxy_upstream_fingerprint(
+        "http://other-upstream.example/v1",
+        "real-key-1",
+        Some("openai"),
+        true,
+        None,
+    );
     assert_ne!(
         upstream_a,
-        CooldownKey::new(&proxy_b, "real-key-2", Some("uuid-b"))
+        CooldownKey::new(&proxy_b, "real-key-1", Some("uuid-b"), Some(other_upstream))
+    );
+    assert_ne!(
+        upstream_a,
+        CooldownKey::new(&proxy_b, "real-key-2", Some("uuid-b"), Some(upstream))
+    );
+    // 拿不到真实上游配置时不归一化 UUID：按实际探测地址隔离
+    assert_ne!(
+        CooldownKey::new(&proxy_a, "real-key-1", Some("uuid-a"), None),
+        CooldownKey::new(&proxy_b, "real-key-1", Some("uuid-b"), None)
     );
     // 密钥明文不能进入键里
     let debug = format!("{direct:?}");
@@ -381,8 +403,70 @@ fn cooldown_key_normalizes_the_agent_uuid_and_fingerprints_the_credential() {
     assert_eq!(with_v1.url_rule, UrlRule::MessagesWithV1);
     assert_eq!(without_v1.url_rule, UrlRule::Messages);
     assert_ne!(
-        CooldownKey::new(&with_v1, "ak", None),
-        CooldownKey::new(&without_v1, "ak", None)
+        CooldownKey::new(&with_v1, "ak", None, None),
+        CooldownKey::new(&without_v1, "ak", None, None)
+    );
+}
+
+#[test]
+fn proxy_upstream_fingerprint_tracks_the_real_target_and_auth_mode() {
+    let base = proxy_upstream_fingerprint(
+        "http://upstream.example/v1",
+        "same-key",
+        Some("openai"),
+        true,
+        None,
+    );
+    // 代理会去掉地址末尾的斜杠；大小写不同的 openai 协议最终都是 Bearer
+    assert_eq!(
+        base,
+        proxy_upstream_fingerprint(
+            "http://upstream.example/v1/",
+            "same-key",
+            Some("OPENAI"),
+            true,
+            None
+        )
+    );
+    assert_ne!(
+        base,
+        proxy_upstream_fingerprint(
+            "http://other-upstream.example/v1",
+            "same-key",
+            Some("openai"),
+            true,
+            None
+        )
+    );
+    assert_ne!(
+        base,
+        proxy_upstream_fingerprint(
+            "http://upstream.example/v1",
+            "other-key",
+            Some("openai"),
+            true,
+            None
+        )
+    );
+    assert_ne!(
+        base,
+        proxy_upstream_fingerprint(
+            "http://upstream.example/v1",
+            "same-key",
+            Some("anthropic"),
+            true,
+            None
+        )
+    );
+    assert_ne!(
+        base,
+        proxy_upstream_fingerprint(
+            "http://upstream.example/v1",
+            "same-key",
+            Some("openai"),
+            true,
+            Some("chat")
+        )
     );
 }
 
@@ -980,7 +1064,7 @@ fn probe_in_task(
 async fn a_recent_result_is_reused_until_the_cooldown_expires() {
     let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
     let target = openai_target(&server.base_url(), "m", "ak");
-    let key = CooldownKey::new(&target, "ak", None);
+    let key = CooldownKey::new(&target, "ak", None, None);
     let client = client_with(Duration::from_secs(2));
     let cooldown = cooldown();
 
@@ -1012,7 +1096,7 @@ async fn a_recent_result_is_reused_until_the_cooldown_expires() {
 async fn a_failure_is_cooled_down_too() {
     let server = MockServer::start(Reply::Status(500, "boom")).await;
     let target = openai_target(&server.base_url(), "m", "ak");
-    let key = CooldownKey::new(&target, "ak", None);
+    let key = CooldownKey::new(&target, "ak", None, None);
     let client = client_with(Duration::from_secs(2));
     let cooldown = cooldown();
 
@@ -1036,7 +1120,7 @@ async fn concurrent_probes_of_the_same_endpoint_share_one_request() {
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let server = MockServer::start(Reply::HoldUntil(Arc::clone(&release))).await;
     let target = openai_target(&server.base_url(), "m", "ak");
-    let key = CooldownKey::new(&target, "ak", None);
+    let key = CooldownKey::new(&target, "ak", None, None);
     let client = Arc::new(client_with(Duration::from_secs(5)));
     let cooldown = cooldown();
 
@@ -1069,7 +1153,7 @@ async fn cancelling_the_probe_in_flight_lets_the_next_one_probe_again() {
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let server = MockServer::start(Reply::HoldUntil(Arc::clone(&release))).await;
     let target = openai_target(&server.base_url(), "m", "ak");
-    let key = CooldownKey::new(&target, "ak", None);
+    let key = CooldownKey::new(&target, "ak", None, None);
     let client = Arc::new(client_with(Duration::from_secs(5)));
     let cooldown = cooldown();
 
@@ -1180,6 +1264,7 @@ fn precheck_params<'a>(
         agent_pid: 31316,
         env,
         proxy_api_key: None,
+        proxy_upstream_fingerprint: None,
         service_uuid: None,
         cancel_token: cancel_token.clone(),
     }
@@ -3390,6 +3475,188 @@ async fn an_empty_reply_is_not_a_success() {
     let failure = report.failure.expect("an empty reply is not a completion");
     assert_eq!(failure.kind, ModelFailure::UnexpectedResponse);
     assert_eq!(failure.detail, "HTTP 204 No Content, empty body");
+}
+
+// ---------------------------------------------------------------------------
+// 回归：Codex 复审 098c6128 指出的三处（修复前本节前三个用例都失败）
+// ---------------------------------------------------------------------------
+
+/// 代理模式：两个 UUID 可以绑定不同的真实上游。同一个密钥、模型和协议不能因此复用第一次结果
+#[tokio::test]
+async fn review_r5_proxy_bindings_can_select_different_upstreams_for_one_key() {
+    let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+    let first_id = "eeffce29-2bf3-4e27-8fce-883b36bf571a";
+    let second_id = "4add20fa-97b2-4af7-b911-1e98ae101a33";
+    let first = openai_target(
+        &format!("{}/api/{first_id}", server.base_url()),
+        "m",
+        "PROXY_MANAGED_KEY",
+    );
+    let second = openai_target(
+        &format!("{}/api/{second_id}", server.base_url()),
+        "m",
+        "PROXY_MANAGED_KEY",
+    );
+    let runtime = Arc::new(ModelProbeRuntime::for_tests(
+        client_with(Duration::from_secs(2)),
+        ModelProbeCooldown::new(Duration::from_secs(30)),
+    ));
+    let common_credential = "same-for-both-upstream-bindings";
+    let first_upstream = proxy_upstream_fingerprint(
+        "http://upstream-a.example/v1",
+        common_credential,
+        Some("openai"),
+        true,
+        None,
+    );
+    let second_upstream = proxy_upstream_fingerprint(
+        "http://upstream-b.example/v1",
+        common_credential,
+        Some("openai"),
+        true,
+        None,
+    );
+    let (first_source, _) = runtime
+        .probe(
+            &first,
+            common_credential,
+            Some(first_id),
+            Some(first_upstream),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_source, ProbeSource::Fresh);
+    let (source, _) = runtime
+        .probe(
+            &second,
+            common_credential,
+            Some(second_id),
+            Some(second_upstream),
+        )
+        .await
+        .unwrap();
+    let paths: Vec<String> = server
+        .requests()
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            format!("/api/{first_id}/chat/completions"),
+            format!("/api/{second_id}/chat/completions")
+        ],
+        "{source:?}"
+    );
+}
+
+/// 同一真实上游配置只换 UUID：仍然共用一次探测
+#[tokio::test]
+async fn review_r5_same_proxy_upstream_reuses_across_uuids() {
+    let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+    let first_id = "eeffce29-2bf3-4e27-8fce-883b36bf571a";
+    let second_id = "4add20fa-97b2-4af7-b911-1e98ae101a33";
+    let first = openai_target(
+        &format!("{}/api/{first_id}", server.base_url()),
+        "m",
+        "PROXY_MANAGED_KEY",
+    );
+    let second = openai_target(
+        &format!("{}/api/{second_id}", server.base_url()),
+        "m",
+        "PROXY_MANAGED_KEY",
+    );
+    let runtime = Arc::new(ModelProbeRuntime::for_tests(
+        client_with(Duration::from_secs(2)),
+        ModelProbeCooldown::new(Duration::from_secs(30)),
+    ));
+    let credential = "same-upstream-key";
+    let upstream = proxy_upstream_fingerprint(
+        "http://upstream.example/v1",
+        credential,
+        Some("openai"),
+        true,
+        None,
+    );
+    let (first_source, _) = runtime
+        .probe(&first, credential, Some(first_id), Some(upstream))
+        .await
+        .unwrap();
+    let (second_source, _) = runtime
+        .probe(&second, credential, Some(second_id), Some(upstream))
+        .await
+        .unwrap();
+    assert_eq!(first_source, ProbeSource::Fresh);
+    assert!(matches!(second_source, ProbeSource::Cooldown { .. }));
+    assert_eq!(server.requests().len(), 1);
+}
+
+/// 拿不到真实上游配置时不归一化 UUID：按实际探测地址隔离，不能赌两个 UUID 是同一个上游
+#[tokio::test]
+async fn review_r5_proxy_without_upstream_identity_isolates_actual_urls() {
+    let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+    let first_id = "eeffce29-2bf3-4e27-8fce-883b36bf571a";
+    let second_id = "4add20fa-97b2-4af7-b911-1e98ae101a33";
+    let first = openai_target(
+        &format!("{}/api/{first_id}", server.base_url()),
+        "m",
+        "PROXY_MANAGED_KEY",
+    );
+    let second = openai_target(
+        &format!("{}/api/{second_id}", server.base_url()),
+        "m",
+        "PROXY_MANAGED_KEY",
+    );
+    let runtime = Arc::new(ModelProbeRuntime::for_tests(
+        client_with(Duration::from_secs(2)),
+        ModelProbeCooldown::new(Duration::from_secs(30)),
+    ));
+    let credential = "same-key";
+    let (first_source, _) = runtime
+        .probe(&first, credential, Some(first_id), None)
+        .await
+        .unwrap();
+    let (second_source, _) = runtime
+        .probe(&second, credential, Some(second_id), None)
+        .await
+        .unwrap();
+    assert_eq!(first_source, ProbeSource::Fresh);
+    assert_eq!(second_source, ProbeSource::Fresh);
+    assert_eq!(server.requests().len(), 2);
+}
+
+/// 非法地址里带着配置的密钥：请求还没发出去，预检自己的日志也不能把它写出来
+#[tokio::test]
+async fn review_r5_a_malformed_url_does_not_emit_the_configured_api_key() {
+    let key = "review-fake-credential-5";
+    let env = agent_env_with_key(&format!("http://[not-an-ip]/v1?token={key}"), key);
+    let (outcome, logs) = probe_with_logs(&env).await;
+    assert_eq!(
+        outcome,
+        Some(ModelOutcome::Failed(ModelFailure::UnbuildableRequest))
+    );
+    let line = model_line(&logs);
+    assert!(
+        !line.contains(key),
+        "bad URL event retained the configured API key: {line}"
+    );
+}
+
+/// 非 HTTP 地址的错误优先级不应取决于有没有密钥：地址先校验，再判断模型名和凭据
+#[tokio::test]
+async fn review_r5_a_non_http_url_has_consistent_build_failure_priority() {
+    let mut env = agent_env("ftp://test.invalid/v1");
+    let (with_key, _) = probe_with_logs(&env).await;
+    assert_eq!(
+        with_key,
+        Some(ModelOutcome::Failed(ModelFailure::UnbuildableRequest))
+    );
+    env.remove("OPENAI_API_KEY");
+    let (without_key, _) = probe_with_logs(&env).await;
+    assert_eq!(
+        without_key,
+        Some(ModelOutcome::Failed(ModelFailure::UnbuildableRequest))
+    );
 }
 
 // ---------------------------------------------------------------------------

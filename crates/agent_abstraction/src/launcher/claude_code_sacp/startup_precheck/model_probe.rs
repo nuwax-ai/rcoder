@@ -445,9 +445,10 @@ impl ModelProbeRuntime {
         target: &ModelProbeTarget,
         credential_identity: &str,
         service_uuid: Option<&str>,
+        upstream_identity: Option<u64>,
     ) -> Option<(ProbeSource, Arc<ModelProbeReport>)> {
         let http = self.http.as_ref().ok()?;
-        let key = CooldownKey::new(target, credential_identity, service_uuid);
+        let key = CooldownKey::new(target, credential_identity, service_uuid, upstream_identity);
         Some(self.cooldown.probe(key, target, http).await)
     }
 

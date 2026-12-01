@@ -91,6 +91,9 @@ pub(crate) struct StartupPrecheckParams<'a> {
     pub(crate) env: &'a HashMap<String, String>,
     /// 代理模式下 agent_runner 持有的真实上游密钥，只用于区分冷却键；直连模式传 None
     pub(crate) proxy_api_key: Option<&'a str>,
+    /// 代理模式下真实上游配置的指纹（地址、密钥、鉴权方式和 wire_api）；直连模式传 None。
+    /// 没拿到有效代理配置时也是 None，此时冷却不归一化 service UUID。
+    pub(crate) proxy_upstream_fingerprint: Option<u64>,
     pub(crate) service_uuid: Option<&'a str>,
     /// agent 的取消令牌：agent 停止、被取消或退出时预检随之结束
     pub(crate) cancel_token: CancellationToken,
@@ -124,6 +127,7 @@ impl StartupPrecheck {
             agent_pid,
             env,
             proxy_api_key,
+            proxy_upstream_fingerprint,
             service_uuid,
             cancel_token,
         } = params;
@@ -135,6 +139,7 @@ impl StartupPrecheck {
             agent_pid,
             model_env: ModelEnvSnapshot::from_env(env),
             proxy_api_key: proxy_api_key.map(str::to_owned),
+            proxy_upstream_fingerprint,
             service_uuid: service_uuid.map(str::to_owned),
             cancel_token,
             state: Arc::clone(&state),
@@ -206,6 +211,7 @@ struct PrecheckContext {
     agent_pid: u32,
     model_env: ModelEnvSnapshot,
     proxy_api_key: Option<String>,
+    proxy_upstream_fingerprint: Option<u64>,
     service_uuid: Option<String>,
     cancel_token: CancellationToken,
     state: Arc<StartupPrecheckState>,
@@ -287,7 +293,12 @@ async fn probe_model(context: &PrecheckContext) {
         },
     };
     let Some((source, report)) = runtime
-        .probe(&target, credential, context.service_uuid.as_deref())
+        .probe(
+            &target,
+            credential,
+            context.service_uuid.as_deref(),
+            context.proxy_upstream_fingerprint,
+        )
         .await
     else {
         context
