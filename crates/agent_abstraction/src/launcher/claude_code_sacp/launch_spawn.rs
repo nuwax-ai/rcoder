@@ -27,6 +27,7 @@ use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
 #[cfg(windows)]
 use super::super::windows_launch::CREATE_NO_WINDOW_FLAG;
 use super::process::take_stdio;
+use super::startup_precheck::{PrecheckSnapshot, StartupPrecheckState};
 
 /// Agent 子进程启动结果
 pub(super) struct SpawnedAgentProcess {
@@ -158,6 +159,7 @@ pub(super) async fn wait_for_session_id(
     connection_task_handle: &tokio::task::JoinHandle<()>,
     stderr_output_shared: &Arc<std::sync::Mutex<Vec<String>>>,
     connection_error_shared: &Arc<std::sync::Mutex<Option<String>>>,
+    precheck: &StartupPrecheckState,
     full_command_line: &str,
     child_pid: u32,
     creation_deadline: tokio::time::Instant,
@@ -201,17 +203,26 @@ pub(super) async fn wait_for_session_id(
                 .filter(|s| !s.is_empty())
                 .map(|s| format!("; stderr: {}", s))
                 .unwrap_or_default();
+            // 预检的预算远小于这段等待，走到这里时它的两项结论都已写入
+            let snapshot = precheck.snapshot();
             error!(
-                "[SACP] Agent initialization timeout ({}s), project_id={}, command=[{}], child_pid={}, stderr={}",
-                session_create_timeout_secs, project_id, full_command_line, child_pid, stderr_info
+                "[SACP] Agent initialization timeout ({}s), project_id={}, command=[{}], child_pid={}, precheck: {}{} stderr={}",
+                session_create_timeout_secs,
+                project_id,
+                full_command_line,
+                child_pid,
+                snapshot.summary(),
+                precheck_hints(&snapshot),
+                stderr_info
             );
             // 只结束协议任务。caller 持有 lifecycle guard，负责发信号和真实
             // child.wait；这里不能在 reaper 之外使用可能已被复用的裸 PID。
             connection_task_handle.abort();
             return Err(anyhow::anyhow!(
-                "{}: agent initialization timeout ({}s){}",
+                "{}: agent initialization timeout ({}s){}{}",
                 error_codes::get_i18n_message_default("error.agent_init_timeout"),
                 session_create_timeout_secs,
+                precheck_error_text(&snapshot),
                 stderr_info
             ));
         }
@@ -269,8 +280,30 @@ pub(super) async fn wait_for_session_id(
     Ok(session_id)
 }
 
+/// 超时日志里接在预检摘要后面的排查提示；没有失败项时为空串。
+fn precheck_hints(snapshot: &PrecheckSnapshot) -> String {
+    let hints = snapshot.hints();
+    if hints.is_empty() {
+        return String::new();
+    }
+    format!("。提示：{}", hints.join(" "))
+}
+
+/// 返回给调用方的超时错误里附带的预检结论（含前导分隔符），文案走 i18n。
+fn precheck_error_text(snapshot: &PrecheckSnapshot) -> String {
+    format!(
+        "; {}",
+        error_codes::get_agent_init_timeout_precheck_message(
+            &snapshot.model_verdict(),
+            &snapshot.inotify_verdict(),
+            shared_types::DEFAULT_LOCALE
+        )
+    )
+}
+
 #[cfg(test)]
 mod startup_error_tests {
+    use super::super::startup_precheck::{InotifyFailureKind, InotifyOutcome, ModelOutcome};
     use super::*;
 
     #[tokio::test]
@@ -291,6 +324,7 @@ mod startup_error_tests {
                 &connection,
                 &Arc::new(std::sync::Mutex::new(Vec::new())),
                 &Arc::new(std::sync::Mutex::new(None)),
+                &StartupPrecheckState::default(),
                 "controlled-acp",
                 42,
                 tokio::time::Instant::now() + std::time::Duration::from_secs(10),
@@ -301,5 +335,59 @@ mod startup_error_tests {
             assert!(!error.to_string().contains("unknown error"));
         }
         connection.await.unwrap();
+    }
+
+    /// 初始化超时的错误和日志要带上当时已有的预检结论与 agent stderr，
+    /// 排查人不必再翻前后的日志拼因果。
+    #[tokio::test]
+    async fn init_timeout_error_carries_precheck_verdicts_and_stderr() {
+        let (sid_tx, sid_rx) = tokio::sync::oneshot::channel();
+        let (failed_tx, failed_rx) = tokio::sync::oneshot::channel();
+        let connection = tokio::spawn(std::future::pending());
+        let stderr_output = Arc::new(std::sync::Mutex::new(vec![
+            "watcher backend selected".to_owned(),
+            "then silence".to_owned(),
+        ]));
+        let precheck = StartupPrecheckState::default();
+        precheck.record_inotify(InotifyOutcome::Failed {
+            uid: 0,
+            errno: "EMFILE".to_owned(),
+            raw: 24,
+            kind: InotifyFailureKind::UserInstanceOrFdLimit,
+        });
+        precheck.record_model(ModelOutcome::Ok);
+
+        let error = wait_for_session_id(
+            "project-146",
+            100,
+            sid_rx,
+            failed_rx,
+            &connection,
+            &stderr_output,
+            &Arc::new(std::sync::Mutex::new(None)),
+            &precheck,
+            "nuwaxcode acp",
+            31316,
+            tokio::time::Instant::now(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            error.contains("agent initialization timeout (100s)"),
+            "{error}"
+        );
+        assert!(
+            error.contains("; Startup precheck: model endpoint ok, inotify failed (EMFILE)."),
+            "{error}"
+        );
+        assert!(
+            error.contains("; stderr: watcher backend selected\nthen silence"),
+            "{error}"
+        );
+        drop(sid_tx);
+        drop(failed_tx);
+        connection.await.unwrap_err();
     }
 }

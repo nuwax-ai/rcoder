@@ -38,7 +38,8 @@ pub use error_codes::{
     ERR_RUNTIME_ABSENT, ERR_RUNTIME_CONFIGURATION, ERR_RUNTIME_TIMEOUT, ERR_RUNTIME_UNAVAILABLE,
     ERR_SERVICE_UNAVAILABLE, ERR_SESSION_NOT_FOUND, ERR_STOP_FAILED, ERR_TOO_MANY_REQUESTS,
     ERR_UNKNOWN, ERR_USERAPP_WAIT_TIMEOUT, ERR_USERAPP_WAKE_FAILED, ERR_VALIDATION,
-    ERR_WORKSPACE_EMPTY, ERR_WORKSPACE_ERROR, ERR_WORKSPACE_NO_SERVICES, SUCCESS,
-    get_error_description, get_error_hint, get_error_message, get_i18n_message,
-    get_i18n_message_default, get_operation_in_progress_message, is_retryable_code,
+    ERR_WORKSPACE_EMPTY, ERR_WORKSPACE_ERROR, ERR_WORKSPACE_NO_SERVICES, PrecheckVerdict, SUCCESS,
+    get_agent_init_timeout_precheck_message, get_error_description, get_error_hint,
+    get_error_message, get_i18n_message, get_i18n_message_default,
+    get_operation_in_progress_message, is_retryable_code,
 };
