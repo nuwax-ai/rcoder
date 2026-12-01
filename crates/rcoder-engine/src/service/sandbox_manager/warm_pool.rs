@@ -13,6 +13,10 @@
 //! 只有池子的 owner 才补池、裁超额、排旧修订（PG session advisory lock，见 `rcoder-storage` 的
 //! `warm_pool_ownership`）：滚动发布时新旧两个进程的配置可能不一样，各按各的配置收敛同一个池子会互相拆台。
 //! create 与温池认领是逐行的 CAS，不看所有权。
+//!
+//! 所有权在每个会改池子的动作之前都再看一眼，不只是一轮开头：一轮可能跑好几分钟，中间锁会话断了、
+//! 另一个进程接了手，这一轮剩下的排水、裁超额、补池就不再发起，留给接手的那一个（[`SandboxManager::owns_pool_for`]）。
+//! 已经发出去的那一步（收到一半的回收、等到一半的建池）照常做完。
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -55,23 +59,27 @@ impl SandboxManager {
             tracing::info!("e2b warm pool disabled, waiting for ownership before draining");
             loop {
                 if self.warm_pool_ownership.is_owner() {
-                    self.drain_stale_warm().await;
-                    let drained = match self.store.list_all_non_terminal().await {
-                        Ok(rows) => !rows
-                            .iter()
-                            .any(|row| is_warm_ready(row) || is_warm_spawn_in_progress(row)),
-                        Err(error) => {
-                            tracing::warn!(%error, "e2b warm pool disabled, drain verification failed");
-                            false
-                        }
-                    };
-                    if drained {
+                    let drained = self.drain_stale_warm().await
+                        && match self.store.list_all_non_terminal().await {
+                            Ok(rows) => !rows
+                                .iter()
+                                .any(|row| is_warm_ready(row) || is_warm_spawn_in_progress(row)),
+                            Err(error) => {
+                                tracing::warn!(%error, "e2b warm pool disabled, drain verification failed");
+                                false
+                            }
+                        };
+                    // 排到一半丢了所有权：剩下的留给接手的那个进程，等本进程再成为 owner 再排。
+                    let still_owner = self.warm_pool_ownership.is_owner();
+                    if still_owner && drained {
                         if let Err(error) = self.warm_pool_ownership.release().await {
                             tracing::warn!(%error, "e2b warm pool disabled, release ownership failed");
                         }
                         break;
                     }
-                    tracing::warn!("e2b warm pool disabled, stale warm rows remain; retrying");
+                    if still_owner {
+                        tracing::warn!("e2b warm pool disabled, stale warm rows remain; retrying");
+                    }
                 }
                 tokio::select! {
                     _ = shutdown.recv() => return,
@@ -155,7 +163,9 @@ impl SandboxManager {
         };
         // 先清掉上个进程留在建构途中的保温实例：不清的话这一轮会以为池子不缺。
         // 收不掉的留在水位里（下面的 Provisioning 计数），这一轮不会为它再多建一个。
-        self.reap_abandoned_warm_spawns(&mut all).await;
+        if !self.reap_abandoned_warm_spawns(&mut all).await {
+            return;
+        }
         let keep: BTreeSet<(String, i64)> = specs
             .iter()
             .map(|spec| (spec.template_id.clone(), spec.revision))
@@ -164,6 +174,9 @@ impl SandboxManager {
             if is_warm_ready(record)
                 && !keep.contains(&(record.template_id.clone(), record.template_revision))
             {
+                if !self.owns_pool_for("drain a stale warm instance") {
+                    return;
+                }
                 tracing::info!(
                     sandbox_id = %record.sandbox_id,
                     template = %record.template_id,
@@ -176,7 +189,7 @@ impl SandboxManager {
             }
         }
         for spec in specs {
-            if self.warm_spawns_stopped() {
+            if self.warm_spawns_stopped() || !self.owns_pool_for("replenish the pool") {
                 return;
             }
             let matching = || {
@@ -200,6 +213,9 @@ impl SandboxManager {
                     .collect();
                 excess.sort_by_key(|record| record.expires_at_us);
                 for record in excess.into_iter().take(level - target) {
+                    if !self.owns_pool_for("trim the excess") {
+                        return;
+                    }
                     if let Err(error) = self.kill_by_record(record, KillReason::WarmPoolReap).await
                     {
                         tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "warm pool: 裁超额温池实例失败，下轮重试");
@@ -242,36 +258,50 @@ impl SandboxManager {
     }
 
     /// 关池时把上一份配置留下的保温实例排干净（keep-set 为空 = 全部旧实例），连同留在建构途中的。
-    async fn drain_stale_warm(&self) {
+    /// 返回这一轮排完时还是不是 owner：排到一半丢了所有权就不往下排了，剩下的留给接手的那个进程。
+    async fn drain_stale_warm(&self) -> bool {
         let mut all = match self.store.list_all_non_terminal().await {
             Ok(list) => list,
             Err(error) => {
                 tracing::warn!(error = %error, "warm pool: 关池排水扫描失败");
-                return;
+                return true;
             }
         };
-        self.reap_abandoned_warm_spawns(&mut all).await;
+        if !self.reap_abandoned_warm_spawns(&mut all).await {
+            return false;
+        }
         for record in &all {
             if !is_warm_ready(record) {
                 continue;
+            }
+            if !self.owns_pool_for("drain the disabled pool") {
+                return false;
             }
             if let Err(error) = self.kill_by_record(record, KillReason::WarmPoolReap).await {
                 tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "warm pool: 关池排水失败，下轮由回收器收敛");
             }
         }
+        true
     }
 
     /// 保温实例停在建池途中：连行带 Pod 收掉，并把它们从这一轮的水位快照里拿掉。
+    /// 返回还是不是 owner（同 [`Self::drain_stale_warm`]）。
     ///
     /// 能建保温实例的只有持锁的补池器，而补池器一轮里把它建到 Ready 或 Failed 才会开始下一轮。
-    /// 所以 owner 在一轮开始时看到的在建保温行，建它的那一个补池器已经放手了：进程被强行结束，
-    /// 来不及收尾（当前镜像的入口脚本收到 TERM 几毫秒就退出）。不等创建预算，当场收掉——
-    /// 不然这条死行要占一个水位五分钟，池子一直差一个。
-    async fn reap_abandoned_warm_spawns(&self, all: &mut Vec<SandboxInstanceRecord>) {
+    /// 所以 owner 在一轮开始时看到的在建保温行，一定是别的进程留下的：进程被强行结束、来不及收尾
+    /// （当前镜像的入口脚本收到 TERM 几毫秒就退出）；或者它那一轮还没跑完就丢了所有权——那种情况下
+    /// 它等不到 Pod 就按失败收尾，不再往下做。不等创建预算，当场收掉——不然这条行要占一个水位五分钟，
+    /// 池子一直差一个。
+    async fn reap_abandoned_warm_spawns(&self, all: &mut Vec<SandboxInstanceRecord>) -> bool {
         let mut reaped = BTreeSet::new();
+        let mut still_owner = true;
         for record in all.iter() {
             if !is_warm_spawn_in_progress(record) {
                 continue;
+            }
+            if !self.owns_pool_for("reap an abandoned warm spawn") {
+                still_owner = false;
+                break;
             }
             tracing::warn!(
                 sandbox_id = %record.sandbox_id,
@@ -292,6 +322,7 @@ impl SandboxManager {
             }
         }
         all.retain(|record| !reaped.contains(&record.sandbox_id));
+        still_owner
     }
 
     /// 补池器收到停止信号了：在建的保温实例不再等到就绪。

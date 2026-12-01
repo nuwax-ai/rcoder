@@ -12,6 +12,10 @@
 //! 收到停止信号时，正在建的那个当场收尾，不给下一个进程留一条"创建中"的行：
 //! 那样的行要占到创建预算才被收，这期间它算在水位里，池子不补。
 
+//! 只有池子的 owner 才按本进程配置排水、裁超额、补池（PG session advisory lock）。所有权在每个会改池子的
+//! 动作之前都再看一眼，不只是一轮开头：一轮可能跑好几分钟，中间锁会话断了、另一个进程接了手，这一轮剩下的
+//! 就不再发起，留给接手的那一个。已经发出去的那一步（收到一半的回收、等到一半的建池）照常做完。
+
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -230,20 +234,37 @@ fn stale<'a>(
     })
 }
 
+/// 这一步还能不能按本进程配置动池子（见模块说明）：丢了就停，已经发出去的那一步做完。
+fn owns_pool_for(manager: &OpensandboxManager, action: &str) -> bool {
+    let owner = manager.warm_pool_ownership.is_owner();
+    if !owner {
+        tracing::info!(
+            action,
+            "opensandbox warm: ownership was lost during a pass; the rest is left to the new owner"
+        );
+    }
+    owner
+}
+
 /// 不再该保温的实例立刻回收：镜像升级的时候不该让旧镜像再占一个闲置窗口。
-async fn drain_stale(manager: &OpensandboxManager) {
+/// 返回排完时还是不是 owner：排到一半丢了所有权就不往下排了，剩下的留给接手的那个进程。
+async fn drain_stale(manager: &OpensandboxManager) -> bool {
     let records = match manager.store.list_non_terminal().await {
         Ok(records) => records,
         Err(error) => {
             tracing::warn!(error = %error, "opensandbox warm: 扫描实例失败，这一轮不动");
-            return;
+            return true;
         }
     };
     for record in stale(&records, manager) {
+        if !owns_pool_for(manager, "reap a stale warm instance") {
+            return false;
+        }
         manager
             .revoke_and_finish(record, Retirement::WarmStale)
             .await;
     }
+    true
 }
 
 /// 补池器的一轮：先回收不再该保温的，再给每个模板补到目标数量（把"正在建"的也算进水位）。
@@ -256,12 +277,15 @@ pub(super) async fn reconcile(manager: &OpensandboxManager, backoff: &mut Backof
         }
     };
     for record in stale(&records, manager) {
+        if !owns_pool_for(manager, "reap a stale warm instance") {
+            return;
+        }
         manager
             .revoke_and_finish(record, Retirement::WarmStale)
             .await;
     }
     for target in &manager.warm.targets {
-        // 补池器要退出了：这一轮不再开新的。
+        // 补池器要退出了：这一轮不再开新的。（丢了所有权由下面每一步自己的检查拦住。）
         if manager.warm_spawns_stopped() {
             return;
         }
@@ -280,6 +304,9 @@ pub(super) async fn reconcile(manager: &OpensandboxManager, backoff: &mut Backof
                 .collect();
             excess.sort_by_key(|record| record.expires_at_us);
             for record in excess.into_iter().take(level - target.target) {
+                if !owns_pool_for(manager, "trim the excess") {
+                    return;
+                }
                 manager
                     .revoke_and_finish(record, Retirement::WarmExcess)
                     .await;
@@ -291,6 +318,9 @@ pub(super) async fn reconcile(manager: &OpensandboxManager, backoff: &mut Backof
             continue;
         }
         for _ in level..target.target {
+            if !owns_pool_for(manager, "spawn a warm instance") {
+                return;
+            }
             match spawn(manager, target).await {
                 Ok(()) => backoff.reset(target),
                 Err(SpawnError::Interrupted) => return,
@@ -321,21 +351,27 @@ pub(in crate::service::opensandbox) async fn run(
         tracing::info!("opensandbox warm pool disabled, waiting for ownership before draining");
         loop {
             if manager.warm_pool_ownership.is_owner() {
-                drain_stale(&manager).await;
-                let drained = match manager.store.list_non_terminal().await {
-                    Ok(records) => stale(&records, &manager).next().is_none(),
-                    Err(error) => {
-                        tracing::warn!(%error, "opensandbox warm pool disabled, drain verification failed");
-                        false
-                    }
-                };
-                if drained {
+                let drained = drain_stale(&manager).await
+                    && match manager.store.list_non_terminal().await {
+                        Ok(records) => stale(&records, &manager).next().is_none(),
+                        Err(error) => {
+                            tracing::warn!(%error, "opensandbox warm pool disabled, drain verification failed");
+                            false
+                        }
+                    };
+                // 排到一半丢了所有权：剩下的留给接手的那个进程，等本进程再成为 owner 再排。
+                let still_owner = manager.warm_pool_ownership.is_owner();
+                if still_owner && drained {
                     if let Err(error) = manager.warm_pool_ownership.release().await {
                         tracing::warn!(%error, "opensandbox warm pool disabled, release ownership failed");
                     }
                     break;
                 }
-                tracing::warn!("opensandbox warm pool disabled, stale warm rows remain; retrying");
+                if still_owner {
+                    tracing::warn!(
+                        "opensandbox warm pool disabled, stale warm rows remain; retrying"
+                    );
+                }
             }
             tokio::select! {
                 _ = shutdown.recv() => return,

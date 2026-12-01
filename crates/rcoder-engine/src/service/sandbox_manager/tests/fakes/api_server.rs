@@ -24,6 +24,10 @@ pub struct ApiState {
     pub next_create_rejection: Option<String>,
     /// true = 之后新建的 Pod 直接是 Running。
     pub new_pods_running: bool,
+    /// 下一次真正删掉一个 Pod 之后调用一次：模拟锁会话恰好在一次回收之后断开。
+    after_delete: Option<Box<dyn FnOnce() + Send>>,
+    /// 下一次建出一个 Pod 之后调用一次：模拟锁会话在一个保温实例建出来、还没等到就绪时断开。
+    after_create: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct Gates {
@@ -131,6 +135,16 @@ impl FakeApiServer {
     /// 最近一次 PATCH 写下的 activeDeadlineSeconds。
     pub fn deadline(&self, pod_name: &str) -> Option<i64> {
         self.state.lock().unwrap().deadlines.get(pod_name).copied()
+    }
+
+    /// 下一次建出一个 Pod 之后调用一次（模拟一个保温实例建出来之后所有权丢了）。
+    pub fn after_next_create(&self, hook: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().after_create = Some(Box::new(hook));
+    }
+
+    /// 下一次真正删掉一个 Pod 之后调用一次（模拟一轮进行中所有权丢了）。
+    pub fn after_next_delete(&self, hook: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().after_delete = Some(Box::new(hook));
     }
 
     /// 挂起接下来的 Pod 查询，直到 [`Self::release_pod_status`]。
@@ -369,6 +383,10 @@ async fn respond(
                 .priority_classes
                 .insert(name.clone(), priority_class_name);
         }
+        let hook = state.lock().unwrap().after_create.take();
+        if let Some(hook) = hook {
+            hook();
+        }
         let phase = if state.lock().unwrap().new_pods_running {
             "Running"
         } else {
@@ -433,7 +451,14 @@ async fn respond(
                 if !existed {
                     return not_found("pods", name);
                 }
-                state.lock().unwrap().deleted.push(name.to_string());
+                let hook = {
+                    let mut state = state.lock().unwrap();
+                    state.deleted.push(name.to_string());
+                    state.after_delete.take()
+                };
+                if let Some(hook) = hook {
+                    hook();
+                }
                 (200, "OK", pod_json(name, namespace, "Running"))
             }
             _ => not_found("resources", resource),

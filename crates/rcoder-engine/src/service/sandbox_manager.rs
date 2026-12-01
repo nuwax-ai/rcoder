@@ -282,6 +282,22 @@ impl SandboxManager {
                 * MICROS_PER_SECOND
     }
 
+    /// 这一步还能不能按本进程配置动池子（补池、裁超额、排旧修订、收遗留的在建保温实例）。
+    ///
+    /// 只在每轮开头看一次所有权不够：补一个实例要等 Pod 就绪，一轮可能跑好几分钟，中间锁会话断了、
+    /// 另一个进程接了手，这一轮剩下的动作就成了两个进程各按各的配置收敛同一个池子。所以每个会改
+    /// 池子的动作之前再看一眼；丢了就停，已经发出去的那一步照常做完。
+    fn owns_pool_for(&self, action: &str) -> bool {
+        let owner = self.warm_pool_ownership.is_owner();
+        if !owner {
+            tracing::info!(
+                action,
+                "e2b warm pool: ownership was lost during a pass; the rest is left to the new owner"
+            );
+        }
+        owner
+    }
+
     /// 当前仍该保温的 `(template_id, revision)`。温池关闭、模板停用、`warm_target=0` 都不在集合里。
     async fn warm_keep_set(&self) -> Result<BTreeSet<(String, i64)>, SandboxApiError> {
         let mut keep = BTreeSet::new();
@@ -1029,7 +1045,8 @@ impl SandboxManager {
                     .await;
                 // 温池：排掉不再该保温的（旧修订 / 停用 / 关池），以及被优先级抢占、Pod 已丢失的。
                 // 只有 owner 才能按本进程配置排旧修订；Pod 丢失是配置无关的事实，所有副本都可以收。
-                let keep = if self.warm_pool_ownership.is_owner() {
+                // 排到一半丢了所有权：按保温清单排旧修订的动作不再发起，之后只做 Pod 存活检查。
+                let mut keep = if self.warm_pool_ownership.is_owner() {
                     match self.warm_keep_set().await {
                         Ok(keep) => Some(keep),
                         Err(error) => {
@@ -1044,21 +1061,24 @@ impl SandboxManager {
                     if !is_warm_ready(record) {
                         continue;
                     }
-                    if let Some(keep) = &keep
-                        && !keep.contains(&(record.template_id.clone(), record.template_revision))
-                    {
-                        tracing::info!(
-                            sandbox_id = %record.sandbox_id,
-                            template = %record.template_id,
-                            revision = record.template_revision,
-                            "e2b reaper: 温池实例已不属于当前保温清单，收走"
-                        );
-                        if let Err(error) =
-                            self.kill_by_record(record, KillReason::WarmPoolReap).await
-                        {
-                            tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "e2b reaper: 排旧温池实例失败，下轮重试");
+                    if keep.as_ref().is_some_and(|keep| {
+                        !keep.contains(&(record.template_id.clone(), record.template_revision))
+                    }) {
+                        if self.owns_pool_for("reap a stale warm instance") {
+                            tracing::info!(
+                                sandbox_id = %record.sandbox_id,
+                                template = %record.template_id,
+                                revision = record.template_revision,
+                                "e2b reaper: 温池实例已不属于当前保温清单，收走"
+                            );
+                            if let Err(error) =
+                                self.kill_by_record(record, KillReason::WarmPoolReap).await
+                            {
+                                tracing::warn!(sandbox_id = %record.sandbox_id, error = %error, "e2b reaper: 排旧温池实例失败，下轮重试");
+                            }
+                            continue;
                         }
-                        continue;
+                        keep = None;
                     }
                     match self.k8s.pod_status(&record.pod_name).await {
                         Ok(Some(status)) if status.phase == "Running" => {}

@@ -584,6 +584,10 @@ pub struct FakeState {
     pub readiness_probes: usize,
     /// `Some`：建 Pod 的请求挂起，直到 [`FakeRuntime::release_creates`]（模拟 K8s API 慢）。
     held_creates: Option<Arc<tokio::sync::Notify>>,
+    /// 下一次真正删掉一个 Pod 之后调用一次：模拟锁会话恰好在一次回收之后断开。
+    after_delete: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// 下一次建出一个 Pod 之后调用一次：模拟锁会话在一个保温实例建出来、还没等到就绪时断开。
+    after_create: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FakeRuntime {
@@ -607,6 +611,16 @@ impl FakeRuntime {
 
     pub fn create_error(&self, error: &str) {
         self.state.lock().unwrap().create_error = Some(error.to_string());
+    }
+
+    /// 下一次建出一个 Pod 之后调用一次（模拟一个保温实例建出来之后所有权丢了）。
+    pub fn after_next_create(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.state.lock().unwrap().after_create.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// 下一次真正删掉一个 Pod 之后调用一次（模拟一轮进行中所有权丢了）。
+    pub fn after_next_delete(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.state.lock().unwrap().after_delete.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// 撤掉 `create_error`：之后的建 Pod 恢复正常。
@@ -837,6 +851,11 @@ impl OpensandboxRuntime for FakeRuntime {
             execd,
             ip,
         });
+        let hook = state.after_create.lock().unwrap().take();
+        drop(state);
+        if let Some(hook) = hook {
+            hook();
+        }
         Ok(())
     }
 
@@ -890,10 +909,17 @@ impl OpensandboxRuntime for FakeRuntime {
             .find(|pod| pod.pod.name == name)
             .is_some_and(|pod| Self::plan_of(pod) != PodPlan::Vanished);
         state.pods.retain(|pod| pod.pod.name != name);
-        if was_live {
+        let hook = if was_live {
             state.deleted.push(name.to_string());
+            state.after_delete.lock().unwrap().take()
+        } else {
+            None
+        };
+        drop(state);
+        if let Some(hook) = hook {
+            hook();
         }
-        Ok(before != state.pods.len())
+        Ok(before != self.state.lock().unwrap().pods.len())
     }
 
     /// 与 K8s 同一条规则：运行中 Pod 的 activeDeadlineSeconds 只能往下调。
