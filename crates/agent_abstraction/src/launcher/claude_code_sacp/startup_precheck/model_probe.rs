@@ -102,7 +102,7 @@ impl ModelFailure {
     pub(super) fn hint(self) -> &'static str {
         match self {
             Self::ConnectionRefused => {
-                "连接被拒绝：base_url 的地址或端口上没有服务监听。请核对 base_url，确认模型代理或模型服务已启动、容器网络可达。"
+                "连接被拒绝：base_url 的地址或端口上没有服务监听（agent_runner 进程配置了 HTTP(S)_PROXY 时，被拒的也可能是代理地址）。请核对 base_url 和代理配置，确认模型代理或模型服务已启动、容器网络可达。"
             }
             Self::Connect => {
                 "连接模型接口失败（不是被拒绝，常见于网络不可达或 TLS 握手失败）。请检查 base_url、网络/代理和证书，底层错误见 detail。"

@@ -160,6 +160,30 @@ fn missing_pieces_report_why_nothing_is_probed() {
 }
 
 #[test]
+fn debug_output_of_secret_bearing_types_never_shows_the_key() {
+    let key = "ak-top-secret-0001";
+    let snapshot = env(&[
+        ("OPENAI_API_KEY", key),
+        ("OPENCODE_MODEL", "m"),
+        ("OPENAI_BASE_URL", "http://10.0.0.1:9000/v1"),
+        ("ANTHROPIC_API_KEY", key),
+    ]);
+    let target = resolve(&snapshot).unwrap();
+    assert_eq!(target.api_key, key);
+    assert_eq!(target, openai_target("http://10.0.0.1:9000/v1", "m", key));
+
+    for rendered in [
+        format!("{snapshot:?}"),
+        format!("{snapshot:#?}"),
+        format!("{target:?}"),
+        format!("{target:#?}"),
+    ] {
+        assert!(!rendered.contains(key), "{rendered}");
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+    }
+}
+
+#[test]
 fn cooldown_key_normalizes_the_agent_uuid_and_fingerprints_the_credential() {
     let proxy_a = resolve(&env(&[
         ("OPENAI_BASE_URL", "http://127.0.0.1:18099/proxy/uuid-a/v1"),

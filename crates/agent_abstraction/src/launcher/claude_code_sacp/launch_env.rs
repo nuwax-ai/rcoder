@@ -23,7 +23,9 @@ use super::types::{
     ENV_AGENT_PROJECT_ID, ENV_AGENT_WORKING_DIR, ENV_ANTHROPIC_BASE_URL, ENV_OPENAI_BASE_URL,
     ENV_OPENCODE_PERMISSION, SacpAgentLaunchConfig,
 };
-use crate::launcher::model_env::{ModelRuntimeEnvResolver, ResolvedModelEnv};
+use crate::launcher::model_env::{
+    ModelRuntimeEnvResolver, ResolvedModelEnv, SERVICE_UUID_PLACEHOLDER,
+};
 use crate::traits::AgentStartConfig;
 use anyhow::Result;
 use shared_types::ModelProviderConfig;
@@ -311,7 +313,7 @@ pub(super) fn finalize_subprocess_env(
     if let Some(uuid) = service_uuid {
         info!("[SACP] Replacing {{SERVICE_UUID}} with: {}", uuid);
         for value in merged_envs.values_mut() {
-            *value = value.replace("{SERVICE_UUID}", uuid);
+            *value = value.replace(SERVICE_UUID_PLACEHOLDER, uuid);
         }
     } else {
         warn!("[SACP] service_uuid is None, UUID placeholder will NOT be replaced!");

@@ -6,12 +6,14 @@
 //! 两族都配置、模型名又没有可识别的前缀时无法区分，按 OpenAI 兼容探测并标记为猜测。
 
 use std::collections::HashMap;
+use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::super::types::{
     ENV_ANTHROPIC_API_KEY, ENV_ANTHROPIC_BASE_URL, ENV_ANTHROPIC_MODEL, ENV_OPENAI_API_KEY,
-    ENV_OPENAI_BASE_URL, ENV_OPENCODE_MODEL, SERVICE_UUID_PLACEHOLDER,
+    ENV_OPENAI_BASE_URL, ENV_OPENCODE_MODEL,
 };
+use crate::launcher::model_env::SERVICE_UUID_PLACEHOLDER;
 
 /// `OPENCODE_MODEL` 里选择 OpenAI 兼容协议的 provider 前缀
 const OPENAI_COMPATIBLE_PROVIDER: &str = "openai-compatible";
@@ -19,7 +21,7 @@ const OPENAI_COMPATIBLE_PROVIDER: &str = "openai-compatible";
 const ANTHROPIC_PROVIDER: &str = "anthropic";
 
 /// agent 环境变量里与模型接口有关的几项。预检任务只拿这份快照，不持有整张环境表。
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct ModelEnvSnapshot {
     openai_base_url: Option<String>,
     openai_api_key: Option<String>,
@@ -27,6 +29,27 @@ pub(super) struct ModelEnvSnapshot {
     anthropic_base_url: Option<String>,
     anthropic_api_key: Option<String>,
     anthropic_model: Option<String>,
+}
+
+// 手写 Debug：派生实现会把两把密钥原样打出来。
+impl fmt::Debug for ModelEnvSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelEnvSnapshot")
+            .field("openai_base_url", &self.openai_base_url)
+            .field("openai_api_key", &set_or_not(&self.openai_api_key))
+            .field("opencode_model", &self.opencode_model)
+            .field("anthropic_base_url", &self.anthropic_base_url)
+            .field("anthropic_api_key", &set_or_not(&self.anthropic_api_key))
+            .field("anthropic_model", &self.anthropic_model)
+            .finish()
+    }
+}
+
+fn set_or_not(secret: &Option<String>) -> &'static str {
+    match secret {
+        Some(_) => "[redacted]",
+        None => "<unset>",
+    }
 }
 
 impl ModelEnvSnapshot {
@@ -67,7 +90,7 @@ impl ProbeProtocol {
 }
 
 /// 一次模型探测要打的接口，全部取自 agent 实际拿到的环境变量
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct ModelProbeTarget {
     pub(super) protocol: ProbeProtocol,
     pub(super) base_url: String,
@@ -75,6 +98,18 @@ pub(super) struct ModelProbeTarget {
     pub(super) api_key: String,
     /// 两族变量都在、模型名没有可识别的 provider 前缀：协议是猜的
     pub(super) protocol_guessed: bool,
+}
+
+impl fmt::Debug for ModelProbeTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelProbeTarget")
+            .field("protocol", &self.protocol)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &"[redacted]")
+            .field("protocol_guessed", &self.protocol_guessed)
+            .finish()
+    }
 }
 
 /// agent 环境里找不到可探测的模型接口的原因

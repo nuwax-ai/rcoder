@@ -40,9 +40,6 @@ pub(crate) const ENV_CODEX_BASE_URL: &str = "CODEX_BASE_URL";
 /// 当 agent_mode=ask 时，通过此环境变量覆盖 nuwaxcode 的默认权限配置
 pub(crate) const ENV_OPENCODE_PERMISSION: &str = "OPENCODE_PERMISSION";
 
-/// 代理模式下环境变量里的占位符，启动前被替换成本 agent 进程专属的 service_uuid
-pub(crate) const SERVICE_UUID_PLACEHOLDER: &str = "{SERVICE_UUID}";
-
 /// Agent 配置参数 (与旧版兼容)
 #[derive(Debug, Clone)]
 pub struct SacpAgentLaunchConfig {
