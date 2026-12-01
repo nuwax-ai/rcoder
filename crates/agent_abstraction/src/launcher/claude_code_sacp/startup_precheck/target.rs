@@ -14,10 +14,16 @@
 //! - `anthropic/<模型>`：Messages，地址原样使用，`POST {ANTHROPIC_BASE_URL}/messages`，密钥
 //!   `ANTHROPIC_API_KEY`。同样一个不带 `/v1` 的地址，这两个 provider 请求的路径并不相同。
 //!
-//! 读环境变量和拼地址都照 agent 的规则来：
+//! 读环境变量、选密钥和拼地址都照 agent 的规则来。预检只看得到环境变量；nuwaxcode 还能从它
+//! 自己的 provider / model 配置取地址和密钥，那部分预检看不到，所以下面的结论只在“纯环境变量
+//! 配置”下成立：
 //!
-//! - 只有**未设置**才往后退。设成空串的别名会遮住后面的变量，agent 拿到的是空串、请求发不出去；
-//!   预检同样不把它当“没配”（`??` 与 SDK 的 `loadOptionalSetting` 都不把空串当未设置）。
+//! - 地址：只有**未设置**才往后退（`??` 与 SDK 的 `loadOptionalSetting` 都不把空串当未设置），
+//!   设成空串的别名会遮住后面的变量，只靠环境变量配置时 agent 的请求就发不出去；预检同样不把它
+//!   当“没配”。
+//! - 密钥分两步：nuwaxcode 的 loader 用 `??` 链选值，**假值不传给 SDK**；SDK 拿不到选项就读
+//!   环境变量，连空串也原样用，没设置才报缺少密钥。所以 `OPENCODE_ANTHROPIC_API_KEY=""` 时
+//!   agent 用的是 `ANTHROPIC_API_KEY`。
 //! - 值**原样**参与拼接，不 trim。`OPENAI_BASE_URL` 以 `/v1 ` 结尾时 agent 请求的是
 //!   `/v1%20/chat/completions`。
 //! - 请求地址是 SDK 拼字符串拼出来的，不是从 URL 的路径部分推的：先去掉地址末尾的一个斜杠，
@@ -26,8 +32,9 @@
 //!
 //! 其它 provider（`xai`、`deepseek` 等读各自的密钥变量）预检不会探测，明确跳过，不按环境变量
 //! 去猜：猜错时打的是 agent 根本不用的入口，结论与 agent 无关。地址没配时同样跳过，不去猜
-//! 官方默认地址。没有 `OPENCODE_MODEL` 时（claude-code-acp 这类只认 `ANTHROPIC_*` 的 agent），
-//! 只有单独配置了 Anthropic 一族才探测；Claude Code 请求的也是 `{地址}/v1/messages`。
+//! 官方默认地址；agent 没有可用密钥时也跳过，不替它猜密钥会不会从别处来。没有 `OPENCODE_MODEL`
+//! 时（claude-code-acp 这类只认 `ANTHROPIC_*` 的 agent），只有单独配置了 Anthropic 一族才探测；
+//! Claude Code 请求的也是 `{地址}/v1/messages`。
 
 use std::collections::HashMap;
 use std::fmt;
@@ -58,6 +65,9 @@ const ANTHROPIC_COMPATIBLE_PROVIDER: &str = "anthropic-compatible";
 const OPENAI_COMPATIBLE_BASE_URL_ENV: &str =
     "OPENCODE_OPENAI_API_BASE / OPENCODE_API_BASE / OPENAI_BASE_URL";
 const ANTHROPIC_COMPATIBLE_BASE_URL_ENV: &str = "OPENCODE_ANTHROPIC_API_BASE / ANTHROPIC_BASE_URL";
+const OPENAI_COMPATIBLE_KEY_ENV: &str =
+    "OPENCODE_OPENAI_API_KEY / OPENCODE_API_KEY / OPENAI_API_KEY";
+const ANTHROPIC_COMPATIBLE_KEY_ENV: &str = "OPENCODE_ANTHROPIC_API_KEY / ANTHROPIC_API_KEY";
 
 /// `anthropic` provider 的探测拿到 404、或拿到的不是 Messages 应答时追加的提示；
 /// `agent_url` 是 agent 实际请求的地址
@@ -126,7 +136,9 @@ impl ModelEnvSnapshot {
     pub(super) fn from_env(env: &HashMap<String, String>) -> Self {
         // 地址和密钥按原值记录，空串也算设置了：agent 那边只有未设置才往后退
         let present = |key: &str| env.get(key).cloned();
-        // 选模型的变量为空或全是空白时没有可选的 provider
+        // nuwaxcode 用 JS 的真值判断读 OPENCODE_MODEL：空串当没设置，全是空白的值却是真的
+        let non_empty = |key: &str| env.get(key).filter(|value| !value.is_empty()).cloned();
+        // claude-code-acp 读 ANTHROPIC_MODEL；为空或全是空白时没有模型名
         let non_blank = |key: &str| {
             env.get(key)
                 .filter(|value| !value.trim().is_empty())
@@ -135,7 +147,7 @@ impl ModelEnvSnapshot {
         Self {
             openai_base_url: present(ENV_OPENAI_BASE_URL),
             openai_api_key: present(ENV_OPENAI_API_KEY),
-            opencode_model: non_blank(ENV_OPENCODE_MODEL),
+            opencode_model: non_empty(ENV_OPENCODE_MODEL),
             anthropic_base_url: present(ENV_ANTHROPIC_BASE_URL),
             anthropic_api_key: present(ENV_ANTHROPIC_API_KEY),
             anthropic_model: non_blank(ENV_ANTHROPIC_MODEL),
@@ -174,7 +186,7 @@ impl ProbeProtocol {
 }
 
 /// agent 把接口路径接到地址后面的方式。同一个 provider 在不同的环境变量下会走不同的规则
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum UrlRule {
     /// `{地址}/chat/completions`
     ChatCompletions,
@@ -281,6 +293,9 @@ pub(crate) enum ModelProbeSkip {
         protocol: ProbeProtocol,
         base_url_env: &'static str,
     },
+    /// 只靠环境变量时 agent 没有可用的密钥：SDK 发请求前就报缺少密钥，或 provider 根本不加载。
+    /// 密钥会不会从别处来（nuwaxcode 的配置、auth loader）预检看不到，所以是跳过而不是失败
+    NoApiKey { key_env: &'static str },
 }
 
 impl ModelProbeSkip {
@@ -307,6 +322,9 @@ impl ModelProbeSkip {
                 protocol.as_str(),
                 base_url_env
             ),
+            Self::NoApiKey { key_env } => {
+                format!("the agent has no API key to authenticate with ({key_env})")
+            }
         }
     }
 }
@@ -334,12 +352,18 @@ fn resolve_nuwaxcode_provider(
                 &env.openai_base_url,
             ]),
             model_id,
+            // 密钥是假值时 nuwaxcode 不加载这个 provider，也不带 Authorization
             first_set([
                 &env.opencode_openai_api_key,
                 &env.opencode_api_key,
                 &env.openai_api_key,
-            ]),
+            ])
+            .filter(|api_key| !api_key.is_empty())
+            .map_or(Credential::Missing, |api_key| {
+                Credential::Known(api_key.to_owned())
+            }),
             OPENAI_COMPATIBLE_BASE_URL_ENV,
+            OPENAI_COMPATIBLE_KEY_ENV,
         ),
         // SDK 直接读 OPENAI_BASE_URL / OPENAI_API_KEY
         OPENAI_PROVIDER => build(
@@ -347,8 +371,9 @@ fn resolve_nuwaxcode_provider(
             UrlRule::Responses,
             env.openai_base_url.as_deref(),
             model_id,
-            env.openai_api_key.as_deref(),
+            sdk_credential(None, env.openai_api_key.as_deref()),
             ENV_OPENAI_BASE_URL,
+            ENV_OPENAI_API_KEY,
         ),
         ANTHROPIC_COMPATIBLE_PROVIDER => anthropic_compatible(env, model_id),
         // SDK 直接读 ANTHROPIC_BASE_URL / ANTHROPIC_API_KEY
@@ -357,20 +382,21 @@ fn resolve_nuwaxcode_provider(
             UrlRule::Messages,
             env.anthropic_base_url.as_deref(),
             model_id,
-            env.anthropic_api_key.as_deref(),
+            sdk_credential(None, env.anthropic_api_key.as_deref()),
             ENV_ANTHROPIC_BASE_URL,
+            ENV_ANTHROPIC_API_KEY,
         ),
         other => Err(ModelProbeSkip::UnsupportedProvider(other.to_owned())),
     }
 }
 
-/// `anthropic-compatible`：nuwaxcode 读 `OPENCODE_ANTHROPIC_API_BASE ?? ANTHROPIC_BASE_URL`，值非空
-/// 才补 `/v1` 并交给 SDK；值为空串时什么都不传，SDK 改读 `ANTHROPIC_BASE_URL`，这时不会补 `/v1`
+/// `anthropic-compatible`：地址和密钥都是两步。nuwaxcode 读 `OPENCODE_ANTHROPIC_API_BASE ??
+/// ANTHROPIC_BASE_URL`，值非空才补 `/v1` 并交给 SDK，值为空串时什么都不传，SDK 改读
+/// `ANTHROPIC_BASE_URL`，这时不会补 `/v1`；密钥同理，选中的值是假值时 SDK 用 `ANTHROPIC_API_KEY`
 fn anthropic_compatible(
     env: &ModelEnvSnapshot,
     model_id: &str,
 ) -> Result<ModelProbeTarget, ModelProbeSkip> {
-    let api_key = first_set([&env.opencode_anthropic_api_key, &env.anthropic_api_key]);
     let (url_rule, base_url) = match env
         .opencode_anthropic_api_base
         .as_ref()
@@ -381,13 +407,16 @@ fn anthropic_compatible(
         }
         _ => (UrlRule::Messages, env.anthropic_base_url.as_deref()),
     };
+    let option = first_set([&env.opencode_anthropic_api_key, &env.anthropic_api_key])
+        .filter(|api_key| !api_key.is_empty());
     build(
         ProbeProtocol::AnthropicCompatible,
         url_rule,
         base_url,
         model_id,
-        api_key,
+        sdk_credential(option, env.anthropic_api_key.as_deref()),
         ANTHROPIC_COMPATIBLE_BASE_URL_ENV,
+        ANTHROPIC_COMPATIBLE_KEY_ENV,
     )
 }
 
@@ -409,12 +438,34 @@ fn resolve_without_opencode_model(
             UrlRule::MessagesWithV1,
             Some(base_url),
             env.anthropic_model.as_deref().unwrap_or_default(),
-            env.anthropic_api_key.as_deref(),
+            env.anthropic_api_key
+                .as_deref()
+                .map_or(Credential::Missing, |api_key| {
+                    Credential::Known(api_key.to_owned())
+                }),
             ENV_ANTHROPIC_BASE_URL,
+            ENV_ANTHROPIC_API_KEY,
         ),
         // 两族都配、或只有 OpenAI 一族：没有 OPENCODE_MODEL 就不知道 agent 用哪个入口、模型名是什么
         (Some(_), Some(_)) | (None, Some(_)) | (None, None) => Err(ModelProbeSkip::NoEndpoint),
     }
+}
+
+/// agent 最终用来发请求的凭据
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Credential {
+    /// 原值，可能是空串：agent 照样带着它发请求
+    Known(String),
+    /// 没有可用的密钥
+    Missing,
+}
+
+/// SDK 的 `loadApiKey`：选项给了（含空串）就用选项，否则读环境变量（空串也原样用），
+/// 没设置才是缺少密钥
+fn sdk_credential(option: Option<&str>, env: Option<&str>) -> Credential {
+    option.or(env).map_or(Credential::Missing, |api_key| {
+        Credential::Known(api_key.to_owned())
+    })
 }
 
 /// 优先级链里第一个设置了值的变量。空串也算设置了，与 SDK 的 `??` 一致
@@ -427,8 +478,9 @@ fn build(
     url_rule: UrlRule,
     base_url: Option<&str>,
     model: &str,
-    api_key: Option<&str>,
+    credential: Credential,
     base_url_env: &'static str,
+    key_env: &'static str,
 ) -> Result<ModelProbeTarget, ModelProbeSkip> {
     let Some(base_url) = base_url else {
         return Err(ModelProbeSkip::BaseUrlMissing {
@@ -442,19 +494,30 @@ fn build(
             base_url_env,
         });
     }
-    // 地址本身发不出请求时，报“请求构造失败”比“没有可探测的接口”更有用，所以不在这里拦下
-    if model.trim().is_empty()
-        && agent_url(url_rule, base_url)
-            .parse::<reqwest::Url>()
-            .is_ok()
+    // 地址本身发不出请求时，报“请求构造失败”比任何“跳过”都更有用，所以不在下面几条里拦
+    if agent_url(url_rule, base_url)
+        .parse::<reqwest::Url>()
+        .is_err()
     {
+        return Ok(ModelProbeTarget {
+            protocol,
+            base_url: base_url.to_owned(),
+            model: model.to_owned(),
+            api_key: String::new(),
+            url_rule,
+        });
+    }
+    if model.trim().is_empty() {
         return Err(ModelProbeSkip::NoEndpoint);
     }
+    let Credential::Known(api_key) = credential else {
+        return Err(ModelProbeSkip::NoApiKey { key_env });
+    };
     Ok(ModelProbeTarget {
         protocol,
         base_url: base_url.to_owned(),
         model: model.to_owned(),
-        api_key: api_key.unwrap_or_default().to_owned(),
+        api_key,
         url_rule,
     })
 }
@@ -465,13 +528,15 @@ fn carries_credentials(base_url: &str) -> bool {
     })
 }
 
-/// 冷却键：协议、地址、模型名和密钥身份都相同的探测在窗口内复用结果。
+/// 冷却键：协议、地址规则、地址、模型名和密钥身份都相同的探测在窗口内复用结果。
 ///
+/// 地址规则必须在键里：同一个 provider、同一个地址，补不补 `/v1` 是两个不同的请求目标。
 /// 密钥只以哈希指纹参与比较，不保存明文。地址里代理模式专属的 service_uuid 被抹回占位符，
 /// 这样同一上游的连续启动（每次 uuid 都不同）仍能命中冷却。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct CooldownKey {
     protocol: ProbeProtocol,
+    url_rule: UrlRule,
     base_url: String,
     model: String,
     credential: u64,
@@ -489,6 +554,7 @@ impl CooldownKey {
         };
         Self {
             protocol: target.protocol,
+            url_rule: target.url_rule,
             base_url,
             model: target.model.clone(),
             credential: credential_fingerprint(credential_identity),

@@ -736,7 +736,7 @@ impl ReplyBody {
             object
                 .keys()
                 .take(MAX_LISTED_KEYS)
-                .map(|key| cut(key, 24, secret))
+                .map(|key| cut(&escape_controls(key), 24, secret))
                 .collect(),
         )
     }

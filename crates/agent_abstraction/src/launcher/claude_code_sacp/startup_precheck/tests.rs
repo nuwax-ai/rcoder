@@ -22,7 +22,8 @@ use super::model_probe::{
 };
 use super::state::{ModelOutcome, PrecheckSnapshot, StartupPrecheckState};
 use super::target::{
-    CooldownKey, ModelEnvSnapshot, ModelProbeSkip, ModelProbeTarget, ProbeProtocol, resolve,
+    CooldownKey, ModelEnvSnapshot, ModelProbeSkip, ModelProbeTarget, ProbeProtocol, UrlRule,
+    resolve,
 };
 use super::task::{SharedRuntime, shared_runtime};
 use super::{StartupPrecheck, StartupPrecheckParams};
@@ -211,6 +212,13 @@ fn skip_reasons_say_what_is_missing() {
         "no model endpoint in agent env"
     );
     assert_eq!(
+        ModelProbeSkip::NoApiKey {
+            key_env: "ANTHROPIC_API_KEY",
+        }
+        .as_str(),
+        "the agent has no API key to authenticate with (ANTHROPIC_API_KEY)"
+    );
+    assert_eq!(
         ModelProbeSkip::CredentialsInBaseUrl {
             protocol: ProbeProtocol::Anthropic,
             base_url_env: "ANTHROPIC_BASE_URL",
@@ -329,11 +337,13 @@ fn debug_output_of_secret_bearing_types_never_shows_the_key() {
 fn cooldown_key_normalizes_the_agent_uuid_and_fingerprints_the_credential() {
     let proxy_a = resolve(&env(&[
         ("OPENAI_BASE_URL", "http://127.0.0.1:18099/proxy/uuid-a/v1"),
+        ("OPENAI_API_KEY", "ak"),
         ("OPENCODE_MODEL", "openai-compatible/m"),
     ]))
     .unwrap();
     let proxy_b = resolve(&env(&[
         ("OPENAI_BASE_URL", "http://127.0.0.1:18099/proxy/uuid-b/v1"),
+        ("OPENAI_API_KEY", "ak"),
         ("OPENCODE_MODEL", "openai-compatible/m"),
     ]))
     .unwrap();
@@ -353,6 +363,27 @@ fn cooldown_key_normalizes_the_agent_uuid_and_fingerprints_the_credential() {
     // 密钥明文不能进入键里
     let debug = format!("{direct:?}");
     assert!(!debug.contains("ak-1"), "{debug}");
+
+    // 同一个 provider、地址、模型和密钥，补不补 /v1 是两个请求目标，不能共用冷却结果
+    let with_v1 = resolve(&env(&[
+        ("OPENCODE_MODEL", "anthropic-compatible/m"),
+        ("ANTHROPIC_BASE_URL", "http://127.0.0.1:18099/anthropic"),
+        ("ANTHROPIC_API_KEY", "ak"),
+    ]))
+    .unwrap();
+    let without_v1 = resolve(&env(&[
+        ("OPENCODE_MODEL", "anthropic-compatible/m"),
+        ("OPENCODE_ANTHROPIC_API_BASE", ""),
+        ("ANTHROPIC_BASE_URL", "http://127.0.0.1:18099/anthropic"),
+        ("ANTHROPIC_API_KEY", "ak"),
+    ]))
+    .unwrap();
+    assert_eq!(with_v1.url_rule, UrlRule::MessagesWithV1);
+    assert_eq!(without_v1.url_rule, UrlRule::Messages);
+    assert_ne!(
+        CooldownKey::new(&with_v1, "ak", None),
+        CooldownKey::new(&without_v1, "ak", None)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3058,11 +3089,307 @@ fn a_build_outlives_the_runtime_that_started_it() {
     let got = second.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), shared_runtime(&CELL, build)).await
     });
-    assert!(
-        got.is_ok(),
-        "the result of the build started in the first runtime never arrived"
-    );
+    match got {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => panic!("the build started in the first runtime failed: {error}"),
+        Err(_) => panic!("the result of the build started in the first runtime never arrived"),
+    }
     assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 回归：Codex 复审 c819011c 指出的三处（修复前前四个用例都失败）
+// ---------------------------------------------------------------------------
+
+/// 同一个地址下，`anthropic-compatible` 有两条请求路径（补不补 `/v1`）。冷却键若不带地址规则，
+/// 先探测 `/v1/messages` 的结果会被后来的 `/messages` 复用，服务端只收到一次请求
+#[tokio::test]
+async fn two_messages_paths_under_one_base_url_do_not_share_a_cooldown_result() {
+    let server = MockServer::start(Reply::Status(200, ANTHROPIC_MESSAGE_OK)).await;
+    let runtime = Arc::new(ModelProbeRuntime::for_tests(
+        client_with(Duration::from_secs(2)),
+        ModelProbeCooldown::new(Duration::from_secs(30)),
+    ));
+    let base = server.base_url();
+    let mut second = HashMap::from([
+        (
+            "OPENCODE_MODEL".to_owned(),
+            "anthropic-compatible/m".to_owned(),
+        ),
+        ("ANTHROPIC_BASE_URL".to_owned(), base.clone()),
+        ("ANTHROPIC_API_KEY".to_owned(), "sk-ant".to_owned()),
+    ]);
+    let first = second.clone();
+    // 只多了一个设成空串的别名：agent 的请求目标从 `/v1/messages` 变成 `/messages`
+    second.insert("OPENCODE_ANTHROPIC_API_BASE".to_owned(), String::new());
+
+    for env in [&first, &second] {
+        let mut precheck = StartupPrecheck::spawn(
+            precheck_params(env, &CancellationToken::new()),
+            Some(Arc::clone(&runtime)),
+            Duration::from_secs(5),
+        );
+        finished(&mut precheck).await;
+        assert_eq!(
+            precheck.state.snapshot().model,
+            Some(ModelOutcome::Ok),
+            "{env:?}"
+        );
+    }
+
+    let paths: Vec<String> = server
+        .requests()
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(paths, ["/v1/messages", "/messages"]);
+}
+
+/// agent 最终用哪个密钥，是 nuwaxcode 的 loader 和 SDK 两步选出来的：loader 用 `??` 链选值、
+/// 假值不传给 SDK；SDK 拿不到选项就读环境变量，连空串也原样用，没设置才报缺少密钥。
+/// `openai-compatible` 的密钥是假值时根本不加载 provider。期望值按同一顺序用 Node 算过。
+#[tokio::test]
+async fn the_probe_uses_the_credential_the_agent_ends_up_with() {
+    /// agent 带着这个凭据发请求（回放服务记下的请求头值），或者根本没有可用的凭据
+    #[derive(Debug)]
+    enum Agent {
+        Header(&'static str, &'static str),
+        NoCredential,
+    }
+
+    type Vars = Vec<(&'static str, Option<&'static str>)>;
+    let rows: Vec<(&str, Vars, Agent)> = vec![
+        // anthropic-compatible：OPENCODE_ANTHROPIC_API_KEY ?? ANTHROPIC_API_KEY，再由 SDK 兜底
+        (
+            "anthropic-compatible/m",
+            vec![("ANTHROPIC_API_KEY", Some("generic"))],
+            Agent::Header("x-api-key", "generic"),
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![
+                ("OPENCODE_ANTHROPIC_API_KEY", Some("alias")),
+                ("ANTHROPIC_API_KEY", Some("generic")),
+            ],
+            Agent::Header("x-api-key", "alias"),
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![
+                ("OPENCODE_ANTHROPIC_API_KEY", Some("")),
+                ("ANTHROPIC_API_KEY", Some("generic")),
+            ],
+            Agent::Header("x-api-key", "generic"),
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![
+                ("OPENCODE_ANTHROPIC_API_KEY", Some("")),
+                ("ANTHROPIC_API_KEY", Some("")),
+            ],
+            Agent::Header("x-api-key", ""),
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![("ANTHROPIC_API_KEY", Some(""))],
+            Agent::Header("x-api-key", ""),
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![("OPENCODE_ANTHROPIC_API_KEY", Some(""))],
+            Agent::NoCredential,
+        ),
+        ("anthropic-compatible/m", vec![], Agent::NoCredential),
+        // anthropic、openai：SDK 直接读环境变量
+        (
+            "anthropic/m",
+            vec![("ANTHROPIC_API_KEY", Some("generic"))],
+            Agent::Header("x-api-key", "generic"),
+        ),
+        (
+            "anthropic/m",
+            vec![("ANTHROPIC_API_KEY", Some(""))],
+            Agent::Header("x-api-key", ""),
+        ),
+        ("anthropic/m", vec![], Agent::NoCredential),
+        (
+            "openai/m",
+            vec![("OPENAI_API_KEY", Some("generic"))],
+            Agent::Header("authorization", "Bearer generic"),
+        ),
+        ("openai/m", vec![], Agent::NoCredential),
+        // openai-compatible：?? 链选值，假值不加载 provider
+        (
+            "openai-compatible/m",
+            vec![("OPENAI_API_KEY", Some("generic"))],
+            Agent::Header("authorization", "Bearer generic"),
+        ),
+        (
+            "openai-compatible/m",
+            vec![
+                ("OPENCODE_OPENAI_API_KEY", Some("alias")),
+                ("OPENCODE_API_KEY", Some("alias-2")),
+                ("OPENAI_API_KEY", Some("generic")),
+            ],
+            Agent::Header("authorization", "Bearer alias"),
+        ),
+        (
+            "openai-compatible/m",
+            vec![
+                ("OPENCODE_OPENAI_API_KEY", Some("")),
+                ("OPENAI_API_KEY", Some("generic")),
+            ],
+            Agent::NoCredential,
+        ),
+        ("openai-compatible/m", vec![], Agent::NoCredential),
+    ];
+
+    let mut mismatches = Vec::new();
+    for (opencode_model, vars, expected) in rows {
+        let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+        let mut env = HashMap::from([
+            ("OPENCODE_MODEL".to_owned(), opencode_model.to_owned()),
+            ("OPENAI_BASE_URL".to_owned(), server.base_url()),
+            ("ANTHROPIC_BASE_URL".to_owned(), server.base_url()),
+        ]);
+        for (name, value) in &vars {
+            if let Some(value) = value {
+                env.insert((*name).to_owned(), (*value).to_owned());
+            }
+        }
+        let shown: Vec<String> = vars
+            .iter()
+            .map(|(name, value)| format!("{name}={value:?}"))
+            .collect();
+
+        let resolved = resolve(&ModelEnvSnapshot::from_env(&env));
+        let actual = match (&resolved, &expected) {
+            (Ok(target), Agent::Header(name, value)) => {
+                let _report = probe_once(target, &client_with(Duration::from_secs(2))).await;
+                let sent: Vec<String> = server
+                    .requests()
+                    .iter()
+                    .map(|request| {
+                        format!(
+                            "{name}={}",
+                            request
+                                .headers
+                                .get(*name)
+                                .map_or("<absent>", String::as_str)
+                        )
+                    })
+                    .collect();
+                (sent == [format!("{name}={value}")]).then_some(()).ok_or_else(|| {
+                    format!(
+                        "{opencode_model} {shown:?}: the agent would send {name}: {value:?}; the probe sent {sent:?}"
+                    )
+                })
+            }
+            (Ok(target), Agent::NoCredential) => {
+                let _report = probe_once(target, &client_with(Duration::from_secs(2))).await;
+                Err(format!(
+                    "{opencode_model} {shown:?}: the agent has no credential to send; the probe resolved a target (base {:?}) and sent {:?}",
+                    target.base_url,
+                    server.requests().len()
+                ))
+            }
+            (Err(ModelProbeSkip::NoApiKey { .. }), Agent::NoCredential) => {
+                if server.requests().is_empty() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{opencode_model} {shown:?}: the probe skipped but still sent a request"
+                    ))
+                }
+            }
+            (Err(skip), _) => Err(format!(
+                "{opencode_model} {shown:?}: the agent would {expected:?}; the probe skipped with {skip:?}"
+            )),
+        };
+        mismatches.extend(actual.err());
+    }
+    assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
+}
+
+/// 没有可识别的错误字段时列出 JSON 键名：键名也是服务端给的任意文本，控制字符同样要转义。
+/// 2xx 和非 2xx 走的是同一段摘要，两个状态码分别覆盖
+#[tokio::test]
+async fn control_characters_in_unknown_json_keys_are_escaped_for_both_status_codes() {
+    // JSON 转义：\u0007 响铃、\u001b 终端转义字符
+    for status in [200, 401] {
+        let server = MockServer::start(Reply::Raw(
+            status,
+            r#"{"\u0007bell":1,"\u001besc":2}"#.to_owned(),
+            "application/json",
+        ))
+        .await;
+        let env = agent_env(&server.base_url());
+        let (_, sink) = probe_with_logs(&env).await;
+
+        let line = model_line(&sink);
+        assert!(
+            line.contains(&format!(
+                "model_probe=failed({}",
+                if status == 200 {
+                    "unexpected_response"
+                } else {
+                    "HTTP 401"
+                }
+            )),
+            "{line}"
+        );
+        assert!(!line.chars().any(char::is_control), "{status}: {line:?}");
+        assert!(line.contains("keys:"), "{status}: {line}");
+    }
+}
+
+/// `OPENCODE_MODEL` 是 JS 的真值判断：全是空白的值是真的，agent 会拿它去找 provider（找不到），
+/// 预检不能当成没设置、退到“只有 ANTHROPIC_*”的路径去探测
+#[tokio::test]
+async fn a_whitespace_only_opencode_model_is_not_treated_as_unset() {
+    let server = MockServer::start(Reply::Status(200, ANTHROPIC_MESSAGE_OK)).await;
+    let env = HashMap::from([
+        ("OPENCODE_MODEL".to_owned(), "  ".to_owned()),
+        ("ANTHROPIC_BASE_URL".to_owned(), server.base_url()),
+        ("ANTHROPIC_API_KEY".to_owned(), "sk-ant".to_owned()),
+        ("ANTHROPIC_MODEL".to_owned(), "m".to_owned()),
+    ]);
+
+    assert_eq!(
+        resolve(&ModelEnvSnapshot::from_env(&env)).err(),
+        Some(ModelProbeSkip::UnsupportedProvider("  ".to_owned()))
+    );
+    assert!(server.requests().is_empty());
+}
+
+/// 恰好等于上限的应答要完整读完并正常解析
+#[tokio::test]
+async fn a_reply_exactly_at_the_limit_is_read_whole() {
+    let (reply, progress) = large_reply(Framing::ContentLength, 64 * 1024, 1, Duration::ZERO);
+    let server = MockServer::start(reply).await;
+    let report = probe_once(
+        &openai_target(&server.base_url(), "m", "ak"),
+        &client_with(Duration::from_secs(10)),
+    )
+    .await;
+
+    assert_eq!(report.failure, None);
+    assert_eq!(progress.load(Ordering::SeqCst), 64 * 1024);
+}
+
+/// 204 没有正文：不是一次成功的探测
+#[tokio::test]
+async fn an_empty_reply_is_not_a_success() {
+    let server = MockServer::start(Reply::Raw(204, String::new(), "application/json")).await;
+    let report = probe_once(
+        &openai_target(&server.base_url(), "m", "ak"),
+        &client_with(Duration::from_secs(2)),
+    )
+    .await;
+
+    let failure = report.failure.expect("an empty reply is not a completion");
+    assert_eq!(failure.kind, ModelFailure::UnexpectedResponse);
+    assert_eq!(failure.detail, "HTTP 204 No Content, empty body");
 }
 
 // ---------------------------------------------------------------------------
