@@ -95,13 +95,11 @@ impl ModelProviderConfig {
             default_model: self.default_model.clone(),
         }
     }
-
 }
 
 /// 实现 Display trait，方便日志打印（原样输出：日志只有部署方自己可见）
 impl fmt::Display for ModelProviderConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-
         write!(
             f,
             "{{id: {}, name: {}, model: {}, base_url: {}, api_key: {}, requires_openai_auth: {}, api_protocol: {}, wire_api: {}}}",

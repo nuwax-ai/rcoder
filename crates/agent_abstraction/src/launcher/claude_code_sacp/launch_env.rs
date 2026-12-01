@@ -20,9 +20,8 @@ use super::env::{
     render_model_template, render_prefix_workspace_dir,
 };
 use super::types::{
-    ENV_AGENT_PROJECT_ID, ENV_AGENT_WORKING_DIR, ENV_ANTHROPIC_API_KEY, ENV_ANTHROPIC_BASE_URL,
-    ENV_CODEX_API_KEY, ENV_OPENAI_API_KEY, ENV_OPENAI_BASE_URL, ENV_OPENCODE_PERMISSION,
-    SacpAgentLaunchConfig,
+    ENV_AGENT_PROJECT_ID, ENV_AGENT_WORKING_DIR, ENV_ANTHROPIC_BASE_URL, ENV_OPENAI_BASE_URL,
+    ENV_OPENCODE_PERMISSION, SacpAgentLaunchConfig,
 };
 use crate::launcher::model_env::{ModelRuntimeEnvResolver, ResolvedModelEnv};
 use crate::traits::AgentStartConfig;
@@ -349,13 +348,6 @@ pub(super) fn finalize_subprocess_env(
         "[SACP] Subprocess environment variables ({} items):",
         merged_envs.len()
     );
-    // 需要脱敏的环境变量 key 列表
-    const SENSITIVE_ENV_KEYS: &[&str] = &[
-        ENV_ANTHROPIC_API_KEY,
-        ENV_OPENAI_API_KEY,
-        ENV_CODEX_API_KEY,
-        "ANTHROPIC_AUTH_TOKEN",
-    ];
     let mut env_entries: Vec<_> = merged_envs.iter().collect();
     env_entries.sort_by_key(|(k, _)| *k);
     for (key, value) in &env_entries {

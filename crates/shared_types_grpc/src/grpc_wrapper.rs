@@ -13,10 +13,7 @@ impl<'a> fmt::Debug for MaskedModelConfig<'a> {
         let config = self.0;
 
         // 不再脱敏：这些日志只有部署方自己可见。
-        let api_key = config
-            .api_key
-            .clone()
-            .unwrap_or_else(|| "None".to_string());
+        let api_key = config.api_key.clone().unwrap_or_else(|| "None".to_string());
         let api_base = config
             .api_base
             .clone()
@@ -59,7 +56,10 @@ mod tests {
         let output = format!("{:?}", masked);
 
         // 脱敏已移除：api_key 与 api_base 原样输出。
-        assert!(output.contains("785c26a9affc49c99d6d13f8be5836bc"), "{output}");
+        assert!(
+            output.contains("785c26a9affc49c99d6d13f8be5836bc"),
+            "{output}"
+        );
         assert!(output.contains("test-code-api.xspaceagi.com"), "{output}");
         assert!(output.contains("/api/anthropic/session-xxx"), "{output}");
 

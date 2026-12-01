@@ -366,7 +366,10 @@ mod tests {
             "private_token_marker",
         ] {
             // 脱敏已移除：日志与响应都原样输出。
-            assert!(body.contains(secret), "credential missing from body: {secret}");
+            assert!(
+                body.contains(secret),
+                "credential missing from body: {secret}"
+            );
             assert!(
                 log_display.contains(secret),
                 "credential missing from log display: {secret}"

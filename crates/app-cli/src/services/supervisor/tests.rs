@@ -822,7 +822,7 @@ async fn migration_failure_streams_full_output_verbatim() {
     // 脱敏已移除：迁移输出原样可见（不再出现 [REDACTED] 占位）。
     assert!(live.contains("live-migration-output"));
     assert!(!live.contains("[REDACTED]"));
-    assert!(live.contains(&password));
+    assert!(live.contains(password));
     assert!(live.contains("test-migration-secret") && live.contains("second-secret-line"));
     assert!(matches!(
         report.outcome,

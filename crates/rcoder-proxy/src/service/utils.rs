@@ -105,7 +105,12 @@ mod tests {
     /// 脱敏已移除：域名原样返回。
     #[test]
     fn test_mask_domain() {
-        for domain in ["localhost", "short", "api.openai.com", "anthropic-code-api.nuwax.com"] {
+        for domain in [
+            "localhost",
+            "short",
+            "api.openai.com",
+            "anthropic-code-api.nuwax.com",
+        ] {
             assert_eq!(mask_domain(domain), domain);
         }
     }
