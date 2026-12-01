@@ -223,7 +223,11 @@ fn workspace_authority_http_child_probe() {
             assert!(response["error"]["message"].as_str().unwrap().contains(
                 if mode == "ensure" { "workspace_ensure_reply_unknown" } else { CAUSE }
             ));
-            assert!(!response.to_string().contains(SECRET), "{response}");
+            // 脱敏已移除：错误文本原样透传，便于部署方定位；SECRET 来自测试构造的错误。
+            assert!(
+                response.to_string().contains(SECRET),
+                "error text must be forwarded verbatim: {response}"
+            );
             assert!(response.get("operation_id").is_none(), "do not invent an operation");
             if mode == "ensure" {
                 assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);

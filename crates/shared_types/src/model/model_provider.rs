@@ -96,25 +96,11 @@ impl ModelProviderConfig {
         }
     }
 
-    /// 获取脱敏后的 API Key（只显示前4位和后4位）
-    /// 使用 char-based 切片避免 UTF-8 边界 panic
-    fn mask_api_key(&self) -> String {
-        let chars: Vec<char> = self.api_key.chars().collect();
-        if chars.len() > 8 {
-            let prefix: String = chars[..4].iter().collect();
-            let suffix: String = chars[chars.len() - 4..].iter().collect();
-            format!("{}***{}", prefix, suffix)
-        } else {
-            "***".to_string()
-        }
-    }
 }
 
-/// 实现 Display trait，方便日志打印（自动对 API Key 和 URL 进行脱敏）
+/// 实现 Display trait，方便日志打印（原样输出：日志只有部署方自己可见）
 impl fmt::Display for ModelProviderConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // 对 base_url 进行脱敏（使用 shared_types_grpc::mask_url）
-        let masked_base_url = shared_types_grpc::mask_url(&self.base_url);
 
         write!(
             f,
@@ -122,8 +108,8 @@ impl fmt::Display for ModelProviderConfig {
             self.id,
             self.name,
             self.default_model,
-            masked_base_url,
-            self.mask_api_key(),
+            self.base_url,
+            self.api_key,
             self.requires_openai_auth,
             self.api_protocol.as_deref().unwrap_or("None"),
             self.wire_api.as_deref().unwrap_or("None")
@@ -131,21 +117,17 @@ impl fmt::Display for ModelProviderConfig {
     }
 }
 
-/// 自定义 Debug trait，脱敏敏感信息（与 Display 保持一致的输出格式）
+/// 自定义 Debug trait（与 Display 保持一致的输出格式，原样输出）
 impl fmt::Debug for ModelProviderConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // 对 base_url 进行脱敏
-        let masked_base_url = shared_types_grpc::mask_url(&self.base_url);
-
-        // 使用与 Display 相同的脱敏格式
         write!(
             f,
             "ModelProviderConfig {{id: {}, name: {}, model: {}, base_url: {}, api_key: {}, requires_openai_auth: {}, api_protocol: {}, wire_api: {}}}",
             self.id,
             self.name,
             self.default_model,
-            masked_base_url,
-            self.mask_api_key(),
+            self.base_url,
+            self.api_key,
             self.requires_openai_auth,
             self.api_protocol.as_deref().unwrap_or("None"),
             self.wire_api.as_deref().unwrap_or("None")

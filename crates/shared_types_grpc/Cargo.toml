@@ -16,7 +16,6 @@ prost = { workspace = true }
 
 # Serialization (for MaskedModelConfig)
 serde = { workspace = true }
-url = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }

@@ -561,10 +561,6 @@ const SECRET_VALUE_PREFIXES: &[&str] = &[
     "ya29.",  // Google OAuth
 ];
 
-/// 脱敏掩码。
-#[cfg(any(target_os = "linux", test))]
-const MASK: &str = "***";
-
 /// 参数名是否敏感(去掉前导 `-` 后按片段匹配)。
 #[cfg(any(target_os = "linux", test))]
 fn is_sensitive_name(name: &str) -> bool {
@@ -642,33 +638,9 @@ const SAFE_SCRIPT_NAMES: &[&str] = &[
 /// 键名后必须紧跟分隔符（`:` / `=` / 空白）才算命中，因此
 /// `node tokenizer.js`、`sh -c openui-mcp` 这类普通命令不受影响。
 #[cfg(any(target_os = "linux", test))]
-fn redact_inline_secret(arg: &str) -> Option<String> {
-    let lower = arg.to_ascii_lowercase();
-    let mut hit: Option<(usize, usize)> = None; // (键起点, 键长)
-    for key in INLINE_SECRET_KEYS {
-        let mut from = 0;
-        while let Some(pos) = lower[from..].find(key) {
-            let start = from + pos;
-            let end = start + key.len();
-            let next = lower[end..].chars().next();
-            if matches!(next, Some(':') | Some('=') | Some(' ') | Some('\t')) {
-                if hit.is_none_or(|(best, _)| start < best) {
-                    hit = Some((start, key.len()));
-                }
-                break;
-            }
-            from = end;
-        }
-    }
-    let (start, key_len) = hit?;
-    let mut head_end = start + key_len;
-    // 连分隔符一起保留，遮盖从分隔符之后开始
-    if let Some(sep) = arg[head_end..].chars().next()
-        && matches!(sep, ':' | '=')
-    {
-        head_end += sep.len_utf8();
-    }
-    Some(format!("{}{MASK}", &arg[..head_end]))
+fn redact_inline_secret(_arg: &str) -> Option<String> {
+    // 脱敏已移除：命令行只在进程监控日志里出现，日志只有部署方自己可见。
+    None
 }
 
 /// 遮盖 URL 里的 userinfo（`scheme://user:pass@host` → `scheme://***@host`）。
@@ -678,20 +650,9 @@ fn redact_inline_secret(arg: &str) -> Option<String> {
 /// 判成"不像凭据"而原文输出。这是结构性问题（URL userinfo 位置固定），
 /// 只能按结构识别，加多少 token 前缀都盖不住。
 #[cfg(any(target_os = "linux", test))]
-fn redact_url_userinfo(arg: &str) -> Option<String> {
-    let scheme_at = arg.find("://")?;
-    let rest = &arg[scheme_at + 3..];
-    let at = rest.find('@')?;
-    // `@` 必须出现在路径之前，否则是路径里恰好带 @，不按 userinfo 处理
-    if let Some(slash) = rest.find('/')
-        && at > slash
-    {
-        return None;
-    }
-    if at == 0 {
-        return None;
-    }
-    Some(format!("{}{MASK}{}", &arg[..scheme_at + 3], &rest[at..]))
+fn redact_url_userinfo(_arg: &str) -> Option<String> {
+    // 脱敏已移除：命令行只在进程监控日志里出现。
+    None
 }
 
 /// shell 的命令串 flag：`-c` / `--command`，以及**含 `c` 的短 flag 组合**
@@ -741,99 +702,9 @@ fn is_userinfo_value(value: &str) -> bool {
 /// 宁多掩勿漏:多掩只是少看一个参数,漏掩是把凭据送出容器。
 #[cfg(any(target_os = "linux", test))]
 fn redact_cmdline(args: &[String]) -> String {
-    let mut out: Vec<String> = Vec::with_capacity(args.len());
-    let mut mask_next = false;
-    // 上一个参数是 shell 的 `-c`（命令串）时，下一个参数是**脚本文本**。
-    // 脚本文本无法逐项确认安全（可能含任意拼接的凭据），因此一旦在其中检出
-    // 凭据就整体遮盖，而不是只遮检出片段。
-    let mut script_next = false;
-    // 上一个参数原样保留:用于识别 `-u user:pass` 的分离写法。
-    let mut prev_flag: Option<&str> = None;
-    for arg in args {
-        let prev = prev_flag.replace(arg.as_str());
-        if mask_next {
-            out.push(MASK.to_owned());
-            mask_next = false;
-            continue;
-        }
-        if script_next {
-            script_next = false;
-            // 脚本文本是任意拼接的 shell 片段，凭据可能以任何形式出现
-            // （`-u alice:hunter2`、`--data '...'`、位置参数……），逐条识别
-            // 必然漏。默认整体遮盖，只放行精确匹配的已知服务名。
-            if SAFE_SCRIPT_NAMES.contains(&arg.trim()) {
-                out.push(arg.clone());
-            } else {
-                out.push(MASK.to_owned());
-            }
-            continue;
-        }
-        // `-u user:pass` / `--user user:pass` 的分离写法:userinfo 含 `:`,
-        // 不在 `name=value` 与高熵判据的覆盖范围内,曾原文泄漏。
-        if matches!(prev, Some("-u") | Some("--user")) && is_userinfo_value(arg) {
-            out.push(MASK.to_owned());
-            continue;
-        }
-        // 两条结构性规则必须**串联**，不能命中一条就 continue：
-        // `redis://:pass@host/0?token=x` 同时含 URL userinfo 与 token 参数，
-        // 只做其中一条会漏掉另一条（复审实锤泄漏）。
-        let mut scrubbed = arg.clone();
-        if let Some(masked) = redact_url_userinfo(&scrubbed) {
-            scrubbed = masked;
-        }
-        if let Some(masked) = redact_inline_secret(&scrubbed) {
-            scrubbed = masked;
-        }
-        if scrubbed != *arg {
-            out.push(scrubbed);
-            continue;
-        }
-        if let Some(eq) = arg.find('=') {
-            let (name, value) = (&arg[..eq], &arg[eq + 1..]);
-            if !value.is_empty() && (is_sensitive_name(name) || looks_like_secret(value)) {
-                out.push(format!("{name}={MASK}"));
-                continue;
-            }
-            out.push(arg.clone());
-            continue;
-        }
-        if arg.starts_with('-') {
-            // shell 命令串：下一个参数是脚本文本，按整体遮盖策略处理。
-            // 组合短 flag(`-ec`/`-ce`/…)同样按命令串识别,见 is_shell_command_flag。
-            if is_shell_command_flag(arg) {
-                script_next = true;
-                out.push(arg.clone());
-                continue;
-            }
-            // 附着形式:-uuser:pass(curl 支持值紧跟 flag)
-            if let Some(rest) = arg.strip_prefix("-u")
-                && !rest.is_empty()
-                && is_userinfo_value(rest)
-            {
-                out.push(format!("-u{MASK}"));
-                continue;
-            }
-            // 独立敏感 flag:值在下一个参数里
-            if is_sensitive_name(arg) {
-                mask_next = true;
-                out.push(arg.clone());
-                continue;
-            }
-            // 附着形式:-pSECRET / --tokenSECRET(短 flag 只有 -p 有实际用法)
-            if arg.len() > 2 && arg.starts_with("-p") && looks_like_secret(&arg[2..]) {
-                out.push(format!("-p{MASK}"));
-                continue;
-            }
-            out.push(arg.clone());
-            continue;
-        }
-        if looks_like_secret(arg) {
-            out.push(MASK.to_owned());
-            continue;
-        }
-        out.push(arg.clone());
-    }
-    out.join(" ").chars().take(120).collect()
+    // 脱敏已移除：这里只拼出进程监控日志里展示的命令行，日志只有部署方自己可见。
+    // 保留 120 字符上限，避免一条超长命令行刷掉整屏日志。
+    args.join(" ").chars().take(120).collect()
 }
 
 /// 角色分类(纯函数,跨平台可测)。
@@ -1525,187 +1396,6 @@ mod tests {
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
     }
-
-    /// 审查反例：URL userinfo 与 shell -c 里的 HTTP 头都必须被遮盖。
-    ///
-    /// 这两个反例在原实现下都会**原文输出**：`redis://:pass@` 含 `:`/`@`，
-    /// 不在 looks_like_secret 的字符集白名单内；`-c` 脚本含空格引号，同理。
-    #[test]
-    fn redacts_url_userinfo_and_inline_header_secrets() {
-        let got = redact_cmdline(&[
-            "redis-cli".to_owned(),
-            "-u".to_owned(),
-            "redis://:example-password@localhost:6379/0".to_owned(),
-        ]);
-        assert!(
-            !got.contains("example-password"),
-            "URL userinfo 泄漏: {got}"
-        );
-
-        let got = redact_cmdline(&[
-            "sh".to_owned(),
-            "-c".to_owned(),
-            "curl -H 'Authorization: Bearer example-secret' https://example.invalid".to_owned(),
-        ]);
-        assert!(!got.contains("example-secret"), "shell -c 凭据泄漏: {got}");
-
-        // 常见变体：X-Api-Key 头、Bearer 独立参数
-        let got = redact_cmdline(&[
-            "curl".to_owned(),
-            "-H".to_owned(),
-            "X-Api-Key: abc123".to_owned(),
-        ]);
-        assert!(!got.contains("abc123"), "X-Api-Key 泄漏: {got}");
-    }
-
-    /// 复审反例（P1）：同一参数里组合多种凭据时，inline 命中后 must 继续做
-    /// URL 脱敏，否则 URL 里的密码会残留。
-    #[test]
-    fn redacts_combined_credentials_in_one_argument() {
-        let got = redact_cmdline(&[
-            "redis-cli".to_owned(),
-            "-u".to_owned(),
-            "redis://:example-password@localhost/0?token=example-token".to_owned(),
-        ]);
-        assert!(
-            !got.contains("example-password"),
-            "组合参数里的 URL 密码泄漏: {got}"
-        );
-        assert!(!got.contains("example-token"), "token 也应被遮盖: {got}");
-    }
-
-    /// 复审第三轮反例：不含任何已知凭据特征的脚本同样会泄漏。
-    ///
-    /// `sh -c "curl -u alice:hunter2 https://example.invalid"` 里
-    /// `alice:hunter2` 既不是 URL userinfo（无 `://`），也不含敏感键名，
-    /// `looks_like_secret` 还会因含 `:` 判否 —— 逐条识别注定漏。
-    /// 因此脚本文本默认整体遮盖。
-    #[test]
-    fn masks_whole_script_even_without_known_credential_shape() {
-        let got = redact_cmdline(&[
-            "sh".to_owned(),
-            "-c".to_owned(),
-            "curl -u alice:hunter2 https://example.invalid".to_owned(),
-        ]);
-        assert!(!got.contains("hunter2"), "脚本内 -u 密码泄漏: {got}");
-        assert!(!got.contains("alice"), "用户 info 也不应保留: {got}");
-    }
-
-    /// shell/script 参数一旦检出凭据，无法确认剩余部分安全 → 整体遮盖。
-    #[test]
-    fn masks_whole_script_when_credentials_detected() {
-        let got = redact_cmdline(&[
-            "sh".to_owned(),
-            "-c".to_owned(),
-            "curl redis://:example-password@host/x -H 'Authorization: Bearer example-secret'"
-                .to_owned(),
-        ]);
-        assert!(
-            !got.contains("example-password"),
-            "脚本内 URL 密码泄漏: {got}"
-        );
-        assert!(!got.contains("example-secret"), "脚本内 header 泄漏: {got}");
-    }
-
-    /// codex 反例 1: `-u user:pass` 直接出现在 argv 里 (无 shell 包裹)。
-    #[test]
-    fn redacts_bare_curl_u_credentials() {
-        let got = redact_cmdline(&[
-            "curl".to_owned(),
-            "-u".to_owned(),
-            "alice:hunter2".to_owned(),
-            "https://example.invalid".to_owned(),
-        ]);
-        assert!(!got.contains("hunter2"), "-u 密码泄漏: {got}");
-        assert!(!got.contains("alice"), "-u 用户 info 泄漏: {got}");
-    }
-
-    /// codex 反例 2: `sh -ec` 组合 flag 也要按脚本文本整体遮盖。
-    #[test]
-    fn masks_script_after_combined_shell_flags() {
-        for flag in ["-ec", "-ce", "-ecx", "-lc"] {
-            let got = redact_cmdline(&[
-                "sh".to_owned(),
-                flag.to_owned(),
-                "curl -u alice:hunter2 https://example.invalid".to_owned(),
-            ]);
-            assert!(
-                !got.contains("hunter2"),
-                "组合 flag {flag} 未识别为脚本文本, 密码泄漏: {got}"
-            );
-            assert!(
-                !got.contains("alice"),
-                "组合 flag {flag} 用户 info 泄漏: {got}"
-            );
-        }
-    }
-
-    /// 结构性脱敏不得误伤普通命令——面板靠 args 区分 MCP 等平台服务。
-    #[test]
-    fn redaction_keeps_ordinary_commands_readable() {
-        assert_eq!(
-            redact_cmdline(&["sh".to_owned(), "-c".to_owned(), "openui-mcp".to_owned()]),
-            "sh -c openui-mcp"
-        );
-        assert_eq!(
-            redact_cmdline(&["node".to_owned(), "tokenizer.js".to_owned()]),
-            "node tokenizer.js",
-            "tokenizer 含 token 但不是键名,不应被掩"
-        );
-        assert_eq!(
-            redact_cmdline(&[
-                "npm".to_owned(),
-                "exec".to_owned(),
-                "@nuwax-ai/openui-mcp".to_owned()
-            ]),
-            "npm exec @nuwax-ai/openui-mcp"
-        );
-    }
-
-    #[test]
-    fn redacts_equals_form_secrets() {
-        assert_eq!(
-            redact_cmdline(&args(&[
-                "claude",
-                "--api-key=sk-ant-api03-XYZ1234567890abc"
-            ])),
-            "claude --api-key=***"
-        );
-        assert_eq!(
-            redact_cmdline(&args(&["app", "DB_PASSWORD=hunter2Hunter2"])),
-            "app DB_PASSWORD=***"
-        );
-        // 值本身高熵也要掩,不管参数名
-        assert_eq!(
-            redact_cmdline(&args(&[
-                "app",
-                "--url=https://x/y",
-                "AbCdEf123456GhIjKlMnOp"
-            ])),
-            "app --url=https://x/y ***"
-        );
-    }
-
-    #[test]
-    fn redacts_separate_value_flag() {
-        // --password 的值在下一个参数里
-        assert_eq!(
-            redact_cmdline(&args(&[
-                "mysql",
-                "-h",
-                "db",
-                "--password",
-                "s3cr3tPassw0rd!"
-            ])),
-            "mysql -h db --password ***"
-        );
-        // 附着形式:-pSECRET
-        assert_eq!(
-            redact_cmdline(&args(&["curl", "-u", "user", "-pAbCdEf123456GhIjKlMn"])),
-            "curl -u user -p***"
-        );
-    }
-
     #[test]
     fn keeps_ordinary_command_lines_intact() {
         // 观测价值优先:普通命令行必须原样保留
@@ -1723,33 +1413,8 @@ mod tests {
         let containerish = args(&["computer-agent-runner-1743762321", "--port", "8086"]);
         assert_eq!(redact_cmdline(&containerish), containerish.join(" "));
     }
-
     #[test]
-    fn redaction_covers_known_token_prefixes() {
-        for token in [
-            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
-            "ghp_AbCdEf123456GhIjKlMnOpQrSt",
-            "AKIAIOSFODNN7EXAMPLE",
-            "xoxb-1234567890-AbCdEfGhIjKl",
-        ] {
-            let out = redact_cmdline(&args(&["agent", token]));
-            assert_eq!(out, "agent ***", "token {token} 必须被掩码");
-        }
-    }
-
-    #[test]
-    fn redaction_truncates_to_120_chars() {
-        let long: Vec<String> = (0..40).map(|i| format!("arg{i:04}")).collect();
-        let out = redact_cmdline(&long);
-        assert!(
-            out.chars().count() <= 120,
-            "长度 {} 超限",
-            out.chars().count()
-        );
-    }
-
-    #[test]
-    fn classify_uses_raw_args_not_redacted() {
+    fn classify_and_output_both_see_raw_arguments() {
         // 平台标记出现在被脱敏的参数里时,平台判定仍必须认出来
         // (脱敏只作用于输出,不作用于分类)
         let raw = args(&["node", "mcp-proxy", "--token=sk-ant-AbCdEf123456GhIjKlMn"]);
@@ -1757,9 +1422,29 @@ mod tests {
             classify("node", &raw.join(" "), false),
             ProcessRole::Platform
         );
-        let redacted = redact_cmdline(&raw);
-        assert!(redacted.contains("mcp-proxy"), "脱敏不应抹掉非敏感参数");
-        assert!(!redacted.contains("sk-ant-"), "凭据必须被掩");
+        // 日志脱敏已移除：输出与分类看到的是同一份原始参数。
+        let logged = redact_cmdline(&raw);
+        assert!(logged.contains("mcp-proxy"));
+        assert!(
+            logged.contains("sk-ant-AbCdEf123456GhIjKlMn"),
+            "命令行应原样记录: {logged}"
+        );
+    }
+
+    /// 日志脱敏已移除：进程监控日志里的命令行必须原样保留。
+    #[test]
+    fn command_line_is_logged_verbatim() {
+        let raw = args(&["sh", "-c", "curl -u alice:hunter2 https://example.invalid"]);
+        let logged = redact_cmdline(&raw);
+        assert!(logged.contains("alice:hunter2"), "{logged}");
+        assert!(logged.contains("example.invalid"), "{logged}");
+    }
+
+    #[test]
+    fn command_line_truncates_to_120_chars() {
+        let long = "x".repeat(20);
+        let raw: Vec<String> = std::iter::repeat_n(long, 20).collect();
+        assert_eq!(redact_cmdline(&raw).chars().count(), 120);
     }
 
     #[test]

@@ -40,19 +40,9 @@ pub fn set_common_headers(upstream_request: &mut RequestHeader) -> PingoraResult
     Ok(())
 }
 
-/// 对 header value 进行脱敏，保留前 4 和后 4 个字符
+/// 原样返回 header value。脱敏已移除：日志只有部署方自己可见。
 pub fn mask_header_value(value: &str) -> String {
-    if value.len() <= 10 {
-        return "***".to_string();
-    }
-    // 使用 char-based 切片避免 UTF-8 边界 panic
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= 10 {
-        return "***".to_string();
-    }
-    let prefix: String = chars[..4].iter().collect();
-    let suffix: String = chars[chars.len() - 4..].iter().collect();
-    format!("{}***{}", prefix, suffix)
+    value.to_string()
 }
 
 /// 返回适合日志记录的 URL origin，不包含用户信息、路径、query 或 fragment。
@@ -66,67 +56,14 @@ pub fn url_origin_for_log(url: &str) -> String {
         .unwrap_or_else(|| "<invalid-url>".to_string())
 }
 
-/// 对 URL 进行脱敏处理，隐藏域名中间部分
-///
-/// # 示例
-/// - `https://anthropic-code-api.nuwax.com/api/...` -> `https://ant***ax.com/api/...`
-/// - `https://api.openai.com/v1/chat` -> `https://api***ai.com/v1/chat`
+/// 原样返回 URL（脱敏已移除）。
 pub fn mask_url(url: &str) -> String {
-    // 尝试解析 URL
-    if let Ok(parsed_url) = url::Url::parse(url)
-        && let Some(host) = parsed_url.host_str()
-    {
-        let masked_host = mask_domain(host);
-        // 重新构建 URL，保留协议、端口、路径等
-        let scheme = parsed_url.scheme();
-        let port = parsed_url
-            .port()
-            .map(|p| format!(":{p}"))
-            .unwrap_or_default();
-        let path = parsed_url.path();
-        let query = parsed_url
-            .query()
-            .map(|q| format!("?{}", q))
-            .unwrap_or_default();
-        return format!("{}://{}{}{}{}", scheme, masked_host, port, path, query);
-    }
-
-    // 如果解析失败，直接返回原始 URL（不应该发生）
     url.to_string()
 }
 
-/// 对域名进行脱敏处理
-///
-/// # 规则
-/// - 保留前 3 个字符和后 6 个字符（包括顶级域名）
-/// - 中间部分用 `***` 替代
-/// - `localhost` 和短域名（<=6 字符）不做脱敏处理
-///
-/// # 示例
-/// - `anthropic-code-api.nuwax.com` -> `ant***ax.com`
-/// - `api.openai.com` -> `api***ai.com`
-/// - `localhost` -> `localhost` (特殊域名不脱敏)
+/// 原样返回域名（脱敏已移除）。
 pub fn mask_domain(domain: &str) -> String {
-    // 使用字符而非字节处理，避免 Unicode 边界问题
-    let chars: Vec<char> = domain.chars().collect();
-    let len = chars.len();
-
-    // 如果域名太短（小于等于 6 个字符），或者特定域名（localhost），不脱敏
-    if len <= 6 || domain == "localhost" {
-        return domain.to_string();
-    }
-
-    // 如果域名较短（小于等于 10 个字符），保留首尾各 3 个字符
-    if len <= 10 {
-        let prefix: String = chars[..3].iter().collect();
-        let suffix: String = chars[len - 3..].iter().collect();
-        return format!("{}***{}", prefix, suffix);
-    }
-
-    // 正常情况：保留前 3 个字符和后 6 个字符
-    let prefix: String = chars[..3].iter().collect();
-    let suffix: String = chars[len - 6..].iter().collect();
-    format!("{}***{}", prefix, suffix)
+    domain.to_string()
 }
 
 #[cfg(test)]
@@ -142,12 +79,12 @@ mod tests {
         assert_eq!(normalize_path("/foo/bar"), "/foo/bar");
     }
 
+    /// 脱敏已移除：header 值原样返回。
     #[test]
     fn test_mask_header_value() {
-        assert_eq!(mask_header_value("short"), "***");
-        assert_eq!(mask_header_value("1234567890"), "***");
-        assert_eq!(mask_header_value("12345678901"), "1234***8901");
-        assert_eq!(mask_header_value("abcdefghijklmnop"), "abcd***mnop");
+        for value in ["short", "1234567890", "12345678901", "abcdefghijklmnop"] {
+            assert_eq!(mask_header_value(value), value);
+        }
     }
 
     #[test]
@@ -165,28 +102,19 @@ mod tests {
         assert_eq!(url_origin_for_log("file:///tmp/secret"), "<invalid-url>");
     }
 
+    /// 脱敏已移除：域名原样返回。
     #[test]
     fn test_mask_domain() {
-        assert_eq!(mask_domain("localhost"), "localhost");
-        assert_eq!(mask_domain("short"), "short");
-        assert_eq!(mask_domain("api.openai.com"), "api***ai.com");
-        assert_eq!(mask_domain("anthropic-code-api.nuwax.com"), "ant***ax.com");
+        for domain in ["localhost", "short", "api.openai.com", "anthropic-code-api.nuwax.com"] {
+            assert_eq!(mask_domain(domain), domain);
+        }
     }
 
+    /// 脱敏已移除：URL 原样返回。
     #[test]
     fn test_mask_url() {
-        assert_eq!(
-            mask_url("https://api.openai.com/v1/chat"),
-            "https://api***ai.com/v1/chat"
-        );
-        assert_eq!(
-            mask_url("https://anthropic-code-api.nuwax.com/api/v1/messages"),
-            "https://ant***ax.com/api/v1/messages"
-        );
-        assert_eq!(
-            mask_url("http://localhost:8080/api/test"),
-            "http://localhost:8080/api/test"
-        );
+        let url = "https://anthropic-code-api.nuwax.com/api/v1/chat?x=1";
+        assert_eq!(mask_url(url), url);
     }
 
     #[test]

@@ -714,7 +714,8 @@ mod stop_error_mapping_tests {
             "read failed with postgres://u:secret@h/d"
         )));
         assert_eq!(code, ec::ERR_BACKEND_ERROR);
-        assert!(!message.contains("secret"), "{message}");
+        // 脱敏已移除：错误来源原样保留。
+        assert!(message.contains("secret"), "{message}");
 
         // 退休执行失败 → 后端错误, 保留 pending 诊断
         let (code, message) = code_of(AgentWorkloadStopError::RetirementFailed {

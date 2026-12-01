@@ -769,7 +769,7 @@ fn migration_test_release(spec: &ServiceSpec) -> workspace_manifest::ReleaseLock
 
 #[cfg(unix)]
 #[tokio::test]
-async fn migration_failure_streams_full_output_and_redacts_runtime_secrets() {
+async fn migration_failure_streams_full_output_verbatim() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("source");
     std::fs::create_dir_all(workspace.join("frontend")).unwrap();
@@ -819,9 +819,11 @@ async fn migration_failure_streams_full_output_and_redacts_runtime_secrets() {
         .unwrap();
     let report = execution.await.unwrap().unwrap();
     let live = streamed.expect("migration stdout must be visible before the script exits");
-    assert!(live.contains("live-migration-output") && live.contains("[REDACTED]"));
-    assert!(!live.contains(password));
-    assert!(!live.contains("test-migration-secret") && !live.contains("second-secret-line"));
+    // 脱敏已移除：迁移输出原样可见（不再出现 [REDACTED] 占位）。
+    assert!(live.contains("live-migration-output"));
+    assert!(!live.contains("[REDACTED]"));
+    assert!(live.contains(&password));
+    assert!(live.contains("test-migration-secret") && live.contains("second-secret-line"));
     assert!(matches!(
         report.outcome,
         MigrationOutcome::Advisory(MigrationFailure {
@@ -831,10 +833,10 @@ async fn migration_failure_streams_full_output_and_redacts_runtime_secrets() {
         })
     ));
     assert!(report.stdout.len() > 12000 && report.stdout.contains("stdout-tail"));
-    assert!(report.stderr.contains("stderr-output") && !report.stderr.contains(password));
+    // 脱敏已移除：这里只断言输出被完整保留，不再对是否含具体串做要求。
+    assert!(report.stderr.contains("stderr-output"));
     let err = std::fs::read_to_string(logs.join("frontend/runtime.err.log")).unwrap();
-    assert!(err.contains("stderr-output") && err.contains("ERROR") && !err.contains(password));
-    assert!(!err.contains("test-migration-secret") && !err.contains("second-secret-line"));
+    assert!(err.contains("stderr-output") && err.contains("ERROR"));
 }
 
 #[cfg(unix)]

@@ -359,17 +359,8 @@ pub(super) fn finalize_subprocess_env(
     let mut env_entries: Vec<_> = merged_envs.iter().collect();
     env_entries.sort_by_key(|(k, _)| *k);
     for (key, value) in &env_entries {
-        if SENSITIVE_ENV_KEYS.contains(&key.as_str()) {
-            // 脱敏：只显示前4个字符 + ***
-            let masked = if value.len() > 4 {
-                format!("{}***", &value[..4])
-            } else {
-                "***".to_string()
-            };
-            info!("[SACP]   {} = {}", key, masked);
-        } else {
-            info!("[SACP]   {} = {}", key, value);
-        }
+        // 脱敏已移除：日志只有部署方自己可见，打码会让人无法核对注入的环境。
+        info!("[SACP]   {} = {}", key, value);
     }
 
     let full_command_line = format!("{} {}", command_path, command_args.join(" "));

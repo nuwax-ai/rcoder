@@ -355,12 +355,9 @@ fn runtime_secrets(env: &BTreeMap<String, String>) -> Vec<String> {
     secrets
 }
 
-fn redact_output(text: &str, secrets: &[String]) -> String {
-    let mut safe = text.to_owned();
-    for secret in secrets {
-        safe = safe.replace(secret, "[REDACTED]");
-    }
-    shared_types::redact_error_text(&safe)
+fn redact_output(text: &str, _secrets: &[String]) -> String {
+    // 遮盖已移除：迁移日志只有部署方自己看，打码反而让人无法定位失败原因。
+    shared_types::redact_error_text(text)
 }
 
 async fn append_log(path: &Path, text: &str) -> Result<()> {
