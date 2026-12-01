@@ -26,17 +26,31 @@ pub(super) struct Options {
     pub identifiers: BTreeSet<String>,
 }
 
+/// 去掉首尾空白与空项。给了值却一个不剩是错的，直接拒绝：两个筛选字段的空集合都表示
+/// "不限制"，把点名的一组悄悄归一化成空，一次点名重启就成了全部工作负载。
+fn non_blank_list(raw: &[String], field: &str) -> Result<Vec<String>, String> {
+    let items: Vec<String> = raw
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if items.is_empty() && !raw.is_empty() {
+        return Err(format!("{field} was given but contains no non-blank value"));
+    }
+    Ok(items)
+}
+
 impl Options {
     pub(super) fn from_request(request: &RestartAllPodsRequest) -> Result<Self, String> {
-        let families = if request.service_types.is_empty() {
+        let service_types = non_blank_list(&request.service_types, "service_types")?;
+        let families = if service_types.is_empty() {
             DEFAULT_FAMILIES.to_vec()
         } else {
-            request
-                .service_types
+            service_types
                 .iter()
                 .map(|raw| {
-                    raw.trim()
-                        .parse::<ServiceType>()
+                    raw.parse::<ServiceType>()
                         .map(|family| family.family_representative())
                         .map_err(|_| format!("unknown service type {raw:?} in service_types"))
                 })
@@ -46,12 +60,8 @@ impl Options {
             only_drifted: request.only_drifted,
             families,
             limit: (request.limit > 0).then_some(request.limit),
-            identifiers: request
-                .identifiers
-                .iter()
-                .map(|identifier| identifier.trim())
-                .filter(|identifier| !identifier.is_empty())
-                .map(ToOwned::to_owned)
+            identifiers: non_blank_list(&request.identifiers, "identifiers")?
+                .into_iter()
                 .collect(),
         })
     }

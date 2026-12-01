@@ -6,7 +6,9 @@ use container_runtime_api::ManagedWorkload;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-/// JSON 布尔、`true`/`false`、`1`/`0` 都接受；空值按默认的 `true`。
+/// JSON 布尔、`true`/`false`、整数（非零为真）都接受；空值按默认的 `true`。
+///
+/// 数字只认整数：`0.5`、`1.0` 这类读不出真假的值一律拒绝，不当成 `false`——对 `dry_run` 来说那就是执行。
 fn flexible_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -16,7 +18,14 @@ where
         None | Some(serde_json::Value::Null) => Ok(true),
         Some(serde_json::Value::Bool(value)) => Ok(value),
         Some(serde_json::Value::Number(number)) => {
-            Ok(number.as_i64().is_some_and(|number| number != 0))
+            // 非负整数按 u64 存，负数按 i64 存；浮点两种都取不出来。
+            number
+                .as_u64()
+                .map(|number| number != 0)
+                .or_else(|| number.as_i64().map(|number| number != 0))
+                .ok_or_else(|| {
+                    serde::de::Error::custom(format!("expected true or false, got {number}"))
+                })
         }
         Some(serde_json::Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
             "" | "true" | "1" | "yes" => Ok(true),
@@ -29,7 +38,10 @@ where
     }
 }
 
-/// 字符串数组；单个字符串按逗号拆开（query 里只能传字符串）。
+/// 字符串数组；单个字符串按逗号拆开（query 里只能传字符串）。空串等于没有给值。
+///
+/// 拆出来的空白项原样留着：给了值却一个非空项都没有，要由 [`Options::from_request`](super::Options::from_request)
+/// 拒绝——在这里悄悄丢掉的话，一个筛选条件会变成"不限制"。
 fn flexible_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -46,10 +58,10 @@ where
                 ))),
             })
             .collect::<Result<Vec<_>, _>>()?,
+        Some(serde_json::Value::String(text)) if text.is_empty() => Vec::new(),
         Some(serde_json::Value::String(text)) => text
             .split(',')
             .map(str::trim)
-            .filter(|item| !item.is_empty())
             .map(ToOwned::to_owned)
             .collect(),
         Some(_) => return Err(serde::de::Error::custom("expected a list of strings")),
@@ -81,19 +93,21 @@ where
 /// 批量重启请求。全部字段可省略；不带任何参数调用等于只看计划。
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RestartAllPodsRequest {
-    /// 只出计划、不重启任何容器；默认 true
+    /// 只出计划、不重启任何容器；默认 true。接受 JSON 布尔、`true`/`false`、整数（非零为真），
+    /// 其它值（如 `0.5`）按 400 拒绝
     #[serde(default = "default_true", deserialize_with = "flexible_bool")]
     pub dry_run: bool,
-    /// 只处理镜像与当前配置不一致的工作负载；默认 true
+    /// 只处理镜像与当前配置不一致的工作负载；默认 true。取值规则同 `dry_run`
     #[serde(default = "default_true", deserialize_with = "flexible_bool")]
     pub only_drifted: bool,
-    /// 处理范围（服务类型名）；空表示 computer-agent-runner 与 userapp-builder
+    /// 处理范围（服务类型名）；空表示 computer-agent-runner 与 userapp-builder。给了值却全是空白按 400 拒绝
     #[serde(default, deserialize_with = "flexible_string_list")]
     pub service_types: Vec<String>,
     /// 本次最多重启几个工作负载；0 表示不限
     #[serde(default, deserialize_with = "flexible_usize")]
     pub limit: usize,
-    /// 只处理这些标识（computer 族为 user_id，userapp-builder 为 app_id）；空表示不过滤
+    /// 只处理这些标识（computer 族为 user_id，userapp-builder 为 app_id）；空表示不过滤。
+    /// 给了值却全是空白按 400 拒绝——空集合等于不限制，不能让一次点名变成全部
     #[serde(default, deserialize_with = "flexible_string_list")]
     pub identifiers: Vec<String>,
 }

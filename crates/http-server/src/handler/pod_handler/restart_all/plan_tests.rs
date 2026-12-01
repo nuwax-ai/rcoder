@@ -402,3 +402,127 @@ fn request_fields_accept_json_values_and_query_strings() {
         "{error}"
     );
 }
+
+/// 布尔字段只认整数：`0.5`、`1.0` 这类数读不出真假，不能当成 `false`——对 `dry_run` 来说那就是执行。
+#[test]
+fn boolean_fields_reject_numbers_that_are_not_integers() {
+    let parse = |field: &str, value: serde_json::Value| {
+        serde_json::from_value::<RestartAllPodsRequest>(serde_json::json!({ (field): value }))
+    };
+    for value in [
+        serde_json::json!(0.5),
+        serde_json::json!(1.0),
+        serde_json::json!(-0.5),
+        serde_json::json!(1e2),
+    ] {
+        for field in ["dry_run", "only_drifted"] {
+            let error = parse(field, value.clone())
+                .err()
+                .unwrap_or_else(|| panic!("{field}: {value} must be rejected"));
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("expected true or false, got {value}")),
+                "{field}: {error}"
+            );
+        }
+    }
+
+    for (value, expected) in [
+        (serde_json::json!(0), false),
+        (serde_json::json!(1), true),
+        (serde_json::json!(2), true),
+        (serde_json::json!(-1), true),
+        (serde_json::json!(u64::MAX), true),
+    ] {
+        let request = parse("dry_run", value.clone()).unwrap();
+        assert_eq!(request.dry_run, expected, "{value}");
+        assert!(request.only_drifted, "别的字段不受影响");
+        let request = parse("only_drifted", value.clone()).unwrap();
+        assert_eq!(request.only_drifted, expected, "{value}");
+    }
+}
+
+/// 点名了一组标识、却一个非空的都没有：必须拒绝。空集合等于不限制，悄悄丢掉空白项之后，
+/// 一次点名重启会被放大成全部工作负载。
+#[test]
+fn a_filter_that_is_given_but_blank_is_rejected_rather_than_dropped() {
+    const IDENTIFIERS: &str = "identifiers was given but contains no non-blank value";
+    for identifiers in [
+        serde_json::json!([" "]),
+        serde_json::json!([" ", "\t", ""]),
+        serde_json::json!(" , "),
+        serde_json::json!(",,"),
+    ] {
+        let request = serde_json::from_value::<RestartAllPodsRequest>(serde_json::json!({
+            "identifiers": identifiers
+        }))
+        .unwrap();
+        assert_eq!(
+            Options::from_request(&request).err().as_deref(),
+            Some(IDENTIFIERS),
+            "{identifiers:?}"
+        );
+    }
+    // 直接构造的请求（不经反序列化）同样拦下。
+    let request = RestartAllPodsRequest {
+        identifiers: vec![" ".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        Options::from_request(&request).err().as_deref(),
+        Some(IDENTIFIERS)
+    );
+
+    // 混着非空标识的：空白项照旧丢掉。
+    let request = RestartAllPodsRequest {
+        identifiers: vec!["7".into(), "  ".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        parse_options(&request)
+            .identifiers
+            .into_iter()
+            .collect::<Vec<_>>(),
+        ["7"]
+    );
+
+    // 没给值、空串、空数组：都是"不限制"，照旧。
+    for absent in [
+        serde_json::json!({}),
+        serde_json::json!({"identifiers": null}),
+        serde_json::json!({"identifiers": ""}),
+        serde_json::json!({"identifiers": []}),
+    ] {
+        let request = serde_json::from_value::<RestartAllPodsRequest>(absent.clone()).unwrap();
+        assert!(parse_options(&request).identifiers.is_empty(), "{absent}");
+    }
+
+    // 范围筛选是同一条规则。
+    const SERVICE_TYPES: &str = "service_types was given but contains no non-blank value";
+    for service_types in [serde_json::json!([" "]), serde_json::json!(" , ")] {
+        let request = serde_json::from_value::<RestartAllPodsRequest>(serde_json::json!({
+            "service_types": service_types
+        }))
+        .unwrap();
+        assert_eq!(
+            Options::from_request(&request).err().as_deref(),
+            Some(SERVICE_TYPES),
+            "{service_types:?}"
+        );
+    }
+    for absent in [
+        serde_json::json!({}),
+        serde_json::json!({"service_types": ""}),
+    ] {
+        let request = serde_json::from_value::<RestartAllPodsRequest>(absent.clone()).unwrap();
+        assert_eq!(
+            parse_options(&request).families,
+            [
+                ServiceType::ComputerAgentRunner,
+                ServiceType::UserappBuilder
+            ],
+            "{absent}"
+        );
+    }
+}

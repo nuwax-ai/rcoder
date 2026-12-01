@@ -317,7 +317,9 @@ impl Fixture {
         &self,
         request: &RestartAllPodsRequest,
     ) -> Result<RestartAllPodsResponse, AppError> {
-        let options = Options::from_request(request).unwrap();
+        // 与 handler 同一口径：选项不合法就是 400，发生在读清单之前。
+        let options =
+            Options::from_request(request).map_err(|message| AppError::bad_request(&message))?;
         execute::run(
             self.state.clone(),
             request.dry_run,
@@ -735,6 +737,37 @@ async fn identifiers_narrow_the_batch_and_gaps_in_identity_skip_the_workload() {
 }
 
 #[tokio::test]
+async fn a_blank_identifier_filter_never_widens_into_a_full_restart() {
+    let fixture = Fixture::new(vec![
+        drifted_computer(USER, "2026-11-01T00:00:00Z"),
+        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
+    ])
+    .await;
+
+    // 点名了一组标识，却一个非空的都没有：归一化成空集合等于"不限制"，
+    // 一次点名重启会被放大成全部——必须在读清单之前拒绝。
+    let error = fixture
+        .run(&RestartAllPodsRequest {
+            dry_run: false,
+            identifiers: vec![" ".into()],
+            ..Default::default()
+        })
+        .await
+        .expect_err("a blank filter is rejected");
+    assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+    assert!(fixture.restarter.requests().is_empty());
+    assert_eq!(
+        fixture.runtime.listings(),
+        0,
+        "nothing is listed for an invalid request"
+    );
+
+    // 真的没给值：照常是全部 drifted 工作负载。
+    let response = fixture.execute().await.unwrap();
+    assert_eq!(response.summary.restarted, 2);
+}
+
+#[tokio::test]
 async fn verification_reports_a_missing_workload() {
     let fixture = Fixture::new(vec![
         drifted_computer(USER, "2026-11-01T00:00:00Z"),
@@ -890,6 +923,32 @@ async fn invalid_requests_are_rejected_before_anything_is_listed() {
             "?identifiers=7&identifiers",
             "{\"limit\": \"many\"}",
             "non-negative integer",
+        ),
+        ("", r#"{"dry_run": 0.5}"#, "expected true or false, got 0.5"),
+        (
+            "",
+            r#"{"only_drifted": 1.0}"#,
+            "expected true or false, got 1.0",
+        ),
+        (
+            "",
+            r#"{"identifiers": [" "]}"#,
+            "identifiers was given but contains no non-blank value",
+        ),
+        (
+            "?identifiers=%20",
+            "",
+            "identifiers was given but contains no non-blank value",
+        ),
+        (
+            "?identifiers=,%20,",
+            r#"{"dry_run": false}"#,
+            "identifiers was given but contains no non-blank value",
+        ),
+        (
+            "",
+            r#"{"service_types": " , "}"#,
+            "service_types was given but contains no non-blank value",
         ),
     ] {
         let (status, body) = call(
