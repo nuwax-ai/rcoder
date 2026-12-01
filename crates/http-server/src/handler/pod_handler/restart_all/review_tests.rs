@@ -14,6 +14,7 @@ use super::review::{Stale, verify};
 fn workload() -> ManagedWorkload {
     ManagedWorkload {
         name: "rcoder-computer-agent-runner-7".into(),
+        uid: "uid-7".into(),
         service_type: ServiceType::ComputerAgentRunner,
         identifier: "7".into(),
         replicas: 1,
@@ -86,6 +87,36 @@ fn an_aligned_workload_is_skipped_only_when_only_drifted() {
     assert_eq!(verify(&planned, Some(&aligned), false), Ok(()));
 }
 
+/// 删掉重建的同名工作负载：身份、运行状态、镜像、limits 都和计划一样，只有 UID 不同。
+#[test]
+fn a_recreated_workload_is_left_alone_whatever_only_drifted_is() {
+    let planned = workload();
+    let mut recreated = planned.clone();
+    recreated.uid = "uid-after-recreation".into();
+    assert_eq!(
+        verify(&planned, Some(&recreated), true),
+        Err(Stale::Recreated)
+    );
+    assert_eq!(
+        verify(&planned, Some(&recreated), false),
+        Err(Stale::Recreated)
+    );
+
+    // 重建之后的那个已经缩容、已对齐或改了 limits：报那一条，比"重建过"更能说明下一步。
+    let mut stopped = recreated.clone();
+    stopped.replicas = 0;
+    assert_eq!(verify(&planned, Some(&stopped), true), Err(Stale::Stopped));
+    let mut aligned = recreated.clone();
+    aligned.image = aligned.desired_image.clone();
+    assert_eq!(verify(&planned, Some(&aligned), true), Err(Stale::Aligned));
+    let mut resized = recreated;
+    resized.limits.insert("memory".to_string(), "4Gi".into());
+    assert_eq!(
+        verify(&planned, Some(&resized), true),
+        Err(Stale::LimitsChanged)
+    );
+}
+
 #[test]
 fn changed_limits_invalidate_the_rehearsed_resource_limits() {
     let planned = workload();
@@ -125,6 +156,7 @@ fn every_stale_state_has_its_own_action_and_reason() {
         Stale::Stopped,
         Stale::Aligned,
         Stale::LimitsChanged,
+        Stale::Recreated,
     ]
     .into_iter()
     .map(Stale::describe)
@@ -151,6 +183,10 @@ fn every_stale_state_has_its_own_action_and_reason() {
             (
                 ACTION_SKIP_CHANGED,
                 "the limits changed after the plan was made; run again to restart it with its current limits".to_string()
+            ),
+            (
+                ACTION_SKIP_CHANGED,
+                "the workload was recreated after the plan was made; run again to restart the current instance".to_string()
             ),
         ]
     );

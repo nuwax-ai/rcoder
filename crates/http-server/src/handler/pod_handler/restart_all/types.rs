@@ -167,7 +167,7 @@ pub struct RestartAllPodsItem {
     /// skip_not_selected（不在 identifiers 里）、skip_stopped（已缩容到 0）、
     /// skip_spec_unverifiable（无法保证 limits 不变）、skip_limit（超出本次数量）、
     /// skip_invalid（身份信息不完整）、skip_gone（动手之前复核时工作负载已经不在）、
-    /// skip_changed（动手之前复核时现场与计划对不上：换了身份或改了 limits）。
+    /// skip_changed（动手之前复核时现场与计划对不上：换了身份、改了 limits，或者被删掉重建过）。
     /// skip_aligned / skip_stopped 也可能出自动手之前的复核，原因写在 `reason` 里；
     /// 因复核被叫停的条目，`running` / `current_image` / `drifted` / `limits` 写的是复核时的现场
     pub action: String,

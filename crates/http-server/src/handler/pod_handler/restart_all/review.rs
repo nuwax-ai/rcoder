@@ -5,6 +5,9 @@
 //! 计划里的资源限制是照着旧实例反推并预演过的，照着它停旧建新，停掉的是新实例，建回去的是旧规格。
 //! 所以每个工作负载在拿到独占准入之后、停旧实例之前重读一次：对不上就不动它，留给下一次调用。
 //!
+//! "对不上"认的是同一个实例：身份环境变量、运行状态、镜像、limits 之外还比对象的 UID——删掉重建的
+//! 同名工作负载这些都可以原样不变，只有 UID 认得出它已经不是计划里的那一个。
+//!
 //! 复核要在独占准入之下做才有意义：会重建这个工作负载的常规操作（ensure、chat、单个重启、闲置回收、
 //! 另一次批量重启）都要先拿同一个工作负载的准入，读到的现场就是接下来要停的那个。RBD 迁移编排不拿
 //! 这把准入，与它并发时这次重启可能按失败报。读不到现场也不停：宁可不重启这一个。
@@ -37,6 +40,8 @@ pub(super) enum Stale {
     Aligned,
     /// limits 与计划时不一样，计划里预演过的资源限制不再适用。
     LimitsChanged,
+    /// 同名的工作负载被删掉重建过（UID 变了），身份、运行状态、镜像和 limits 都还能对上。
+    Recreated,
 }
 
 /// 计划时的快照与独占准入之下重读到的现场对不对得上。
@@ -62,6 +67,11 @@ pub(super) fn verify(
     }
     if !resource_maps_equal(&current.limits, &planned.limits) {
         return Err(Stale::LimitsChanged);
+    }
+    // 物理身份放在最后比：重建之后的那个若已缩容、已对齐或改了 limits，报那一条更准确，
+    // 也更说明下一步（不用重跑）。其余都对得上时，计划里的这个实例确实已经不在了。
+    if current.uid != planned.uid {
+        return Err(Stale::Recreated);
     }
     Ok(())
 }
@@ -92,6 +102,11 @@ impl Stale {
             Stale::LimitsChanged => (
                 ACTION_SKIP_CHANGED,
                 "the limits changed after the plan was made; run again to restart it with its current limits"
+                    .to_string(),
+            ),
+            Stale::Recreated => (
+                ACTION_SKIP_CHANGED,
+                "the workload was recreated after the plan was made; run again to restart the current instance"
                     .to_string(),
             ),
         }

@@ -430,6 +430,7 @@ struct WorkloadSpec {
 fn workload(spec: WorkloadSpec) -> ManagedWorkload {
     ManagedWorkload {
         name: format!("{}-{}", spec.service_type, spec.identifier),
+        uid: format!("uid-{}-{}", spec.service_type, spec.identifier),
         service_type: spec.service_type,
         identifier: spec.identifier.to_string(),
         replicas: spec.replicas,
@@ -935,6 +936,24 @@ async fn a_builder_changed_after_the_plan_is_left_to_the_next_call() {
         skipped.reason.as_deref(),
         Some(
             "the limits changed after the plan was made; run again to restart it with its current limits"
+        )
+    );
+    assert!(fixture.restarter.builders().is_empty());
+
+    // 删掉重建过：身份、规格、镜像都没变，也不是计划里的那一个了
+    let fixture = Fixture::new(vec![drifted_builder()]).await;
+    fixture
+        .runtime
+        .change_workload_after_next_listing(APP, |workload| {
+            workload.uid = "uid-after-recreation".into();
+        });
+    let response = fixture.execute().await.unwrap();
+    let skipped = item(&response, APP);
+    assert_eq!(skipped.action, execute::ACTION_SKIP_CHANGED);
+    assert_eq!(
+        skipped.reason.as_deref(),
+        Some(
+            "the workload was recreated after the plan was made; run again to restart the current instance"
         )
     );
     assert!(fixture.restarter.builders().is_empty());

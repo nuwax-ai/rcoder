@@ -46,6 +46,7 @@ fn runner(name: &str) -> serde_json::Value {
         "apiVersion": "apps/v1", "kind": "StatefulSet",
         "metadata": {
             "name": name,
+            "uid": format!("uid-{name}"),
             "creationTimestamp": "2026-11-01T02:03:04Z",
             "labels": {
                 "app.kubernetes.io/managed-by": "rcoder-runtime",
@@ -104,6 +105,7 @@ fn statefulset_maps_to_the_agent_container_template() {
     );
 
     assert_eq!(workload.name, "rcoder-computer-agent-runner-7");
+    assert_eq!(workload.uid, "uid-rcoder-computer-agent-runner-7");
     assert_eq!(workload.service_type, ServiceType::ComputerAgentRunner);
     assert_eq!(workload.identifier, "7");
     assert_eq!((workload.replicas, workload.ready_replicas), (1, 1));
@@ -134,6 +136,28 @@ fn statefulset_maps_to_the_agent_container_template() {
         workload.created_at,
         Some("2026-11-01T02:03:04Z".parse::<DateTime<Utc>>().unwrap())
     );
+}
+
+#[test]
+fn a_recreated_statefulset_is_told_apart_by_uid() {
+    // 删掉重建的同名对象：名字、身份、镜像、规格、创建时间全都一样，只有 UID 不同。
+    let mut recreated = runner("rcoder-computer-agent-runner-7");
+    recreated["metadata"]["uid"] = serde_json::json!("uid-after-recreation");
+    let convert = |json: serde_json::Value| {
+        workload_from_statefulset(
+            &statefulset(json),
+            ServiceType::ComputerAgentRunner,
+            "7",
+            "registry/runner:0.1.495".into(),
+        )
+    };
+    let before = convert(runner("rcoder-computer-agent-runner-7"));
+    let after = convert(recreated);
+
+    assert_ne!(before, after);
+    let mut same_except_uid = after.clone();
+    same_except_uid.uid = before.uid.clone();
+    assert_eq!(same_except_uid, before);
 }
 
 #[test]

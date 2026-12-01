@@ -1,7 +1,7 @@
 //! 受管 agent 工作负载清单与规格保留预演（`/computer/pod/restart-all` 的 K8s 侧）。
 //!
 //! 清单按标签 `app.kubernetes.io/managed-by=rcoder-runtime` 列 StatefulSet（含已缩容到
-//! 0 的），读模板里 agent 容器的镜像、limits/requests 与身份环境变量。预演用创建路径的
+//! 0 的），读对象的 UID、模板里 agent 容器的镜像、limits/requests 与身份环境变量。预演用创建路径的
 //! 同一个正向函数（[`KubernetesRuntime::build_resource_requirements`]），保证批量重启
 //! 传入的资源限制能原样保留 limits。
 
@@ -141,6 +141,7 @@ fn workload_from_statefulset(
         .unwrap_or_default();
     ManagedWorkload {
         name: sts.metadata.name.clone().unwrap_or_default(),
+        uid: sts.metadata.uid.clone().unwrap_or_default(),
         service_type,
         identifier: identifier.to_string(),
         replicas: sts

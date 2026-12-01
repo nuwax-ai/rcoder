@@ -23,6 +23,9 @@ pub const IDENTITY_ENV_KEYS: [&str; 5] = [
 pub struct ManagedWorkload {
     /// 工作负载名（K8s：StatefulSet 名）。
     pub name: String,
+    /// 对象的 UID（K8s：`metadata.uid`）。删掉重建的同名对象是一个新的 UID；
+    /// 名字、身份和规格都可以原样不变，只有它能认出"换了实例"。
+    pub uid: String,
     /// 容器族代表值（`rcoder.io/service-type` 标签）。
     pub service_type: ServiceType,
     /// `rcoder.io/identifier` 标签。
@@ -134,6 +137,7 @@ mod tests {
     fn workload(image: &str, desired: &str, replicas: i32) -> ManagedWorkload {
         ManagedWorkload {
             name: "runner".into(),
+            uid: "uid-runner".into(),
             service_type: ServiceType::ComputerAgentRunner,
             identifier: "7".into(),
             replicas,

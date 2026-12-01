@@ -20,6 +20,7 @@ fn workload(
 ) -> ManagedWorkload {
     ManagedWorkload {
         name: name.into(),
+        uid: format!("uid-{name}"),
         service_type,
         identifier: identifier.into(),
         replicas: 1,

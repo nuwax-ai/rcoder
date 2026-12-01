@@ -131,6 +131,27 @@ async fn a_workload_replaced_by_another_identity_after_the_plan_is_left_alone() 
     .await;
 }
 
+/// 计划之后这个工作负载被删掉重建过：身份、运行状态、镜像、limits 都和计划一样，只有 UID 不同。
+/// 计划里的那个实例已经不在了，不照着它停现在这个；下一次调用按新清单来。
+#[tokio::test]
+async fn a_workload_recreated_after_the_plan_is_left_to_the_next_call() {
+    let fixture = real_path_fixture().await;
+    fixture
+        .inventory
+        .change_workload_after_next_listing(USER, |workload| {
+            workload.uid = "uid-after-recreation".into();
+        });
+
+    let item = assert_declined(
+        &fixture,
+        execute::ACTION_SKIP_CHANGED,
+        "the workload was recreated after the plan was made; run again to restart the current instance",
+    )
+    .await;
+    assert_eq!(item["running"], true, "{item}");
+    assert_eq!(item["drifted"], true, "{item}");
+}
+
 #[tokio::test]
 async fn a_workload_scaled_to_zero_after_the_plan_is_left_alone() {
     let fixture = real_path_fixture().await;
