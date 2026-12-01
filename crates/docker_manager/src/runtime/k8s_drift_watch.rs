@@ -6,6 +6,10 @@
 //! 有界触发一次受控镜像对齐。观察到旧镜像自行恢复服务（Running）时不做
 //! 任何事；外部/钉住镜像保留；同一 app 冷却期内不重复尝试；对齐后仍失败
 //! 只记录，不循环改模板。
+//!
+//! 对齐的依据必须来自当前模板：拉取失败的业务容器镜像与 Deployment 模板里
+//! 的镜像一致才动手。滚动发布到一半时，旧 ReplicaSet 的 Pod 挂在同一个
+//! Deployment UID 下按旧镜像失败，那不是当前模板拉不动，不能拿它去改模板。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -60,6 +64,17 @@ fn pod_app_id(pod: &Pod) -> Option<String> {
         .and_then(|labels| labels.get(&format!("{RCODER_LABEL_PREFIX}/app-id")))
         .filter(|id| !id.is_empty())
         .cloned()
+}
+
+/// Pod 业务容器声明的镜像。容器镜像在 Pod 上不可变，它等于 Pod 创建那一刻
+/// 模板里的镜像。
+fn pod_app_image(pod: &Pod) -> Option<&str> {
+    pod.spec
+        .as_ref()?
+        .containers
+        .iter()
+        .find(|container| container.name == APP_CONTAINER_NAME)
+        .and_then(|container| container.image.as_deref())
 }
 
 /// 启动漂移观察任务。返回句柄由调用方并入后台任务治理。
@@ -240,44 +255,6 @@ async fn recover_drifted_app(
         );
         return Ok(RecoveryOutcome::Skipped);
     }
-    // 写前复查触发 Pod（第八轮复审 P1）：重新读取触发 pod——业务容器必须
-    // **此刻仍**拉取失败（窗口期间自愈/被人工修复则不对齐），且其 owner
-    // UID 与当前 deployment 一致（换代后旧触发不作数）。
-    if !triggering_pod_name.is_empty() {
-        let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
-        match pods.get(triggering_pod_name).await {
-            Ok(current) => {
-                // owner 链是 Pod → ReplicaSet → Deployment（实测修正：直接比
-                // pod owner 与 Deployment uid 必然不匹配，会把所有对齐挡掉）。
-                let owner_matches =
-                    match resolve_owner_uid(client.clone(), namespace, &current).await {
-                        Some(owner_uid) => {
-                            deployment.metadata.uid.as_deref() == Some(owner_uid.as_str())
-                        }
-                        None => false,
-                    };
-                if !owner_matches || !is_image_pull_failure(&current) {
-                    tracing::info!(
-                        app = %app_id,
-                        pod = triggering_pod_name,
-                        owner_matches,
-                        "[IMAGE_DRIFT_WATCH] trigger pod no longer valid; skipping alignment"
-                    );
-                    return Ok(RecoveryOutcome::Skipped);
-                }
-            }
-            Err(error) => {
-                // 触发 pod 已消失（删除/重建）→ 证据失效，本轮不对齐。
-                tracing::info!(
-                    app = %app_id,
-                    pod = triggering_pod_name,
-                    %error,
-                    "[IMAGE_DRIFT_WATCH] trigger pod unreadable; skipping alignment"
-                );
-                return Ok(RecoveryOutcome::Skipped);
-            }
-        }
-    }
     let managed = deployment
         .metadata
         .labels
@@ -322,6 +299,50 @@ async fn recover_drifted_app(
             "[IMAGE_DRIFT_WATCH] template image is not platform-managed; kept"
         );
         return Ok(RecoveryOutcome::Skipped);
+    }
+    // 写前复查触发 Pod：三件事都成立才是「当前模板拉不动」的证据。
+    // - owner 链仍指向当前 deployment（第八轮复审 P1）：换代后旧触发不作数。
+    // - 业务容器此刻仍拉取失败：窗口期间自愈/被人工修复则不对齐。
+    // - 失败的镜像就是当前模板里的镜像：Deployment UID 跨多次滚动不变，
+    //   只核 UID 挡不住旧 ReplicaSet 的 Pod。发布到一半时它们还按旧镜像
+    //   失败、新模板尚未 Ready，照它们去改模板，覆盖的是刚发布的版本。
+    if !triggering_pod_name.is_empty() {
+        let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+        match pods.get(triggering_pod_name).await {
+            Ok(current) => {
+                // owner 链是 Pod → ReplicaSet → Deployment（实测修正：直接比
+                // pod owner 与 Deployment uid 必然不匹配，会把所有对齐挡掉）。
+                let owner_matches =
+                    match resolve_owner_uid(client.clone(), namespace, &current).await {
+                        Some(owner_uid) => {
+                            deployment.metadata.uid.as_deref() == Some(owner_uid.as_str())
+                        }
+                        None => false,
+                    };
+                let fails_on_template_image =
+                    pod_app_image(&current) == Some(template_image.as_str());
+                if !owner_matches || !fails_on_template_image || !is_image_pull_failure(&current) {
+                    tracing::info!(
+                        app = %app_id,
+                        pod = triggering_pod_name,
+                        owner_matches,
+                        fails_on_template_image,
+                        "[IMAGE_DRIFT_WATCH] trigger pod is not evidence for the current template; skipping alignment"
+                    );
+                    return Ok(RecoveryOutcome::Skipped);
+                }
+            }
+            Err(error) => {
+                // 触发 pod 已消失（删除/重建）→ 证据失效，本轮不对齐。
+                tracing::info!(
+                    app = %app_id,
+                    pod = triggering_pod_name,
+                    %error,
+                    "[IMAGE_DRIFT_WATCH] trigger pod unreadable; skipping alignment"
+                );
+                return Ok(RecoveryOutcome::Skipped);
+            }
+        }
     }
     // 前置条件：带上读取到的 resourceVersion——并发用户操作（deploy/stop 的
     // 模板写）与本次对齐互为 409 冲突，由冷却期抑制重试，不做 last-write-wins。
@@ -574,16 +595,26 @@ mod tests {
     /// controller owner 是 ReplicaSet 而非 Deployment——修复前直接比对 pod
     /// owner uid 与 deployment uid，两级链必然不匹配，全部对齐被跳过
     /// （旧逻辑下 chain-matched 场景 0 次 PATCH，本测试随之失败）。
+    ///
+    /// 后三个场景钉住证据与模板的绑定：Deployment UID 跨滚动不变，owner 链
+    /// 对得上不代表失败的 Pod 来自当前模板。
     #[tokio::test]
     async fn two_level_owner_chain_gates_trigger_pod_recheck() {
+        const STALE: &str = "registry.test/app-runtime:0.1.306";
+        const ROLLED: &str = "registry.test/app-runtime:0.1.455";
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            for (scenario, pod_waiting, rs_owner_uid, expect_patch) in [
+            for (scenario, pod_waiting, rs_owner_uid, template_image, pod_image, expect_patch) in [
                 // 两级链 Pod→RS→Deployment 归属一致且业务容器仍拉取失败 → 必须对齐
-                ("chain-matched", true, "deploy-uid-1", true),
+                ("chain-matched", true, "deploy-uid-1", STALE, Some(STALE), true),
                 // RS 的 Deployment owner 已换代（uid 不同）→ 旧触发不作数
-                ("chain-superseded", true, "old-deploy-uid", false),
+                ("chain-superseded", true, "old-deploy-uid", STALE, Some(STALE), false),
                 // 窗口期内 pod 已自愈 Running → 证据失效，不对齐
-                ("pod-recovered", false, "deploy-uid-1", false),
+                ("pod-recovered", false, "deploy-uid-1", STALE, Some(STALE), false),
+                // 滚动发布到一半：模板已是另一个平台镜像、尚未 Ready，旧 ReplicaSet
+                // 的 Pod 还按旧镜像拉取失败 → 失败的不是当前模板，不改模板
+                ("older-replicaset", true, "deploy-uid-1", ROLLED, Some(STALE), false),
+                // Pod 的业务容器没有镜像可对 → 证据绑不上模板，不对齐
+                ("pod-without-image", true, "deploy-uid-1", STALE, None, false),
             ] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = listener.local_addr().unwrap();
@@ -599,13 +630,18 @@ mod tests {
                         "annotations": {"rcoder.io/application-id": "9"}
                     },
                     "spec": {"template": {"spec": {"containers": [
-                        {"name": "app", "image": "registry.test/app-runtime:0.1.306"}
+                        {"name": "app", "image": template_image}
                     ]}}}
                 });
                 let container_state = if pod_waiting {
                     serde_json::json!({"waiting": {"reason": "ImagePullBackOff"}})
                 } else {
                     serde_json::json!({"running": {"startedAt": "2026-01-01T00:00:00Z"}})
+                };
+                // 没有业务容器镜像的 Pod 只有 sidecar；状态里仍报着 app 的容器状态。
+                let pod_containers = match pod_image {
+                    Some(image) => serde_json::json!([{"name": "app", "image": image}]),
+                    None => serde_json::json!([{"name": "log-shipper", "image": "shipper:1"}]),
                 };
                 let trigger_pod = serde_json::json!({
                     "apiVersion": "v1", "kind": "Pod",
@@ -616,6 +652,7 @@ mod tests {
                             "uid": "rs-uid-1", "controller": true
                         }]
                     },
+                    "spec": {"containers": pod_containers},
                     "status": {"containerStatuses": [
                         {"name": "app", "state": container_state}
                     ]}
@@ -632,6 +669,8 @@ mod tests {
                 });
                 let patches = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
                 let server_patches = patches.clone();
+                let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+                let server_requests = requests.clone();
                 let server = tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     loop {
@@ -659,6 +698,7 @@ mod tests {
                         }
                         let method = head.split_whitespace().next().unwrap();
                         let path = head.split_whitespace().nth(1).unwrap().split('?').next().unwrap();
+                        server_requests.lock().unwrap().push(format!("{method} {path}"));
                         let (code, value) = if path.ends_with("/deployments/rcoder-app-9") {
                             if method == "PATCH" {
                                 let patch: serde_json::Value =
@@ -693,6 +733,15 @@ mod tests {
                 server.abort();
                 result.expect("recheck outcomes are Ok (skip or align)");
                 let writes = patches.lock().unwrap().clone();
+                let reads = requests.lock().unwrap().clone();
+                if matches!(scenario, "older-replicaset" | "pod-without-image") {
+                    // owner 链走完、Pod 也读到了：这次不改模板只可能是因为证据绑不上当前模板。
+                    assert!(
+                        reads.iter().any(|request| request.ends_with("/pods/trigger-pod"))
+                            && reads.iter().any(|request| request.ends_with("/replicasets/rs-1")),
+                        "{scenario}: the pod recheck must be reached, saw {reads:?}"
+                    );
+                }
                 if expect_patch {
                     assert_eq!(
                         writes.len(),
