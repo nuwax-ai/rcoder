@@ -172,6 +172,12 @@ error.agent_process_exit_code: "Agent process exited abnormally with exit code: 
 error.session_cancelled: "Session cancelled"
 error.cancel_response_timeout: "Response timeout after cancellation"
 error.agent_init_timeout: "Agent initialization timed out, please retry. Too many MCPs may cause timeout. If this persists, restart the agent computer (click the icon in the upper right corner of PC, then click [...] and select Restart Agent Computer)"
+# Startup precheck attached to the init-timeout error. States are technical; troubleshooting hints stay in server logs.
+error.agent_init_timeout_precheck: "Startup precheck: model endpoint %{model}, inotify %{inotify}."
+precheck.ok: "ok"
+precheck.failed: "failed (%{reason})"
+precheck.pending: "not finished"
+precheck.skipped: "skipped"
 error.session_cancelled_timeout: "Session cancelled (Agent response timeout)"
 
 # Permission

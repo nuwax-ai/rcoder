@@ -527,6 +527,42 @@ pub fn get_operation_in_progress_message(
         .replace("%{seconds}", &retry_after_seconds.to_string())
 }
 
+/// Agent 启动预检单项的结论，用于初始化超时报错里附带的诊断。
+///
+/// `Failed` 带的是技术原因码（HTTP 状态、errno 名或失败类别）；排查建议只写在服务端
+/// 日志里，不进用户可见文案。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrecheckVerdict {
+    Ok,
+    Failed(String),
+    /// 超时报错产生时这一项还没有结论
+    Pending,
+    /// 这一项不适用（非 Linux 平台没有 inotify、agent 环境里没有模型接口等）
+    Skipped,
+}
+
+/// 初始化超时报错里附带的启动预检结论：模型接口与 inotify 各一句状态。
+pub fn get_agent_init_timeout_precheck_message(
+    model: &PrecheckVerdict,
+    inotify: &PrecheckVerdict,
+    locale: &str,
+) -> String {
+    t("error.agent_init_timeout_precheck", locale)
+        .replace("%{model}", &precheck_verdict_text(model, locale))
+        .replace("%{inotify}", &precheck_verdict_text(inotify, locale))
+}
+
+fn precheck_verdict_text(verdict: &PrecheckVerdict, locale: &str) -> String {
+    match verdict {
+        PrecheckVerdict::Ok => t("precheck.ok", locale),
+        PrecheckVerdict::Failed(reason) => {
+            t("precheck.failed", locale).replace("%{reason}", reason)
+        }
+        PrecheckVerdict::Pending => t("precheck.pending", locale),
+        PrecheckVerdict::Skipped => t("precheck.skipped", locale),
+    }
+}
+
 /// 通过 i18n key 获取默认语言消息
 ///
 /// # Arguments
@@ -798,6 +834,58 @@ mod tests {
         }
         assert!(!is_retryable_code(ERR_OPERATION_IN_PROGRESS));
         assert_eq!(ERR_CONFLICT, "ERR_CONFLICT");
+    }
+
+    /// 初始化超时报错里附带的预检结论：三语目录齐全、占位符全部替换、原因码原样保留。
+    #[test]
+    fn agent_init_timeout_precheck_message_has_all_catalogs() {
+        for locale in crate::SUPPORTED_LOCALES {
+            let failed = PrecheckVerdict::Failed("EMFILE".to_owned());
+            let message =
+                get_agent_init_timeout_precheck_message(&PrecheckVerdict::Ok, &failed, locale);
+            assert!(
+                message.contains("EMFILE") && !message.contains("%{"),
+                "{locale}: {message}"
+            );
+            for verdict in [
+                PrecheckVerdict::Ok,
+                failed.clone(),
+                PrecheckVerdict::Pending,
+                PrecheckVerdict::Skipped,
+            ] {
+                let text = precheck_verdict_text(&verdict, locale);
+                assert!(
+                    !text.is_empty() && !text.starts_with("precheck.") && !text.contains("%{"),
+                    "{locale}: {text}"
+                );
+            }
+            // 四种结论的用词互不相同，读的人不会把“未完成”当成“正常”
+            let texts: Vec<String> = [
+                PrecheckVerdict::Ok,
+                failed.clone(),
+                PrecheckVerdict::Pending,
+                PrecheckVerdict::Skipped,
+            ]
+            .into_iter()
+            .map(|verdict| precheck_verdict_text(&verdict, locale))
+            .collect();
+            for (index, text) in texts.iter().enumerate() {
+                assert!(
+                    !texts[..index].contains(text),
+                    "{locale}: {text:?} repeats an earlier verdict"
+                );
+            }
+        }
+        let message = get_agent_init_timeout_precheck_message(
+            &PrecheckVerdict::Failed("HTTP 401".to_owned()),
+            &PrecheckVerdict::Ok,
+            "en-US",
+        );
+        assert_eq!(
+            message,
+            "Startup precheck: model endpoint failed (HTTP 401), inotify ok."
+        );
+        assert!(message.starts_with("Startup precheck"));
     }
 
     #[test]

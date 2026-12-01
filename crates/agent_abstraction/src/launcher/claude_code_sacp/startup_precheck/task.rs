@@ -1,0 +1,235 @@
+//! 预检任务的启动与生命周期。
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use opentelemetry::trace::TraceContextExt as _;
+use tokio_util::sync::CancellationToken;
+use tracing::{Instrument, Span, debug, info_span, warn};
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+use super::TOTAL_TIMEOUT;
+use super::inotify;
+use super::model_probe::{ModelFailure, ModelProbeRuntime};
+use super::report::{self, LogScope};
+use super::state::{ModelOutcome, StartupPrecheckState};
+use super::target::{self, ModelEnvSnapshot};
+
+/// 模型探测用的 HTTP 客户端和冷却缓存全进程共用一份
+static PROBE_RUNTIME: LazyLock<Arc<ModelProbeRuntime>> =
+    LazyLock::new(|| Arc::new(ModelProbeRuntime::production()));
+
+pub(crate) struct StartupPrecheckParams<'a> {
+    pub(crate) project_id: &'a str,
+    /// 续聊时待恢复的会话
+    pub(crate) session_id: Option<&'a str>,
+    pub(crate) agent_pid: u32,
+    /// agent 子进程的最终环境变量（`{SERVICE_UUID}` 已替换）
+    pub(crate) env: &'a HashMap<String, String>,
+    /// 代理模式下 agent_runner 持有的真实上游密钥，只用于区分冷却键；直连模式传 None
+    pub(crate) proxy_api_key: Option<&'a str>,
+    pub(crate) service_uuid: Option<&'a str>,
+    /// agent 的取消令牌：agent 停止、被取消或退出时预检随之结束
+    pub(crate) cancel_token: CancellationToken,
+}
+
+/// 一次启动的预检：共享状态加后台任务。
+///
+/// 启动流程若在拿到 agent 生命周期守卫之前就返回，句柄随作用域 drop 并中止任务；守卫
+/// 就位后调用 [`StartupPrecheck::detach`]，任务此后由 agent 的取消令牌结束。
+#[derive(Debug)]
+pub(crate) struct StartupPrecheck {
+    pub(super) state: Arc<StartupPrecheckState>,
+    pub(super) task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl StartupPrecheck {
+    /// 只做 spawn 和几次环境变量读取，不等待任何探测结果。
+    pub(crate) fn start(params: StartupPrecheckParams<'_>) -> Self {
+        Self::spawn(params, None, TOTAL_TIMEOUT)
+    }
+
+    /// `runtime` 为 None 时用进程级共享的那份；它在后台任务里第一次用到才构建。
+    pub(super) fn spawn(
+        params: StartupPrecheckParams<'_>,
+        runtime: Option<Arc<ModelProbeRuntime>>,
+        total_timeout: Duration,
+    ) -> Self {
+        let StartupPrecheckParams {
+            project_id,
+            session_id,
+            agent_pid,
+            env,
+            proxy_api_key,
+            service_uuid,
+            cancel_token,
+        } = params;
+        let state = Arc::new(StartupPrecheckState::default());
+        let precheck_span = trace_root_span(project_id, session_id, agent_pid);
+        let context = PrecheckContext {
+            project_id: project_id.to_owned(),
+            session_id: session_id.map(str::to_owned),
+            agent_pid,
+            model_env: ModelEnvSnapshot::from_env(env),
+            proxy_api_key: proxy_api_key.map(str::to_owned),
+            service_uuid: service_uuid.map(str::to_owned),
+            cancel_token,
+            state: Arc::clone(&state),
+            runtime,
+            total_timeout,
+        };
+        let task = rcoder_obs::spawn(run(context).instrument(precheck_span));
+        Self {
+            state,
+            task: Some(task),
+        }
+    }
+
+    pub(crate) fn state(&self) -> &StartupPrecheckState {
+        &self.state
+    }
+
+    /// agent 生命周期守卫已就位：预检此后由 agent 的取消令牌接管。
+    pub(crate) fn detach(&mut self) {
+        self.task = None;
+    }
+}
+
+impl Drop for StartupPrecheck {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// 预检任务自己的根 span。后台任务不在请求的 span 里，日志却要能按 trace_id 归回那次请求。
+///
+/// 不能把请求 span 或它的子 span 带进任务：tracing 的 registry 规定父 span 要等所有子 span
+/// 关闭后才关闭，预检最长再跑 25 秒，会把这次请求在链路追踪和耗时统计里的时长一并拉长。
+/// 所以预检 span 是独立的根 span，只把请求的 trace_id 记成字段（文件日志的顶层据此带出
+/// trace_id），再用 OpenTelemetry 的父子关系挂进同一条链路追踪——这层父子不经过 tracing
+/// registry，不影响请求 span 的关闭时间。
+fn trace_root_span(project_id: &str, session_id: Option<&str>, agent_pid: u32) -> Span {
+    let request = Span::current().context();
+    let request_is_traced = request.span().span_context().is_valid();
+    let span = info_span!(
+        parent: Span::none(),
+        "agent_startup_precheck",
+        trace_id = tracing::field::Empty,
+        project_id,
+        session_id = session_id.unwrap_or("-"),
+        agent_pid,
+    );
+    // 当前线程不在任何请求里，或 subscriber 没装 OpenTelemetry 层：没有可带的 trace，日志照常记
+    if request_is_traced {
+        span.record(
+            "trace_id",
+            tracing::field::display(request.span().span_context().trace_id()),
+        );
+        if let Err(error) = span.set_parent(request) {
+            debug!(
+                ?error,
+                "agent startup precheck span could not join the request trace"
+            );
+        }
+    }
+    span
+}
+
+struct PrecheckContext {
+    project_id: String,
+    session_id: Option<String>,
+    agent_pid: u32,
+    model_env: ModelEnvSnapshot,
+    proxy_api_key: Option<String>,
+    service_uuid: Option<String>,
+    cancel_token: CancellationToken,
+    state: Arc<StartupPrecheckState>,
+    runtime: Option<Arc<ModelProbeRuntime>>,
+    total_timeout: Duration,
+}
+
+impl PrecheckContext {
+    fn scope(&self) -> LogScope<'_> {
+        LogScope {
+            project_id: &self.project_id,
+            session_id: self.session_id.as_deref(),
+            agent_pid: self.agent_pid,
+        }
+    }
+}
+
+async fn run(context: PrecheckContext) {
+    // inotify 只是一次系统调用，不看 agent 状态也不受取消影响，先做：agent 刚起来就被
+    // 停掉时，这一项的结论也已经在共享状态里
+    let inotify = inotify::probe();
+    context.state.record_inotify(inotify.clone());
+    report::inotify(&context.scope(), &inotify);
+
+    tokio::select! {
+        biased;
+        _ = context.cancel_token.cancelled() => {
+            let snapshot = context.state.snapshot();
+            debug!(
+                "[DIAG] agent startup precheck cancelled with the agent: {}, {}",
+                snapshot.summary(),
+                context.scope()
+            );
+        }
+        outcome = tokio::time::timeout(context.total_timeout, probe_model(&context)) => {
+            if outcome.is_err() {
+                // 请求自带 20 秒超时，走到这里说明它仍超出了预检总预算
+                context.state.record_model_timed_out();
+                warn!(
+                    "[DIAG] agent startup precheck exceeded its {}ms budget: {}, {}. 提示：模型探测未在预检预算内完成，见 model_probe 的原因码。",
+                    context.total_timeout.as_millis(),
+                    context.state.snapshot().summary(),
+                    context.scope()
+                );
+            }
+        }
+    }
+}
+
+async fn probe_model(context: &PrecheckContext) {
+    let target = match target::resolve(&context.model_env) {
+        Ok(target) => target,
+        Err(reason) => {
+            context.state.record_model(ModelOutcome::Skipped(reason));
+            report::model_skipped(&context.scope(), reason);
+            return;
+        }
+    };
+    let credential = context
+        .proxy_api_key
+        .as_deref()
+        .unwrap_or(target.api_key.as_str());
+    let runtime = match &context.runtime {
+        Some(runtime) => runtime,
+        // 共享的那份在这里第一次用到才构建：读系统根证书是阻塞 IO，不能放在启动路径上
+        None => &PROBE_RUNTIME,
+    };
+    let Some((source, report)) = runtime
+        .probe(&target, credential, context.service_uuid.as_deref())
+        .await
+    else {
+        context
+            .state
+            .record_model(ModelOutcome::Failed(ModelFailure::ProbeUnavailable));
+        report::model_unavailable(
+            &context.scope(),
+            runtime
+                .probe_unavailable_reason()
+                .unwrap_or("probe http client is unavailable"),
+        );
+        return;
+    };
+    let outcome = match &report.failure {
+        None => ModelOutcome::Ok,
+        Some(failure) => ModelOutcome::Failed(failure.kind),
+    };
+    context.state.record_model(outcome);
+    report::model(&context.scope(), &target, source, &report);
+}

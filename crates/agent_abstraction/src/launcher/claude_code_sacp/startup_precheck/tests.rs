@@ -1,0 +1,1497 @@
+//! 启动预检的测试：探测目标解析、模型探测的请求与错误分类、冷却去重、任务生命周期。
+//!
+//! 模型接口用本地最小 HTTP 服务回放：成功、各种状态码、挂起不应答、连上即断。
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use shared_types::error_codes::PrecheckVerdict;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+
+use super::cooldown::{ModelProbeCooldown, ProbeSource};
+use super::inotify::{InotifyFailureKind, InotifyOutcome};
+use super::model_probe::{ModelFailure, ModelProbeReport, ModelProbeRuntime, probe_once, redact};
+use super::state::{ModelOutcome, PrecheckSnapshot, StartupPrecheckState};
+use super::target::{
+    CooldownKey, ModelEnvSnapshot, ModelProbeSkip, ModelProbeTarget, ProbeProtocol, resolve,
+};
+use super::{StartupPrecheck, StartupPrecheckParams};
+
+const OPENAI_COMPLETION_OK: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+const ANTHROPIC_MESSAGE_OK: &str = r#"{"type":"message","id":"msg_1","model":"m","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"text","text":"hi"}]}"#;
+const COOLDOWN: Duration = Duration::from_millis(400);
+
+// ---------------------------------------------------------------------------
+// 探测目标解析
+// ---------------------------------------------------------------------------
+
+fn env(pairs: &[(&str, &str)]) -> ModelEnvSnapshot {
+    ModelEnvSnapshot::from_env(
+        &pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect(),
+    )
+}
+
+/// 线上 nuwaxcode agent 的环境：两族变量都配了，靠 OPENCODE_MODEL 的前缀选协议
+fn production_like_env(opencode_model: &str) -> ModelEnvSnapshot {
+    env(&[
+        ("OPENAI_BASE_URL", "http://10.0.0.1:9000/api/proxy/model"),
+        ("OPENAI_API_KEY", "ak-openai"),
+        ("OPENCODE_MODEL", opencode_model),
+        ("ANTHROPIC_BASE_URL", "http://10.0.0.1:9000/api/proxy/model"),
+        ("ANTHROPIC_API_KEY", "ak-anthropic"),
+        ("ANTHROPIC_MODEL", "deepseek-v4.1-flash-1017"),
+    ])
+}
+
+#[test]
+fn opencode_model_prefix_selects_the_openai_compatible_endpoint() {
+    let target = resolve(&production_like_env(
+        "openai-compatible/deepseek-v4.1-flash-1017",
+    ))
+    .unwrap();
+    assert_eq!(target.protocol, ProbeProtocol::OpenAiCompatible);
+    assert_eq!(target.base_url, "http://10.0.0.1:9000/api/proxy/model");
+    assert_eq!(target.model, "deepseek-v4.1-flash-1017");
+    assert_eq!(target.api_key, "ak-openai");
+    assert!(!target.protocol_guessed);
+}
+
+#[test]
+fn opencode_model_prefix_selects_the_anthropic_endpoint() {
+    let target = resolve(&production_like_env("anthropic/claude-sonnet-5")).unwrap();
+    assert_eq!(target.protocol, ProbeProtocol::Anthropic);
+    assert_eq!(target.model, "claude-sonnet-5");
+    assert_eq!(target.api_key, "ak-anthropic");
+    assert!(!target.protocol_guessed);
+}
+
+/// 模型名自己带斜杠（OpenRouter 等）时只去掉最外层的 provider 前缀
+#[test]
+fn only_the_provider_prefix_is_stripped_from_the_model_name() {
+    let target = resolve(&production_like_env(
+        "openai-compatible/anthropic/claude-sonnet-5",
+    ))
+    .unwrap();
+    assert_eq!(target.model, "anthropic/claude-sonnet-5");
+}
+
+/// claude-code-acp 的环境：只有 ANTHROPIC_*，协议同样确定
+#[test]
+fn anthropic_only_env_resolves_without_guessing() {
+    let target = resolve(&env(&[
+        ("ANTHROPIC_BASE_URL", "https://models.example.com"),
+        ("ANTHROPIC_API_KEY", "sk-ant"),
+        ("ANTHROPIC_MODEL", "claude-sonnet-5"),
+    ]))
+    .unwrap();
+    assert_eq!(target.protocol, ProbeProtocol::Anthropic);
+    assert_eq!(target.base_url, "https://models.example.com");
+    assert_eq!(target.model, "claude-sonnet-5");
+    assert_eq!(target.api_key, "sk-ant");
+    assert!(!target.protocol_guessed);
+}
+
+#[test]
+fn openai_only_env_resolves_without_guessing() {
+    let target = resolve(&env(&[
+        ("OPENAI_BASE_URL", "http://127.0.0.1:8080/v1"),
+        ("OPENAI_API_KEY", "ak"),
+        ("OPENCODE_MODEL", "qwen-max"),
+    ]))
+    .unwrap();
+    assert_eq!(target.protocol, ProbeProtocol::OpenAiCompatible);
+    assert_eq!(target.model, "qwen-max");
+    assert!(!target.protocol_guessed);
+}
+
+/// 两族都在、模型名没有可识别前缀：按 OpenAI 兼容探测，但标记为猜测
+#[test]
+fn both_families_without_a_known_prefix_are_probed_as_guessed_openai_compatible() {
+    let target = resolve(&production_like_env("deepseek-chat")).unwrap();
+    assert_eq!(target.protocol, ProbeProtocol::OpenAiCompatible);
+    assert_eq!(target.model, "deepseek-chat");
+    assert!(target.protocol_guessed);
+}
+
+#[test]
+fn missing_pieces_report_why_nothing_is_probed() {
+    // 选了协议但没配对应的 base_url
+    assert_eq!(
+        resolve(&env(&[
+            ("OPENAI_API_KEY", "ak"),
+            ("OPENCODE_MODEL", "openai-compatible/m"),
+        ]))
+        .err(),
+        Some(ModelProbeSkip::BaseUrlMissing(
+            ProbeProtocol::OpenAiCompatible
+        ))
+    );
+    assert_eq!(
+        resolve(&env(&[
+            ("ANTHROPIC_API_KEY", "ak"),
+            ("OPENCODE_MODEL", "anthropic/m"),
+        ]))
+        .err(),
+        Some(ModelProbeSkip::BaseUrlMissing(ProbeProtocol::Anthropic))
+    );
+    // 有地址没有模型名
+    assert_eq!(
+        resolve(&env(&[("OPENAI_BASE_URL", "http://127.0.0.1:8080")])).err(),
+        Some(ModelProbeSkip::NoEndpoint)
+    );
+    // 什么都没配；空白值等同于没配
+    assert_eq!(resolve(&env(&[])).err(), Some(ModelProbeSkip::NoEndpoint));
+    assert_eq!(
+        resolve(&env(&[
+            ("OPENAI_BASE_URL", "  "),
+            ("OPENCODE_MODEL", "openai-compatible/  "),
+        ]))
+        .err(),
+        Some(ModelProbeSkip::NoEndpoint)
+    );
+}
+
+#[test]
+fn debug_output_of_secret_bearing_types_never_shows_the_key() {
+    let key = "ak-top-secret-0001";
+    let snapshot = env(&[
+        ("OPENAI_API_KEY", key),
+        ("OPENCODE_MODEL", "m"),
+        ("OPENAI_BASE_URL", "http://10.0.0.1:9000/v1"),
+        ("ANTHROPIC_API_KEY", key),
+    ]);
+    let target = resolve(&snapshot).unwrap();
+    assert_eq!(target.api_key, key);
+    assert_eq!(target, openai_target("http://10.0.0.1:9000/v1", "m", key));
+
+    for rendered in [
+        format!("{snapshot:?}"),
+        format!("{snapshot:#?}"),
+        format!("{target:?}"),
+        format!("{target:#?}"),
+    ] {
+        assert!(!rendered.contains(key), "{rendered}");
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+    }
+}
+
+#[test]
+fn cooldown_key_normalizes_the_agent_uuid_and_fingerprints_the_credential() {
+    let proxy_a = resolve(&env(&[
+        ("OPENAI_BASE_URL", "http://127.0.0.1:18099/proxy/uuid-a/v1"),
+        ("OPENCODE_MODEL", "openai-compatible/m"),
+    ]))
+    .unwrap();
+    let proxy_b = resolve(&env(&[
+        ("OPENAI_BASE_URL", "http://127.0.0.1:18099/proxy/uuid-b/v1"),
+        ("OPENCODE_MODEL", "openai-compatible/m"),
+    ]))
+    .unwrap();
+    // 直连模式：环境里的密钥就是身份；地址里没有 uuid，原样保留
+    let direct = CooldownKey::new(&proxy_a, "ak-1", None);
+    assert_eq!(direct, CooldownKey::new(&proxy_a, "ak-1", None));
+    assert_ne!(direct, CooldownKey::new(&proxy_a, "ak-2", None));
+    // 代理模式：每个 agent 的地址不同、环境里只有占位密钥；抹掉 uuid、改用真实上游密钥后，
+    // 同一上游的两次启动落在同一个冷却键上，不同上游则不会
+    let upstream_a = CooldownKey::new(&proxy_a, "real-key-1", Some("uuid-a"));
+    let upstream_b = CooldownKey::new(&proxy_b, "real-key-1", Some("uuid-b"));
+    assert_eq!(upstream_a, upstream_b);
+    assert_ne!(
+        upstream_a,
+        CooldownKey::new(&proxy_b, "real-key-2", Some("uuid-b"))
+    );
+    // 密钥明文不能进入键里
+    let debug = format!("{direct:?}");
+    assert!(!debug.contains("ak-1"), "{debug}");
+}
+
+// ---------------------------------------------------------------------------
+// 模型探测：本地回放服务
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+#[derive(Clone)]
+enum Reply {
+    Status(u16, &'static str),
+    /// 回 401，body 原样回显请求的 Authorization 头
+    EchoAuthorization,
+    /// 收下请求后一直不应答
+    Hang,
+    /// 收下请求后等信号，再回一个成功的对话补全
+    HoldUntil(Arc<tokio::sync::Semaphore>),
+    /// 连上就断，一个字节都不读
+    Close,
+}
+
+struct MockServer {
+    addr: SocketAddr,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+}
+
+impl MockServer {
+    async fn start(reply: Reply) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        tokio::spawn(serve(listener, reply, Arc::clone(&requests)));
+        Self { addr, requests }
+    }
+
+    /// 不带尾部斜杠，与 agent 环境变量里的写法一致
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    async fn wait_for_requests(&self, count: usize) {
+        wait_until(&format!("{count} requests"), || {
+            self.requests().len() >= count
+        })
+        .await;
+    }
+}
+
+async fn serve(listener: TcpListener, reply: Reply, requests: Arc<Mutex<Vec<RecordedRequest>>>) {
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let reply = reply.clone();
+        let requests = Arc::clone(&requests);
+        tokio::spawn(async move {
+            if let Reply::Close = reply {
+                return;
+            }
+            let Ok(request) = read_request(&mut stream).await else {
+                return;
+            };
+            // 先记账再处置：测试要能看见“已收到、还没回”的请求
+            let echoed_authorization = request.headers.get("authorization").cloned();
+            requests.lock().unwrap().push(request);
+            let (status, body) = match reply {
+                Reply::Status(status, body) => (status, body.to_owned()),
+                Reply::EchoAuthorization => (401, echoed_authorization.unwrap_or_default()),
+                Reply::HoldUntil(release) => {
+                    let permit = release.acquire().await.unwrap();
+                    drop(permit);
+                    (200, OPENAI_COMPLETION_OK.to_owned())
+                }
+                Reply::Hang => std::future::pending().await,
+                Reply::Close => return,
+            };
+            if write_response(&mut stream, status, &body).await.is_err() {
+                return;
+            }
+            stream.shutdown().await.ok();
+        });
+    }
+}
+
+async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position;
+        }
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed before the headers ended",
+            ));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next().unwrap_or_default().split(' ');
+    let method = request_line.next().unwrap_or_default().to_owned();
+    let path = request_line.next().unwrap_or_default().to_owned();
+    let mut headers = HashMap::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim().to_owned();
+        if name == "content-length" {
+            content_length = value.parse().unwrap_or(0);
+        }
+        headers.insert(name, value);
+    }
+    let mut body = buffer[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    Ok(RecordedRequest {
+        method,
+        path,
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
+}
+
+async fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
+    let response = format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await
+}
+
+async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn client_with(timeouts: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(timeouts)
+        .timeout(timeouts)
+        .build()
+        .unwrap()
+}
+
+fn openai_target(base_url: &str, model: &str, api_key: &str) -> ModelProbeTarget {
+    resolve(&env(&[
+        ("OPENAI_BASE_URL", base_url),
+        ("OPENAI_API_KEY", api_key),
+        ("OPENCODE_MODEL", &format!("openai-compatible/{model}")),
+    ]))
+    .unwrap()
+}
+
+/// DNS 一律解析失败，用来稳定地走到“域名解析失败”分支
+struct FailingResolver;
+
+impl reqwest::dns::Resolve for FailingResolver {
+    fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async {
+            Err::<reqwest::dns::Addrs, _>(
+                io::Error::other("probe test: name resolution disabled").into(),
+            )
+        })
+    }
+}
+
+#[tokio::test]
+async fn probe_sends_a_minimal_chat_completion_with_the_agent_credentials() {
+    let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+    let target = openai_target(
+        &server.base_url(),
+        "deepseek-v4.1-flash-1017",
+        "ak-test-secret",
+    );
+    let report = probe_once(&target, &client_with(Duration::from_secs(2))).await;
+
+    assert_eq!(report.failure, None);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(
+        (request.method.as_str(), request.path.as_str()),
+        ("POST", "/chat/completions")
+    );
+    assert_eq!(
+        request.headers.get("authorization").map(String::as_str),
+        Some("Bearer ak-test-secret")
+    );
+    let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+    assert_eq!(body["model"], "deepseek-v4.1-flash-1017");
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert_eq!(body["messages"][0]["content"], "hi");
+    // 输出上限很小；不同方言对上限字段的拼写不同
+    assert!(
+        body["max_tokens"] == 16 || body["max_completion_tokens"] == 16,
+        "{}",
+        request.body
+    );
+}
+
+/// 输出被截断（推理模型把配额用在思考上）时接口照样是通的，不能当成故障
+#[tokio::test]
+async fn a_truncated_reply_still_counts_as_reachable() {
+    let truncated = r#"{"id":"chatcmpl-2","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":16,"total_tokens":21}}"#;
+    let server = MockServer::start(Reply::Status(200, truncated)).await;
+    let report = probe_once(
+        &openai_target(&server.base_url(), "reasoning-model", "ak"),
+        &client_with(Duration::from_secs(2)),
+    )
+    .await;
+    assert_eq!(report.failure, None);
+}
+
+#[tokio::test]
+async fn http_failures_are_classified_by_status() {
+    for (status, expected) in [
+        (401, ModelFailure::Auth(401)),
+        (403, ModelFailure::Auth(403)),
+        (404, ModelFailure::NotFound),
+        (429, ModelFailure::RateLimited),
+        (400, ModelFailure::HttpStatus(400)),
+        (500, ModelFailure::HttpStatus(500)),
+        (503, ModelFailure::HttpStatus(503)),
+    ] {
+        let server =
+            MockServer::start(Reply::Status(status, r#"{"error":{"message":"nope"}}"#)).await;
+        let report = probe_once(
+            &openai_target(&server.base_url(), "m", "ak"),
+            &client_with(Duration::from_secs(2)),
+        )
+        .await;
+        let failure = report.failure.expect("a non-2xx reply is a failure");
+        assert_eq!(failure.kind, expected, "status {status}");
+        assert!(failure.detail.contains("nope"), "{}", failure.detail);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_connection_is_told_apart_from_other_connect_failures() {
+    // 绑定后立刻放掉端口：连上去只会被拒绝
+    let addr = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    };
+    let refused = probe_once(
+        &openai_target(&format!("http://{addr}"), "m", "ak"),
+        // Windows 上连接未监听端口要约 2 秒才被拒，超时必须比它长
+        &client_with(Duration::from_secs(6)),
+    )
+    .await;
+    assert_eq!(
+        refused.failure.map(|failure| failure.kind),
+        Some(ModelFailure::ConnectionRefused)
+    );
+
+    // 明文服务端遇到 TLS 握手直接断开：是连接失败，但不是被拒绝
+    let server = MockServer::start(Reply::Close).await;
+    let tls = probe_once(
+        &openai_target(
+            &server.base_url().replacen("http://", "https://", 1),
+            "m",
+            "ak",
+        ),
+        &client_with(Duration::from_secs(6)),
+    )
+    .await;
+    assert_eq!(
+        tls.failure.map(|failure| failure.kind),
+        Some(ModelFailure::Connect)
+    );
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_hanging_endpoint_is_reported_as_a_timeout() {
+    let server = MockServer::start(Reply::Hang).await;
+    let started = Instant::now();
+    let report = probe_once(
+        &openai_target(&server.base_url(), "m", "ak"),
+        &client_with(Duration::from_millis(300)),
+    )
+    .await;
+    assert_eq!(
+        report.failure.map(|failure| failure.kind),
+        Some(ModelFailure::Timeout)
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn a_name_that_does_not_resolve_is_reported_as_a_dns_failure() {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(2))
+        .dns_resolver(FailingResolver)
+        .build()
+        .unwrap();
+    let report = probe_once(
+        &openai_target("http://model.unresolved.invalid:8080/v1", "m", "ak"),
+        &client,
+    )
+    .await;
+    let failure = report.failure.expect("an unresolvable name is a failure");
+    assert_eq!(failure.kind, ModelFailure::Dns);
+}
+
+#[tokio::test]
+async fn an_invalid_base_url_is_reported_as_such() {
+    let report = probe_once(
+        &openai_target("not a url at all", "m", "ak"),
+        &client_with(Duration::from_secs(2)),
+    )
+    .await;
+    assert_eq!(
+        report.failure.map(|failure| failure.kind),
+        Some(ModelFailure::UnbuildableRequest)
+    );
+}
+
+/// 服务端把请求头原样回显时，密钥也不能进日志
+#[tokio::test]
+async fn an_api_key_echoed_by_the_server_never_reaches_the_detail() {
+    let server = MockServer::start(Reply::EchoAuthorization).await;
+    let report = probe_once(
+        &openai_target(&server.base_url(), "m", "ak-top-secret"),
+        &client_with(Duration::from_secs(2)),
+    )
+    .await;
+    let failure = report.failure.unwrap();
+    assert_eq!(failure.kind, ModelFailure::Auth(401));
+    assert_eq!(failure.detail, "Bearer [redacted]");
+}
+
+#[test]
+fn redact_flattens_and_truncates_the_detail() {
+    assert_eq!(redact("  line one\n\tline two  ", ""), "line one line two");
+    assert_eq!(
+        redact("Bearer k1 and k1", "k1"),
+        "Bearer [redacted] and [redacted]"
+    );
+    let cut = redact(&"x".repeat(300), "");
+    assert_eq!(cut.chars().count(), 201);
+    assert!(cut.ends_with('…'));
+    // 中文按字符而不是字节截断，不会切出半个字
+    let cjk = redact(&"错".repeat(300), "");
+    assert_eq!(cjk.chars().count(), 201);
+}
+
+#[tokio::test]
+async fn the_anthropic_protocol_posts_to_messages_with_the_api_key_header() {
+    let server = MockServer::start(Reply::Status(200, ANTHROPIC_MESSAGE_OK)).await;
+    // agent 环境里的地址不含 /v1，Messages 路径由客户端补上
+    let target = resolve(&env(&[
+        (
+            "ANTHROPIC_BASE_URL",
+            &format!("{}/api/proxy/model", server.base_url()),
+        ),
+        ("ANTHROPIC_API_KEY", "sk-ant"),
+        ("ANTHROPIC_MODEL", "claude-sonnet-5"),
+    ]))
+    .unwrap();
+    assert_eq!(target.protocol, ProbeProtocol::Anthropic);
+
+    let report = probe_once(&target, &client_with(Duration::from_secs(2))).await;
+    assert_eq!(report.failure, None);
+    let request = &server.requests()[0];
+    assert_eq!(
+        (request.method.as_str(), request.path.as_str()),
+        ("POST", "/api/proxy/model/v1/messages")
+    );
+    assert_eq!(
+        request.headers.get("x-api-key").map(String::as_str),
+        Some("sk-ant")
+    );
+    let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+    assert_eq!(body["model"], "claude-sonnet-5");
+    assert_eq!(body["max_tokens"], 16);
+}
+
+// ---------------------------------------------------------------------------
+// 冷却与并发去重
+// ---------------------------------------------------------------------------
+
+fn cooldown() -> ModelProbeCooldown {
+    ModelProbeCooldown::new(COOLDOWN)
+}
+
+fn probe_in_task(
+    cooldown: ModelProbeCooldown,
+    key: CooldownKey,
+    target: ModelProbeTarget,
+    client: Arc<reqwest::Client>,
+) -> tokio::task::JoinHandle<(ProbeSource, Arc<ModelProbeReport>)> {
+    tokio::spawn(async move { cooldown.probe(key, &target, &client).await })
+}
+
+#[tokio::test]
+async fn a_recent_result_is_reused_until_the_cooldown_expires() {
+    let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+    let target = openai_target(&server.base_url(), "m", "ak");
+    let key = CooldownKey::new(&target, "ak", None);
+    let client = client_with(Duration::from_secs(2));
+    let cooldown = cooldown();
+
+    let (first, _) = cooldown.probe(key.clone(), &target, &client).await;
+    assert_eq!(first, ProbeSource::Fresh);
+    let (second, _) = cooldown.probe(key.clone(), &target, &client).await;
+    let ProbeSource::Cooldown { age } = second else {
+        panic!("expected a cooldown hit, got {second:?}");
+    };
+    assert!(age < COOLDOWN);
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "no second request within the window"
+    );
+
+    tokio::time::sleep(COOLDOWN + Duration::from_millis(100)).await;
+    let (third, _) = cooldown.probe(key, &target, &client).await;
+    assert_eq!(third, ProbeSource::Fresh);
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "the endpoint is probed again after the window"
+    );
+}
+
+/// 失败也进冷却：接口异常时用户的每次重试不会再各打一次
+#[tokio::test]
+async fn a_failure_is_cooled_down_too() {
+    let server = MockServer::start(Reply::Status(500, "boom")).await;
+    let target = openai_target(&server.base_url(), "m", "ak");
+    let key = CooldownKey::new(&target, "ak", None);
+    let client = client_with(Duration::from_secs(2));
+    let cooldown = cooldown();
+
+    let (_, first) = cooldown.probe(key.clone(), &target, &client).await;
+    let (source, second) = cooldown.probe(key, &target, &client).await;
+    let ProbeSource::Cooldown { age } = source else {
+        panic!("expected a cooldown hit, got {source:?}");
+    };
+    assert!(age < COOLDOWN);
+    assert_eq!(
+        first.failure.as_ref().map(|failure| failure.kind),
+        Some(ModelFailure::HttpStatus(500))
+    );
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(server.requests().len(), 1);
+}
+
+/// 同时启动的 agent 共用一次探测：只有先到的那次发请求，其余等它的结果
+#[tokio::test]
+async fn concurrent_probes_of_the_same_endpoint_share_one_request() {
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let server = MockServer::start(Reply::HoldUntil(Arc::clone(&release))).await;
+    let target = openai_target(&server.base_url(), "m", "ak");
+    let key = CooldownKey::new(&target, "ak", None);
+    let client = Arc::new(client_with(Duration::from_secs(5)));
+    let cooldown = cooldown();
+
+    let first = probe_in_task(
+        cooldown.clone(),
+        key.clone(),
+        target.clone(),
+        Arc::clone(&client),
+    );
+    server.wait_for_requests(1).await;
+    let second = probe_in_task(cooldown, key, target, client);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(server.requests().len(), 1);
+
+    release.add_permits(1);
+    let (source_a, report_a) = first.await.unwrap();
+    let (source_b, report_b) = second.await.unwrap();
+    assert!(
+        [source_a, source_b].contains(&ProbeSource::Fresh)
+            && [source_a, source_b].contains(&ProbeSource::Shared),
+        "{source_a:?} / {source_b:?}"
+    );
+    assert!(Arc::ptr_eq(&report_a, &report_b));
+    assert_eq!(server.requests().len(), 1);
+}
+
+/// 先到的那次随 agent 被取消时，等它的那一个必须自己重新探测，不能跟着一起没有结论
+#[tokio::test]
+async fn cancelling_the_probe_in_flight_lets_the_next_one_probe_again() {
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let server = MockServer::start(Reply::HoldUntil(Arc::clone(&release))).await;
+    let target = openai_target(&server.base_url(), "m", "ak");
+    let key = CooldownKey::new(&target, "ak", None);
+    let client = Arc::new(client_with(Duration::from_secs(5)));
+    let cooldown = cooldown();
+
+    let leader = probe_in_task(
+        cooldown.clone(),
+        key.clone(),
+        target.clone(),
+        Arc::clone(&client),
+    );
+    server.wait_for_requests(1).await;
+    let follower = probe_in_task(cooldown, key, target, client);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    leader.abort();
+    assert!(leader.await.unwrap_err().is_cancelled());
+    server.wait_for_requests(2).await;
+    release.add_permits(2);
+    let (source, report) = follower.await.unwrap();
+    assert_eq!(source, ProbeSource::Fresh);
+    assert_eq!(report.failure, None);
+}
+
+// ---------------------------------------------------------------------------
+// 共享状态与预检任务的生命周期
+// ---------------------------------------------------------------------------
+
+#[test]
+fn snapshot_summarizes_every_state_and_collects_hints_for_failures() {
+    let pending = PrecheckSnapshot::default();
+    assert_eq!(pending.summary(), "inotify=pending, model_probe=pending");
+    assert_eq!(pending.inotify_verdict(), PrecheckVerdict::Pending);
+    assert_eq!(pending.model_verdict(), PrecheckVerdict::Pending);
+    assert!(pending.hints().is_empty());
+
+    let state = StartupPrecheckState::default();
+    state.record_inotify(InotifyOutcome::Failed {
+        uid: 0,
+        errno: "EMFILE".to_owned(),
+        raw: 24,
+        kind: InotifyFailureKind::UserInstanceOrFdLimit,
+    });
+    state.record_model(ModelOutcome::Skipped(ModelProbeSkip::NoEndpoint));
+    let snapshot = state.snapshot();
+    assert_eq!(
+        snapshot.summary(),
+        "inotify=failed(EMFILE), model_probe=skipped"
+    );
+    assert_eq!(
+        snapshot.inotify_verdict(),
+        PrecheckVerdict::Failed("EMFILE".to_owned())
+    );
+    assert_eq!(snapshot.model_verdict(), PrecheckVerdict::Skipped);
+    let hints = snapshot.hints();
+    assert_eq!(hints.len(), 1);
+    assert!(hints[0].contains("fs.inotify.max_user_instances"));
+
+    // 已有结论后再超时，不会把结论改写成超时
+    state.record_model_timed_out();
+    assert_eq!(state.snapshot().model, snapshot.model);
+}
+
+#[test]
+fn every_failure_has_a_distinct_reason_code_and_a_hint() {
+    let failures = [
+        ModelFailure::ConnectionRefused,
+        ModelFailure::Connect,
+        ModelFailure::Timeout,
+        ModelFailure::Dns,
+        ModelFailure::Auth(401),
+        ModelFailure::NotFound,
+        ModelFailure::RateLimited,
+        ModelFailure::HttpStatus(400),
+        ModelFailure::HttpStatus(502),
+        ModelFailure::UnexpectedResponse,
+        ModelFailure::UnbuildableRequest,
+        ModelFailure::ProbeUnavailable,
+        ModelFailure::Other,
+    ];
+    let mut codes = Vec::new();
+    for failure in failures {
+        let code = failure.code();
+        assert!(!code.is_empty(), "{failure:?}");
+        let hint = failure.hint();
+        assert!(!hint.is_empty(), "{failure:?}");
+        codes.push(code);
+    }
+    codes.sort();
+    let unique = codes.len();
+    codes.dedup();
+    assert_eq!(codes.len(), unique, "reason codes must not collide");
+    assert_eq!(ModelFailure::Auth(401).code(), "HTTP 401");
+    assert_eq!(ModelFailure::Timeout.code(), "timeout");
+}
+
+fn precheck_params<'a>(
+    env: &'a HashMap<String, String>,
+    cancel_token: &'a CancellationToken,
+) -> StartupPrecheckParams<'a> {
+    StartupPrecheckParams {
+        project_id: "project-146",
+        session_id: Some("session-to-resume"),
+        agent_pid: 31316,
+        env,
+        proxy_api_key: None,
+        service_uuid: None,
+        cancel_token: cancel_token.clone(),
+    }
+}
+
+fn agent_env(base_url: &str) -> HashMap<String, String> {
+    agent_env_with_key(base_url, "ak")
+}
+
+fn agent_env_with_key(base_url: &str, api_key: &str) -> HashMap<String, String> {
+    HashMap::from([
+        ("OPENAI_BASE_URL".to_owned(), base_url.to_owned()),
+        ("OPENAI_API_KEY".to_owned(), api_key.to_owned()),
+        (
+            "OPENCODE_MODEL".to_owned(),
+            "openai-compatible/m".to_owned(),
+        ),
+    ])
+}
+
+fn runtime_with(request_timeout: Duration) -> Arc<ModelProbeRuntime> {
+    Arc::new(ModelProbeRuntime::for_tests(
+        client_with(request_timeout),
+        cooldown(),
+    ))
+}
+
+async fn finished(precheck: &mut StartupPrecheck) {
+    let task = precheck.task.as_mut().expect("the precheck task handle");
+    tokio::time::timeout(Duration::from_secs(3), &mut *task)
+        .await
+        .expect("the precheck task ends")
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn assert_inotify_was_probed(outcome: &Option<InotifyOutcome>) -> String {
+    assert!(
+        matches!(outcome, Some(InotifyOutcome::Ok { .. })),
+        "{outcome:?}"
+    );
+    "inotify=ok".to_owned()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn assert_inotify_was_probed(outcome: &Option<InotifyOutcome>) -> String {
+    assert_eq!(outcome, &Some(InotifyOutcome::Skipped));
+    "inotify=skipped".to_owned()
+}
+
+#[tokio::test]
+async fn the_precheck_task_records_both_verdicts() {
+    let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+    let cancel_token = CancellationToken::new();
+    let env = agent_env(&server.base_url());
+    let mut precheck = StartupPrecheck::spawn(
+        precheck_params(&env, &cancel_token),
+        Some(runtime_with(Duration::from_secs(2))),
+        Duration::from_secs(5),
+    );
+    finished(&mut precheck).await;
+
+    let snapshot = precheck.state.snapshot();
+    let inotify = assert_inotify_was_probed(&snapshot.inotify);
+    assert_eq!(snapshot.model, Some(ModelOutcome::Ok));
+    assert_eq!(snapshot.summary(), format!("{inotify}, model_probe=ok"));
+    assert!(snapshot.hints().is_empty());
+}
+
+#[tokio::test]
+async fn the_precheck_task_records_a_model_failure_with_its_hint() {
+    let server = MockServer::start(Reply::Status(401, r#"{"error":{"message":"bad key"}}"#)).await;
+    let cancel_token = CancellationToken::new();
+    let env = agent_env(&server.base_url());
+    let mut precheck = StartupPrecheck::spawn(
+        precheck_params(&env, &cancel_token),
+        Some(runtime_with(Duration::from_secs(2))),
+        Duration::from_secs(5),
+    );
+    finished(&mut precheck).await;
+
+    let snapshot = precheck.state.snapshot();
+    assert_inotify_was_probed(&snapshot.inotify);
+    assert_eq!(
+        snapshot.model,
+        Some(ModelOutcome::Failed(ModelFailure::Auth(401)))
+    );
+    let hints = snapshot.hints();
+    assert_eq!(hints.len(), 1);
+    assert!(hints[0].contains("api_key"), "{}", hints[0]);
+}
+
+/// agent 环境里没有模型接口：跳过而不是失败
+#[tokio::test]
+async fn the_precheck_task_skips_the_model_probe_without_an_endpoint() {
+    let cancel_token = CancellationToken::new();
+    let env = HashMap::from([("ANTHROPIC_MODEL".to_owned(), "m".to_owned())]);
+    let mut precheck = StartupPrecheck::spawn(
+        precheck_params(&env, &cancel_token),
+        Some(runtime_with(Duration::from_secs(2))),
+        Duration::from_secs(5),
+    );
+    finished(&mut precheck).await;
+    assert_eq!(
+        precheck.state.snapshot().model,
+        Some(ModelOutcome::Skipped(ModelProbeSkip::NoEndpoint))
+    );
+}
+
+/// 模型探测挂在请求上时 agent 被停止：预检随之结束，没结论的那项保持“未完成”
+#[tokio::test]
+async fn the_precheck_task_ends_when_the_agent_is_cancelled() {
+    let server = MockServer::start(Reply::Hang).await;
+    let cancel_token = CancellationToken::new();
+    let env = agent_env(&server.base_url());
+    let mut precheck = StartupPrecheck::spawn(
+        precheck_params(&env, &cancel_token),
+        Some(runtime_with(Duration::from_secs(30))),
+        Duration::from_secs(60),
+    );
+    server.wait_for_requests(1).await;
+    cancel_token.cancel();
+    finished(&mut precheck).await;
+
+    let snapshot = precheck.state.snapshot();
+    assert_inotify_was_probed(&snapshot.inotify);
+    assert_eq!(snapshot.model, None);
+}
+
+/// 兜底的总预算到期：任务结束，没结论的模型探测记为超时
+#[tokio::test]
+async fn the_precheck_task_ends_at_its_total_timeout() {
+    let server = MockServer::start(Reply::Hang).await;
+    let cancel_token = CancellationToken::new();
+    let env = agent_env(&server.base_url());
+    let mut precheck = StartupPrecheck::spawn(
+        precheck_params(&env, &cancel_token),
+        Some(runtime_with(Duration::from_secs(30))),
+        Duration::from_millis(200),
+    );
+    finished(&mut precheck).await;
+
+    let snapshot = precheck.state.snapshot();
+    assert_inotify_was_probed(&snapshot.inotify);
+    assert_eq!(
+        snapshot.model,
+        Some(ModelOutcome::Failed(ModelFailure::Timeout))
+    );
+}
+
+/// 启动流程在生命周期守卫就位前返回：句柄 drop 即中止任务，不等 30 秒的请求超时
+#[tokio::test]
+async fn dropping_the_handle_before_detach_aborts_the_task() {
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let server = MockServer::start(Reply::HoldUntil(Arc::clone(&release))).await;
+    let state = {
+        // 取消令牌始终不取消：证明任务是被 drop 结束的
+        let cancel_token = CancellationToken::new();
+        let env = agent_env(&server.base_url());
+        let precheck = StartupPrecheck::spawn(
+            precheck_params(&env, &cancel_token),
+            Some(runtime_with(Duration::from_secs(30))),
+            Duration::from_secs(60),
+        );
+        server.wait_for_requests(1).await;
+        let state = Arc::clone(&precheck.state);
+        drop(precheck);
+        state
+    };
+    release.add_permits(1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        state.snapshot().model,
+        None,
+        "an aborted task must not record a verdict"
+    );
+}
+
+/// agent 刚起来就被停掉（取消令牌在任务开跑前已经取消）：模型探测不再进行，
+/// inotify 的结论却必须已经写入——它恰好是“agent 秒退”时最需要的那一项
+#[tokio::test]
+async fn an_already_cancelled_agent_still_gets_the_inotify_verdict() {
+    let server = MockServer::start(Reply::Hang).await;
+    let cancel_token = CancellationToken::new();
+    cancel_token.cancel();
+    let env = agent_env(&server.base_url());
+    let mut precheck = StartupPrecheck::spawn(
+        precheck_params(&env, &cancel_token),
+        None,
+        Duration::from_secs(5),
+    );
+    finished(&mut precheck).await;
+    let snapshot = precheck.state.snapshot();
+    assert_inotify_was_probed(&snapshot.inotify);
+    assert_eq!(snapshot.model, None);
+    assert!(server.requests().is_empty());
+}
+
+/// 生产入口：不注入任何东西，走进程级共享的运行时（真实的客户端构建和冷却窗口）
+#[tokio::test]
+async fn the_production_entry_point_probes_the_agent_endpoint() {
+    let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+    let cancel_token = CancellationToken::new();
+    let env = agent_env(&server.base_url());
+    let mut precheck = StartupPrecheck::start(precheck_params(&env, &cancel_token));
+    finished(&mut precheck).await;
+    assert_eq!(precheck.state.snapshot().model, Some(ModelOutcome::Ok));
+}
+
+// ---------------------------------------------------------------------------
+// 日志与 trace 归属
+// ---------------------------------------------------------------------------
+
+/// 这次请求的 trace_id，与生产里 grpc_span! 合成的远端父上下文同形
+const REQUEST_TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+/// 预检日志在 tracing 里只属于它自己的根 span：不挂在请求 span 之下
+const PRECHECK_SPANS: [&str; 1] = ["agent_startup_precheck"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedEvent {
+    level: tracing::Level,
+    message: String,
+    /// 事件所在 span 的名字，从根到当前
+    spans: Vec<String>,
+}
+
+/// 只取出事件（或 span 字段）里名为 `name` 的那一个字符串字段
+struct FieldVisitor<'a> {
+    name: &'a str,
+    value: Option<String>,
+}
+
+impl tracing::field::Visit for FieldVisitor<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == self.name {
+            // display(...) 记进来的值外面包了一层引号
+            self.value = Some(format!("{value:?}").trim_matches('"').to_owned());
+        }
+    }
+}
+
+/// 把 tracing 事件、span 上记录的 trace_id、span 的 OpenTelemetry 归属和关闭记进内存。
+///
+/// 一律按 span 名字归档：span id 在关闭后会被 registry 复用，不能当长期键。
+#[derive(Clone, Default)]
+struct LogSink {
+    events: Arc<Mutex<Vec<RecordedEvent>>>,
+    /// 尚未关闭的 span：id → 名字
+    open: Arc<Mutex<HashMap<u64, &'static str>>>,
+    /// span 名字 → 记录在它上面的 trace_id 字段（文件日志顶层 trace_id 的来源）
+    recorded_trace_ids: Arc<Mutex<HashMap<&'static str, HashSet<String>>>>,
+    /// span 名字 → 它在 OpenTelemetry 里所属的 trace
+    otel_trace_ids: Arc<Mutex<HashMap<&'static str, HashSet<String>>>>,
+    /// 按关闭的先后记下 span 的名字
+    closed: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl LogSink {
+    fn precheck_events(&self) -> Vec<RecordedEvent> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.message.starts_with("[DIAG] agent startup precheck"))
+            .cloned()
+            .collect()
+    }
+
+    /// 记在名为 `name` 的 span 上的 trace_id
+    fn recorded_trace_ids(&self, name: &str) -> Vec<String> {
+        Self::trace_ids(&self.recorded_trace_ids, name)
+    }
+
+    /// 名为 `name` 的 span 在 OpenTelemetry 里所属的 trace
+    fn otel_trace_ids(&self, name: &str) -> Vec<String> {
+        Self::trace_ids(&self.otel_trace_ids, name)
+    }
+
+    fn closed(&self) -> Vec<&'static str> {
+        self.closed.lock().unwrap().clone()
+    }
+
+    fn trace_ids(
+        by_name: &Arc<Mutex<HashMap<&'static str, HashSet<String>>>>,
+        name: &str,
+    ) -> Vec<String> {
+        let mut trace_ids: Vec<String> = by_name
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|trace_ids| trace_ids.iter().cloned().collect())
+            .unwrap_or_default();
+        trace_ids.sort();
+        trace_ids
+    }
+
+    fn open_name(&self, id: &tracing::span::Id) -> Option<&'static str> {
+        self.open.lock().unwrap().get(&id.into_u64()).copied()
+    }
+}
+
+impl<S> tracing_subscriber::Layer<S> for LogSink
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.open
+            .lock()
+            .unwrap()
+            .insert(id.into_u64(), attrs.metadata().name());
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut trace_id = FieldVisitor {
+            name: "trace_id",
+            value: None,
+        };
+        values.record(&mut trace_id);
+        let Some(trace_id) = trace_id.value else {
+            return;
+        };
+        let Some(name) = self.open_name(id) else {
+            return;
+        };
+        self.recorded_trace_ids
+            .lock()
+            .unwrap()
+            .entry(name)
+            .or_default()
+            .insert(trace_id);
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+        use opentelemetry::trace::TraceContextExt as _;
+
+        // 进入 span 时线程的默认 dispatcher 就是它自己的，这里读到的 OpenTelemetry 上下文可靠
+        let trace_id = tracing::dispatcher::get_default(|dispatch| {
+            tracing_opentelemetry::get_otel_context(id, dispatch).and_then(|context| {
+                let trace_id = context.span().span_context().trace_id().to_string();
+                context.span().span_context().is_valid().then_some(trace_id)
+            })
+        });
+        let Some(trace_id) = trace_id else {
+            return;
+        };
+        let Some(name) = self.open_name(id) else {
+            return;
+        };
+        self.otel_trace_ids
+            .lock()
+            .unwrap()
+            .entry(name)
+            .or_default()
+            .insert(trace_id);
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        let mut message = FieldVisitor {
+            name: "message",
+            value: None,
+        };
+        event.record(&mut message);
+        let spans = ctx
+            .event_scope(event)
+            .map(|scope| {
+                scope
+                    .from_root()
+                    .map(|span| span.name().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.events.lock().unwrap().push(RecordedEvent {
+            level: *event.metadata().level(),
+            message: message.value.unwrap_or_default(),
+            spans,
+        });
+    }
+
+    fn on_close(&self, id: tracing::span::Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+        let mut open = self.open.lock().unwrap();
+        if let Some(name) = open.remove(&id.into_u64()) {
+            self.closed.lock().unwrap().push(name);
+        }
+    }
+}
+
+/// 与生产同形的 OpenTelemetry 层：不导出，但会生成真实有效的 span 上下文
+fn otel_layer() -> tracing_opentelemetry::OpenTelemetryLayer<
+    tracing_subscriber::Registry,
+    opentelemetry_sdk::trace::SdkTracer,
+> {
+    use opentelemetry::trace::TracerProvider as _;
+
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+    tracing_opentelemetry::OpenTelemetryLayer::new(provider.tracer("agent-startup-precheck-tests"))
+}
+
+/// 在测试专用的 subscriber 下跑 `future`，返回它的结果和期间记下的日志。`with_otel` 决定
+/// 装不装 OpenTelemetry 层。只换当前线程的默认 dispatcher；current-thread 运行时上的预检
+/// 任务也在这个线程轮询。
+async fn with_test_tracing<T>(with_otel: bool, future: impl Future<Output = T>) -> (T, LogSink) {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let sink = LogSink::default();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(sink.clone()));
+    let dispatch = if with_otel {
+        tracing::Dispatch::new(
+            tracing_subscriber::registry()
+                .with(otel_layer())
+                .with(sink.clone()),
+        )
+    } else {
+        dispatch
+    };
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    (future.await, sink)
+}
+
+/// 请求的 trace span，做法与 rcoder_telemetry 的 grpc_span! 一致：带 trace_id 字段，并挂上
+/// 一个已知的远端父上下文。
+fn traced_request_span() -> tracing::Span {
+    use opentelemetry::trace::{
+        SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState,
+    };
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+    let remote = SpanContext::new(
+        TraceId::from_hex(REQUEST_TRACE_ID).unwrap(),
+        SpanId::from_hex("b7ad6b7169203331").unwrap(),
+        TraceFlags::SAMPLED,
+        true,
+        TraceState::NONE,
+    );
+    let parent = opentelemetry::Context::new().with_remote_span_context(remote);
+    let span = tracing::info_span!("chat_request", trace_id = tracing::field::Empty);
+    span.record(
+        "trace_id",
+        tracing::field::display(parent.span().span_context().trace_id()),
+    );
+    span.set_parent(parent).unwrap();
+    span
+}
+
+/// 像 launcher 那样：在请求 span 里启动预检，线程随即离开 span 去 await
+fn start_under_request(
+    env: &HashMap<String, String>,
+    cancel_token: &CancellationToken,
+    runtime: Arc<ModelProbeRuntime>,
+    total_timeout: Duration,
+) -> (StartupPrecheck, tracing::Span) {
+    let request_span = traced_request_span();
+    let precheck = {
+        let _entered = request_span.enter();
+        StartupPrecheck::spawn(
+            precheck_params(env, cancel_token),
+            Some(runtime),
+            total_timeout,
+        )
+    };
+    (precheck, request_span)
+}
+
+#[tokio::test]
+async fn a_healthy_startup_is_logged_at_info_level() {
+    let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+    let cancel_token = CancellationToken::new();
+    let env = agent_env(&server.base_url());
+    let (_, sink) = with_test_tracing(false, async {
+        let mut precheck = {
+            let request_span =
+                tracing::info_span!("chat_request", trace_id = tracing::field::Empty);
+            let _entered = request_span.enter();
+            StartupPrecheck::spawn(
+                precheck_params(&env, &cancel_token),
+                Some(runtime_with(Duration::from_secs(2))),
+                Duration::from_secs(5),
+            )
+        };
+        finished(&mut precheck).await;
+    })
+    .await;
+    let events = sink.precheck_events();
+
+    assert!(
+        events
+            .iter()
+            .any(|event| event.message.contains("model_probe=ok")),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| event.level == tracing::Level::INFO),
+        "{events:?}"
+    );
+    // 预检不挂在请求 span 之下；没有 OpenTelemetry 层时也没有可带的 trace_id
+    assert!(
+        events.iter().all(|event| event.spans == PRECHECK_SPANS),
+        "{events:?}"
+    );
+    assert!(sink.recorded_trace_ids("agent_startup_precheck").is_empty());
+}
+
+#[tokio::test]
+async fn a_model_failure_is_a_warning_that_never_shows_the_api_key() {
+    // 服务端把 Authorization 头原样回显，密钥会出现在错误原文里
+    let server = MockServer::start(Reply::EchoAuthorization).await;
+    let cancel_token = CancellationToken::new();
+    let env = agent_env_with_key(&server.base_url(), "ak-top-secret");
+    let (_, sink) = with_test_tracing(false, async {
+        let mut precheck = StartupPrecheck::spawn(
+            precheck_params(&env, &cancel_token),
+            Some(runtime_with(Duration::from_secs(2))),
+            Duration::from_secs(5),
+        );
+        finished(&mut precheck).await;
+    })
+    .await;
+    let events = sink.precheck_events();
+
+    let failure = events
+        .iter()
+        .find(|event| event.message.contains("model_probe=failed(HTTP 401)"))
+        .expect("a failure line");
+    assert_eq!(failure.level, tracing::Level::WARN);
+    for part in [
+        "project_id=project-146",
+        "session_id=session-to-resume",
+        "agent_pid=31316",
+        "protocol=openai-compatible",
+        "提示：",
+    ] {
+        assert!(
+            failure.message.contains(part),
+            "{part} missing: {}",
+            failure.message
+        );
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.message.contains("ak-top-secret")),
+        "{events:?}"
+    );
+}
+
+/// 请求 span 在预检期间一直开着（初始化超时就是这种场景）：预检日志带着这次请求的
+/// trace_id——span 字段供文件日志顶层带出，OpenTelemetry 的父子关系把它收进同一条链路追踪
+#[tokio::test]
+async fn precheck_logs_join_the_request_trace_without_becoming_its_child() {
+    let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+    let cancel_token = CancellationToken::new();
+    let env = agent_env(&server.base_url());
+    let (_, sink) = with_test_tracing(true, async {
+        let (mut precheck, request_span) = start_under_request(
+            &env,
+            &cancel_token,
+            runtime_with(Duration::from_secs(2)),
+            Duration::from_secs(5),
+        );
+        finished(&mut precheck).await;
+        drop(request_span);
+    })
+    .await;
+    let events = sink.precheck_events();
+
+    // tracing 层面预检是独立的根 span，不是请求的子 span
+    assert!(
+        events.iter().all(|event| event.spans == PRECHECK_SPANS),
+        "{events:?}"
+    );
+    // trace_id 记在预检 span 的字段上：文件日志顶层据此带出同一条 trace
+    assert_eq!(
+        sink.recorded_trace_ids("agent_startup_precheck"),
+        [REQUEST_TRACE_ID]
+    );
+    // OpenTelemetry 里预检与请求同属一条 trace；请求自己也没有被改挂到别处
+    assert_eq!(
+        sink.otel_trace_ids("agent_startup_precheck"),
+        [REQUEST_TRACE_ID]
+    );
+    assert_eq!(sink.otel_trace_ids("chat_request"), [REQUEST_TRACE_ID]);
+    // 预检先结束，请求随后结束（rig-core 自己的 span 不在这两个名字里）
+    let closed: Vec<&str> = sink
+        .closed()
+        .into_iter()
+        .filter(|name| matches!(*name, "agent_startup_precheck" | "chat_request"))
+        .collect();
+    assert_eq!(closed, ["agent_startup_precheck", "chat_request"]);
+}
+
+/// 请求结束时预检还在跑：请求 span 必须照常关闭，否则这次请求在链路追踪和耗时统计里
+/// 会被拉长到预检结束
+#[tokio::test]
+async fn a_running_precheck_does_not_keep_the_request_span_open() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let server = MockServer::start(Reply::Hang).await;
+    let sink = LogSink::default();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::registry()
+            .with(otel_layer())
+            .with(sink.clone()),
+    );
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let cancel_token = CancellationToken::new();
+    let env = agent_env(&server.base_url());
+    let (mut precheck, request_span) = start_under_request(
+        &env,
+        &cancel_token,
+        runtime_with(Duration::from_secs(30)),
+        Duration::from_secs(60),
+    );
+    server.wait_for_requests(1).await;
+
+    // 请求结束：请求 span 的最后一个引用被放掉，而模型探测仍挂在请求上
+    drop(request_span);
+    assert!(
+        precheck.state.snapshot().model.is_none(),
+        "the model probe must still be in flight when the request ends"
+    );
+    assert_eq!(
+        sink.closed(),
+        ["chat_request"],
+        "the request span must close with the request, not with the precheck"
+    );
+
+    cancel_token.cancel();
+    finished(&mut precheck).await;
+    assert_eq!(sink.closed().last(), Some(&"agent_startup_precheck"));
+}
+
+// ---------------------------------------------------------------------------
+// inotify
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inotify_probe_creates_and_releases_an_instance_on_linux() {
+    use super::inotify::probe;
+
+    let InotifyOutcome::Ok { uid } = probe() else {
+        panic!("expected inotify to be available, got {:?}", probe());
+    };
+    assert_eq!(uid, nix::unistd::getuid().as_raw());
+    // 实例必须随探测结束立即关闭：泄漏描述符的话，普通 ulimit -n 下几百次就会失败
+    for _ in 0..3000 {
+        assert_eq!(probe(), InotifyOutcome::Ok { uid });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn inotify_probe_is_skipped_where_inotify_does_not_exist() {
+    assert_eq!(super::inotify::probe(), InotifyOutcome::Skipped);
+}
