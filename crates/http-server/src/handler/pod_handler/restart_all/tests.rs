@@ -24,11 +24,17 @@ use shared_types::{AppError, ContainerBasicInfo, HttpResult, ServiceResourceLimi
 use tower::ServiceExt;
 
 use super::super::types::{PodContainerInfo, RestartPodRequest, RestartPodResponse};
+use super::execute::AgentRestart;
 use super::plan::Options;
+use super::review::Stale;
 use super::{
     RestartAllPodsItem, RestartAllPodsRequest, RestartAllPodsResponse, execute, pod_restart_all,
 };
 use crate::app_state::AppState;
+
+mod real_path;
+mod real_path_tests;
+mod review_path_tests;
 
 const USER: &str = "7";
 const OTHER_USER: &str = "8";
@@ -45,6 +51,9 @@ enum Effect {
     StillDrifted,
 }
 
+/// 清单交出之后对它做的一次性改动。
+type InventoryChange = Box<dyn FnOnce(&mut Vec<ManagedWorkload>) + Send>;
+
 struct InventoryRuntime {
     workloads: Mutex<Vec<ManagedWorkload>>,
     limits_verifiable: AtomicBool,
@@ -55,6 +64,10 @@ struct InventoryRuntime {
     listing_fails: AtomicBool,
     /// 重启之后的回读失败（第一次列举照常）。
     reread_fails: AtomicBool,
+    /// 第 `fail_listings_after` 次之后（不含）的列举都失败；`usize::MAX` = 都不失败。
+    fail_listings_after: AtomicUsize,
+    /// 下一次列举返回之后对清单做的事：模拟清单读走之后别的操作动了工作负载。
+    after_next_listing: Mutex<Option<InventoryChange>>,
 }
 
 impl InventoryRuntime {
@@ -66,6 +79,8 @@ impl InventoryRuntime {
             restarts: AtomicUsize::new(0),
             listing_fails: AtomicBool::new(false),
             reread_fails: AtomicBool::new(false),
+            fail_listings_after: AtomicUsize::new(usize::MAX),
+            after_next_listing: Mutex::new(None),
         })
     }
 
@@ -77,17 +92,58 @@ impl InventoryRuntime {
         self.listings.load(Ordering::SeqCst)
     }
 
+    /// 下一次列举交出的是改之前的清单，之后的列举看到的是改之后的。
+    fn change_after_next_listing(
+        &self,
+        change: impl FnOnce(&mut Vec<ManagedWorkload>) + Send + 'static,
+    ) {
+        *self.after_next_listing.lock().unwrap() = Some(Box::new(change));
+    }
+
+    fn change_workload_after_next_listing(
+        &self,
+        identifier: &str,
+        change: impl FnOnce(&mut ManagedWorkload) + Send + 'static,
+    ) {
+        let identifier = identifier.to_string();
+        self.change_after_next_listing(move |workloads| {
+            let workload = workloads
+                .iter_mut()
+                .find(|workload| workload.identifier == identifier)
+                .expect("the workload is in the inventory");
+            change(workload);
+        });
+    }
+
+    fn remove_after_next_listing(&self, identifier: &str) {
+        let identifier = identifier.to_string();
+        self.change_after_next_listing(move |workloads| {
+            workloads.retain(|workload| workload.identifier != identifier);
+        });
+    }
+
+    fn fail_listings_after(&self, successful_listings: usize) {
+        self.fail_listings_after
+            .store(successful_listings, Ordering::SeqCst);
+    }
+
     fn list(&self) -> ContainerRuntimeResult<Vec<ManagedWorkload>> {
-        self.listings.fetch_add(1, Ordering::SeqCst);
+        let listing = self.listings.fetch_add(1, Ordering::SeqCst) + 1;
         let failed = self.listing_fails.load(Ordering::SeqCst)
             || (self.reread_fails.load(Ordering::SeqCst)
-                && self.restarts.load(Ordering::SeqCst) > 0);
+                && self.restarts.load(Ordering::SeqCst) > 0)
+            || listing > self.fail_listings_after.load(Ordering::SeqCst);
         if failed {
             return Err(ContainerRuntimeError::ConnectionError(
                 "controlled listing failure".into(),
             ));
         }
-        Ok(self.lock().clone())
+        let snapshot = self.lock().clone();
+        let change = self.after_next_listing.lock().unwrap().take();
+        if let Some(change) = change {
+            change(&mut self.lock());
+        }
+        Ok(snapshot)
     }
 
     fn verify(&self, _resolved: &ServiceResourceLimits) -> Result<(), String> {
@@ -170,6 +226,8 @@ struct RecordingRestarter {
     failures: Mutex<BTreeSet<String>>,
     /// 这些标识的重启「实际生效了，但调用报错」（例如调用超时，重建其实已完成）。
     misreported: Mutex<BTreeSet<String>>,
+    /// 这些标识的重启在独占准入之下复核时被叫停（现场与计划对不上）。
+    declined: Mutex<BTreeMap<String, Stale>>,
     effect: Mutex<Effect>,
 }
 
@@ -181,6 +239,7 @@ impl RecordingRestarter {
             builders: Mutex::new(Vec::new()),
             failures: Mutex::new(BTreeSet::new()),
             misreported: Mutex::new(BTreeSet::new()),
+            declined: Mutex::new(BTreeMap::new()),
             effect: Mutex::new(Effect::Aligned),
         })
     }
@@ -194,6 +253,13 @@ impl RecordingRestarter {
             .lock()
             .unwrap()
             .extend(identifiers.iter().map(|id| (*id).to_string()));
+    }
+
+    fn decline(&self, identifier: &str, stale: Stale) {
+        self.declined
+            .lock()
+            .unwrap()
+            .insert(identifier.to_string(), stale);
     }
 
     fn misreport_for(&self, identifiers: &[&str]) {
@@ -265,22 +331,28 @@ impl execute::Restarter for RecordingRestarter {
     async fn restart_agent(
         &self,
         _state: Arc<AppState>,
+        _planned: &ManagedWorkload,
         request: RestartPodRequest,
-    ) -> Result<HttpResult<RestartPodResponse>, AppError> {
+    ) -> AgentRestart {
         let identifier = request
             .pod_id
             .clone()
             .unwrap_or_else(|| request.user_id.clone());
+        if let Some(stale) = self.declined.lock().unwrap().remove(&identifier) {
+            return AgentRestart::Declined(stale);
+        }
         self.requests.lock().unwrap().push(request);
         if self.misreported.lock().unwrap().contains(&identifier) {
             self.apply(&identifier);
-            return Err(AppError::conflict("controlled outcome-unknown failure"));
+            return AgentRestart::Attempted(Err(AppError::conflict(
+                "controlled outcome-unknown failure",
+            )));
         }
         if self.fails(&identifier) {
-            return Err(AppError::conflict("controlled restart failure"));
+            return AgentRestart::Attempted(Err(AppError::conflict("controlled restart failure")));
         }
         self.apply(&identifier);
-        Ok(restarted_response())
+        AgentRestart::Attempted(Ok(Box::new(restarted_response())))
     }
 
     async fn restart_builder(&self, _state: Arc<AppState>, app_id: &str) -> Result<String, String> {
@@ -701,6 +773,84 @@ async fn limit_leaves_the_rest_for_the_next_call() {
     assert_eq!(item(&second, USER).action, execute::ACTION_SKIP_ALIGNED);
 }
 
+/// 轮到某个工作负载时现场已经和计划对不上：不重启它，报告成跳过并写明原因，不算失败。
+#[tokio::test]
+async fn a_restart_declined_under_admission_is_reported_as_skipped() {
+    let fixture = Fixture::new(vec![
+        drifted_computer(USER, "2026-11-01T00:00:00Z"),
+        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
+    ])
+    .await;
+    fixture.restarter.decline(USER, Stale::LimitsChanged);
+
+    let response = fixture.execute().await.unwrap();
+
+    let declined = item(&response, USER);
+    assert_eq!(declined.action, execute::ACTION_SKIP_CHANGED);
+    assert_eq!(
+        declined.reason.as_deref(),
+        Some(
+            "the limits changed after the plan was made; run again to restart it with its current limits"
+        )
+    );
+    assert!(declined.result.is_none(), "没有动它，就没有重启结果");
+    assert_eq!(fixture.restarter.requests().len(), 1, "只重启了另一个");
+    assert_eq!(
+        item(&response, OTHER_USER).result.as_ref().unwrap().status,
+        "ok"
+    );
+    let summary = &response.summary;
+    assert_eq!(
+        (
+            summary.restarted,
+            summary.failed,
+            summary.skipped,
+            summary.remaining
+        ),
+        (1, 0, 1, 0)
+    );
+}
+
+/// 被叫停的那一个没有重启，不占 `limit` 的名额。
+#[tokio::test]
+async fn a_declined_restart_does_not_use_up_the_limit() {
+    let fixture = Fixture::new(vec![
+        drifted_computer(USER, "2026-11-01T00:00:00Z"),
+        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
+    ])
+    .await;
+    fixture.restarter.decline(USER, Stale::Aligned);
+
+    let response = fixture
+        .run(&RestartAllPodsRequest {
+            dry_run: false,
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 清单里的身份环境变量是同一个用户，请求本身分不出谁是谁；按报告核对。
+    assert_eq!(
+        fixture.restarter.requests().len(),
+        1,
+        "名额让给了下一个: {response:?}"
+    );
+    assert_eq!(item(&response, USER).action, execute::ACTION_SKIP_ALIGNED);
+    assert_eq!(
+        item(&response, OTHER_USER).result.as_ref().unwrap().status,
+        "ok"
+    );
+    assert_eq!(
+        (
+            response.summary.restarted,
+            response.summary.skipped,
+            response.summary.remaining
+        ),
+        (1, 1, 0)
+    );
+}
+
 #[tokio::test]
 async fn identifiers_narrow_the_batch_and_gaps_in_identity_skip_the_workload() {
     let mut nameless = drifted_computer("9", "2026-11-03T00:00:00Z");
@@ -990,6 +1140,3 @@ async fn a_runtime_without_a_workload_inventory_answers_service_unavailable() {
         "{body}"
     );
 }
-
-#[cfg(target_os = "linux")]
-mod real_path_tests;

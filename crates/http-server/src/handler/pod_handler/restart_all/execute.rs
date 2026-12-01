@@ -1,6 +1,7 @@
 //! 批量重启的执行与回读核对。
 //!
 //! 普通 agent 走 `/computer/pod/restart` 的同一段逻辑，资源限制从现有 limits 反推并预演过；
+//! 轮到每个工作负载时在独占准入之下复核现场，和计划对不上就不动它（见 [`super::review`]）。
 //! userApp 开发容器提交与单个重启相同的计算操作，等它到终态。重启后重新读一遍清单核对
 //! 镜像和 limits。
 
@@ -17,9 +18,10 @@ use shared_types::{
 use tracing::{info, warn};
 
 use super::super::helpers::resolve_resource_limits_from_config;
-use super::super::restart::restart_single;
+use super::super::restart;
 use super::super::types::{RestartPodRequest, RestartPodResponse};
 use super::plan::{self, Options, Selection};
+use super::review::{Abort, Review, Stale};
 use super::types::{
     RestartAllPodsItem, RestartAllPodsResponse, RestartAllPodsResult, RestartAllPodsSummary,
 };
@@ -32,6 +34,8 @@ pub(super) const ACTION_SKIP_STOPPED: &str = "skip_stopped";
 pub(super) const ACTION_SKIP_SPEC_UNVERIFIABLE: &str = "skip_spec_unverifiable";
 pub(super) const ACTION_SKIP_LIMIT: &str = "skip_limit";
 pub(super) const ACTION_SKIP_INVALID: &str = "skip_invalid";
+pub(super) const ACTION_SKIP_GONE: &str = "skip_gone";
+pub(super) const ACTION_SKIP_CHANGED: &str = "skip_changed";
 
 const STATUS_OK: &str = "ok";
 const STATUS_FAILED: &str = "failed";
@@ -43,29 +47,57 @@ const MODE_EXECUTE: &str = "execute";
 const BUILDER_WAIT_BUDGET: Duration = Duration::from_secs(8 * 60);
 const BUILDER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// 一次 agent 重启的结局。
+pub(super) enum AgentRestart {
+    /// 停旧建新已经发出；成败在结果里。
+    Attempted(Result<Box<HttpResult<RestartPodResponse>>, AppError>),
+    /// 独占准入之下复核时现场与计划对不上，没有动它。
+    Declined(Stale),
+}
+
 /// 一次重启怎么发出去。生产实现走 `/computer/pod/restart` 的同一段逻辑；测试替换它。
 #[async_trait]
 pub(super) trait Restarter: Send + Sync {
+    /// `planned` 是计划时的快照：正式实现拿着它在独占准入之下复核现场。
     async fn restart_agent(
         &self,
         state: Arc<AppState>,
+        planned: &ManagedWorkload,
         request: RestartPodRequest,
-    ) -> Result<HttpResult<RestartPodResponse>, AppError>;
+    ) -> AgentRestart;
 
     /// 返回这次重启对应的计算操作 id。
     async fn restart_builder(&self, state: Arc<AppState>, app_id: &str) -> Result<String, String>;
 }
 
-pub(super) struct LiveRestarter;
+pub(super) struct LiveRestarter {
+    only_drifted: bool,
+}
+
+impl LiveRestarter {
+    pub(super) fn new(only_drifted: bool) -> Self {
+        Self { only_drifted }
+    }
+}
 
 #[async_trait]
 impl Restarter for LiveRestarter {
     async fn restart_agent(
         &self,
         state: Arc<AppState>,
+        planned: &ManagedWorkload,
         request: RestartPodRequest,
-    ) -> Result<HttpResult<RestartPodResponse>, AppError> {
-        restart_single(state, request).await
+    ) -> AgentRestart {
+        let review = Review::new(planned, self.only_drifted);
+        let outcome = restart::restart_reviewed(state, request, move |state, request| async move {
+            review.run(state, request).await
+        })
+        .await;
+        match outcome {
+            Ok(response) => AgentRestart::Attempted(Ok(Box::new(response))),
+            Err(Abort::Restart(error)) => AgentRestart::Attempted(Err(error)),
+            Err(Abort::Declined(stale)) => AgentRestart::Declined(stale),
+        }
     }
 
     async fn restart_builder(&self, state: Arc<AppState>, app_id: &str) -> Result<String, String> {
@@ -152,12 +184,20 @@ pub(super) async fn run(
                     .await,
             )
         } else {
-            Outcome::Agent(
-                restarter
-                    .restart_agent(state.clone(), request)
-                    .await
-                    .map(Box::new),
-            )
+            match restarter
+                .restart_agent(state.clone(), &workload, request)
+                .await
+            {
+                AgentRestart::Attempted(result) => Outcome::Agent(result),
+                AgentRestart::Declined(stale) => {
+                    // 现场已经和计划对不上：没有动它，也就不算一次重启，名额让给后面的。
+                    let (action, reason) = stale.describe();
+                    info!(name = %workload.name, %action, %reason, "skip: the workload no longer matches the plan");
+                    budget = budget.map(|left| left + 1);
+                    report.items.push(item.skipped(action, reason));
+                    continue;
+                }
+            }
         };
         let index = report.items.len();
         report.items.push(item.planned());

@@ -6,6 +6,9 @@
 //! - 哪些要重启：模板镜像与运行时当前配置不一致的工作负载，按创建时间从旧到新。
 //! - 规格不变：普通 agent 的 limits 从现有容器反推并预演，对不上就不动它；requests
 //!   按平台当前策略重算。userApp 开发容器的重启路径自己原样保留 `resources`。
+//! - 动手之前复核：清单是开头读的一次快照，轮到某个工作负载时在独占准入之下重读一遍；
+//!   现场和计划对不上（被别的操作重建、换了身份、改了 limits、缩容或删掉）就不动它，
+//!   报告里写明原因，再调一次会按新状态处理。
 //! - 可重入：已对齐的会被跳过，中途断开后重跑即可续上。
 //! - 同步分批：`limit` 限制单次数量，循环调用到 `summary.remaining` 为 0。
 //!
@@ -15,6 +18,9 @@ mod execute;
 mod plan;
 #[cfg(test)]
 mod plan_tests;
+mod review;
+#[cfg(test)]
+mod review_tests;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -38,6 +44,10 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 ///
 /// 不带任何参数调用等于只看计划（`dry_run=true`）。参数可以放 JSON body，也可以放
 /// query string。
+///
+/// 执行时每个普通 agent 工作负载在停旧实例之前会复核现场（独占准入之下重读）：与计划对不上的
+/// （已被别的操作重建、换了身份、改了 limits、缩容到 0 或已删除）不动它，报告为
+/// `skip_aligned` / `skip_changed` / `skip_stopped` / `skip_gone`，再调一次会按新状态处理。
 #[utoipa::path(
     post,
     path = "/computer/pod/restart-all",
@@ -67,7 +77,13 @@ pub async fn pod_restart_all(
     let request = read_request(request).await?;
     let options =
         Options::from_request(&request).map_err(|message| AppError::bad_request(&message))?;
-    execute::run(state, request.dry_run, &options, &execute::LiveRestarter).await
+    execute::run(
+        state,
+        request.dry_run,
+        &options,
+        &execute::LiveRestarter::new(options.only_drifted),
+    )
+    .await
 }
 
 /// 请求参数可来自 query string、JSON body 或两者（body 优先），都没有时取默认值。

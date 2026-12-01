@@ -162,7 +162,9 @@ pub struct RestartAllPodsItem {
     /// 对这个工作负载做了什么：restart（已重启或计划重启）、skip_aligned（镜像已一致）、
     /// skip_not_selected（不在 identifiers 里）、skip_stopped（已缩容到 0）、
     /// skip_spec_unverifiable（无法保证 limits 不变）、skip_limit（超出本次数量）、
-    /// skip_invalid（身份信息不完整）
+    /// skip_invalid（身份信息不完整）、skip_gone（动手之前复核时工作负载已经不在）、
+    /// skip_changed（动手之前复核时现场与计划对不上：换了身份或改了 limits）。
+    /// skip_aligned / skip_stopped 也可能出自动手之前的复核，原因写在 `reason` 里
     pub action: String,
     /// 被跳过的原因；只有 skip_* 时有
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -225,7 +227,8 @@ pub struct RestartAllPodsSummary {
     pub restarted: usize,
     /// 重启报错或回读核对不通过的
     pub failed: usize,
-    /// 因其它原因没有重启的（已一致、不在范围内、已停止、规格无法保证、身份不完整）
+    /// 因其它原因没有重启的（已一致、不在范围内、已停止、规格无法保证、身份不完整、
+    /// 动手之前复核时现场已变）
     pub skipped: usize,
     /// 仅因超出本次数量而没有重启的；再调一次会处理它们
     pub remaining: usize,

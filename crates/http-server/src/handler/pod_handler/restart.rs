@@ -1,3 +1,5 @@
+use std::future::Future;
+
 use super::helpers::*;
 use super::*;
 
@@ -184,20 +186,51 @@ pub(super) async fn restart_single(
     state: Arc<AppState>,
     request: RestartPodRequest,
 ) -> Result<HttpResult<RestartPodResponse>, AppError> {
+    restart_reviewed(state, request, |_state, request| {
+        std::future::ready(Ok::<_, AppError>(request))
+    })
+    .await
+}
+
+/// 带复核的重启：`review` 在拿到独占准入之后、停旧实例之前运行，读到的是此刻的现场。
+///
+/// 单个重启不需要它。批量重启的清单是开头读的一次快照，轮到某个工作负载可能是几小时之后，
+/// 中间它可能被别的操作重建、改了规格、缩容或删掉；不复核的话，停掉的是新实例，建回去用的是旧 limits。
+/// `review` 可以改写创建用的请求；返回 `Err` 时不碰实例，错误原样交给调用方。
+pub(super) async fn restart_reviewed<F, Fut, E>(
+    state: Arc<AppState>,
+    request: RestartPodRequest,
+    review: F,
+) -> Result<HttpResult<RestartPodResponse>, E>
+where
+    E: From<AppError> + Send + 'static,
+    F: FnOnce(Arc<AppState>, RestartPodRequest) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<RestartPodRequest, E>> + Send + 'static,
+{
     let locale = shared_types::current_request_locale();
     let flight = crate::handler::utils::owned_operation_flight(&state)?;
     crate::handler::utils::spawn_owned_operation(flight, async move {
-        legacy_pod_restart_inner(state, request, locale).await
+        legacy_pod_restart_inner(state, request, locale, review).await
     })
     .await
-    .map_err(|error| AppError::internal_server_error(&format!("Restart task failed: {error}")))?
+    .map_err(|error| {
+        E::from(AppError::internal_server_error(&format!(
+            "Restart task failed: {error}"
+        )))
+    })?
 }
 
-async fn legacy_pod_restart_inner(
+async fn legacy_pod_restart_inner<E, F, Fut>(
     state: Arc<AppState>,
     request: RestartPodRequest,
     locale: &'static str,
-) -> Result<HttpResult<RestartPodResponse>, AppError> {
+    review: F,
+) -> Result<HttpResult<RestartPodResponse>, E>
+where
+    E: From<AppError>,
+    F: FnOnce(Arc<AppState>, RestartPodRequest) -> Fut,
+    Fut: Future<Output = Result<RestartPodRequest, E>>,
+{
     // 0. userApp 分派（app_id 存在即短路 agent 流程）
     match parse_app_target(
         request.app_id.as_deref(),
@@ -214,7 +247,8 @@ async fn legacy_pod_restart_inner(
                     request_id: request.request_id.clone(),
                 },
             )
-            .await;
+            .await
+            .map_err(E::from);
         }
         Ok(AppTarget::Prod(app_id)) => {
             return restart_userapp_prod(
@@ -225,7 +259,8 @@ async fn legacy_pod_restart_inner(
                     request_id: request.request_id.clone(),
                 },
             )
-            .await;
+            .await
+            .map_err(E::from);
         }
         Err(e) => {
             error!("[POD_RESTART] invalid app target: {}", e);
@@ -291,6 +326,8 @@ async fn legacy_pod_restart_inner(
                 format!("Workload admission unavailable; retry later: {error}"),
             )
         })?;
+    // 独占准入之下的复核：别的 rcoder 操作此刻进不来，读到什么就停什么、照它建什么。
+    let request = review(state.clone(), request).await?;
     // A logical-name in-place restart cannot provide the captured UID fence.
     // In particular an unknown reply must never fall through to destructive
     // recreation. Both explicit operations now share the exact stop contract.
