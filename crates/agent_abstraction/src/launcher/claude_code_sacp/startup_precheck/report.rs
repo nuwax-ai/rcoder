@@ -11,7 +11,7 @@ use tracing::{info, warn};
 use super::cooldown::ProbeSource;
 use super::inotify::InotifyOutcome;
 use super::model_probe::{ModelFailure, ModelProbeReport, redact};
-use super::target::{ModelProbeSkip, ModelProbeTarget};
+use super::target::{ModelProbeSkip, ModelProbeTarget, ProbeProtocol, anthropic_path_rule_hint};
 
 /// 让每条预检日志都能归到这次请求和这个 agent 进程上
 pub(super) struct LogScope<'a> {
@@ -61,20 +61,26 @@ pub(super) fn model(
     source: ProbeSource,
     report: &ModelProbeReport,
 ) {
-    let protocol = if target.protocol_guessed {
-        format!(
-            "{}(guessed: agent env 同时配置了 OpenAI 和 Anthropic 两族变量)",
-            target.protocol.as_str()
-        )
-    } else {
-        target.protocol.as_str().to_owned()
-    };
+    let protocol = target.protocol.as_str();
     let elapsed = report.elapsed.as_millis();
     let source = describe_source(source);
+    // 请求发到了哪里：与实际发出的请求出自同一份计算。地址里有查询串或 fragment 时，
+    // 它和 base_url 的对应关系并不直观，单靠 base_url 看不出来
+    let request = target.request_target().ok();
+    let sent = request
+        .as_ref()
+        .map_or("unbuildable", |request| request.path_and_query.as_str());
+    // 地址本身无法解析时不再回显原文：userinfo 或查询串里可能带着凭据，解析错误已经记在 detail
+    let base_url = if request.is_some() {
+        target.base_url.as_str()
+    } else {
+        "(unparseable base URL)"
+    };
     let endpoint = format!(
-        "protocol={protocol}, base_url={}, model={}",
-        redact(&target.base_url, &target.api_key),
-        redact(&target.model, &target.api_key)
+        "protocol={protocol}, base_url={}, model={}, request={}",
+        redact(base_url, &target.api_key),
+        redact(&target.model, &target.api_key),
+        redact(sent, &target.api_key)
     );
     match &report.failure {
         None => {
@@ -83,7 +89,30 @@ pub(super) fn model(
             );
         }
         Some(failure) => {
-            let hint = failure.kind.hint();
+            // “地址原样使用”的 `anthropic` provider 拿不到 Messages 应答时，先把两条路径规则讲清楚
+            let hint = match (target.protocol, failure.kind) {
+                (
+                    ProbeProtocol::Anthropic,
+                    ModelFailure::NotFound | ModelFailure::UnexpectedResponse,
+                ) => {
+                    let agent_url = request.as_ref().map_or_else(
+                        || target.base_url.clone(),
+                        |request| format!("{}{}", request.origin, request.path_and_query),
+                    );
+                    format!(
+                        "{}{}",
+                        failure.kind.hint(),
+                        anthropic_path_rule_hint(&redact(&agent_url, &target.api_key))
+                    )
+                }
+                (
+                    ProbeProtocol::OpenAiCompatible
+                    | ProbeProtocol::OpenAiResponses
+                    | ProbeProtocol::AnthropicCompatible,
+                    _,
+                )
+                | (ProbeProtocol::Anthropic, _) => failure.kind.hint().to_owned(),
+            };
             warn!(
                 "[DIAG] agent startup precheck: model_probe=failed({}), {endpoint}, elapsed={elapsed}ms, {source}, detail=\"{}\", {scope}。提示：{hint}",
                 failure.kind.code(),

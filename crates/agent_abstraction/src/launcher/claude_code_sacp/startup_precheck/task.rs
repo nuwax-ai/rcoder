@@ -1,10 +1,11 @@
 //! 预检任务的启动与生命周期。
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use opentelemetry::trace::TraceContextExt as _;
+use tokio::sync::SetOnce;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, debug, info_span, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
@@ -16,9 +17,70 @@ use super::report::{self, LogScope};
 use super::state::{ModelOutcome, StartupPrecheckState};
 use super::target::{self, ModelEnvSnapshot};
 
+/// 一次构建的结果。失败的原因是构建任务 panic 的信息；失败同样留下，同一个进程里不再重复构建
+type Built = Result<Arc<ModelProbeRuntime>, String>;
+
+/// 进程内共享的探测运行时：构建一次，所有启动共用。
+#[derive(Default)]
+pub(super) struct SharedRuntime {
+    /// 构建结果，由构建线程自己写入；写入后常驻
+    built: SetOnce<Built>,
+    /// 第一个到达的调用方负责启动构建
+    started: std::sync::OnceLock<()>,
+}
+
+impl SharedRuntime {
+    /// 取构建结果，必要时先启动构建。
+    ///
+    /// 构建 reqwest 客户端要同步读系统根证书，所以放到一个独立的线程上做，不占异步 worker。
+    /// 线程不属于任何 runtime，结果也由它自己写入：等待方被取消（预检随 agent 结束）只是不再等；
+    /// 启动它的 runtime 关掉也不影响，构建照常跑完，之后的等待方照样拿得到。
+    /// 等待仍在预检自己的取消和总超时之内。
+    pub(super) async fn get(
+        &'static self,
+        build: fn() -> ModelProbeRuntime,
+    ) -> Result<Arc<ModelProbeRuntime>, String> {
+        if self.started.set(()).is_ok() {
+            let builder = std::thread::Builder::new();
+            let started = builder
+                .name("agent-precheck-client".to_owned())
+                .spawn(move || {
+                    // 只有这一个线程写入；set 失败只可能是重复写入，那时后来者被丢弃
+                    let _set = self.built.set(catch_panic(build));
+                });
+            if let Err(error) = started {
+                // 线程没起来就不能让等待方一直等：把失败写成结果
+                let _set = self.built.set(Err(format!(
+                    "could not start the client build thread: {error}"
+                )));
+            }
+        }
+        self.built.wait().await.clone()
+    }
+}
+
+/// 构建线程 panic 时没有 runtime 替它报 JoinError，所以在这里接住，把 panic 的信息留作结果
+fn catch_panic(build: fn() -> ModelProbeRuntime) -> Built {
+    match std::panic::catch_unwind(build) {
+        Ok(runtime) => Ok(Arc::new(runtime)),
+        Err(payload) => Err(payload
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "client construction panicked".to_owned())),
+    }
+}
+
 /// 模型探测用的 HTTP 客户端和冷却缓存全进程共用一份
-static PROBE_RUNTIME: LazyLock<Arc<ModelProbeRuntime>> =
-    LazyLock::new(|| Arc::new(ModelProbeRuntime::production()));
+static PROBE_RUNTIME: std::sync::OnceLock<SharedRuntime> = std::sync::OnceLock::new();
+
+/// 取进程内共享的探测运行时，首次调用时构建
+pub(super) async fn shared_runtime(
+    slot: &'static std::sync::OnceLock<SharedRuntime>,
+    build: fn() -> ModelProbeRuntime,
+) -> Result<Arc<ModelProbeRuntime>, String> {
+    slot.get_or_init(SharedRuntime::default).get(build).await
+}
 
 pub(crate) struct StartupPrecheckParams<'a> {
     pub(crate) project_id: &'a str,
@@ -29,6 +91,12 @@ pub(crate) struct StartupPrecheckParams<'a> {
     pub(crate) env: &'a HashMap<String, String>,
     /// 代理模式下 agent_runner 持有的真实上游密钥，只用于区分冷却键；直连模式传 None
     pub(crate) proxy_api_key: Option<&'a str>,
+    /// 代理模式下真实上游配置的指纹（地址、密钥、鉴权方式和 wire_api）；直连模式传 None。
+    /// 没拿到有效代理配置时也是 None，此时冷却不归一化 service UUID。
+    pub(crate) proxy_upstream_fingerprint: Option<u64>,
+    /// 本次启动注册的代理基址（已替换 service UUID）。最终请求命中它时才套用代理身份；
+    /// 自定义环境覆盖成直连地址时为 None 或不匹配。
+    pub(crate) proxy_route_base_url: Option<&'a str>,
     pub(crate) service_uuid: Option<&'a str>,
     /// agent 的取消令牌：agent 停止、被取消或退出时预检随之结束
     pub(crate) cancel_token: CancellationToken,
@@ -62,6 +130,8 @@ impl StartupPrecheck {
             agent_pid,
             env,
             proxy_api_key,
+            proxy_upstream_fingerprint,
+            proxy_route_base_url,
             service_uuid,
             cancel_token,
         } = params;
@@ -73,6 +143,8 @@ impl StartupPrecheck {
             agent_pid,
             model_env: ModelEnvSnapshot::from_env(env),
             proxy_api_key: proxy_api_key.map(str::to_owned),
+            proxy_upstream_fingerprint,
+            proxy_route_base_url: proxy_route_base_url.map(str::to_owned),
             service_uuid: service_uuid.map(str::to_owned),
             cancel_token,
             state: Arc::clone(&state),
@@ -144,6 +216,8 @@ struct PrecheckContext {
     agent_pid: u32,
     model_env: ModelEnvSnapshot,
     proxy_api_key: Option<String>,
+    proxy_upstream_fingerprint: Option<u64>,
+    proxy_route_base_url: Option<String>,
     service_uuid: Option<String>,
     cancel_token: CancellationToken,
     state: Arc<StartupPrecheckState>,
@@ -197,22 +271,47 @@ async fn probe_model(context: &PrecheckContext) {
     let target = match target::resolve(&context.model_env) {
         Ok(target) => target,
         Err(reason) => {
-            context.state.record_model(ModelOutcome::Skipped(reason));
+            context
+                .state
+                .record_model(ModelOutcome::Skipped(reason.clone()));
             report::model_skipped(&context.scope(), reason);
             return;
         }
     };
-    let credential = context
-        .proxy_api_key
+    let uses_proxy_route = context
+        .proxy_route_base_url
         .as_deref()
-        .unwrap_or(target.api_key.as_str());
+        .is_some_and(|base_url| target::request_uses_base(&target, base_url));
+    let (credential, service_uuid, upstream_identity) = if uses_proxy_route {
+        (
+            context
+                .proxy_api_key
+                .as_deref()
+                .unwrap_or(target.api_key.as_str()),
+            context.service_uuid.as_deref(),
+            context.proxy_upstream_fingerprint,
+        )
+    } else {
+        (target.api_key.as_str(), None, None)
+    };
     let runtime = match &context.runtime {
-        Some(runtime) => runtime,
-        // 共享的那份在这里第一次用到才构建：读系统根证书是阻塞 IO，不能放在启动路径上
-        None => &PROBE_RUNTIME,
+        Some(runtime) => Arc::clone(runtime),
+        None => match shared_runtime(&PROBE_RUNTIME, ModelProbeRuntime::production).await {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                context
+                    .state
+                    .record_model(ModelOutcome::Failed(ModelFailure::ProbeUnavailable));
+                report::model_unavailable(
+                    &context.scope(),
+                    &format!("probe runtime initialization failed: {error}"),
+                );
+                return;
+            }
+        },
     };
     let Some((source, report)) = runtime
-        .probe(&target, credential, context.service_uuid.as_deref())
+        .probe(&target, credential, service_uuid, upstream_identity)
         .await
     else {
         context

@@ -203,7 +203,8 @@ pub(super) async fn wait_for_session_id(
                 .filter(|s| !s.is_empty())
                 .map(|s| format!("; stderr: {}", s))
                 .unwrap_or_default();
-            // 预检的预算远小于这段等待，走到这里时它的两项结论都已写入
+            // 预检预算（25 秒）通常远小于这段等待；但 deadline 也可能只剩一小段，
+            // 或者预检已被取消，所以这里读到的是当时的快照，允许出现“未完成”。
             let snapshot = precheck.snapshot();
             error!(
                 "[SACP] Agent initialization timeout ({}s), project_id={}, command=[{}], child_pid={}, precheck: {}{} stderr={}",
