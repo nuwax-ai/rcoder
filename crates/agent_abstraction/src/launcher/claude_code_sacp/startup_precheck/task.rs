@@ -17,13 +17,13 @@ use super::report::{self, LogScope};
 use super::state::{ModelOutcome, StartupPrecheckState};
 use super::target::{self, ModelEnvSnapshot};
 
-/// 一次构建的结果。失败（构建任务 panic）同样留下：同一个进程里不再重复构建。
-type Built = Result<Arc<ModelProbeRuntime>, Arc<tokio::task::JoinError>>;
+/// 一次构建的结果。失败的原因是构建任务 panic 的信息；失败同样留下，同一个进程里不再重复构建
+type Built = Result<Arc<ModelProbeRuntime>, String>;
 
 /// 进程内共享的探测运行时：构建一次，所有启动共用。
 #[derive(Default)]
 pub(super) struct SharedRuntime {
-    /// 构建结果，由负责构建的任务写入；写入后常驻
+    /// 构建结果，由构建线程自己写入；写入后常驻
     built: SetOnce<Built>,
     /// 第一个到达的调用方负责启动构建
     started: std::sync::OnceLock<()>,
@@ -32,25 +32,42 @@ pub(super) struct SharedRuntime {
 impl SharedRuntime {
     /// 取构建结果，必要时先启动构建。
     ///
-    /// 构建 reqwest 客户端要同步读系统根证书，所以放到阻塞线程池里做，不占异步 worker。
-    /// 构建由一个不跟随任何等待方的任务负责完成：预检随 agent 结束时等待方被取消，只是不再等，
-    /// 构建照常跑完并留给下一次启动。等待方只等结果、不参与构建，同时到达或中途取消的启动都
-    /// 不会让构建重来一遍。等待仍在预检自己的取消和总超时之内。
+    /// 构建 reqwest 客户端要同步读系统根证书，所以放到一个独立的线程上做，不占异步 worker。
+    /// 线程不属于任何 runtime，结果也由它自己写入：等待方被取消（预检随 agent 结束）只是不再等；
+    /// 启动它的 runtime 关掉也不影响，构建照常跑完，之后的等待方照样拿得到。
+    /// 等待仍在预检自己的取消和总超时之内。
     pub(super) async fn get(
         &'static self,
         build: fn() -> ModelProbeRuntime,
-    ) -> Result<Arc<ModelProbeRuntime>, Arc<tokio::task::JoinError>> {
+    ) -> Result<Arc<ModelProbeRuntime>, String> {
         if self.started.set(()).is_ok() {
-            tokio::spawn(async move {
-                let built = tokio::task::spawn_blocking(build)
-                    .await
-                    .map(Arc::new)
-                    .map_err(Arc::new);
-                // 只有这一个任务写入；set 失败只可能是重复写入，那时后来者被丢弃
-                let _set = self.built.set(built);
-            });
+            let builder = std::thread::Builder::new();
+            let started = builder
+                .name("agent-precheck-client".to_owned())
+                .spawn(move || {
+                    // 只有这一个线程写入；set 失败只可能是重复写入，那时后来者被丢弃
+                    let _set = self.built.set(catch_panic(build));
+                });
+            if let Err(error) = started {
+                // 线程没起来就不能让等待方一直等：把失败写成结果
+                let _set = self.built.set(Err(format!(
+                    "could not start the client build thread: {error}"
+                )));
+            }
         }
         self.built.wait().await.clone()
+    }
+}
+
+/// 构建线程 panic 时没有 runtime 替它报 JoinError，所以在这里接住，把 panic 的信息留作结果
+fn catch_panic(build: fn() -> ModelProbeRuntime) -> Built {
+    match std::panic::catch_unwind(build) {
+        Ok(runtime) => Ok(Arc::new(runtime)),
+        Err(payload) => Err(payload
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "client construction panicked".to_owned())),
     }
 }
 
@@ -61,7 +78,7 @@ static PROBE_RUNTIME: std::sync::OnceLock<SharedRuntime> = std::sync::OnceLock::
 pub(super) async fn shared_runtime(
     slot: &'static std::sync::OnceLock<SharedRuntime>,
     build: fn() -> ModelProbeRuntime,
-) -> Result<Arc<ModelProbeRuntime>, Arc<tokio::task::JoinError>> {
+) -> Result<Arc<ModelProbeRuntime>, String> {
     slot.get_or_init(SharedRuntime::default).get(build).await
 }
 

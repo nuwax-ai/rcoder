@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -26,6 +27,7 @@ use rig_core::providers::openai::Route;
 use rig_core::providers::openai::wire::Dialect;
 use rig_core::wasm_compat::WasmCompatSend;
 use rig_reqwest::ReqwestClient;
+use tokio_stream::StreamExt as _;
 
 use super::cooldown::{ModelProbeCooldown, ProbeSource};
 use super::target::{CooldownKey, ModelProbeTarget, ProbeProtocol};
@@ -38,6 +40,11 @@ pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// 日志里保留的原始错误长度上限
 const DETAIL_MAX_CHARS: usize = 200;
+/// 预检最多读多少字节的应答正文。输出上限只有 16 个 token 的对话补全远小于它；超限就停止读取，
+/// 免得一个异常的接口把 agent_runner 的内存吃掉
+const REPLY_LIMIT_BYTES: usize = 64 * 1024;
+/// rig-reqwest 交给预检的非 2xx 错误正文最多有这么长；到了这个长度的字节数只是下限
+const RIG_ERROR_BODY_LIMIT: usize = 64 * 1024;
 
 /// `openai-compatible/` 按通用网关的约定发请求，与 agent 用的 AI SDK openai-compatible provider
 /// 一致：`{地址}/chat/completions`，输出上限写 `max_tokens`。rig 默认的官方 OpenAI 方言会按
@@ -99,6 +106,8 @@ pub(crate) enum ModelFailure {
     HttpStatus(u16),
     /// 接口有响应，但内容不是合法的对话补全结果
     UnexpectedResponse,
+    /// 应答超过了预检读取的上限，没有读完也没有解析
+    ReplyTooLarge,
     /// 请求还没发出去就构造失败：base_url 不是合法的 URL，或密钥含不能进请求头的字符
     UnbuildableRequest,
     /// 预检自己的 HTTP 客户端不可用，没法探测；与模型是否可用无关
@@ -121,6 +130,7 @@ impl ModelFailure {
             Self::NotFound => "HTTP 404".to_owned(),
             Self::RateLimited => "HTTP 429".to_owned(),
             Self::UnexpectedResponse => "unexpected_response".to_owned(),
+            Self::ReplyTooLarge => "reply_too_large".to_owned(),
             Self::UnbuildableRequest => "request_build_failed".to_owned(),
             Self::ProbeUnavailable => "probe_unavailable".to_owned(),
             Self::Other => "other".to_owned(),
@@ -161,6 +171,9 @@ impl ModelFailure {
             Self::HttpStatus(_) => "模型接口返回了非 2xx 且不属于常规错误的状态码，详见 detail。",
             Self::UnexpectedResponse => {
                 "模型接口有响应，但内容不是合法的对话补全结果（detail 里是应答中的错误字段）。有的网关在密钥无效、模型或路径不存在时也回 200，把错误放在正文里：请对照 detail 核对 api_key、模型名和 base_url 指向的接口；也可能是中间代理改写了响应。"
+            }
+            Self::ReplyTooLarge => {
+                "应答超过了预检的读取上限（64 KiB），预检没有读完、没有解析，不能据此判断模型是否可用。输出上限只有 16 个 token 的对话补全不应这么大：可能是网关在应答里带了大量附加内容，或者这个地址返回的不是对话补全。请结合 agent stderr 判断。"
             }
             Self::UnbuildableRequest => {
                 "模型请求还没发出去就构造失败：base_url 不是合法的 URL，或密钥里含有不能放进请求头的字符。请检查模型配置的 base_url 和 api_key。"
@@ -208,6 +221,7 @@ pub(super) async fn probe_once(
     };
     let request = CompletionRequest::new(PROBE_PROMPT).max_tokens(PROBE_MAX_TOKENS);
     let api_key = target.api_key.as_str();
+    let request_url = format!("{}{}", request_target.origin, request_target.path_and_query);
     // rig 只负责按协议拼出请求头和请求体：地址给它协议和主机，路径与查询串换成 agent 实际请求的
     let origin = request_target.origin.as_str();
     let model = target.model.as_str();
@@ -251,11 +265,15 @@ pub(super) async fn probe_once(
                 kind,
                 last_reply.lock().ok().and_then(|mut slot| slot.take()),
             ) {
+                (ModelFailure::ReplyTooLarge, Some(reply)) => describe_too_large(&reply),
                 // rig 的解析错误里没有正文；有的网关把错误放在 200 的正文里，错误字段要从正文里取
-                (ModelFailure::UnexpectedResponse, Some(reply)) => {
-                    describe_unexpected(&reply, api_key)
-                }
-                (_, _) => describe(&error, api_key),
+                (ModelFailure::UnexpectedResponse, Some(reply)) => reply_summary(
+                    reply.status,
+                    reply.content_type.as_deref(),
+                    &reply.body,
+                    api_key,
+                ),
+                _ => describe(&error, &request_url, api_key),
             };
             ModelProbeFailure {
                 kind,
@@ -287,6 +305,9 @@ pub(super) fn classify_transport(transport: &http_client::Error) -> ModelFailure
         http_client::Error::Transient(source) | http_client::Error::Permanent(source) => {
             if source.is::<RequestTargetError>() {
                 return ModelFailure::UnbuildableRequest;
+            }
+            if source.is::<ReplyTooLargeError>() {
+                return ModelFailure::ReplyTooLarge;
             }
             source
                 .downcast_ref::<reqwest::Error>()
@@ -328,36 +349,31 @@ fn io_error_kind_in_chain(error: &reqwest::Error) -> Option<std::io::ErrorKind> 
     None
 }
 
-fn describe(error: &ProviderError, secret: &str) -> String {
+fn describe(error: &ProviderError, request_url: &str, secret: &str) -> String {
     if let Some(status) = error.provider_response_status() {
+        let headers = || error.provider_response_headers();
         if status.is_redirection() {
-            let location = error
-                .provider_response_headers()
+            let location = headers()
                 .and_then(|headers| headers.get("location"))
                 .and_then(|value| value.to_str().ok())
                 .map(str::trim)
                 .filter(|location| !location.is_empty())
-                .map(safe_location);
+                // 跳转目标相对于这次请求的地址解析
+                .map(|location| safe_location(location, request_url));
             return location.map_or_else(
                 || format!("HTTP {status}"),
                 |location| format!("HTTP {status} Location: {location}"),
             );
         }
-        // 服务端的错误体最有信息量（如 {"error":{"message":...}}）；没有则只留状态码
-        return error
-            .provider_response_body()
-            .map(str::trim)
-            .filter(|body| !body.is_empty())
-            .map_or_else(
-                || format!("HTTP {status}"),
-                |body| match body.split_once(RIG_BODY_TRUNCATED_MARKER) {
-                    Some((kept, _)) => format!(
-                        "{}{RIG_BODY_TRUNCATED_MARKER}",
-                        drop_key_remnant(kept.trim_end(), secret)
-                    ),
-                    None => body.to_owned(),
-                },
-            );
+        // 非 2xx 的正文同样只记摘要：JSON 取错误字段，其它只记类型和大小
+        let body = error.provider_response_body().unwrap_or_default();
+        if body.trim().is_empty() {
+            return format!("HTTP {status}");
+        }
+        let content_type = headers()
+            .and_then(|headers| headers.get("content-type"))
+            .and_then(|value| value.to_str().ok());
+        return reply_summary(status, content_type, body.as_bytes(), secret);
     }
     match error {
         ProviderError::Http(transport) => describe_transport(transport),
@@ -450,11 +466,13 @@ pub(super) fn build_probe_client() -> Result<reqwest::Client, reqwest::Error> {
         .build()
 }
 
-/// 探测的传输层：包住生产的 reqwest 客户端，做两件事。
+/// 探测的传输层：包住生产的 reqwest 客户端，做三件事。
 ///
 /// - 把请求的路径和查询串换成 agent 实际请求的（[`ModelProbeTarget::request_target`]）。rig 拼地址
 ///   的规则和 agent 的 SDK 并不相同：尾斜杠去几个、查询串和 fragment 怎么接、`anthropic/` 根本
 ///   不补 `/v1`。地址只给它协议和主机，路径以这边算出来的为准。
+/// - 成功的应答逐块读、设上限（[`REPLY_LIMIT_BYTES`]），超限就停止读取。非 2xx 的应答仍由
+///   rig-reqwest 按“状态 + 响应头 + 有界的错误正文”报成错误，这边不碰。
 /// - 记下最近一次应答。接口回 200 但内容不是对话补全时，rig 的错误里没有正文，而错误字段要从
 ///   正文里取（有的网关把错误放在 200 的正文里）。
 #[derive(Clone)]
@@ -470,7 +488,9 @@ struct RecordedReply {
     status: http_client::StatusCode,
     /// 响应头 Content-Type 的原文；写进日志前截短
     content_type: Option<String>,
-    /// 应答正文的原样字节
+    /// 响应头 Content-Length
+    declared_length: Option<u64>,
+    /// 读到的应答正文的原样字节
     body: http_client::Bytes,
 }
 
@@ -483,22 +503,44 @@ impl HttpClientExt for ProbeTransport {
         let transport = self.clone();
         async move {
             retarget(&mut req, &transport.path_and_query).map_err(http_client::Error::permanent)?;
-            let response = transport.inner.send(req).await?;
-            // 应答体是惰性的：先读完记下，再原样放回去给 rig 解析。探测的应答只有几十个 token。
-            let (parts, body) = response.into_parts();
-            let bytes = body.await?;
+            let response = transport.inner.send_streaming(req).await?;
+            let (parts, mut stream) = response.into_parts();
             let reply = RecordedReply {
                 status: parts.status,
-                content_type: parts
-                    .headers
-                    .get("content-type")
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned),
+                content_type: header_text(&parts.headers, "content-type"),
+                declared_length: header_text(&parts.headers, "content-length")
+                    .and_then(|value| value.parse().ok()),
+                body: http_client::Bytes::new(),
+            };
+            // Content-Length 已经超过上限的不读正文；没有长度可提前判断的（分块、读到连接关闭）
+            // 边读边数。超限就丢弃正文流，即停止读取。
+            let mut body = Vec::new();
+            let mut stopped = reply
+                .declared_length
+                .is_some_and(|length| length > REPLY_LIMIT_BYTES as u64);
+            if !stopped {
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk?;
+                    if body.len() + chunk.len() > REPLY_LIMIT_BYTES {
+                        stopped = true;
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+            }
+            drop(stream);
+            let bytes = http_client::Bytes::from(body);
+            let recorded = RecordedReply {
                 body: bytes.clone(),
+                ..reply
             };
             if let Ok(mut slot) = transport.last_reply.lock() {
-                *slot = Some(reply);
+                *slot = Some(recorded);
             }
+            if stopped {
+                return Err(http_client::Error::permanent(ReplyTooLargeError));
+            }
+            // 读到的字节原样放回去给 rig 解析
             let replayed: LazyBody = Box::pin(async move { Ok(bytes) });
             Ok(Response::from_parts(parts, replayed))
         }
@@ -525,6 +567,28 @@ impl HttpClientExt for ProbeTransport {
         }
     }
 }
+
+fn header_text(headers: &http_client::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// 应答超过了预检读取的上限
+#[derive(Debug)]
+struct ReplyTooLargeError;
+
+impl fmt::Display for ReplyTooLargeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the reply is larger than the {REPLY_LIMIT_BYTES} bytes the probe reads"
+        )
+    }
+}
+
+impl std::error::Error for ReplyTooLargeError {}
 
 /// 把请求的路径和查询串换成 agent 实际请求的，协议与主机不动。请求缺了协议或主机时失败：
 /// 那样拼出来的是一个相对地址，发出去就不知道打到哪里了。
@@ -559,29 +623,67 @@ impl fmt::Display for RequestTargetError {
 
 impl std::error::Error for RequestTargetError {}
 
-/// rig 解析不了的应答。只写状态和正文里的错误字段：正文其余内容可能是任何东西（错误页、别的
-/// 接口的数据），不进日志；而有的网关把错误放在 200 的正文里，所以不能只看状态码。
-fn describe_unexpected(reply: &RecordedReply, secret: &str) -> String {
-    match UnexpectedBody::of(&reply.body, secret) {
-        UnexpectedBody::ErrorFields(fields) => format!("HTTP {}, {fields}", reply.status),
-        UnexpectedBody::Object(keys) => format!(
-            "HTTP {}, body is a JSON object without error fields (keys: {})",
-            reply.status,
+fn describe_too_large(reply: &RecordedReply) -> String {
+    reply.declared_length.map_or_else(
+        || {
+            format!(
+                "HTTP {}, body larger than the {REPLY_LIMIT_BYTES} bytes the probe reads",
+                reply.status
+            )
+        },
+        |length| {
+            format!(
+                "HTTP {}, body larger than the {REPLY_LIMIT_BYTES} bytes the probe reads \
+                 (Content-Length {length})",
+                reply.status
+            )
+        },
+    )
+}
+
+/// 一条应答的摘要，供日志使用：状态，加上正文里的错误字段（白名单）；没有可记的字段时只记
+/// 类型、大小或键名。正文其余内容可能是任何东西（错误页、别的接口的数据），不进日志。
+///
+/// rig 解析不了的 2xx 应答和它报出来的非 2xx 应答都走这里：有的网关把错误放在 200 的正文里，
+/// 所以不能只看状态码。
+fn reply_summary(
+    status: http_client::StatusCode,
+    content_type: Option<&str>,
+    body: &[u8],
+    secret: &str,
+) -> String {
+    let content_type = || {
+        content_type.map_or_else(
+            || "no content type".to_owned(),
+            |value| cut(value, 60, secret),
+        )
+    };
+    if body.is_empty() {
+        return format!("HTTP {status}, empty body");
+    }
+    match ReplyBody::of(body, secret) {
+        ReplyBody::ErrorFields(fields) => format!("HTTP {status}, {fields}"),
+        ReplyBody::Object(keys) => format!(
+            "HTTP {status}, body is a JSON object without error fields (keys: {})",
             keys.join(", ")
         ),
-        UnexpectedBody::Other(bytes) => format!(
-            "HTTP {}, body: {bytes} bytes of {}, not a JSON object",
-            reply.status,
-            reply.content_type.as_deref().map_or_else(
-                || "no content type".to_owned(),
-                |value| cut(value, 60, secret),
+        ReplyBody::Other(bytes) => {
+            // rig 交来的非 2xx 正文被它截在 64 KiB，到了这个长度只能说“至少”
+            let size = if bytes >= RIG_ERROR_BODY_LIMIT {
+                format!("at least {bytes} bytes")
+            } else {
+                format!("{bytes} bytes")
+            };
+            format!(
+                "HTTP {status}, body: {size} of {}, not a JSON object",
+                content_type()
             )
-        ),
+        }
     }
 }
 
-/// rig 解析不了的应答正文，按能安全写进日志的程度分类
-enum UnexpectedBody {
+/// 应答正文，按能安全写进日志的程度分类
+enum ReplyBody {
     /// JSON 对象，在常见键名下带着错误字段
     ErrorFields(String),
     /// JSON 对象，但没有这些字段：只留键名
@@ -590,13 +692,23 @@ enum UnexpectedBody {
     Other(usize),
 }
 
-/// 服务端常用来放错误原因的键名；只有这些键的字符串和数字值会进日志
-const ERROR_FIELD_NAMES: [&str; 6] = ["type", "code", "message", "msg", "error", "detail"];
-const NESTED_ERROR_FIELD_NAMES: [&str; 3] = ["type", "code", "message"];
+/// 服务端常用来放错误原因的键名；只有这些键的字符串和数字值会进日志。
+/// 没被覆盖的应答（`errors[]`、只有 `title` 的 problem+json 等）会落到键名摘要，
+/// 等有真实样本再补
+const ERROR_FIELD_NAMES: [&str; 7] = [
+    "type",
+    "code",
+    "message",
+    "msg",
+    "error",
+    "detail",
+    "error_description",
+];
+const NESTED_ERROR_FIELD_NAMES: [&str; 4] = ["type", "code", "message", "param"];
 /// 列出多少个键名
 const MAX_LISTED_KEYS: usize = 8;
 
-impl UnexpectedBody {
+impl ReplyBody {
     fn of(body: &[u8], secret: &str) -> Self {
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
             return Self::Other(body.len());
@@ -607,13 +719,13 @@ impl UnexpectedBody {
         let mut fields = Vec::new();
         for name in ERROR_FIELD_NAMES {
             if let Some(text) = object.get(name).and_then(scalar_text) {
-                fields.push(format!("{name}={text}"));
+                fields.push(format!("{name}={}", escape_controls(&text)));
             }
         }
         if let Some(error) = object.get("error").and_then(serde_json::Value::as_object) {
             for name in NESTED_ERROR_FIELD_NAMES {
                 if let Some(text) = error.get(name).and_then(scalar_text) {
-                    fields.push(format!("error.{name}={text}"));
+                    fields.push(format!("error.{name}={}", escape_controls(&text)));
                 }
             }
         }
@@ -637,6 +749,26 @@ fn scalar_text(value: &serde_json::Value) -> Option<Cow<'_, str>> {
         serde_json::Value::Number(number) => Some(Cow::Owned(number.to_string())),
         _ => None,
     }
+}
+
+/// 把服务端文本里不是空白的控制字符写成 `\u{…}`：它们不能借日志换行，或往终端里塞转义序列。
+/// 空白留给随后的脱敏压成单个空格
+fn escape_controls(text: &str) -> Cow<'_, str> {
+    if !text
+        .chars()
+        .any(|character| character.is_control() && !character.is_whitespace())
+    {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len() + 16);
+    for character in text.chars() {
+        if character.is_control() && !character.is_whitespace() {
+            let _ = write!(escaped, "\\u{{{:x}}}", character as u32);
+        } else {
+            escaped.push(character);
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 /// 按字符截断服务端给的文本。
@@ -663,40 +795,21 @@ pub(super) fn cut(text: &str, max_chars: usize, secret: &str) -> String {
     text[..end].to_owned()
 }
 
-/// rig-reqwest 把过长的错误正文截在这个标记之前；之后的脱敏只认整串密钥
-const RIG_BODY_TRUNCATED_MARKER: &str = "[Response body truncated after 64 KiB]";
-
-/// 去掉文本末尾恰好是密钥前缀的那一段。用在被别处截断过的文本上：截断点落在密钥中间时，
-/// 留下的前半段替换不掉，会原样进日志。文本只是恰好以密钥开头的字符结尾时也会被削掉，
-/// 只发生在超过 64 KiB 的错误正文上。
-fn drop_key_remnant(text: &str, secret: &str) -> String {
-    let remnant = secret
-        .char_indices()
-        .skip(1)
-        .map(|(offset, _)| offset)
-        .filter(|offset| text.ends_with(&secret[..*offset]))
-        .max()
-        .unwrap_or(0);
-    text[..text.len() - remnant].to_owned()
-}
-
 /// 跳转目标只留协议、主机和路径。它由服务端给出：userinfo 和查询串可能带着凭据，fragment
 /// 不会发给服务端。
-fn safe_location(location: &str) -> String {
-    if let Ok(url) = reqwest::Url::parse(location) {
-        return format!("{}{}", url.origin().ascii_serialization(), url.path());
-    }
-    // 相对地址：没有协议和主机可解析，按字符串去掉查询串和 fragment
-    let without_tail = location.split(['?', '#']).next().unwrap_or_default();
-    match without_tail
-        .strip_prefix("//")
-        .and_then(|rest| rest.split_once('/'))
-        .and_then(|(authority, path)| {
-            authority
-                .rsplit_once('@')
-                .map(|(_, host)| format!("//{host}/{path}"))
-        }) {
-        Some(without_credentials) => without_credentials,
-        None => without_tail.to_owned(),
+///
+/// 相对地址（含 `//user:password@host?query` 这种只有主机和查询串的）按这次请求的地址解析，
+/// 统一从解析结果里取，不按字符串猜。解析不出来、或解析结果没有主机（如 `mailto:`）时只给占位
+/// 或协议名，不回显原文。
+fn safe_location(location: &str, request_url: &str) -> String {
+    match reqwest::Url::parse(request_url)
+        .ok()
+        .and_then(|base| base.join(location).ok())
+    {
+        Some(url) if url.has_host() => {
+            format!("{}{}", url.origin().ascii_serialization(), url.path())
+        }
+        Some(url) => format!("{}:…", url.scheme()),
+        None => "(unparseable location)".to_owned(),
     }
 }

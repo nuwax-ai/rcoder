@@ -259,18 +259,13 @@ fn missing_pieces_report_why_nothing_is_probed() {
             base_url_env: "OPENCODE_ANTHROPIC_API_BASE / ANTHROPIC_BASE_URL",
         })
     );
-    // 空白值等同于没配
-    assert_eq!(
-        resolve(&env(&[
-            ("OPENAI_BASE_URL", "  "),
-            ("OPENCODE_MODEL", "openai-compatible/  "),
-        ]))
-        .err(),
-        Some(ModelProbeSkip::BaseUrlMissing {
-            protocol: ProbeProtocol::OpenAiCompatible,
-            base_url_env: OPENAI_BASE_URL_ENV,
-        })
-    );
+    // 地址是空白、模型名也是空白：agent 的请求根本发不出去。预检不跳过，由探测报“请求构造失败”
+    let unusable = resolve(&env(&[
+        ("OPENAI_BASE_URL", "  "),
+        ("OPENCODE_MODEL", "openai-compatible/  "),
+    ]))
+    .expect("an unusable address is reported by the probe, not skipped");
+    assert_eq!(unusable.base_url, "  ");
     // 有地址没有模型名
     assert_eq!(
         resolve(&env(&[
@@ -286,6 +281,21 @@ fn missing_pieces_report_why_nothing_is_probed() {
     );
     // 什么都没配
     assert_eq!(resolve(&env(&[])).err(), Some(ModelProbeSkip::NoEndpoint));
+}
+
+/// 地址全是空白、模型名也是空白：agent 的请求根本发不出去，预检报“请求构造失败”，不发请求
+#[tokio::test]
+async fn a_whitespace_only_base_url_is_a_request_that_cannot_be_built() {
+    let target = resolve(&env(&[
+        ("OPENAI_BASE_URL", "  "),
+        ("OPENCODE_MODEL", "openai-compatible/  "),
+    ]))
+    .unwrap();
+    let report = probe_once(&target, &client_with(Duration::from_secs(2))).await;
+    assert_eq!(
+        report.failure.map(|failure| failure.kind),
+        Some(ModelFailure::UnbuildableRequest)
+    );
 }
 
 #[test]
@@ -357,9 +367,34 @@ struct RecordedRequest {
     body: String,
 }
 
+/// 一条远超预检读取上限的成功应答，按三种方式传输，用来验证预检读到上限就停
+#[derive(Clone)]
+struct LargeReply {
+    framing: Framing,
+    /// 每块的字节数
+    chunk_bytes: usize,
+    chunks: usize,
+    /// 块之间的间隔
+    pause: Duration,
+    /// 服务端成功写出的正文字节数
+    progress: Arc<AtomicUsize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Framing {
+    /// 带 Content-Length
+    ContentLength,
+    /// `Transfer-Encoding: chunked`
+    Chunked,
+    /// 两者都没有：读到连接关闭为止
+    UntilClose,
+}
+
 #[derive(Clone)]
 enum Reply {
     Status(u16, &'static str),
+    /// 200 加一条远超读取上限的合法对话补全
+    Large(LargeReply),
     /// 回一个跳转状态码，`Location` 指向另一个地址
     Redirect(u16, String),
     /// 回 401，body 原样回显请求的 Authorization 头
@@ -422,8 +457,13 @@ async fn serve(listener: TcpListener, reply: Reply, requests: Arc<Mutex<Vec<Reco
             // 先记账再处置：测试要能看见“已收到、还没回”的请求
             let echoed_authorization = request.headers.get("authorization").cloned();
             requests.lock().unwrap().push(request);
+            if let Reply::Large(large) = &reply {
+                send_large(&mut stream, large).await;
+                return;
+            }
             let (status, body, location, content_type) = match reply {
                 Reply::Status(status, body) => (status, body.to_owned(), None, "application/json"),
+                Reply::Large(_) => return,
                 Reply::Raw(status, body, content_type) => (status, body, None, content_type),
                 Reply::Redirect(status, target) => {
                     (status, String::new(), Some(target), "application/json")
@@ -512,6 +552,77 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
         headers,
         body: String::from_utf8_lossy(&body).into_owned(),
     })
+}
+
+/// 合法的最小对话补全，外加一个 `total_bytes` 大小的附加字段
+fn padded_completion(total_bytes: usize) -> Vec<u8> {
+    let head = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"pad":""#;
+    let tail = "\"}";
+    assert!(head.len() + tail.len() < total_bytes);
+    let mut body = Vec::with_capacity(total_bytes);
+    body.extend_from_slice(head.as_bytes());
+    body.resize(total_bytes - tail.len(), b'x');
+    body.extend_from_slice(tail.as_bytes());
+    body
+}
+
+async fn send_large(stream: &mut TcpStream, large: &LargeReply) {
+    let total = large.chunk_bytes * large.chunks;
+    let framing = match large.framing {
+        Framing::ContentLength => {
+            format!("Content-Length: {total}\r\n")
+        }
+        Framing::Chunked => "Transfer-Encoding: chunked\r\n".to_owned(),
+        Framing::UntilClose => String::new(),
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{framing}Connection: close\r\n\r\n"
+    );
+    if stream.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    let body = padded_completion(total);
+    for (index, chunk) in body.chunks(large.chunk_bytes).enumerate() {
+        if index > 0 {
+            tokio::time::sleep(large.pause).await;
+        }
+        let mut piece = Vec::new();
+        if matches!(large.framing, Framing::Chunked) {
+            piece.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        }
+        piece.extend_from_slice(chunk);
+        if matches!(large.framing, Framing::Chunked) {
+            piece.extend_from_slice(b"\r\n");
+        }
+        if stream.write_all(&piece).await.is_err() {
+            // 对端读到上限就关了连接
+            return;
+        }
+        large.progress.fetch_add(chunk.len(), Ordering::SeqCst);
+    }
+    if matches!(large.framing, Framing::Chunked) && stream.write_all(b"0\r\n\r\n").await.is_err() {
+        return;
+    }
+    stream.shutdown().await.ok();
+}
+
+fn large_reply(
+    framing: Framing,
+    chunk_bytes: usize,
+    chunks: usize,
+    pause: Duration,
+) -> (Reply, Arc<AtomicUsize>) {
+    let progress = Arc::new(AtomicUsize::new(0));
+    (
+        Reply::Large(LargeReply {
+            framing,
+            chunk_bytes,
+            chunks,
+            pause,
+            progress: Arc::clone(&progress),
+        }),
+        progress,
+    )
 }
 
 async fn write_response(
@@ -745,7 +856,11 @@ async fn an_api_key_echoed_by_the_server_never_reaches_the_detail() {
     .await;
     let failure = report.failure.unwrap();
     assert_eq!(failure.kind, ModelFailure::Auth(401));
-    assert_eq!(failure.detail, "Bearer [redacted]");
+    // 回放服务的正文不是 JSON 对象：只记类型和大小，Authorization 头的原话不进 detail
+    assert_eq!(
+        failure.detail,
+        "HTTP 401 Unauthorized, body: 20 bytes of application/json, not a JSON object"
+    );
 }
 
 #[test]
@@ -999,6 +1114,7 @@ fn every_failure_has_a_distinct_reason_code_and_a_hint() {
         ModelFailure::HttpStatus(400),
         ModelFailure::HttpStatus(502),
         ModelFailure::UnexpectedResponse,
+        ModelFailure::ReplyTooLarge,
         ModelFailure::UnbuildableRequest,
         ModelFailure::ProbeUnavailable,
         ModelFailure::Other,
@@ -1019,6 +1135,8 @@ fn every_failure_has_a_distinct_reason_code_and_a_hint() {
     assert_eq!(ModelFailure::Timeout.code(), "timeout");
     assert_eq!(ModelFailure::Redirect(307).code(), "HTTP 307");
     assert!(ModelFailure::Redirect(307).hint().contains("不跟随跳转"));
+    assert_eq!(ModelFailure::ReplyTooLarge.code(), "reply_too_large");
+    assert!(ModelFailure::ReplyTooLarge.hint().contains("64 KiB"));
 }
 
 fn precheck_params<'a>(
@@ -1882,9 +2000,9 @@ async fn the_anthropic_compatible_provider_is_probed_on_messages() {
     );
 }
 
-/// 进程内共享的客户端要在阻塞线程池里构建（读系统根证书是同步 I/O），且只构建一次
+/// 进程内共享的客户端要在异步线程之外构建（读系统根证书是同步 I/O），且只构建一次
 #[tokio::test]
-async fn the_shared_runtime_is_built_on_the_blocking_pool_and_only_once() {
+async fn the_shared_runtime_is_built_off_the_async_thread_and_only_once() {
     static CELL: std::sync::OnceLock<SharedRuntime> = std::sync::OnceLock::new();
     static BUILT_ON: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
     static BUILDS: AtomicUsize = AtomicUsize::new(0);
@@ -2517,6 +2635,437 @@ fn a_request_that_cannot_be_retargeted_is_a_request_build_failure() {
 }
 
 // ---------------------------------------------------------------------------
+// 回归：Codex 复审 dae67ebc 指出的四处（修复前本节的用例都失败）
+// ---------------------------------------------------------------------------
+
+/// 接口是通的、应答也是合法的对话补全，只是带了一个很大的附加字段。预检读到上限就停，
+/// 既不把它整个读进内存，也不把它记成探测成功
+#[tokio::test]
+async fn a_success_reply_over_the_limit_is_not_read_whole() {
+    async fn probe(server: &MockServer) -> ModelProbeReport {
+        let target = openai_target(&server.base_url(), "m", "ak");
+        let client = client_with(Duration::from_secs(10));
+        probe_once(&target, &client).await
+    }
+
+    // 带 Content-Length：看响应头就知道超限
+    let (reply, _) = large_reply(Framing::ContentLength, 256 * 1024, 8, Duration::ZERO);
+    let server = MockServer::start(reply).await;
+    let failure = probe(&server)
+        .await
+        .failure
+        .expect("an oversized reply must not count as a successful probe");
+    assert_eq!(failure.kind, ModelFailure::ReplyTooLarge);
+    assert_eq!(
+        failure.detail,
+        "HTTP 200 OK, body larger than the 65536 bytes the probe reads (Content-Length 2097152)"
+    );
+
+    // 分块传输，以及读到连接关闭为止：没有长度可提前判断，只能边读边数。
+    // 服务端每 200 毫秒发一块，发完要 1.4 秒以上；预检读到上限就返回，不等它发完
+    for framing in [Framing::Chunked, Framing::UntilClose] {
+        let (reply, progress) = large_reply(framing, 256 * 1024, 8, Duration::from_millis(200));
+        let server = MockServer::start(reply).await;
+        let started = Instant::now();
+        let failure = probe(&server)
+            .await
+            .failure
+            .expect("an oversized reply must not count as a successful probe");
+        assert_eq!(failure.kind, ModelFailure::ReplyTooLarge, "{framing:?}");
+        assert_eq!(
+            failure.detail, "HTTP 200 OK, body larger than the 65536 bytes the probe reads",
+            "{framing:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{framing:?}: the probe kept reading ({:?}, {} bytes sent)",
+            started.elapsed(),
+            progress.load(Ordering::SeqCst)
+        );
+    }
+}
+
+/// 跳转地址是只有主机和查询串的 `//user:password@host:port?query`：没有路径可解析时，
+/// userinfo 也不能进日志
+#[tokio::test]
+async fn a_redirect_location_without_a_path_hides_userinfo() {
+    let target = MockServer::start(Reply::Status(200, ANTHROPIC_MESSAGE_OK)).await;
+    let entry = MockServer::start(Reply::Redirect(
+        307,
+        format!("//user:password@{}?token=withheld-token#frag", target.addr),
+    ))
+    .await;
+    let env = provider_env("anthropic/m", &entry.base_url());
+    let cancel_token = CancellationToken::new();
+    let (outcome, sink) = with_test_tracing(false, async {
+        let mut precheck = StartupPrecheck::start(precheck_params(&env, &cancel_token));
+        finished(&mut precheck).await;
+        precheck.state.snapshot().model
+    })
+    .await;
+
+    assert_eq!(
+        outcome,
+        Some(ModelOutcome::Failed(ModelFailure::Redirect(307)))
+    );
+    let line = model_line(&sink);
+    assert!(
+        line.contains(&format!("Location: http://{}/\"", target.addr)),
+        "{line}"
+    );
+    for withheld in [
+        "user:password",
+        "password",
+        "withheld-token",
+        "token=",
+        "#frag",
+    ] {
+        assert!(
+            !line.contains(withheld),
+            "{withheld} reached the log: {line}"
+        );
+    }
+    assert!(target.requests().is_empty());
+}
+
+/// agent 读地址变量的规则：没设置才往后退，设成空串就原样用（空串的别名会遮住后面的变量），
+/// 并且直接拿原值拼请求地址，不 trim。期望值是按 nuwaxcode 和 SDK 的拼接顺序用 Node 算出来的
+/// （`http://h` 是占位主机，比较时只看路径和查询串）。
+#[tokio::test]
+async fn the_probe_follows_the_agent_for_unset_empty_and_untrimmed_values() {
+    /// agent 在这组环境变量下会请求的目标；发不出去（相对地址）或走官方默认地址时预检不发请求
+    #[derive(Debug)]
+    enum Agent {
+        Requests(&'static str),
+        CannotBuild,
+        OfficialDefault,
+    }
+
+    type Vars = Vec<(&'static str, Option<&'static str>)>;
+    let rows: Vec<(&str, Vars, Agent)> = vec![
+        (
+            "openai-compatible/m",
+            vec![("OPENAI_BASE_URL", Some("{H}/api/v1"))],
+            Agent::Requests("/api/v1/chat/completions"),
+        ),
+        (
+            "openai-compatible/m",
+            vec![
+                ("OPENCODE_OPENAI_API_BASE", Some("")),
+                ("OPENAI_BASE_URL", Some("{H}/api/v1")),
+            ],
+            Agent::CannotBuild,
+        ),
+        (
+            "openai-compatible/m",
+            vec![
+                ("OPENCODE_API_BASE", Some("")),
+                ("OPENAI_BASE_URL", Some("{H}/api/v1")),
+            ],
+            Agent::CannotBuild,
+        ),
+        (
+            "openai-compatible/m",
+            vec![("OPENAI_BASE_URL", Some(""))],
+            Agent::CannotBuild,
+        ),
+        (
+            "openai-compatible/m",
+            vec![
+                ("OPENCODE_OPENAI_API_BASE", Some(" ")),
+                ("OPENAI_BASE_URL", Some("{H}/api/v1")),
+            ],
+            Agent::CannotBuild,
+        ),
+        (
+            "openai-compatible/m",
+            vec![("OPENAI_BASE_URL", Some("{H}/v1 "))],
+            Agent::Requests("/v1%20/chat/completions"),
+        ),
+        (
+            "openai-compatible/m",
+            vec![
+                ("OPENCODE_OPENAI_API_BASE", Some("{H}/a/")),
+                ("OPENCODE_API_BASE", Some("{H}/b")),
+                ("OPENAI_BASE_URL", Some("{H}/c")),
+            ],
+            Agent::Requests("/a/chat/completions"),
+        ),
+        (
+            "openai-compatible/m",
+            vec![
+                ("OPENCODE_OPENAI_API_BASE", Some("{H}//")),
+                ("OPENAI_BASE_URL", Some("{H}/c")),
+            ],
+            Agent::Requests("//chat/completions"),
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![("ANTHROPIC_BASE_URL", Some("{H}/anthropic"))],
+            Agent::Requests("/anthropic/v1/messages"),
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![("ANTHROPIC_BASE_URL", Some("{H}/v1 "))],
+            Agent::Requests("/v1%20/v1/messages"),
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![
+                ("OPENCODE_ANTHROPIC_API_BASE", Some("")),
+                ("ANTHROPIC_BASE_URL", Some("{H}/anthropic")),
+            ],
+            Agent::Requests("/anthropic/messages"),
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![("OPENCODE_ANTHROPIC_API_BASE", Some(""))],
+            Agent::OfficialDefault,
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![
+                ("OPENCODE_ANTHROPIC_API_BASE", Some("")),
+                ("ANTHROPIC_BASE_URL", Some("")),
+            ],
+            Agent::CannotBuild,
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![
+                ("OPENCODE_ANTHROPIC_API_BASE", Some("{H}/v1 ")),
+                ("ANTHROPIC_BASE_URL", Some("{H}/a")),
+            ],
+            Agent::Requests("/v1%20/v1/messages"),
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![
+                ("OPENCODE_ANTHROPIC_API_BASE", Some("{H}/anthropic/v1")),
+                ("ANTHROPIC_BASE_URL", Some("{H}/a")),
+            ],
+            Agent::Requests("/anthropic/v1/messages"),
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![
+                ("OPENCODE_ANTHROPIC_API_BASE", Some(" ")),
+                ("ANTHROPIC_BASE_URL", Some("{H}/a")),
+            ],
+            Agent::CannotBuild,
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![("ANTHROPIC_BASE_URL", Some(""))],
+            Agent::CannotBuild,
+        ),
+        (
+            "anthropic-compatible/m",
+            vec![("OPENCODE_ANTHROPIC_API_BASE", Some(" "))],
+            Agent::CannotBuild,
+        ),
+        (
+            "openai/m",
+            vec![("OPENAI_BASE_URL", Some("{H}/api/v1 "))],
+            Agent::Requests("/api/v1%20/responses"),
+        ),
+        (
+            "openai/m",
+            vec![("OPENAI_BASE_URL", Some(""))],
+            Agent::CannotBuild,
+        ),
+        ("openai/m", vec![], Agent::OfficialDefault),
+        (
+            "openai/m",
+            vec![("OPENAI_BASE_URL", Some(" "))],
+            Agent::CannotBuild,
+        ),
+        (
+            "anthropic/m",
+            vec![("ANTHROPIC_BASE_URL", Some("{H}/anthropic "))],
+            Agent::Requests("/anthropic%20/messages"),
+        ),
+        (
+            "anthropic/m",
+            vec![("ANTHROPIC_BASE_URL", Some(""))],
+            Agent::CannotBuild,
+        ),
+        ("anthropic/m", vec![], Agent::OfficialDefault),
+    ];
+
+    let mut mismatches = Vec::new();
+    for (opencode_model, vars, expected) in rows {
+        let server = MockServer::start(Reply::Status(200, OPENAI_COMPLETION_OK)).await;
+        let origin = server.base_url();
+        let mut env = HashMap::from([
+            ("OPENCODE_MODEL".to_owned(), opencode_model.to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "ak".to_owned()),
+            ("ANTHROPIC_API_KEY".to_owned(), "sk-ant".to_owned()),
+        ]);
+        for (name, value) in &vars {
+            if let Some(value) = value {
+                env.insert((*name).to_owned(), value.replace("{H}", &origin));
+            }
+        }
+        let shown: Vec<String> = vars
+            .iter()
+            .map(|(name, value)| format!("{name}={value:?}"))
+            .collect();
+
+        let resolved = resolve(&ModelEnvSnapshot::from_env(&env));
+        let actual = match &resolved {
+            Ok(target) => {
+                let report = probe_once(target, &client_with(Duration::from_secs(2))).await;
+                let sent: Vec<String> = server
+                    .requests()
+                    .into_iter()
+                    .map(|request| request.path)
+                    .collect();
+                let concluded = report.failure.as_ref().map(|failure| failure.kind);
+                match (&expected, concluded) {
+                    (Agent::Requests(path), _) if sent == [*path] => Ok(()),
+                    (Agent::CannotBuild, Some(ModelFailure::UnbuildableRequest))
+                        if sent.is_empty() =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(format!(
+                        "{opencode_model} {shown:?}: the agent would {expected:?}; the probe sent {sent:?} and concluded {concluded:?}"
+                    )),
+                }
+            }
+            Err(ModelProbeSkip::BaseUrlMissing { .. }) => match expected {
+                Agent::OfficialDefault if server.requests().is_empty() => Ok(()),
+                _ => Err(format!(
+                    "{opencode_model} {shown:?}: the agent would {expected:?}; the probe skipped"
+                )),
+            },
+            Err(skip) => Err(format!(
+                "{opencode_model} {shown:?}: the agent would {expected:?}; the probe skipped with {skip:?}"
+            )),
+        };
+        mismatches.extend(actual.err());
+    }
+    assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
+}
+
+/// 非 2xx 的应答也只记结构化摘要：JSON 取白名单里的错误字段，HTML 只记状态、类型和大小
+#[tokio::test]
+async fn a_non_2xx_reply_is_summarised_not_copied() {
+    for (status, kind, body, content_type, expected) in [
+        (
+            401,
+            ModelFailure::Auth(401),
+            r#"{"error":{"message":"Invalid API Key","type":"invalid_key","echo":"withheld-text"}}"#,
+            "application/json",
+            vec![
+                "detail=\"HTTP 401 Unauthorized,",
+                "error.message=Invalid API Key",
+                "error.type=invalid_key",
+            ],
+        ),
+        (
+            404,
+            ModelFailure::NotFound,
+            "<html><title>withheld-text</title></html>",
+            "text/html",
+            vec!["detail=\"HTTP 404 Not Found,", "bytes of text/html"],
+        ),
+    ] {
+        let server = MockServer::start(Reply::Raw(status, body.to_owned(), content_type)).await;
+        let env = agent_env(&server.base_url());
+        let (outcome, sink) = probe_with_logs(&env).await;
+
+        assert_eq!(outcome, Some(ModelOutcome::Failed(kind)), "{content_type}");
+        let line = model_line(&sink);
+        for part in expected {
+            assert!(line.contains(part), "{part} missing: {line}");
+        }
+        assert!(!line.contains("withheld-text"), "{line}");
+    }
+}
+
+/// JSON 键名和错误字段是服务端给的任意文本：其中的控制字符要转义，不能借日志换行
+/// 或往终端里塞转义序列
+#[tokio::test]
+async fn control_characters_in_a_reply_are_escaped_in_the_log() {
+    // JSON 转义：\n 换行、\u001b 终端转义字符、\u0007 响铃
+    let server = MockServer::start(Reply::Raw(
+        200,
+        r#"{"msg":"line1\nline2\u001b[31mred","\u0007bell":1}"#.to_owned(),
+        "application/json",
+    ))
+    .await;
+    let env = agent_env(&server.base_url());
+    let (outcome, sink) = probe_with_logs(&env).await;
+
+    assert_eq!(
+        outcome,
+        Some(ModelOutcome::Failed(ModelFailure::UnexpectedResponse))
+    );
+    let line = model_line(&sink);
+    assert!(!line.chars().any(char::is_control), "{line:?}");
+    assert!(line.contains("msg=line1 line2"), "{line}");
+}
+
+/// 构建在 runtime A 里开始、A 随后关闭：阻塞线程上的构建照常跑完并写入结果，同进程另一个
+/// runtime 里的等待方拿得到。agent_runner 只有一个 runtime，这是进程级共享状态在多 runtime
+/// 下的边界。
+#[test]
+fn a_build_outlives_the_runtime_that_started_it() {
+    static CELL: std::sync::OnceLock<SharedRuntime> = std::sync::OnceLock::new();
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+    /// (构建已开始, 放行构建)
+    static GATE: (Mutex<(bool, bool)>, std::sync::Condvar) =
+        (Mutex::new((false, false)), std::sync::Condvar::new());
+
+    fn build() -> ModelProbeRuntime {
+        BUILDS.fetch_add(1, Ordering::SeqCst);
+        let (lock, signal) = &GATE;
+        let mut state = lock.lock().unwrap();
+        state.0 = true;
+        signal.notify_all();
+        while !state.1 {
+            state = signal.wait(state).unwrap();
+        }
+        ModelProbeRuntime::for_tests(client_with(Duration::from_secs(2)), cooldown())
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    {
+        let first = runtime();
+        first.spawn(shared_runtime(&CELL, build));
+        first.block_on(wait_until("the build to start", || {
+            GATE.0.lock().unwrap().0
+        }));
+        // 关闭 runtime 时 tokio 会等已经开始的阻塞任务结束：由另一个线程在它挂着的时候放行
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            let mut state = GATE.0.lock().unwrap();
+            state.1 = true;
+            GATE.1.notify_all();
+        });
+        // 不等结果，直接关掉这个 runtime
+    }
+
+    let second = runtime();
+    let got = second.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), shared_runtime(&CELL, build)).await
+    });
+    assert!(
+        got.is_ok(),
+        "the result of the build started in the first runtime never arrived"
+    );
+    assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------
 // 真实模型端点（默认忽略）
 // ---------------------------------------------------------------------------
 
@@ -2634,4 +3183,17 @@ async fn live_probe_against_real_endpoints() {
         "every requested id must exist: {seen:?}"
     );
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// 共享客户端在一个不属于任何 runtime 的线程上构建，这是它的前提：哪天依赖升级让客户端的
+/// 构造离不开 runtime，这条会先红
+#[test]
+fn the_probe_client_builds_without_a_runtime() {
+    let built = std::thread::spawn(|| {
+        build_probe_client()
+            .map(|_| "ok")
+            .map_err(|error| error.to_string())
+    })
+    .join();
+    assert!(matches!(built, Ok(Ok("ok"))), "{built:?}");
 }

@@ -14,9 +14,15 @@
 //! - `anthropic/<模型>`：Messages，地址原样使用，`POST {ANTHROPIC_BASE_URL}/messages`，密钥
 //!   `ANTHROPIC_API_KEY`。同样一个不带 `/v1` 的地址，这两个 provider 请求的路径并不相同。
 //!
-//! 请求地址是 SDK 拼字符串拼出来的，不是从 URL 的路径部分推的：先去掉地址末尾的一个斜杠，直接
-//! 接上接口路径，最后交给 URL 解析。地址带查询串或 fragment 时，接口路径会拼进查询串或 fragment
-//! 里；预检请求同一个地址（见 [`ModelProbeTarget::request_target`]）。
+//! 读环境变量和拼地址都照 agent 的规则来：
+//!
+//! - 只有**未设置**才往后退。设成空串的别名会遮住后面的变量，agent 拿到的是空串、请求发不出去；
+//!   预检同样不把它当“没配”（`??` 与 SDK 的 `loadOptionalSetting` 都不把空串当未设置）。
+//! - 值**原样**参与拼接，不 trim。`OPENAI_BASE_URL` 以 `/v1 ` 结尾时 agent 请求的是
+//!   `/v1%20/chat/completions`。
+//! - 请求地址是 SDK 拼字符串拼出来的，不是从 URL 的路径部分推的：先去掉地址末尾的一个斜杠，
+//!   直接接上接口路径，最后交给 URL 解析。地址带查询串或 fragment 时，接口路径会拼进查询串或
+//!   fragment 里；预检请求同一个地址（见 [`ModelProbeTarget::request_target`]）。
 //!
 //! 其它 provider（`xai`、`deepseek` 等读各自的密钥变量）预检不会探测，明确跳过，不按环境变量
 //! 去猜：猜错时打的是 agent 根本不用的入口，结论与 agent 无关。地址没配时同样跳过，不去猜
@@ -118,39 +124,41 @@ fn set_or_not(secret: &Option<String>) -> &'static str {
 
 impl ModelEnvSnapshot {
     pub(super) fn from_env(env: &HashMap<String, String>) -> Self {
-        let non_empty = |key: &str| {
+        // 地址和密钥按原值记录，空串也算设置了：agent 那边只有未设置才往后退
+        let present = |key: &str| env.get(key).cloned();
+        // 选模型的变量为空或全是空白时没有可选的 provider
+        let non_blank = |key: &str| {
             env.get(key)
-                .map(String::as_str)
                 .filter(|value| !value.trim().is_empty())
-                .map(str::to_owned)
+                .cloned()
         };
         Self {
-            openai_base_url: non_empty(ENV_OPENAI_BASE_URL),
-            openai_api_key: non_empty(ENV_OPENAI_API_KEY),
-            opencode_model: non_empty(ENV_OPENCODE_MODEL),
-            anthropic_base_url: non_empty(ENV_ANTHROPIC_BASE_URL),
-            anthropic_api_key: non_empty(ENV_ANTHROPIC_API_KEY),
-            anthropic_model: non_empty(ENV_ANTHROPIC_MODEL),
-            opencode_openai_api_base: non_empty(ENV_OPENCODE_OPENAI_API_BASE),
-            opencode_openai_api_key: non_empty(ENV_OPENCODE_OPENAI_API_KEY),
-            opencode_api_base: non_empty(ENV_OPENCODE_API_BASE),
-            opencode_api_key: non_empty(ENV_OPENCODE_API_KEY),
-            opencode_anthropic_api_base: non_empty(ENV_OPENCODE_ANTHROPIC_API_BASE),
-            opencode_anthropic_api_key: non_empty(ENV_OPENCODE_ANTHROPIC_API_KEY),
+            openai_base_url: present(ENV_OPENAI_BASE_URL),
+            openai_api_key: present(ENV_OPENAI_API_KEY),
+            opencode_model: non_blank(ENV_OPENCODE_MODEL),
+            anthropic_base_url: present(ENV_ANTHROPIC_BASE_URL),
+            anthropic_api_key: present(ENV_ANTHROPIC_API_KEY),
+            anthropic_model: non_blank(ENV_ANTHROPIC_MODEL),
+            opencode_openai_api_base: present(ENV_OPENCODE_OPENAI_API_BASE),
+            opencode_openai_api_key: present(ENV_OPENCODE_OPENAI_API_KEY),
+            opencode_api_base: present(ENV_OPENCODE_API_BASE),
+            opencode_api_key: present(ENV_OPENCODE_API_KEY),
+            opencode_anthropic_api_base: present(ENV_OPENCODE_ANTHROPIC_API_BASE),
+            opencode_anthropic_api_key: present(ENV_OPENCODE_ANTHROPIC_API_KEY),
         }
     }
 }
 
-/// 探测使用的模型接口协议：请求打到哪里、怎么打。日志里的 `protocol` 就是它。
+/// 探测使用的模型接口协议。日志里的 `protocol` 就是它，与 `OPENCODE_MODEL` 的 provider 前缀同名
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ProbeProtocol {
-    /// OpenAI 兼容：`POST {base_url}/chat/completions`
+    /// OpenAI 兼容的 Chat Completions
     OpenAiCompatible,
-    /// OpenAI Responses：`POST {base_url}/responses`
+    /// OpenAI Responses
     OpenAiResponses,
-    /// Anthropic Messages，地址缺 `/v1` 时补上：`POST {base_url}/v1/messages`
+    /// Anthropic Messages，经 nuwaxcode 的 `anthropic-compatible` provider
     AnthropicCompatible,
-    /// Anthropic Messages，地址原样使用：`POST {base_url}/messages`
+    /// Anthropic Messages，经 nuwaxcode 的 `anthropic` provider
     Anthropic,
 }
 
@@ -165,13 +173,29 @@ impl ProbeProtocol {
     }
 }
 
+/// agent 把接口路径接到地址后面的方式。同一个 provider 在不同的环境变量下会走不同的规则
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UrlRule {
+    /// `{地址}/chat/completions`
+    ChatCompletions,
+    /// `{地址}/responses`
+    Responses,
+    /// `{地址}/messages`
+    Messages,
+    /// nuwaxcode 先给不以 `/v1` 或 `/v1/` 结尾的地址补上 `/v1`，再接 `/messages`
+    MessagesWithV1,
+}
+
 /// 一次模型探测要打的接口，全部取自 agent 实际拿到的环境变量
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ModelProbeTarget {
     pub(super) protocol: ProbeProtocol,
+    /// 环境变量里的原值，不 trim：agent 直接拿它拼地址
     pub(super) base_url: String,
+    /// 同样是原值
     pub(super) model: String,
     pub(super) api_key: String,
+    pub(super) url_rule: UrlRule,
 }
 
 impl fmt::Debug for ModelProbeTarget {
@@ -181,6 +205,7 @@ impl fmt::Debug for ModelProbeTarget {
             .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("api_key", &"[redacted]")
+            .field("url_rule", &self.url_rule)
             .finish()
     }
 }
@@ -199,10 +224,9 @@ impl ModelProbeTarget {
     ///
     /// SDK 是字符串拼接：去掉地址末尾的一个斜杠，直接接上接口路径，再交给 URL 解析
     /// （`@ai-sdk/anthropic`、`@ai-sdk/openai`、`@ai-sdk/openai-compatible` 都是这个顺序）。
-    /// 只有 `anthropic-compatible` 多一步：nuwaxcode 先给不以 `/v1` 或 `/v1/` 结尾的地址补上
-    /// `/v1`。地址不是带主机的 http / https 地址时返回错误原文。
+    /// 地址原值拼不出带主机的 http / https 地址时返回错误原文——agent 那边同样是请求发不出去。
     pub(super) fn request_target(&self) -> Result<RequestTarget, String> {
-        let url = reqwest::Url::parse(&agent_url(self.protocol, &self.base_url))
+        let url = reqwest::Url::parse(&agent_url(self.url_rule, &self.base_url))
             .map_err(|error| error.to_string())?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err(format!(
@@ -222,21 +246,20 @@ impl ModelProbeTarget {
 }
 
 /// 与 SDK 相同的字符串拼接
-fn agent_url(protocol: ProbeProtocol, base_url: &str) -> String {
+fn agent_url(rule: UrlRule, base_url: &str) -> String {
     // SDK 的 withoutTrailingSlash 只去一个
     let base = base_url.strip_suffix('/').unwrap_or(base_url);
-    match protocol {
-        ProbeProtocol::OpenAiCompatible => format!("{base}/chat/completions"),
-        ProbeProtocol::OpenAiResponses => format!("{base}/responses"),
-        ProbeProtocol::Anthropic => format!("{base}/messages"),
-        // nuwaxcode 对原始值做判断：不以 `/v1` 或 `/v1/` 结尾才补，补完再交给 SDK
-        ProbeProtocol::AnthropicCompatible => {
-            let rooted = if base_url.ends_with("/v1") || base_url.ends_with("/v1/") {
-                base_url.to_owned()
+    match rule {
+        UrlRule::ChatCompletions => format!("{base}/chat/completions"),
+        UrlRule::Responses => format!("{base}/responses"),
+        UrlRule::Messages => format!("{base}/messages"),
+        // nuwaxcode 对原值做判断：地址以 `/v1` 或 `/v1/` 结尾就不再补
+        UrlRule::MessagesWithV1 => {
+            if base_url.ends_with("/v1") || base_url.ends_with("/v1/") {
+                format!("{base}/messages")
             } else {
-                format!("{}/v1", base_url.strip_suffix('/').unwrap_or(base_url))
-            };
-            format!("{}/messages", rooted.strip_suffix('/').unwrap_or(&rooted))
+                format!("{base}/v1/messages")
+            }
         }
     }
 }
@@ -299,11 +322,12 @@ fn resolve_nuwaxcode_provider(
     env: &ModelEnvSnapshot,
     model: &str,
 ) -> Result<ModelProbeTarget, ModelProbeSkip> {
-    // 与 nuwaxcode 的 parseModel 一致：第一段是 provider，其余（可含斜杠）是模型名
-    let (provider, model_id) = model.trim().split_once('/').unwrap_or((model.trim(), ""));
+    // 与 nuwaxcode 的 parseModel 一致：按原值在第一个斜杠处切开
+    let (provider, model_id) = model.split_once('/').unwrap_or((model, ""));
     match provider {
         OPENAI_COMPATIBLE_PROVIDER => build(
             ProbeProtocol::OpenAiCompatible,
+            UrlRule::ChatCompletions,
             first_set([
                 &env.opencode_openai_api_base,
                 &env.opencode_api_base,
@@ -317,22 +341,20 @@ fn resolve_nuwaxcode_provider(
             ]),
             OPENAI_COMPATIBLE_BASE_URL_ENV,
         ),
+        // SDK 直接读 OPENAI_BASE_URL / OPENAI_API_KEY
         OPENAI_PROVIDER => build(
             ProbeProtocol::OpenAiResponses,
+            UrlRule::Responses,
             env.openai_base_url.as_deref(),
             model_id,
             env.openai_api_key.as_deref(),
             ENV_OPENAI_BASE_URL,
         ),
-        ANTHROPIC_COMPATIBLE_PROVIDER => build(
-            ProbeProtocol::AnthropicCompatible,
-            first_set([&env.opencode_anthropic_api_base, &env.anthropic_base_url]),
-            model_id,
-            first_set([&env.opencode_anthropic_api_key, &env.anthropic_api_key]),
-            ANTHROPIC_COMPATIBLE_BASE_URL_ENV,
-        ),
+        ANTHROPIC_COMPATIBLE_PROVIDER => anthropic_compatible(env, model_id),
+        // SDK 直接读 ANTHROPIC_BASE_URL / ANTHROPIC_API_KEY
         ANTHROPIC_PROVIDER => build(
             ProbeProtocol::Anthropic,
+            UrlRule::Messages,
             env.anthropic_base_url.as_deref(),
             model_id,
             env.anthropic_api_key.as_deref(),
@@ -342,17 +364,49 @@ fn resolve_nuwaxcode_provider(
     }
 }
 
+/// `anthropic-compatible`：nuwaxcode 读 `OPENCODE_ANTHROPIC_API_BASE ?? ANTHROPIC_BASE_URL`，值非空
+/// 才补 `/v1` 并交给 SDK；值为空串时什么都不传，SDK 改读 `ANTHROPIC_BASE_URL`，这时不会补 `/v1`
+fn anthropic_compatible(
+    env: &ModelEnvSnapshot,
+    model_id: &str,
+) -> Result<ModelProbeTarget, ModelProbeSkip> {
+    let api_key = first_set([&env.opencode_anthropic_api_key, &env.anthropic_api_key]);
+    let (url_rule, base_url) = match env
+        .opencode_anthropic_api_base
+        .as_ref()
+        .or(env.anthropic_base_url.as_ref())
+    {
+        Some(base_url) if !base_url.is_empty() => {
+            (UrlRule::MessagesWithV1, Some(base_url.as_str()))
+        }
+        _ => (UrlRule::Messages, env.anthropic_base_url.as_deref()),
+    };
+    build(
+        ProbeProtocol::AnthropicCompatible,
+        url_rule,
+        base_url,
+        model_id,
+        api_key,
+        ANTHROPIC_COMPATIBLE_BASE_URL_ENV,
+    )
+}
+
 fn resolve_without_opencode_model(
     env: &ModelEnvSnapshot,
 ) -> Result<ModelProbeTarget, ModelProbeSkip> {
     match (
-        env.anthropic_base_url.as_deref(),
-        env.openai_base_url.as_deref(),
+        env.anthropic_base_url
+            .as_deref()
+            .filter(|base_url| !base_url.is_empty()),
+        env.openai_base_url
+            .as_deref()
+            .filter(|base_url| !base_url.is_empty()),
     ) {
-        // 只配了 Anthropic 一族：agent 只可能用它（claude-code-acp 读 ANTHROPIC_*，请求
-        // {地址}/v1/messages，与 anthropic-compatible 同一条路径）
+        // 只配了 Anthropic 一族：agent 只可能用它（claude-code-acp 读 ANTHROPIC_*，按 `{地址}/v1/messages`
+        // 探测，与 anthropic-compatible 同一条规则；这一点是按 Claude Code 的约定推断的，没有抓包确认）
         (Some(base_url), None) => build(
             ProbeProtocol::AnthropicCompatible,
+            UrlRule::MessagesWithV1,
             Some(base_url),
             env.anthropic_model.as_deref().unwrap_or_default(),
             env.anthropic_api_key.as_deref(),
@@ -363,17 +417,14 @@ fn resolve_without_opencode_model(
     }
 }
 
-/// 优先级链里第一个有值的变量
+/// 优先级链里第一个设置了值的变量。空串也算设置了，与 SDK 的 `??` 一致
 fn first_set<const N: usize>(values: [&Option<String>; N]) -> Option<&str> {
-    values
-        .into_iter()
-        .flatten()
-        .map(String::as_str)
-        .find(|value| !value.trim().is_empty())
+    values.into_iter().flatten().map(String::as_str).next()
 }
 
 fn build(
     protocol: ProbeProtocol,
+    url_rule: UrlRule,
     base_url: Option<&str>,
     model: &str,
     api_key: Option<&str>,
@@ -385,22 +436,26 @@ fn build(
             base_url_env,
         });
     };
-    let model = model.trim();
-    if model.is_empty() {
-        return Err(ModelProbeSkip::NoEndpoint);
-    }
-    let base_url = base_url.trim();
     if carries_credentials(base_url) {
         return Err(ModelProbeSkip::CredentialsInBaseUrl {
             protocol,
             base_url_env,
         });
     }
+    // 地址本身发不出请求时，报“请求构造失败”比“没有可探测的接口”更有用，所以不在这里拦下
+    if model.trim().is_empty()
+        && agent_url(url_rule, base_url)
+            .parse::<reqwest::Url>()
+            .is_ok()
+    {
+        return Err(ModelProbeSkip::NoEndpoint);
+    }
     Ok(ModelProbeTarget {
         protocol,
         base_url: base_url.to_owned(),
         model: model.to_owned(),
         api_key: api_key.unwrap_or_default().to_owned(),
+        url_rule,
     })
 }
 

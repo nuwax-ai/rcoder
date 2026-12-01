@@ -91,6 +91,9 @@ rig-reqwest = { version = "0.47.1", default-features = false, features = ["rustl
 # 预检客户端的构建，以及传输层错误的分类（is_timeout / is_dns / is_connect）
 reqwest = { workspace = true }
 
+# 预检传输层逐块读成功应答并计数（StreamExt::next），读到上限就停
+tokio-stream = { workspace = true }
+
 # 序列化
 serde = { workspace = true }
 
