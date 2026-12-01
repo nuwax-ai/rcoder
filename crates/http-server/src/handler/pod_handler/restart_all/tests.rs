@@ -882,6 +882,109 @@ async fn a_declined_restart_does_not_use_up_the_limit() {
     );
 }
 
+/// userApp 开发容器的重启会把副本从 0 拉回 1：计划之后被停掉的（用户停的、平台闲置回收的）不能被这次
+/// 批量重启重新拉起。
+#[tokio::test]
+async fn a_builder_stopped_after_the_plan_is_not_started_by_the_batch() {
+    let fixture = Fixture::new(vec![drifted_builder()]).await;
+    fixture
+        .runtime
+        .change_workload_after_next_listing(APP, |workload| workload.replicas = 0);
+
+    let response = fixture.execute().await.unwrap();
+
+    let skipped = item(&response, APP);
+    assert_eq!(skipped.action, execute::ACTION_SKIP_STOPPED);
+    assert!(!skipped.running);
+    assert!(skipped.result.is_none());
+    assert!(fixture.restarter.builders().is_empty(), "没有提交重启");
+    assert_eq!(response.summary.skipped, 1);
+}
+
+/// 计划之后现场变了的开发容器留给下一次调用：镜像已一致的不必再重启，limits 变了的要按新清单重新
+/// 计划（它的重启模板原样拷贝当前的 resources，重启后的回读不能拿旧清单去比）。关掉 only_drifted 时
+/// 镜像已一致的照常重启。
+#[tokio::test]
+async fn a_builder_changed_after_the_plan_is_left_to_the_next_call() {
+    // 镜像已一致
+    let fixture = Fixture::new(vec![drifted_builder()]).await;
+    fixture
+        .runtime
+        .change_workload_after_next_listing(APP, |workload| {
+            workload.image = workload.desired_image.clone();
+        });
+    let response = fixture.execute().await.unwrap();
+    let skipped = item(&response, APP);
+    assert_eq!(skipped.action, execute::ACTION_SKIP_ALIGNED);
+    assert!(!skipped.drifted);
+    assert!(fixture.restarter.builders().is_empty());
+
+    // limits 变了
+    let fixture = Fixture::new(vec![drifted_builder()]).await;
+    fixture
+        .runtime
+        .change_workload_after_next_listing(APP, |workload| {
+            workload
+                .limits
+                .insert("memory".to_string(), "4Gi".to_string());
+        });
+    let response = fixture.execute().await.unwrap();
+    let skipped = item(&response, APP);
+    assert_eq!(skipped.action, execute::ACTION_SKIP_CHANGED);
+    assert_eq!(
+        skipped.reason.as_deref(),
+        Some(
+            "the limits changed after the plan was made; run again to restart it with its current limits"
+        )
+    );
+    assert!(fixture.restarter.builders().is_empty());
+
+    // 已经不在
+    let fixture = Fixture::new(vec![drifted_builder()]).await;
+    fixture.runtime.remove_after_next_listing(APP);
+    let response = fixture.execute().await.unwrap();
+    assert_eq!(item(&response, APP).action, execute::ACTION_SKIP_GONE);
+    assert!(fixture.restarter.builders().is_empty());
+
+    // 关掉 only_drifted：镜像已一致的照常重启
+    let fixture = Fixture::new(vec![drifted_builder()]).await;
+    fixture
+        .runtime
+        .change_workload_after_next_listing(APP, |workload| {
+            workload.image = workload.desired_image.clone();
+        });
+    let response = fixture
+        .run(&RestartAllPodsRequest {
+            dry_run: false,
+            only_drifted: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(fixture.restarter.builders(), [APP]);
+    assert_eq!(item(&response, APP).result.as_ref().unwrap().status, "ok");
+}
+
+/// 开发容器的现场读不到就不提交重启，按失败报。
+#[tokio::test]
+async fn a_builder_that_cannot_be_re_read_is_not_restarted() {
+    let fixture = Fixture::new(vec![drifted_builder()]).await;
+    fixture.runtime.fail_listings_after(1);
+
+    let response = fixture.execute().await.unwrap();
+
+    let result = item(&response, APP).result.as_ref().unwrap();
+    assert_eq!(result.status, "failed");
+    assert!(
+        result
+            .message
+            .contains("could not be re-read before restarting it"),
+        "{}",
+        result.message
+    );
+    assert!(fixture.restarter.builders().is_empty());
+}
+
 #[tokio::test]
 async fn identifiers_narrow_the_batch_and_gaps_in_identity_skip_the_workload() {
     let mut nameless = drifted_computer("9", "2026-11-03T00:00:00Z");

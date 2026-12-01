@@ -1,4 +1,4 @@
-//! 独占准入之下的复核：轮到这个工作负载时，现场还和计划时一样吗。
+//! 动手之前的复核：轮到这个工作负载时，现场还和计划时一样吗。
 //!
 //! 批量重启的清单只在开头读一次。工作负载多的集群一轮要跑很久，轮到后面某个的时候清单可能已经是
 //! 几小时前的了：中间它可能被别的操作重建（比如这个用户来了一次会议）、改了规格、缩容或者删掉。
@@ -8,6 +8,10 @@
 //! 复核要在独占准入之下做才有意义：会重建这个工作负载的常规操作（ensure、chat、单个重启、闲置回收、
 //! 另一次批量重启）都要先拿同一个工作负载的准入，读到的现场就是接下来要停的那个。RBD 迁移编排不拿
 //! 这把准入，与它并发时这次重启可能按失败报。读不到现场也不停：宁可不重启这一个。
+//!
+//! userApp 开发容器的重启是离线的持久操作，没有可以插复核的独占准入：提交之前尽力争读一次
+//! （[`review_now`]）。读和提交之间仍有窗口；它的重启模板原样拷贝当前的 resources，窗口里出事也
+//! 不会按旧规格建回。它的重启会把副本从 0 拉回 1，所以计划之后被停掉的不能提交。
 
 use std::sync::Arc;
 
@@ -111,7 +115,30 @@ impl From<AppError> for Abort {
     }
 }
 
-/// 一个工作负载的复核：记着计划时的快照。
+/// 重读 `planned` 这个工作负载，与计划比对。对得上就交出现场，调用方接着重启；对不上报
+/// [`Abort::Declined`]（带着现场），读不到报 [`Abort::Restart`]——两种都不碰实例。
+pub(super) async fn review_now(
+    state: &AppState,
+    planned: &ManagedWorkload,
+    only_drifted: bool,
+) -> Result<Option<ManagedWorkload>, Abort> {
+    let current = state
+        .runtime()
+        .list_agent_workloads()
+        .await
+        .map_err(|error| review_unavailable(&error.to_string()))?
+        .into_iter()
+        .find(|workload| workload.name == planned.name);
+    match verify(planned, current.as_ref(), only_drifted) {
+        Ok(()) => Ok(current),
+        Err(stale) => Err(Abort::Declined {
+            stale,
+            observed: current.map(Box::new),
+        }),
+    }
+}
+
+/// 普通 agent 工作负载的复核：记着计划时的快照，在独占准入之下运行。
 pub(super) struct Review {
     planned: ManagedWorkload,
     only_drifted: bool,
@@ -131,20 +158,8 @@ impl Review {
         state: Arc<AppState>,
         request: RestartPodRequest,
     ) -> Result<RestartPodRequest, Abort> {
-        let current = state
-            .runtime()
-            .list_agent_workloads()
-            .await
-            .map_err(|error| review_unavailable(&error.to_string()))?
-            .into_iter()
-            .find(|workload| workload.name == self.planned.name);
-        match verify(&self.planned, current.as_ref(), self.only_drifted) {
-            Ok(()) => Ok(request),
-            Err(stale) => Err(Abort::Declined {
-                stale,
-                observed: current.map(Box::new),
-            }),
-        }
+        review_now(&state, &self.planned, self.only_drifted).await?;
+        Ok(request)
     }
 }
 
@@ -153,6 +168,6 @@ impl Review {
 fn review_unavailable(detail: &str) -> AppError {
     AppError::with_message(
         shared_types::error_codes::ERR_SERVICE_UNAVAILABLE,
-        format!("the workload could not be re-read before stopping it: {detail}"),
+        format!("the workload could not be re-read before restarting it: {detail}"),
     )
 }

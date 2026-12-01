@@ -222,7 +222,7 @@ async fn a_workload_that_cannot_be_re_read_is_not_restarted() {
     );
     let message = item["result"]["message"].as_str().unwrap();
     assert!(
-        message.contains("the workload could not be re-read before stopping it")
+        message.contains("the workload could not be re-read before restarting it")
             && message.contains("controlled listing failure"),
         "{message}"
     );

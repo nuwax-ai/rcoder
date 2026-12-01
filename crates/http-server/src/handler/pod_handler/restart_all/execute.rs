@@ -2,8 +2,8 @@
 //!
 //! 普通 agent 走 `/computer/pod/restart` 的同一段逻辑，资源限制从现有 limits 反推并预演过；
 //! 轮到每个工作负载时在独占准入之下复核现场，和计划对不上就不动它（见 [`super::review`]）。
-//! userApp 开发容器提交与单个重启相同的计算操作，等它到终态。重启后重新读一遍清单核对
-//! 镜像和 limits。
+//! userApp 开发容器提交与单个重启相同的计算操作（提交之前也尽力争读一次），等它到终态。
+//! 重启后重新读一遍清单核对镜像和 limits。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use super::super::helpers::resolve_resource_limits_from_config;
 use super::super::restart;
 use super::super::types::{RestartPodRequest, RestartPodResponse};
 use super::plan::{self, Options, Selection};
-use super::review::{Abort, Review, Stale};
+use super::review::{self, Abort, Review, Stale};
 use super::types::{
     RestartAllPodsItem, RestartAllPodsResponse, RestartAllPodsResult, RestartAllPodsSummary,
 };
@@ -180,28 +180,41 @@ pub(super) async fn run(
             report.items.push(item.planned());
             continue;
         }
-        let outcome = if plan::is_builder(&workload) {
-            Outcome::Builder(
-                restarter
-                    .restart_builder(state.clone(), &workload.identifier)
-                    .await,
-            )
+        let step = if plan::is_builder(&workload) {
+            // userApp 开发容器的重启是离线的持久操作，没有可以插复核的独占准入：提交之前尽力争读一次。
+            // 读和提交之间仍有窗口；它的重启模板原样拷贝当前的 resources，窗口里出事也不会按旧规格建回。
+            let locale = shared_types::current_request_locale();
+            match review::review_now(&state, &workload, options.only_drifted).await {
+                Ok(_) => Step::Done(Outcome::Builder(
+                    restarter
+                        .restart_builder(state.clone(), &workload.identifier)
+                        .await,
+                )),
+                Err(Abort::Restart(error)) => {
+                    Step::Done(Outcome::Builder(Err(describe(error, locale))))
+                }
+                Err(Abort::Declined { stale, observed }) => Step::Declined { stale, observed },
+            }
         } else {
             match restarter
                 .restart_agent(state.clone(), &workload, request)
                 .await
             {
-                AgentRestart::Attempted(result) => Outcome::Agent(result),
-                AgentRestart::Declined { stale, observed } => {
-                    // 现场已经和计划对不上：没有动它，也就不算一次重启，名额让给后面的。
-                    let (action, reason) = stale.describe();
-                    info!(name = %workload.name, %action, %reason, "skip: the workload no longer matches the plan");
-                    budget = budget.map(|left| left + 1);
-                    report
-                        .items
-                        .push(item.showing(observed.as_deref()).skipped(action, reason));
-                    continue;
-                }
+                AgentRestart::Attempted(result) => Step::Done(Outcome::Agent(result)),
+                AgentRestart::Declined { stale, observed } => Step::Declined { stale, observed },
+            }
+        };
+        let outcome = match step {
+            Step::Done(outcome) => outcome,
+            Step::Declined { stale, observed } => {
+                // 现场已经和计划对不上：没有动它，也就不算一次重启，名额让给后面的。
+                let (action, reason) = stale.describe();
+                info!(name = %workload.name, %action, %reason, "skip: the workload no longer matches the plan");
+                budget = budget.map(|left| left + 1);
+                report
+                    .items
+                    .push(item.showing(observed.as_deref()).skipped(action, reason));
+                continue;
             }
         };
         let index = report.items.len();
@@ -336,6 +349,17 @@ async fn restart_builder_to_completion(
 enum Outcome {
     Agent(Result<Box<HttpResult<RestartPodResponse>>, AppError>),
     Builder(Result<String, String>),
+}
+
+/// 这一个工作负载这一轮怎么收场。
+enum Step {
+    /// 重启已经发出；成败在结果里。
+    Done(Outcome),
+    /// 复核时现场与计划对不上，没有动它；`observed` 是复核时读到的现场。
+    Declined {
+        stale: Stale,
+        observed: Option<Box<ManagedWorkload>>,
+    },
 }
 
 impl Outcome {
