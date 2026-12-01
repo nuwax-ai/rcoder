@@ -13,8 +13,11 @@
 //! 此刻仍在拉取失败。滚动发布到一半时，旧 ReplicaSet 的 Pod 挂在同一个
 //! Deployment UID 下失败——按旧镜像也好、只改配置或拉取凭据的同镜像滚动
 //! 也好——都不是当前模板拉不动，不能拿它去改模板。
+//!
+//! 「持续拉取失败」按 Pod 各记各的：旧 Pod 被拒不能连当前修订那个 Pod 的
+//! 起点一起清掉。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt as _;
@@ -118,6 +121,88 @@ fn template_is_rolled_out(deployment: &Deployment) -> bool {
         )
 }
 
+/// 一个 Pod 自己失败满了窗口，拿它去评估这个 app。
+#[derive(Debug, PartialEq)]
+struct Trigger {
+    app_id: String,
+    pod_name: String,
+}
+
+/// 拉取失败窗口按 Pod 记。触发评估之前窗口就清掉了，而修订绑定会在最后一步把旧
+/// ReplicaSet 的 Pod 拒掉——窗口要是按 app 共用，旧 Pod 每被拒一次就顺手清掉了当前
+/// 修订那个 Pod 的起点。同一个节点上同一个镜像的拉取退避是共用的，新旧 Pod 的状态
+/// 变化几乎同时发生、旧 Pod 的先到，于是新旧 Pod 按同一个镜像一起失败时（镜像 tag
+/// 被仓库清掉、又正好赶上一次只改配置的滚动）当前修订永远凑不满窗口。
+#[derive(Default)]
+struct FailureWindows {
+    /// Pod UID → 第一次看到它拉取失败的时刻。
+    started: HashMap<String, std::time::Instant>,
+    /// 重新列举期间出现过的 Pod；列举结束后不在其中的条目作废。
+    listed: Option<HashSet<String>>,
+}
+
+impl FailureWindows {
+    /// 并入一个 watch 事件。返回的 Trigger 表示该 Pod 自己已经持续拉取失败满 `window`。
+    fn handle(
+        &mut self,
+        event: watcher::Event<Pod>,
+        now: std::time::Instant,
+        window: std::time::Duration,
+    ) -> Option<Trigger> {
+        match event {
+            watcher::Event::Apply(pod) | watcher::Event::InitApply(pod) => {
+                self.observe(&pod, now, window)
+            }
+            watcher::Event::Delete(pod) => {
+                if let Some(uid) = pod.metadata.uid.as_deref() {
+                    self.started.remove(uid);
+                }
+                None
+            }
+            watcher::Event::Init => {
+                self.listed = Some(HashSet::new());
+                None
+            }
+            watcher::Event::InitDone => {
+                // 断连期间消失的 Pod 不会再有 Delete 事件，靠这次列举把它们的起点收掉。
+                if let Some(listed) = self.listed.take() {
+                    self.started.retain(|uid, _| listed.contains(uid));
+                }
+                None
+            }
+        }
+    }
+
+    fn observe(
+        &mut self,
+        pod: &Pod,
+        now: std::time::Instant,
+        window: std::time::Duration,
+    ) -> Option<Trigger> {
+        let uid = pod.metadata.uid.as_deref()?;
+        if let Some(listed) = &mut self.listed {
+            listed.insert(uid.to_owned());
+        }
+        let Some(app_id) = pod_app_id(pod) else {
+            self.started.remove(uid);
+            return None;
+        };
+        if !is_image_pull_failure(pod) {
+            self.started.remove(uid);
+            return None;
+        }
+        let since = *self.started.entry(uid.to_owned()).or_insert(now);
+        if now.duration_since(since) < window {
+            return None;
+        }
+        self.started.remove(uid);
+        Some(Trigger {
+            app_id,
+            pod_name: pod.metadata.name.clone().unwrap_or_default(),
+        })
+    }
+}
+
 /// 启动漂移观察任务。返回句柄由调用方并入后台任务治理。
 pub(crate) fn spawn_drift_watch(
     client: kube::Client,
@@ -129,7 +214,7 @@ pub(crate) fn spawn_drift_watch(
         let platform_repo = container_runtime_api::image_repository(&config.platform_image);
         let window = std::time::Duration::from_secs(config.pull_failure_window_seconds);
         let cooldown = std::time::Duration::from_secs(config.recovery_cooldown_seconds);
-        let mut first_failure: HashMap<String, std::time::Instant> = HashMap::new();
+        let mut failures = FailureWindows::default();
         let last_recovery: Arc<Mutex<HashMap<String, std::time::Instant>>> =
             Arc::new(Mutex::new(HashMap::new()));
         tracing::info!(
@@ -160,41 +245,20 @@ pub(crate) fn spawn_drift_watch(
                         stream = Box::pin(watcher(pods, rebuild));
                         continue;
                     };
-                    let pod = match event {
-                        Ok(watcher::Event::Apply(pod)) | Ok(watcher::Event::InitApply(pod)) => pod,
-                        Ok(watcher::Event::Delete(pod)) => {
-                            // 删除事件：清理该 app 的窗口起点（避免残留 entry）。
-                            if let Some(app_id) = pod_app_id(&pod) {
-                                first_failure.remove(&app_id);
-                            }
-                            continue;
-                        }
-                        Ok(watcher::Event::Init) | Ok(watcher::Event::InitDone) => {
-                            // 初始化不携带增量信息；失败窗口由后续 Apply 重建。
-                            continue;
-                        }
+                    let event = match event {
+                        Ok(event) => event,
                         Err(error) => {
                             tracing::warn!(%error, "[IMAGE_DRIFT_WATCH] watch error (watcher retries internally)");
                             continue;
                         }
                     };
-                    let Some(app_id) = pod_app_id(&pod) else {
+                    let Some(trigger) = failures.handle(event, std::time::Instant::now(), window) else {
                         continue;
                     };
-                    let triggering_pod = pod
-                        .metadata
-                        .name
-                        .clone()
-                        .unwrap_or_default();
-                    if !is_image_pull_failure(&pod) {
-                        first_failure.remove(&app_id);
-                        continue;
-                    }
-                    let started = *first_failure.entry(app_id.clone()).or_insert_with(std::time::Instant::now);
-                    if started.elapsed() < window {
-                        continue;
-                    }
-                    first_failure.remove(&app_id);
+                    let Trigger {
+                        app_id,
+                        pod_name: triggering_pod,
+                    } = trigger;
                     if last_recovery
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
