@@ -372,6 +372,10 @@ async fn running_agent_addr(state: &AppState, user_id: &str) -> Option<String> {
 ///
 /// 不能只探 TCP：代理随 agent_runner 一起起，端口先于上游可用。经代理问，由策略选中的
 /// 上游——内嵌 Rust file-server 或 TS nuwax-file-server——来答，谁在服务就是谁就绪。
+///
+/// 探活和转发（`stream_to_addr`）都不带 `X-Proxy-Token`：受管 agent 容器不设
+/// `FILE_SERVER_PROXY_TOKEN`，文件入口是内部访问。agent 容器上设了这个变量的话，代理连 `/health`
+/// 也回 401，这里永远探不到就绪，每个文件请求都会多走一次唤醒、最后 503。
 async fn wait_file_server_ready(addr: &str, budget: Duration) -> Option<String> {
     let deadline = tokio::time::Instant::now() + budget;
     loop {
