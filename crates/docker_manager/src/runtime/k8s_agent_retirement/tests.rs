@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::kubernetes_runtime::CachedPod;
 use container_runtime_api::AgentContainerRuntime;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -53,6 +54,7 @@ enum Case {
     InitialWatchPending,
     DeleteAckLost,
     TerminatingWaitFailure(Kind),
+    ControllerWithPod,
 }
 
 struct Fixture {
@@ -106,15 +108,22 @@ async fn fixture(case: Case) -> Fixture {
             | Case::IndependentPvc
             | Case::DeleteAckLost
             | Case::TerminatingWaitFailure(Kind::StatefulSet)
+            | Case::ControllerWithPod
     ) {
         let mut controller = object("StatefulSet", name.clone(), "old-sts");
-        controller["spec"] = serde_json::json!({"replicas":if matches!(case, Case::RunningController) {1} else {0},"serviceName":"test","selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{"containers":[{"name":"agent","image":"test"}]}}});
+        controller["spec"] = serde_json::json!({"replicas":if matches!(case, Case::RunningController | Case::ControllerWithPod) {1} else {0},"serviceName":"test","selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{"containers":[{"name":"agent","image":"test"}]}}});
         if matches!(case, Case::UnsafeRetention) {
             controller["spec"]["persistentVolumeClaimRetentionPolicy"] =
                 serde_json::json!({"whenDeleted":"Delete","whenScaled":"Retain"});
             controller["spec"]["volumeClaimTemplates"] = serde_json::json!([{"metadata":{"name":"data"},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}}}}]);
         }
         objects.push(controller);
+    }
+    if matches!(case, Case::ControllerWithPod) {
+        let mut pod = object("Pod", format!("{name}-0"), "current-pod");
+        pod["spec"] = serde_json::json!({"containers":[{"name":"agent","image":"test"}]});
+        pod["metadata"]["ownerReferences"] = serde_json::json!([{"apiVersion":"apps/v1","kind":"StatefulSet","name":name,"uid":"old-sts","controller":true}]);
+        objects.push(pod);
     }
     if matches!(
         case,
@@ -649,6 +658,167 @@ async fn unconfirmed_exit_is_error_and_does_not_cleanup_services() {
             .unwrap()
             .iter()
             .any(|(request, _)| request.starts_with("DELETE ") && request.contains("/services/"))
+    );
+}
+
+/// Put a fresh Running cache entry for "owner" into the pod cache, naming
+/// `container_id` and belonging to `service_type`.
+async fn seed_pod_entry(fixture: &Fixture, container_id: &str, service_type: ServiceType) {
+    fixture.runtime.pod_cache.write().await.insert(
+        "owner".into(),
+        CachedPod {
+            info: container_runtime_api::RuntimeContainerInfo {
+                container_id: container_id.into(),
+                container_name: "rcoder-computer-agent-runner-owner-0".into(),
+                container_ip: "10.0.0.8".into(),
+                status: container_runtime_api::ContainerRuntimeStatus::Running,
+                created_at: chrono::Utc::now(),
+                env_vars: None,
+                service_type: Some(service_type),
+                project_id: Some("owner".into()),
+                user_id: Some("owner".into()),
+                pod_id: None,
+                app_id: None,
+                workload_uid: Some("old-sts".into()),
+            },
+            service_type,
+            cached_at: std::time::Instant::now(),
+        },
+    );
+}
+
+#[tokio::test]
+async fn pod_entries_of_the_stopped_family_do_not_outlive_a_confirmed_exit() {
+    // "replaced-pod" is the Pod a kubectl rollout swapped out before the stop:
+    // the cache still names it, nothing in the stop snapshot does.
+    for container_id in ["current-pod", "replaced-pod"] {
+        let fixture = fixture(Case::ControllerWithPod).await;
+        seed_pod_entry(&fixture, container_id, ServiceType::ComputerAgentRunner).await;
+        let snapshot = fixture
+            .runtime
+            .capture_agent_stop("owner", &ServiceType::ComputerAgentRunner)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.pods.len(), 1);
+        assert_eq!(snapshot.pods[0].uid, "current-pod");
+        assert_eq!(
+            fixture
+                .runtime
+                .stop_captured_agent(&snapshot)
+                .await
+                .unwrap(),
+            AgentStopOutcome::Complete
+        );
+        assert!(fixture.objects.lock().unwrap().is_empty());
+        assert!(
+            fixture
+                .runtime
+                .pod_cache
+                .read()
+                .await
+                .get("owner")
+                .is_none(),
+            "the entry naming {container_id} outlived the stop; the creation that follows \
+             would return it as a running Pod instead of creating"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pod_entry_of_another_family_under_the_same_identifier_is_not_what_was_stopped() {
+    let fixture = fixture(Case::ControllerWithPod).await;
+    seed_pod_entry(&fixture, "prod-pod", ServiceType::Userapp).await;
+    let snapshot = fixture
+        .runtime
+        .capture_agent_stop("owner", &ServiceType::ComputerAgentRunner)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .runtime
+            .stop_captured_agent(&snapshot)
+            .await
+            .unwrap(),
+        AgentStopOutcome::Complete
+    );
+    assert!(
+        fixture
+            .runtime
+            .pod_cache
+            .read()
+            .await
+            .get("owner")
+            .is_some_and(|entry| entry.info.container_id == "prod-pod"),
+        "stopping the agent must not drop the entry of another family"
+    );
+}
+
+#[tokio::test]
+async fn pod_entries_stay_while_compute_exit_is_unconfirmed() {
+    // Refused before any write: retiring would garbage-collect an owned PVC.
+    let refused = fixture(Case::OwnedPvc).await;
+    seed_pod_entry(&refused, "replaced-pod", ServiceType::ComputerAgentRunner).await;
+    let snapshot = refused
+        .runtime
+        .capture_agent_stop("owner", &ServiceType::ComputerAgentRunner)
+        .await
+        .unwrap();
+    assert!(
+        refused
+            .runtime
+            .stop_captured_agent(&snapshot)
+            .await
+            .is_err()
+    );
+    assert!(refused.runtime.pod_cache.read().await.contains_key("owner"));
+    assert!(
+        !refused
+            .recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(request, _)| request.starts_with("DELETE ") || request.starts_with("PATCH "))
+    );
+
+    // The delete was accepted, but its exit can no longer be observed.
+    let unobserved = fixture(Case::ObserveFailure).await;
+    seed_pod_entry(
+        &unobserved,
+        "replaced-pod",
+        ServiceType::ComputerAgentRunner,
+    )
+    .await;
+    let snapshot = unobserved
+        .runtime
+        .capture_agent_stop("owner", &ServiceType::ComputerAgentRunner)
+        .await
+        .unwrap();
+    assert!(
+        unobserved
+            .runtime
+            .stop_captured_agent(&snapshot)
+            .await
+            .is_err()
+    );
+    assert!(
+        unobserved
+            .recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(
+                |(request, _)| request.starts_with("DELETE ") && request.contains("/statefulsets/")
+            ),
+        "the fixture must reach the delete whose exit is unconfirmed"
+    );
+    assert!(
+        unobserved
+            .runtime
+            .pod_cache
+            .read()
+            .await
+            .contains_key("owner"),
+        "an unconfirmed exit says nothing about whether the Pod is still running"
     );
 }
 

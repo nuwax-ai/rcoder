@@ -696,13 +696,18 @@ impl KubernetesRuntime {
                 });
             }
         }
+        // Compute exit is confirmed: no Pod of this family is left for a cache
+        // entry to describe. An entry that names none of the stopped Pods is the
+        // predecessor of a Pod replaced out of band (kubectl rollout, eviction).
+        // Kept, it still reads as a running Pod until its TTL ends, so the
+        // creation right after this stop returns it instead of creating and a
+        // restart ends with the workload stopped and never recreated. An entry
+        // of another family under the same identifier is not what was stopped.
         let mut cache = self.pod_cache.write().await;
-        if cache.get(&snapshot.identifier).is_some_and(|entry| {
-            snapshot
-                .pods
-                .iter()
-                .any(|pod| pod.uid == entry.info.container_id)
-        }) {
+        if cache
+            .get(&snapshot.identifier)
+            .is_some_and(|entry| entry.service_type == snapshot.service_type)
+        {
             cache.remove(&snapshot.identifier);
         }
         Ok(if pending.is_empty() {
