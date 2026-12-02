@@ -275,3 +275,188 @@ async fn absent_compute_fence_is_created_under_the_original_identity_and_never_t
     .await
     .expect("bounded absent fence registration");
 }
+
+/// 交接用原 uid/token 续约保留原对象，但开启新的持有代次（leaseTransitions+1）：
+/// 上一代的句柄——比如续约停了很久、其实还活着的旧执行者——续约即 Lost、释放
+/// 视为已被接管，不会在 guard 放手之后把这份租约重新续活；新一代照常续约与释放。
+#[tokio::test]
+async fn compute_handoff_retention_leaves_the_previous_holder_generation_behind() {
+    use container_runtime_api::UserAppDeploymentRuntime as _;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let context = context_for("handoff", "original");
+        let scope = UserAppOperationScope::Dev;
+        let family = shared_types::compute_lease_family(scope).unwrap();
+        let name = operation_name(&context.app_id, &family).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stored = Arc::new(Mutex::new(
+            // The original holder's lease: expired, still on its second holder generation.
+            Option::<serde_json::Value>::None,
+        ));
+        let patches = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let (server_stored, server_patches, server_deletes) =
+            (stored.clone(), patches.clone(), deletes.clone());
+        let server_name = name.clone();
+        let server_context = context.clone();
+        let server = tokio::spawn(async move {
+            *server_stored.lock().unwrap() = Some(serde_json::json!({
+                "apiVersion":"coordination.k8s.io/v1", "kind":"Lease",
+                "metadata":{"namespace":"lease-test","name":server_name,"uid":"original-uid","resourceVersion":"42",
+                    "labels":{"rcoder.io/operation-app":server_context.app_id,"rcoder.io/operation-family":family.to_string()},
+                    "annotations":{"rcoder.io/application-id":server_context.app_id,"rcoder.io/operation-id":server_context.operation_id,
+                        "rcoder.io/lifecycle-id":server_context.lifecycle_id,"rcoder.io/executor-id":server_context.executor_id,
+                        "rcoder.io/request-fingerprint":server_context.request_fingerprint,"rcoder.io/compute-lease":"true",
+                        "rcoder.io/lease-token":server_context.executor_id}},
+                "spec":{"holderIdentity":format!("{}:{}",server_context.executor_id,server_context.operation_id),
+                    "renewTime":"2000-01-01T00:00:00.000000Z","acquireTime":"2000-01-01T00:00:00.000000Z",
+                    "leaseDurationSeconds":LEASE_TTL_SECONDS,"leaseTransitions":2}
+            }));
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (head, bytes) = read_request(&mut stream).await;
+                let reply = {
+                    let mut object = server_stored.lock().unwrap();
+                    if head.starts_with("GET ") && head.contains("/configmaps/") {
+                        (404, status(404, "not found"))
+                    } else if head.starts_with("GET ") {
+                        match object.as_ref() {
+                            Some(current) => (200, current.clone()),
+                            None => (404, status(404, "not found")),
+                        }
+                    } else if head.starts_with("PATCH ") {
+                        let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        let current = object.as_mut().expect("patched object exists");
+                        assert_eq!(
+                            patch["metadata"]["resourceVersion"],
+                            current["metadata"]["resourceVersion"],
+                            "a patch is anchored on the observed revision"
+                        );
+                        if server_patches.lock().unwrap().is_empty() {
+                            assert_eq!(patch["metadata"]["uid"], "original-uid");
+                        }
+                        server_patches.lock().unwrap().push(patch.clone());
+                        for field in ["renewTime", "acquireTime", "leaseTransitions"] {
+                            if let Some(value) = patch["spec"].get(field).filter(|v| !v.is_null()) {
+                                current["spec"][field] = value.clone();
+                            }
+                        }
+                        let revision = current["metadata"]["resourceVersion"]
+                            .as_str()
+                            .unwrap()
+                            .parse::<u32>()
+                            .unwrap()
+                            + 1;
+                        current["metadata"]["resourceVersion"] = revision.to_string().into();
+                        (200, current.clone())
+                    } else if head.starts_with("DELETE ") {
+                        let params: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        let current = object.as_ref().expect("only an owned lease is deleted");
+                        assert_eq!(params["preconditions"]["uid"], current["metadata"]["uid"]);
+                        assert_eq!(
+                            params["preconditions"]["resourceVersion"],
+                            current["metadata"]["resourceVersion"]
+                        );
+                        server_deletes.fetch_add(1, Ordering::SeqCst);
+                        (200, object.take().unwrap())
+                    } else if head.starts_with("POST ") {
+                        assert!(object.is_none(), "created only after the release");
+                        let mut created: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        created["metadata"]["uid"] = "acquired-uid".into();
+                        created["metadata"]["resourceVersion"] = "1".into();
+                        *object = Some(created.clone());
+                        (201, created)
+                    } else {
+                        panic!("unexpected request: {head}");
+                    }
+                };
+                write_reply(&mut stream, reply.0, &reply.1).await;
+            }
+        });
+        let client = client_for(address).await;
+        let runtime = runtime_for(client.clone());
+        let bound = shared_types::UserAppOperationLeaseReceipt::Kubernetes {
+            service_type: family,
+            namespace: "lease-test".into(),
+            name: name.clone(),
+            uid: "original-uid".into(),
+            resource_version: "42".into(),
+            token: context.executor_id.clone(),
+        };
+        assert!(
+            !runtime
+                .validate_app_operation_receipt(&context, &bound)
+                .await
+                .unwrap(),
+            "the original receipt is not live before the handoff"
+        );
+        let ComputeHandoff::Acquired {
+            guard,
+            original_absent,
+        } = runtime
+            .prepare_compute_handoff(&context, scope, Some(&bound))
+            .await
+            .unwrap()
+        else {
+            panic!("the expired original is retained");
+        };
+        assert!(!original_absent);
+        let retained = patches.lock().unwrap().clone();
+        assert_eq!(retained.len(), 1, "one conditional retention");
+        assert_eq!(retained[0]["spec"]["leaseTransitions"], 3);
+        assert!(retained[0]["spec"]["acquireTime"].is_string());
+        assert_eq!(
+            stored.lock().unwrap().as_ref().unwrap()["metadata"]["uid"],
+            "original-uid",
+            "the original object is kept, not replaced"
+        );
+
+        // The previous holder generation no longer owns the object.
+        let api: Api<Lease> = Api::namespaced(client.clone(), "lease-test");
+        assert!(matches!(
+            renew_once(&api, &name, "original-uid", &context.executor_id, Some(2)).await,
+            RenewOutcome::Lost(_)
+        ));
+        assert_eq!(patches.lock().unwrap().len(), 1, "a lost handle writes nothing");
+        assert!(matches!(
+            remove_owned_lease(&api, &name, "original-uid", &context.executor_id, Some(2)).await,
+            Ok(LeaseRemoval::TakenOver)
+        ));
+        assert_eq!(deletes.load(Ordering::SeqCst), 0);
+
+        // The retained generation renews and releases as usual.
+        assert!(matches!(
+            renew_once(&api, &name, "original-uid", &context.executor_id, Some(3)).await,
+            RenewOutcome::Renewed
+        ));
+        assert!(matches!(
+            remove_owned_lease(&api, &name, "original-uid", &context.executor_id, Some(3)).await,
+            Ok(LeaseRemoval::Deleted)
+        ));
+        assert_eq!(deletes.load(Ordering::SeqCst), 1);
+        drop(guard);
+
+        // A handle remembers its own generation: once a later holder retained
+        // the object, its release no longer deletes it.
+        let lease = runtime
+            .acquire_application_operation_with_context(
+                &context.app_id,
+                &ServiceType::UserappBuilder,
+                Some(&context),
+            )
+            .await
+            .unwrap();
+        stored.lock().unwrap().as_mut().unwrap()["spec"]["leaseTransitions"] = 1.into();
+        assert!(
+            matches!(
+                lease.release().await,
+                Ok(())
+            )
+        );
+        assert_eq!(deletes.load(Ordering::SeqCst), 1, "not ours any more");
+        assert!(stored.lock().unwrap().is_some());
+        server.abort();
+    })
+    .await
+    .expect("bounded holder generation protocol");
+}

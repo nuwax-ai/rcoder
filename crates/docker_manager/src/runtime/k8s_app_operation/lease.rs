@@ -14,6 +14,10 @@ pub(super) struct OperationLease {
     pub(super) name: String,
     pub(super) uid: String,
     pub(super) token: String,
+    /// `spec.leaseTransitions` of the holder generation this handle belongs to.
+    /// A handoff that retains the same uid/token starts a new generation: this
+    /// handle then neither renews nor releases the object any more.
+    pub(super) transitions: Option<i32>,
     pub(super) released: bool,
     pub(super) cancel: tokio_util::sync::CancellationToken,
     pub(super) receipt: shared_types::UserAppOperationLeaseReceipt,
@@ -85,6 +89,37 @@ pub(super) fn renewal_patch(resource_version: &str) -> ContainerRuntimeResult<se
     })
 }
 
+/// Handoff retention: the conditional patch that keeps an expired original
+/// Lease alive and the holder generation that patch starts. The original uid,
+/// token and annotations stay, so every persisted receipt of the original
+/// attempt remains inspectable and releasable; but a handle of the previous
+/// generation no longer matches the object it acquired and stops renewing it.
+/// Patch and generation come from one place so the retained holder's own
+/// renewal cannot disagree with what was written.
+pub(super) fn retention(
+    resource_version: &str,
+    current: &Lease,
+) -> ContainerRuntimeResult<(serde_json::Value, i32)> {
+    let generation = holder_generation(current).unwrap_or(0).saturating_add(1);
+    let now = lease_now();
+    let patch = Lease {
+        metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+            resource_version: Some(resource_version.to_owned()),
+            ..Default::default()
+        },
+        spec: Some(LeaseSpec {
+            acquire_time: Some(now.clone()),
+            renew_time: Some(now),
+            lease_transitions: Some(generation),
+            ..Default::default()
+        }),
+    };
+    let patch = serde_json::to_value(patch).map_err(|error| {
+        ContainerRuntimeError::K8sError(format!("serialize lease retention patch: {error}"))
+    })?;
+    Ok((patch, generation))
+}
+
 /// Takeover body for an expired lease: rewrites holder identity, annotations
 /// and labels to the taker's, bumps transitions, and is anchored on the
 /// observed resourceVersion so exactly one competing taker can win. Typed
@@ -145,7 +180,7 @@ pub(super) fn takeover_patch(
     Ok(patch)
 }
 
-enum RenewOutcome {
+pub(super) enum RenewOutcome {
     Renewed,
     /// The holder definitively no longer owns the lease.
     Lost(String),
@@ -153,7 +188,17 @@ enum RenewOutcome {
     Transient(String),
 }
 
-async fn renew_once(api: &Api<Lease>, name: &str, uid: &str, token: &str) -> RenewOutcome {
+fn holder_generation(object: &Lease) -> Option<i32> {
+    object.spec.as_ref().and_then(|spec| spec.lease_transitions)
+}
+
+pub(super) async fn renew_once(
+    api: &Api<Lease>,
+    name: &str,
+    uid: &str,
+    token: &str,
+    transitions: Option<i32>,
+) -> RenewOutcome {
     let current = match api.get_opt(name).await {
         Ok(Some(current)) => current,
         Ok(None) => {
@@ -167,6 +212,11 @@ async fn renew_once(api: &Api<Lease>, name: &str, uid: &str, token: &str) -> Ren
         || holder_token(&current).as_deref() != Some(token)
     {
         return RenewOutcome::Lost(format!("operation lease {name} identity changed"));
+    }
+    if holder_generation(&current) != transitions {
+        return RenewOutcome::Lost(format!(
+            "operation lease {name} was retained by a later holder"
+        ));
     }
     let Some(version) = current
         .metadata
@@ -198,6 +248,7 @@ pub(super) fn spawn_renewal(
     name: String,
     uid: String,
     token: String,
+    transitions: Option<i32>,
     cancel: tokio_util::sync::CancellationToken,
 ) {
     tokio::spawn(async move {
@@ -207,7 +258,7 @@ pub(super) fn spawn_renewal(
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = interval.tick() => match renew_once(&api, &name, &uid, &token).await {
+                _ = interval.tick() => match renew_once(&api, &name, &uid, &token, transitions).await {
                     RenewOutcome::Renewed => {}
                     RenewOutcome::Transient(error) => {
                         tracing::warn!(%error, "operation lease renewal failed; retrying on next tick");
@@ -229,9 +280,10 @@ pub(super) enum LeaseRemoval {
     Deleted,
     /// No Lease object exists (legacy ConfigMap fallback applies).
     Absent,
-    /// uid/holder-token mismatch: a successor already took the object over.
-    /// The old receipt holds no authority left — the successor's lock is not
-    /// ours to delete, and nothing of ours still fences the old operation.
+    /// uid/holder-token mismatch or a later holder generation: a successor
+    /// already took the object over, or a handoff retained it. Either way the
+    /// old receipt holds no authority left — the successor's lock is not ours
+    /// to delete, and nothing of ours still fences the old operation.
     TakenOver,
 }
 
@@ -246,20 +298,25 @@ pub(super) fn lease_taken_over(current: &Lease, uid: &str, token: &str) -> bool 
 /// Delete the Lease we own; identity is uid + holder token, and the delete
 /// precondition uses the freshly observed resourceVersion (renewals move it,
 /// so the acquisition-time receipt version is stale by design).
-/// `Ok(Absent)` = no Lease object exists (legacy ConfigMap fallback applies);
-/// `Ok(TakenOver)` = a successor owns the object now — also a released state.
+/// `transitions` is the caller's own holder generation when it has a handle;
+/// a receipt alone cannot know it. `Ok(Absent)` = no Lease object exists
+/// (legacy ConfigMap fallback applies); `Ok(TakenOver)` = a successor or a
+/// later holder generation owns the object now — also a released state.
 pub(super) async fn remove_owned_lease(
     api: &Api<Lease>,
     name: &str,
     uid: &str,
     token: &str,
+    transitions: Option<i32>,
 ) -> Result<LeaseRemoval, String> {
     let current = match api.get_opt(name).await {
         Ok(Some(current)) => current,
         Ok(None) => return Ok(LeaseRemoval::Absent),
         Err(error) => return Err(format!("read application operation {name}: {error}")),
     };
-    if lease_taken_over(&current, uid, token) {
+    if lease_taken_over(&current, uid, token)
+        || transitions.is_some_and(|expected| holder_generation(&current) != Some(expected))
+    {
         return Ok(LeaseRemoval::TakenOver);
     }
     let Some(version) = current
@@ -315,7 +372,14 @@ impl AppOperationLease for OperationLease {
         // Absent and TakenOver are both released states: idempotent release.
         // A taken-over lease belongs to the successor; this receipt has
         // nothing left to unlock.
-        let outcome = remove_owned_lease(&self.api, &self.name, &self.uid, &self.token).await;
+        let outcome = remove_owned_lease(
+            &self.api,
+            &self.name,
+            &self.uid,
+            &self.token,
+            self.transitions,
+        )
+        .await;
         if matches!(outcome, Ok(LeaseRemoval::TakenOver)) {
             tracing::warn!(name = %self.name, uid = %self.uid,
                 "operation lease was taken over before release; the successor now owns it");

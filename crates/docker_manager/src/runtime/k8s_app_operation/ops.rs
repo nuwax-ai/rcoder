@@ -489,7 +489,7 @@ impl KubernetesRuntime {
         // Lease delete attempt doubles as the kind dispatch: a single read
         // resolves existence, identity and the live resourceVersion.
         let lease_api: Api<Lease> = Api::namespaced(self.client.clone(), namespace);
-        match remove_owned_lease(&lease_api, name, uid, token).await {
+        match remove_owned_lease(&lease_api, name, uid, token, None).await {
             Ok(LeaseRemoval::Deleted) => return Ok(()),
             Ok(LeaseRemoval::TakenOver) => {
                 // The successor's Lease now owns the object — this receipt's
@@ -888,12 +888,17 @@ impl KubernetesRuntime {
                     "acquired operation lease has no version".into(),
                 )
             })?;
+        let transitions = acquired
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.lease_transitions);
         let cancel = tokio_util::sync::CancellationToken::new();
         spawn_renewal(
             api.clone(),
             name.clone(),
             uid.clone(),
             token.clone(),
+            transitions,
             cancel.clone(),
         );
         let receipt = shared_types::UserAppOperationLeaseReceipt::Kubernetes {
@@ -910,6 +915,7 @@ impl KubernetesRuntime {
             name,
             uid,
             token,
+            transitions,
             released: false,
             cancel,
         }))

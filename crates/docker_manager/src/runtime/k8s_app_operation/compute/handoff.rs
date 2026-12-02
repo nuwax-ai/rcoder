@@ -1,5 +1,6 @@
-//! Pre-fence liveness uses real renewal and a conditional retained mutex.
-//! It does not use the post-fence inspection contract as a death proof.
+//! Pre-fence liveness uses a conditional retention of the exact original mutex
+//! that starts a new holder generation and renews it. It does not use the
+//! post-fence inspection contract as a death proof.
 use super::*;
 use container_runtime_api::ComputeHandoff;
 
@@ -222,9 +223,14 @@ impl KubernetesRuntime {
                 "Compute handoff requires a native receipt".into(),
             ));
         };
-        // Keep the original token. A late/unknown PATCH can be inspected using
-        // the already durable original attempt; no unregistered new identity.
-        let mut patch = renewal_patch(resource_version)?;
+        // Keep the original uid, token and annotations: a late/unknown PATCH
+        // stays inspectable through the already durable original attempt, its
+        // receipts stay releasable and a continuation can proceed under its own
+        // identity. The retention is still a new holder generation, so a handle
+        // of the previous holder (an executor whose renewal had stalled) no
+        // longer matches the object instead of reviving it once this guard is
+        // gone.
+        let (mut patch, generation) = retention(resource_version, &current)?;
         patch["metadata"]["uid"] = uid.clone().into();
         match api
             .patch(&name, &PatchParams::default(), &Patch::Merge(patch))
@@ -246,6 +252,7 @@ impl KubernetesRuntime {
             name.clone(),
             uid.clone(),
             token.clone(),
+            Some(generation),
             cancel.clone(),
         );
         Ok(ComputeHandoff::Acquired {
