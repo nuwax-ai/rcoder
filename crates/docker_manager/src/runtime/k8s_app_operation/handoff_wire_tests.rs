@@ -341,6 +341,11 @@ async fn compute_handoff_retention_leaves_the_previous_holder_generation_behind(
                                 current["spec"][field] = value.clone();
                             }
                         }
+                        if let Some(annotations) = patch["metadata"]["annotations"].as_object() {
+                            for (key, value) in annotations {
+                                current["metadata"]["annotations"][key] = value.clone();
+                            }
+                        }
                         let revision = current["metadata"]["resourceVersion"]
                             .as_str()
                             .unwrap()
@@ -394,7 +399,7 @@ async fn compute_handoff_retention_leaves_the_previous_holder_generation_behind(
             guard,
             original_absent,
         } = runtime
-            .prepare_compute_handoff(&context, scope, Some(&bound))
+            .prepare_creation_settlement_handoff(&context, Some(&bound))
             .await
             .unwrap()
         else {
@@ -423,18 +428,16 @@ async fn compute_handoff_retention_leaves_the_previous_holder_generation_behind(
             Ok(LeaseRemoval::TakenOver)
         ));
         assert_eq!(deletes.load(Ordering::SeqCst), 0);
+        assert!(runtime.release_app_operation_receipt(&context, &bound).await.is_err());
+        assert_eq!(deletes.load(Ordering::SeqCst), 0, "an old receipt alone cannot delete a held creation fence");
 
         // The retained generation renews and releases as usual.
         assert!(matches!(
             renew_once(&api, &name, "original-uid", &context.executor_id, Some(3)).await,
             RenewOutcome::Renewed
         ));
-        assert!(matches!(
-            remove_owned_lease(&api, &name, "original-uid", &context.executor_id, Some(3)).await,
-            Ok(LeaseRemoval::Deleted)
-        ));
+        guard.release_after_settlement().await.unwrap().unwrap();
         assert_eq!(deletes.load(Ordering::SeqCst), 1);
-        drop(guard);
 
         // A handle remembers its own generation: once a later holder retained
         // the object, its release no longer deletes it.

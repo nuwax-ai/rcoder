@@ -454,6 +454,24 @@ impl UserAppDeploymentRuntime for KubernetesRuntime {
             .await
     }
 
+    async fn prepare_creation_settlement_handoff(
+        &self,
+        context: &shared_types::UserAppExecutionContext,
+        receipt: Option<&shared_types::UserAppOperationLeaseReceipt>,
+    ) -> ContainerRuntimeResult<container_runtime_api::ComputeHandoff> {
+        self.prepare_creation_settlement_k8s_handoff(context, receipt)
+            .await
+    }
+
+    async fn clear_expired_registered_creation_fence(
+        &self,
+        context: &shared_types::UserAppExecutionContext,
+        observed: &shared_types::UserAppOperationLeaseReceipt,
+    ) -> ContainerRuntimeResult<bool> {
+        self.clear_expired_registered_creation_k8s_fence(context, observed)
+            .await
+    }
+
     async fn register_absent_compute_fence(
         &self,
         context: &shared_types::UserAppExecutionContext,

@@ -2024,6 +2024,27 @@ pub trait UserAppDeploymentRuntime: Send + Sync {
         ))
     }
 
+    /// Retain a creation settlement fence without allowing unqualified
+    /// receipt cleanup to remove it before the terminal CAS.
+    async fn prepare_creation_settlement_handoff(
+        &self,
+        context: &shared_types::UserAppExecutionContext,
+        receipt: Option<&shared_types::UserAppOperationLeaseReceipt>,
+    ) -> ContainerRuntimeResult<super::types::ComputeHandoff> {
+        self.prepare_compute_handoff(context, shared_types::UserAppOperationScope::Dev, receipt)
+            .await
+    }
+
+    /// Remove an expired, marked recovery-only Lease of the exact execution.
+    /// Business leases and still-held recovery leases are kept.
+    async fn clear_expired_registered_creation_fence(
+        &self,
+        _context: &shared_types::UserAppExecutionContext,
+        _observed: &shared_types::UserAppOperationLeaseReceipt,
+    ) -> ContainerRuntimeResult<bool> {
+        Ok(false)
+    }
+
     /// Register the native mutex of an execution whose mutex the handoff just
     /// observed absent, under that execution's own durable identity, so a
     /// settlement can hold physical exclusion across its database CAS. The

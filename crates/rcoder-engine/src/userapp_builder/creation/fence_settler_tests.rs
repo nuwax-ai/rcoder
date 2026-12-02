@@ -63,6 +63,8 @@ impl TerminalSeed {
 #[derive(Default)]
 pub(crate) struct FenceRuntime {
     pub(crate) builder_create_calls: std::sync::atomic::AtomicUsize,
+    pub(crate) expired_registered_creation_fence:
+        Mutex<Option<shared_types::UserAppOperationLeaseReceipt>>,
     pub(crate) retained_creation_absent: std::sync::atomic::AtomicBool,
     pub(crate) retained_storage: Mutex<Option<shared_types::UserAppRetainedStorage>>,
     pub(crate) agent_replacement: Mutex<Option<shared_types::VerifiedAgentReplacement>>,
@@ -165,6 +167,7 @@ impl FenceRuntime {
     ) -> Arc<Self> {
         Arc::new(Self {
             builder_create_calls: Default::default(),
+            expired_registered_creation_fence: Default::default(),
             retained_creation_absent: Default::default(),
             retained_storage: Default::default(),
             agent_replacement: Default::default(),
@@ -715,6 +718,21 @@ impl UserAppDeploymentRuntime for FenceRuntime {
             ))
         }
     }
+    async fn clear_expired_registered_creation_fence(
+        &self,
+        _context: &shared_types::UserAppExecutionContext,
+        observed: &shared_types::UserAppOperationLeaseReceipt,
+    ) -> ContainerRuntimeResult<bool> {
+        let mut marked = self.expired_registered_creation_fence.lock().unwrap();
+        if marked.as_ref() != Some(observed) {
+            return Ok(false);
+        }
+        *marked = None;
+        *self.unbound_creation_authority.lock().unwrap() =
+            Some(UnboundBuilderCreationAuthority::Absent);
+        Ok(true)
+    }
+
     async fn register_absent_compute_fence(
         &self,
         context: &shared_types::UserAppExecutionContext,

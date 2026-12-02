@@ -1479,3 +1479,41 @@ async fn absence_observation_preserves_controller_and_unlabeled_old_owned_pod() 
             .all(|(request, _)| !request.starts_with("DELETE "))
     );
 }
+
+#[tokio::test]
+async fn ordinary_create_rejects_a_residual_external_name_service() {
+    use super::super::k8s_service::K8sServiceOps as _;
+    let fixture = fixture(Case::ServiceOnly).await;
+    {
+        let mut objects = fixture.objects.lock().unwrap();
+        let service = objects
+            .iter_mut()
+            .find(|value| value["kind"] == "Service")
+            .unwrap();
+        service["spec"] = serde_json::json!({
+            "type":"ExternalName",
+            "externalName":"wrong.invalid"
+        });
+    }
+    let captured = fixture
+        .runtime
+        .capture_agent_stop("owner", &ServiceType::ComputerAgentRunner)
+        .await
+        .unwrap();
+    assert_eq!(captured.services.len(), 1);
+    assert!(
+        fixture
+            .runtime
+            .retire_agent_remnants(&captured)
+            .await
+            .is_err()
+    );
+    let result = fixture
+        .runtime
+        .create_agent_service("owner", &ServiceType::ComputerAgentRunner)
+        .await;
+    assert!(
+        result.is_err(),
+        "ordinary create reused an ExternalName Service that retirement rejected"
+    );
+}

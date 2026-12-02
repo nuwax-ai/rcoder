@@ -169,16 +169,12 @@ async fn storage_captured_with_absent_lease_settles_under_a_registered_fence() {
 }
 
 /// `creation_storage_captured` 之前的步骤还没有物理写要隔离：原生互斥对象
-/// 缺席时照旧直接收束，不额外登记围栏。
 #[tokio::test]
-async fn earlier_creation_step_with_absent_lease_settles_without_registering_a_fence() {
+async fn claimed_creation_with_absent_lease_settles_only_under_registered_fence() {
     let operation_id = "op-claimed-absent";
     let runtime = FenceRuntime::scenario(None, None);
     *runtime.builder_workload.lock().expect("lock") = Some("rcoder-app-builder-fenced".into());
     runtime.compute_handoff_vacant.store(true, Ordering::SeqCst);
-    runtime
-        .compute_fence_available
-        .store(true, Ordering::SeqCst);
     authority(&runtime, UnboundBuilderCreationAuthority::Absent);
     let (state, _dir) = stale_running_state(runtime.clone(), operation_id, 1).await;
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -186,14 +182,24 @@ async fn earlier_creation_step_with_absent_lease_settles_without_registering_a_f
     assert_eq!(snapshot.step, "claimed");
     reconcile_stale_running_creation(&state, &snapshot)
         .await
+        .expect("scan");
+    assert_eq!(
+        settled(&state, operation_id).await.state,
+        UserAppOperationState::Running
+    );
+    runtime
+        .compute_fence_available
+        .store(true, Ordering::SeqCst);
+    reconcile_stale_running_creation(&state, &snapshot)
+        .await
         .expect("settle");
     let record = settled(&state, operation_id).await;
     assert_eq!(record.state, UserAppOperationState::Failed);
     assert_eq!(
-        record.checkpoint["fence_released_evidence"]["fence"], "absent",
-        "no fence was needed or registered at this step"
+        record.checkpoint["fence_released_evidence"]["fence"],
+        "registered_absent"
     );
-    assert_eq!(runtime.compute_fences_registered.load(Ordering::SeqCst), 0);
+    assert_eq!(runtime.compute_fences_registered.load(Ordering::SeqCst), 1);
 }
 
 /// 原租约还在（只是过期）：由运行时续约保留，不另登记。
@@ -472,4 +478,50 @@ async fn timed_out_creation_releases_an_identical_persisted_binding_once() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn timed_out_creation_recovers_expired_registered_fence_with_an_old_binding() {
+    let runtime = runtime_for_authority(expired("registered-after-deletion-uid"));
+    *runtime.expired_registered_creation_fence.lock().unwrap() =
+        Some(original_receipt(TIMED_OUT, "registered-after-deletion-uid"));
+    runtime.compute_handoff_vacant.store(true, Ordering::SeqCst);
+    runtime
+        .compute_fence_available
+        .store(true, Ordering::SeqCst);
+    runtime
+        .compute_release_succeeds
+        .store(true, Ordering::SeqCst);
+    let (state, record) = timed_out_captured_fence_with(runtime.clone(), None).await;
+    let old = original_receipt(TIMED_OUT, "deleted-original-uid");
+    state
+        .userapp_store
+        .bind_fenced_operation_lease(&record, &old)
+        .await
+        .unwrap();
+    reconcile_fenced_ensure(&state, &record).await.unwrap();
+    assert_eq!(settled(&state, TIMED_OUT).await, record);
+    assert!(
+        runtime
+            .expired_registered_creation_fence
+            .lock()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        state
+            .userapp_store
+            .get_operation_lease("fenced", TIMED_OUT)
+            .await
+            .unwrap()
+            .unwrap()
+            .receipt,
+        old
+    );
+    reconcile_fenced_ensure(&state, &record).await.unwrap();
+    assert_eq!(
+        settled(&state, TIMED_OUT).await.state,
+        UserAppOperationState::Failed
+    );
+    assert!(await_fence_release(&runtime).await);
 }

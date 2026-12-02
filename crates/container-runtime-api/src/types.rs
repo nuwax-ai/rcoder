@@ -127,7 +127,14 @@ impl std::fmt::Debug for ReclaimPermit {
 
 /// Pre-fence physical exclusion for an early compute coordinator. This is not
 /// a stop receipt and never grants permission to submit a runtime mutation.
-pub trait ComputeHandoffGuard: Send + Sync {}
+#[async_trait::async_trait]
+pub trait ComputeHandoffGuard: Send + Sync {
+    /// Release this exact holder after the terminal CAS. Backends without a
+    /// generation-aware release drop their guard and use the persisted receipt.
+    async fn release_after_settlement(self: Box<Self>) -> Option<ContainerRuntimeResult<()>> {
+        None
+    }
+}
 
 /// Result of physically observing an early coordinator before durable fencing.
 pub enum ComputeHandoff {

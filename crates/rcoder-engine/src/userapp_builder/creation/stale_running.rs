@@ -110,14 +110,13 @@ pub(crate) async fn reconcile_stale_running_creation(
             return Ok(());
         }
     };
-    // creation_storage_captured 只在物理围栏被持到 CAS 时收束：没有 guard 时，
-    // 原执行者可能在探测与 CAS 之间重新取得租约（独立评审 P1）。原生互斥对象
-    // 缺席时由 `register_absent_creation_fence` 以原执行身份登记一个。
-    if record.step == "creation_storage_captured" && observation.guard.is_none() {
+    // Each eligible stage may have already dispatched a create, including
+    // claimed/source-captured when there is no retained storage to checkpoint.
+    if observation.guard.is_none() {
         tracing::warn!(
             operation_id = %record.operation_id,
             app_id = %record.app_id,
-            "Stale Running kept: creation storage settlement requires a held physical fence"
+            "Stale Running kept: creation settlement requires a held physical fence"
         );
         return Ok(());
     }
@@ -125,20 +124,11 @@ pub(crate) async fn reconcile_stale_running_creation(
         .userapp_store
         .settle_stale_running_builder(&record, &observation.evidence, STALE_AUTHORITY_RELEASE_NOTE)
         .await?;
-    // Drop the retained physical exclusion before retryable terminal cleanup.
-    // The binding was saved while Running, so a crash here remains discoverable.
-    drop(observation.guard);
-    if let Some(binding) = state
+    let binding = state
         .userapp_store
         .get_operation_lease(&record.app_id, &record.operation_id)
-        .await?
-    {
-        state
-            .runtime()
-            .release_app_operation_receipt(&binding.context, &binding.receipt)
-            .await?;
-        state.userapp_store.forget_operation_lease(&binding).await?;
-    }
+        .await?;
+    release_settlement_receipt(state, observation.guard, binding.as_ref()).await?;
     tracing::warn!(
         operation_id = %record.operation_id,
         app_id = %record.app_id,
@@ -204,18 +194,7 @@ async fn observe_stale_creation_evidence(
         .get_operation_lease(&context.app_id, &context.operation_id)
         .await?;
     if let Some(existing) = &existing {
-        if existing.context != *context
-            || receipt.as_ref().is_some_and(|receipt| {
-                !crate::userapp_builder::compute_drain_recovery::same_lease_identity(
-                    &existing.receipt,
-                    receipt,
-                )
-            })
-        {
-            return Err(anyhow!(
-                "persisted native authority differs from the observed original"
-            ));
-        }
+        verify_settlement_binding(state, context, existing, receipt.as_ref()).await?;
         // Keep the original cleanup receipt. K8s renewals change RV, not its
         // UID/token authority, and must not make the next scan fail rebinding.
     } else if let Some(receipt) = &receipt {
@@ -251,26 +230,17 @@ async fn observe_stale_creation_evidence(
         .get_operation_lease(&context.app_id, &context.operation_id)
         .await?;
     // 重新读到的绑定必须仍属于本次观察到的执行与原生身份（并发竞争防护）。
-    if let (Some(binding), Some(observed)) = (&binding, receipt.as_ref())
-        && (binding.context != *context
-            || !crate::userapp_builder::compute_drain_recovery::same_lease_identity(
-                &binding.receipt,
-                observed,
-            ))
-    {
-        return Err(anyhow!(
-            "persisted native authority differs from the observed original"
-        ));
+    if let Some(binding) = &binding {
+        verify_settlement_binding(state, context, binding, receipt.as_ref()).await?;
     }
     // Revalidate the native holder under physical exclusion. A renewal or a
     // replacement between the first GET and here must not release the slot.
-    // `creation_storage_captured` is the first step whose settlement can race
-    // a physical create write, so an absent mutex is registered from there on.
+    // A missing native mutex requires a conditional reservation before CAS,
+    // regardless of whether the worker had any retained storage to capture.
     let (guard, fence) = match retain_creation_fence(
         state,
         context,
         binding.as_ref().map(|binding| &binding.receipt),
-        record.step == "creation_storage_captured",
     )
     .await?
     {

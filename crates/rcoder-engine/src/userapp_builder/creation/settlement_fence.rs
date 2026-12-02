@@ -79,7 +79,6 @@ pub(crate) async fn retain_creation_fence(
     state: &AppState,
     context: &shared_types::UserAppExecutionContext,
     receipt: Option<&shared_types::UserAppOperationLeaseReceipt>,
-    register_when_absent: bool,
 ) -> Result<
     Option<(
         Box<dyn container_runtime_api::ComputeHandoffGuard>,
@@ -89,13 +88,13 @@ pub(crate) async fn retain_creation_fence(
     use container_runtime_api::ComputeHandoff;
     match state
         .runtime()
-        .prepare_compute_handoff(context, shared_types::UserAppOperationScope::Dev, receipt)
+        .prepare_creation_settlement_handoff(context, receipt)
         .await?
     {
         ComputeHandoff::Acquired { guard, .. } => Ok(Some((guard, RETAINED_ORIGINAL))),
         ComputeHandoff::Vacant {
             original_absent: true,
-        } if register_when_absent => Ok(register_absent_creation_fence(state, context)
+        } => Ok(register_absent_creation_fence(state, context)
             .await?
             .map(|guard| (guard, REGISTERED_ABSENT))),
         ComputeHandoff::Vacant { .. } => Ok(None),
@@ -121,16 +120,7 @@ pub(crate) async fn fenced_creation_receipt(
         .get_operation_lease(&record.app_id, &record.operation_id)
         .await?
     {
-        if existing.context != *context
-            || observed.is_some_and(|receipt| {
-                !crate::userapp_builder::compute_drain_recovery::same_lease_identity(
-                    &existing.receipt,
-                    receipt,
-                )
-            })
-        {
-            anyhow::bail!("persisted native authority differs from the observed original");
-        }
+        verify_settlement_binding(state, context, &existing, observed).await?;
         return Ok(Some(existing));
     }
     let Some(receipt) = observed else {
@@ -153,32 +143,61 @@ pub(crate) async fn fenced_creation_receipt(
         .await?)
 }
 
+/// A registered fence from a failed prior attempt is disposable once expired.
+/// Remove only a runtime-verified fence and rescan without changing the original
+/// binding. A differently identified business lease is never interchangeable.
+pub(crate) async fn verify_settlement_binding(
+    state: &AppState,
+    context: &shared_types::UserAppExecutionContext,
+    binding: &shared_types::UserAppOperationLeaseBinding,
+    observed: Option<&shared_types::UserAppOperationLeaseReceipt>,
+) -> Result<()> {
+    anyhow::ensure!(
+        binding.context == *context,
+        "persisted execution identity differs"
+    );
+    if let Some(receipt) = observed
+        && !crate::userapp_builder::compute_drain_recovery::same_lease_identity(
+            &binding.receipt,
+            receipt,
+        )
+    {
+        if state
+            .runtime()
+            .clear_expired_registered_creation_fence(context, receipt)
+            .await?
+        {
+            anyhow::bail!("expired registered creation fence cleared; rescan the original binding");
+        }
+        anyhow::bail!("persisted native authority differs from the observed original");
+    }
+    Ok(())
+}
+
 /// Release a settled creation's native mutex under its persisted receipt. A
 /// failed release keeps the binding: the operation is terminal now, so the
 /// terminal lease scanner and the next compute drain retry it.
 pub(crate) async fn release_settlement_receipt(
     state: &AppState,
-    binding: &shared_types::UserAppOperationLeaseBinding,
-) {
-    if let Err(error) = state
-        .runtime()
-        .release_app_operation_receipt(&binding.context, &binding.receipt)
-        .await
-    {
-        tracing::warn!(
-            operation_id = %binding.context.operation_id,
-            app_id = %binding.context.app_id,
-            %error,
-            "Settled creation lease release failed; terminal lease discovery will retry"
-        );
-        return;
+    guard: Option<Box<dyn container_runtime_api::ComputeHandoffGuard>>,
+    binding: Option<&shared_types::UserAppOperationLeaseBinding>,
+) -> Result<()> {
+    let Some(binding) = binding else {
+        return Ok(());
+    };
+    let released = match guard {
+        Some(guard) => guard.release_after_settlement().await,
+        None => None,
+    };
+    match released {
+        Some(result) => result?,
+        None => {
+            state
+                .runtime()
+                .release_app_operation_receipt(&binding.context, &binding.receipt)
+                .await?
+        }
     }
-    if let Err(error) = state.userapp_store.forget_operation_lease(binding).await {
-        tracing::warn!(
-            operation_id = %binding.context.operation_id,
-            app_id = %binding.context.app_id,
-            %error,
-            "Settled creation lease cleanup record remains pending"
-        );
-    }
+    state.userapp_store.forget_operation_lease(binding).await?;
+    Ok(())
 }

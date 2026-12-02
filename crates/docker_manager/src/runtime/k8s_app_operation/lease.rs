@@ -1,5 +1,8 @@
 use super::*;
 
+pub(super) const SETTLEMENT_RETAINED: &str = "rcoder.io/creation-settlement-retained";
+pub(super) const SETTLEMENT_REGISTERED: &str = "rcoder.io/creation-settlement-registered";
+
 /// Lease TTL: a holder that stops renewing for this long is considered dead
 /// and any replica may take the lease over. Must exceed the longest plausible
 /// in-flight API-server write window (~30s HTTP timeouts) so a takeover never
@@ -167,6 +170,8 @@ pub(super) fn takeover_patch(
         "rcoder.io/executor-id",
         "rcoder.io/lifecycle-id",
         "rcoder.io/request-fingerprint",
+        SETTLEMENT_RETAINED,
+        SETTLEMENT_REGISTERED,
     ] {
         if !desired
             .metadata
@@ -318,6 +323,21 @@ pub(super) async fn remove_owned_lease(
         || transitions.is_some_and(|expected| holder_generation(&current) != Some(expected))
     {
         return Ok(LeaseRemoval::TakenOver);
+    }
+    if transitions.is_none()
+        && current
+            .metadata
+            .annotations
+            .as_ref()
+            .is_some_and(|annotations| {
+                annotations.contains_key(SETTLEMENT_RETAINED)
+                    || annotations.contains_key(SETTLEMENT_REGISTERED)
+            })
+        && !lease_expired_at(k8s_openapi::jiff::Timestamp::now(), &current)
+    {
+        return Err(format!(
+            "creation settlement still holds operation lease {name}"
+        ));
     }
     let Some(version) = current
         .metadata

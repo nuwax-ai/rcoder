@@ -12,12 +12,60 @@ impl Drop for RenewalHandoff {
     }
 }
 
+struct CreationSettlementHandoff {
+    renewal: RenewalHandoff,
+    api: Api<Lease>,
+    name: String,
+    uid: String,
+    token: String,
+    generation: i32,
+}
+
+#[async_trait::async_trait]
+impl container_runtime_api::ComputeHandoffGuard for CreationSettlementHandoff {
+    async fn release_after_settlement(self: Box<Self>) -> Option<ContainerRuntimeResult<()>> {
+        self.renewal.0.cancel();
+        Some(
+            remove_owned_lease(
+                &self.api,
+                &self.name,
+                &self.uid,
+                &self.token,
+                Some(self.generation),
+            )
+            .await
+            .map(|_| ())
+            .map_err(ContainerRuntimeError::K8sError),
+        )
+    }
+}
+
 impl KubernetesRuntime {
     pub(crate) async fn prepare_compute_k8s_handoff(
         &self,
         context: &UserAppExecutionContext,
         scope: UserAppOperationScope,
         receipt: Option<&UserAppOperationLeaseReceipt>,
+    ) -> ContainerRuntimeResult<ComputeHandoff> {
+        self.prepare_compute_k8s_handoff_inner(context, scope, receipt, false)
+            .await
+    }
+
+    pub(crate) async fn prepare_creation_settlement_k8s_handoff(
+        &self,
+        context: &UserAppExecutionContext,
+        receipt: Option<&UserAppOperationLeaseReceipt>,
+    ) -> ContainerRuntimeResult<ComputeHandoff> {
+        self.prepare_compute_k8s_handoff_inner(context, UserAppOperationScope::Dev, receipt, true)
+            .await
+    }
+
+    async fn prepare_compute_k8s_handoff_inner(
+        &self,
+        context: &UserAppExecutionContext,
+        scope: UserAppOperationScope,
+        receipt: Option<&UserAppOperationLeaseReceipt>,
+        creation_settlement: bool,
     ) -> ContainerRuntimeResult<ComputeHandoff> {
         use ComputeLeaseInspection::IdentityChanged;
         context
@@ -232,6 +280,9 @@ impl KubernetesRuntime {
         // gone.
         let (mut patch, generation) = retention(resource_version, &current)?;
         patch["metadata"]["uid"] = uid.clone().into();
+        if creation_settlement {
+            patch["metadata"]["annotations"] = serde_json::json!({ (SETTLEMENT_RETAINED): "true" });
+        }
         match api
             .patch(&name, &PatchParams::default(), &Patch::Merge(patch))
             .await
@@ -255,8 +306,20 @@ impl KubernetesRuntime {
             Some(generation),
             cancel.clone(),
         );
+        let guard: Box<dyn container_runtime_api::ComputeHandoffGuard> = if creation_settlement {
+            Box::new(CreationSettlementHandoff {
+                renewal: RenewalHandoff(cancel),
+                api,
+                name,
+                uid: uid.clone(),
+                token: token.clone(),
+                generation,
+            })
+        } else {
+            Box::new(RenewalHandoff(cancel))
+        };
         Ok(ComputeHandoff::Acquired {
-            guard: Box::new(RenewalHandoff(cancel)),
+            guard,
             original_absent: receipt.is_some() && !bound,
         })
     }

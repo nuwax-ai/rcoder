@@ -206,7 +206,7 @@ impl AppState {
         service_type: &ServiceType,
         pending: Vec<container_runtime_api::AgentServiceCleanupFailure>,
     ) -> Vec<container_runtime_api::AgentServiceCleanupFailure> {
-        let snapshot = match self
+        let mut snapshot = match self
             .runtime()
             .capture_agent_stop(identifier, service_type)
             .await
@@ -222,6 +222,16 @@ impl AppState {
                 return pending;
             }
         };
+        // A replacement Service with the same name is not a remnant from
+        // this stop. Re-observation may refresh RV, never the target's UID.
+        snapshot.services.retain(|service| {
+            pending
+                .iter()
+                .any(|failure| failure.name == service.name && failure.uid == service.uid)
+        });
+        if snapshot.services.is_empty() {
+            return Vec::new();
+        }
         match self.runtime().retire_agent_remnants(&snapshot).await {
             Ok(container_runtime_api::AgentStopOutcome::Complete) => Vec::new(),
             Ok(container_runtime_api::AgentStopOutcome::ComputeGoneServicesPending { pending }) => {

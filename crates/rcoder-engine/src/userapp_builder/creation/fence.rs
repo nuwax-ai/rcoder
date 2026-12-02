@@ -59,7 +59,6 @@ async fn creation_stage_evidence(
         state,
         context,
         binding.as_ref().map(|binding| &binding.receipt),
-        true,
     )
     .await
     {
@@ -659,9 +658,11 @@ pub(crate) async fn reconcile_fenced_ensure(
     // The record is terminal: the native fence has done its job. The exact
     // receipt is released under its persisted identity; on failure the binding
     // stays and the terminal lease scanner retries it.
-    drop(held_fence);
-    if let Some(binding) = receipt {
-        release_settlement_receipt(state, &binding).await;
+    if let Err(error) = release_settlement_receipt(state, held_fence, receipt.as_deref()).await {
+        tracing::warn!(
+            operation_id = %record.operation_id, %error,
+            "Settled creation lease cleanup remains pending for terminal lease discovery"
+        );
     }
     tracing::warn!(
         operation_id = %record.operation_id,

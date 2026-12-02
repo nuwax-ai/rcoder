@@ -402,6 +402,57 @@ pub(super) fn validate_builder_service(
     Ok(())
 }
 
+#[cfg(feature = "kubernetes")]
+fn validate_ordinary_agent_service(
+    service: &Service,
+    identifier: &str,
+    family: &ServiceType,
+) -> ContainerRuntimeResult<()> {
+    let desired_selector = build_selector_labels(identifier, family);
+    let labels = service.metadata.labels.as_ref();
+    let spec = service.spec.as_ref();
+    let owned = labels.is_some_and(|labels| {
+        labels
+            .get("app.kubernetes.io/managed-by")
+            .is_some_and(|v| v == "rcoder-runtime")
+            && labels
+                .get("rcoder.io/identifier")
+                .or_else(|| labels.get("app.kubernetes.io/instance"))
+                .is_some_and(|v| v == identifier)
+            && labels.get("rcoder.io/service-type").is_none_or(|value| {
+                value
+                    .parse::<ServiceType>()
+                    .is_ok_and(|current| current.same_container_family(*family))
+            })
+    });
+    if !owned
+        || service.metadata.deletion_timestamp.is_some()
+        || !spec.is_some_and(|spec| {
+            matches!(spec.type_.as_deref(), None | Some("ClusterIP" | "NodePort"))
+                && spec.external_name.is_none()
+                && spec.cluster_ip.as_deref() != Some("None")
+                && spec.selector.as_ref() == Some(&desired_selector)
+        })
+    {
+        return Err(ContainerRuntimeError::Conflict(
+            "Agent Service ownership, termination state, or routing differs".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// TCP is the API's default protocol and an omitted targetPort means the
+/// Service port itself. Both shapes occur on older owned Services.
+#[cfg(feature = "kubernetes")]
+fn has_expected_agent_target(port: &ServicePort) -> bool {
+    use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+    match port.target_port.as_ref() {
+        None => true,
+        Some(IntOrString::Int(target)) => *target == port.port,
+        Some(IntOrString::String(_)) => false,
+    }
+}
+
 /// K8s Service 生命周期管理 trait extension
 ///
 /// 为 `KubernetesRuntime` 添加 per-pod K8s Service 管理方法：
@@ -462,8 +513,11 @@ impl K8sServiceOps for KubernetesRuntime {
         // 检查是否已存在
         match services.get(&svc_name).await {
             Ok(existing) => {
-                if *service_type == ServiceType::UserappBuilder {
+                let builder = *service_type == ServiceType::UserappBuilder;
+                if builder {
                     validate_builder_service(&existing, identifier, false)?;
+                } else {
+                    validate_ordinary_agent_service(&existing, identifier, service_type)?;
                 }
                 // 定向收敛：存量 builder Service 缺任一期望端口（历史上两次
                 // 犯同款——3010 日志链路、9080 dev 应用流量代理，均按
@@ -472,26 +526,41 @@ impl K8sServiceOps for KubernetesRuntime {
                 // 比对而非点名端口：后续清单再加端口，存量 svc 访问即自愈。
                 // 宿主机模式也将已有 ClusterIP 转为 NodePort，避免同一
                 // namespace 切换部署形态时失去可达地址。
-                // Port additions are builder-specific; host reachability applies
-                // to every owned agent family, including existing ClusterIP Services.
+                // Only a verified Service may be patched. Ordinary services
+                // also repair missing or stale target ports after a restart.
                 #[cfg(feature = "deploy-host")]
                 let needs_node_port = host_requires_node_port(&existing);
                 #[cfg(not(feature = "deploy-host"))]
                 let needs_node_port = false;
-                let needs_ports = matches!(service_type, ServiceType::UserappBuilder)
-                    && has_missing_expected_ports(&existing, service_type);
+                let needs_ports = if builder {
+                    has_missing_expected_ports(&existing, service_type)
+                } else {
+                    let ports = existing
+                        .spec
+                        .as_ref()
+                        .and_then(|spec| spec.ports.as_deref())
+                        .unwrap_or_default();
+                    agent_service_ports(service_type).iter().any(|expected| {
+                        !ports.iter().any(|port| {
+                            port.port == expected.port
+                                && port.protocol.as_deref().unwrap_or("TCP") == "TCP"
+                                && has_expected_agent_target(port)
+                        })
+                    })
+                };
                 if needs_ports || needs_node_port {
                     let desired =
                         agent_service_object(&self.namespace, &svc_name, identifier, service_type);
                     let expected_labels = build_standard_labels(identifier, service_type);
                     let desired_selector = desired.spec.as_ref().and_then(|s| s.selector.as_ref());
-                    if !existing.metadata.labels.as_ref().is_some_and(|labels| {
-                        expected_labels
-                            .iter()
-                            .all(|(key, value)| labels.get(key) == Some(value))
-                    }) || existing.spec.as_ref().and_then(|s| s.selector.as_ref())
-                        != desired_selector
-                        || existing.metadata.deletion_timestamp.is_some()
+                    if builder
+                        && (!existing.metadata.labels.as_ref().is_some_and(|labels| {
+                            expected_labels
+                                .iter()
+                                .all(|(key, value)| labels.get(key) == Some(value))
+                        }) || existing.spec.as_ref().and_then(|s| s.selector.as_ref())
+                            != desired_selector
+                            || existing.metadata.deletion_timestamp.is_some())
                     {
                         return Err(ContainerRuntimeError::Conflict(
                             "Agent Service ownership or selector differs".into(),
@@ -503,7 +572,7 @@ impl K8sServiceOps for KubernetesRuntime {
                         .as_deref()
                         .filter(|value| !value.is_empty())
                         .ok_or_else(|| {
-                            ContainerRuntimeError::Conflict("Builder Service UID missing".into())
+                            ContainerRuntimeError::Conflict("Agent Service UID missing".into())
                         })?;
                     let version = existing
                         .metadata
@@ -511,17 +580,15 @@ impl K8sServiceOps for KubernetesRuntime {
                         .as_deref()
                         .filter(|value| !value.is_empty())
                         .ok_or_else(|| {
-                            ContainerRuntimeError::Conflict(
-                                "Builder Service version missing".into(),
-                            )
+                            ContainerRuntimeError::Conflict("Agent Service version missing".into())
                         })?;
                     let desired_ports =
                         desired.spec.and_then(|spec| spec.ports).ok_or_else(|| {
                             ContainerRuntimeError::ConfigurationError(
-                                "Builder Service desired ports missing".into(),
+                                "Agent Service desired ports missing".into(),
                             )
                         })?;
-                    // Preserve allocated nodePorts and extra ports; only add missing entries.
+                    // Preserve allocated nodePorts and extra ports.
                     let mut ports = existing
                         .spec
                         .as_ref()
@@ -529,11 +596,17 @@ impl K8sServiceOps for KubernetesRuntime {
                         .unwrap_or_default();
                     if needs_ports {
                         for port in desired_ports {
-                            if !ports
-                                .iter()
-                                .any(|p| p.port == port.port && p.protocol == port.protocol)
-                            {
-                                ports.push(port);
+                            match ports.iter_mut().find(|current| {
+                                current.port == port.port
+                                    && current.protocol.as_deref().unwrap_or("TCP") == "TCP"
+                            }) {
+                                Some(current)
+                                    if !builder && !has_expected_agent_target(current) =>
+                                {
+                                    current.target_port = port.target_port;
+                                }
+                                Some(_) => {}
+                                None => ports.push(port),
                             }
                         }
                     }
