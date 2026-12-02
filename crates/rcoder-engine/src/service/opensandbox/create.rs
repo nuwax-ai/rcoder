@@ -28,6 +28,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub(super) const PROBE_INTERVAL: Duration = Duration::from_millis(300);
 /// 调度器说明进日志与失败原因，不整段照搬。
 const MAX_SCHEDULER_MESSAGE: usize = 300;
+/// 租户 env 文件上传的超时：探活用 3 秒，上传是一次性写一个最多几十 KiB 的 multipart，给得宽一些。
+const ENV_UPLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const INVALID_TOKEN_PROBE: &str = "invalid-token-probe";
 /// 撞上已有沙箱 id 时的重试次数。
 const ID_ATTEMPTS: usize = 3;
@@ -486,7 +488,11 @@ pub(super) async fn write_env_file(
         (EXECD_TOKEN_HEADER, execd_token),
         ("Content-Type", upload.content_type.as_str()),
     ];
-    match manager.runtime.post(&url, &headers, upload.body).await {
+    match manager
+        .runtime
+        .post(&url, &headers, upload.body, ENV_UPLOAD_TIMEOUT)
+        .await
+    {
         Ok(200) => Ok(()),
         Ok(status) => Err(internal_failure(format!(
             "env file upload answered {status}"

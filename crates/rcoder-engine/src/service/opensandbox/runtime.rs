@@ -20,8 +20,14 @@ pub trait OpensandboxRuntime: Send + Sync {
     /// 发一个 GET；返回状态码。连不上、超时都是 `Err`。
     async fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<u16, String>;
     /// 发一个带原始请求体的 POST；返回状态码。连不上、超时都是 `Err`。
-    async fn post(&self, url: &str, headers: &[(&str, &str)], body: Vec<u8>)
-    -> Result<u16, String>;
+    /// `timeout` 覆盖整个请求：就绪探测用几秒，租户 env 文件的上传给得宽一些。
+    async fn post(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<u16, String>;
     /// Pod 主容器日志的最后 `tail_lines` 行（K8s 加的时间戳在前）。`Ok(None)` = Pod 不在。
     async fn pod_logs(&self, name: &str, tail_lines: i64) -> Result<Option<String>, String>;
     /// 与 Pod 相关的 K8s 事件，一行一条，最多 `limit` 条，顺序是 API 给的。
@@ -89,10 +95,11 @@ impl OpensandboxRuntime for K8sOpensandboxRuntime {
         url: &str,
         headers: &[(&str, &str)],
         body: Vec<u8>,
+        timeout: Duration,
     ) -> Result<u16, String> {
         let mut request = crate::http_client::probe_client()
             .post(url)
-            .timeout(PROBE_TIMEOUT);
+            .timeout(timeout);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }

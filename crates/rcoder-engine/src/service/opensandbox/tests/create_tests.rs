@@ -550,7 +550,14 @@ async fn the_tenant_env_is_written_into_the_sandbox_env_file() {
 
     let uploads = h.runtime.uploads();
     assert_eq!(uploads.len(), 1, "写一次 env 文件");
-    let Upload { url, headers, body } = &uploads[0];
+    let Upload {
+        url,
+        headers,
+        body,
+        timeout,
+    } = &uploads[0];
+    // 上传是一次性写一个几十 KiB 的 multipart，给得比 3 秒的就绪探活宽
+    assert_eq!(*timeout, Duration::from_secs(10));
     let pod = h.runtime.pod_of(&view.id).unwrap();
     let row = h.row(&view.id).await;
     let SandboxRuntime::ExecD { access_token_hash } = &pod.pod.runtime else {

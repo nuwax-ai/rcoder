@@ -521,6 +521,8 @@ pub struct Upload {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// 这次 POST 的超时（`OpensandboxRuntime::post` 的入参）。
+    pub timeout: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -864,6 +866,7 @@ impl OpensandboxRuntime for FakeRuntime {
         url: &str,
         headers: &[(&str, &str)],
         body: Vec<u8>,
+        timeout: Duration,
     ) -> Result<u16, String> {
         let mut state = self.state.lock().unwrap();
         state.uploads.push(Upload {
@@ -873,6 +876,7 @@ impl OpensandboxRuntime for FakeRuntime {
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
             body,
+            timeout,
         });
         let status = state.upload_status.unwrap_or(200);
         if state.upload_failures > 0 {
