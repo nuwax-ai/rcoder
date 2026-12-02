@@ -1,6 +1,6 @@
 //! 集成测试共用的小工具：临时端口的标记上游、手写的 HTTP 客户端、代理配置。
 //!
-//! 端口一律让内核分配（绑 `127.0.0.1:0`）；确实要事先定好的，用 [`free_fixed_port`]。
+//! 端口一律让内核分配（绑 `127.0.0.1:0`）；确实要事先定好的，在本文件末尾登记一个常量。
 //! 写死的端口不可靠：`46000` 这类数落在 Linux 的临时端口范围里（默认 32768–60999），别的进程
 //! 发起回环连接时内核可能把它分出去当源端口，那条连接还在时 `bind` 就报 `Address already in use`，
 //! 对端先关的话它的 TIME_WAIT 还会接着挡到一分钟期满（GitHub 的 runner 上偶发过两次）。
@@ -124,18 +124,15 @@ pub fn proxy_port(address: &str) -> u16 {
     port
 }
 
-/// 一个事先定好、此刻空着的端口：探一下能绑就放开，随后由用例自己用。
+/// 需要事先定好的端口（生产就是这么配的）。两条规矩：
 ///
-/// 给需要"端口事先知道"的用例用——配了固定端口的代理（生产的配法），或者"上游不存在"的端口
-/// （放开之后本进程不会去监听它）。候选都取 32768 以下：Linux 的临时端口范围是 32768–60999、
-/// macOS 是 49152 以上，范围之外的数不会被别的进程的连接和临时监听拿去。被占用（比如上次
-/// 异常退出留下的监听）就换下一个；`taken` 里的不再挑。
-pub async fn free_fixed_port(taken: &[u16]) -> u16 {
-    const CANDIDATES: [u16; 4] = [20600, 21600, 22600, 23600];
-    for port in CANDIDATES.into_iter().filter(|port| !taken.contains(port)) {
-        if TcpListener::bind(("127.0.0.1", port)).await.is_ok() {
-            return port;
-        }
-    }
-    panic!("none of the fixed-port candidates is free: {CANDIDATES:?} (taken: {taken:?})");
-}
+/// - 取 32768 以下：Linux 的临时端口范围是 32768–60999、macOS 是 49152 以上，范围之外的数不会被
+///   别的进程的连接和临时监听拿去。
+/// - 每个测试文件用自己的数：nextest 并行跑这些文件，共用一个数会互相挡住。"探测到空着再放开、
+///   随后用"也不行——两个文件会同时探测成功，而代理的配置一个进程只能注册一次，撞上了换不了端口。
+///
+/// 加新的用例时在这里登记一个没用过的数。
+/// `split_integration` 的代理监听端口；别的文件不要监听它。
+pub const SPLIT_PROXY_PORT: u16 = 20600;
+/// `in_process_integration` 里"上游不存在"的端口：那个文件不会去监听它，别的文件也不要。
+pub const IN_PROCESS_UNLISTENED_UPSTREAM_PORT: u16 = 20601;

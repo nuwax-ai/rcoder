@@ -3,12 +3,12 @@
 //!
 //! 铁证设计：**不启动任何 rust 上游监听**——rust_upstream_port 上无人听，
 //! rust 域请求仍能 200（由进程内 router 直连服务）；存量路径走真实 TS 上游。
-//! TS 上游与代理的端口由内核分配；"上游不存在"的那个端口取临时端口范围之外的一个空端口（见 `common`）。
+//! TS 上游与代理的端口由内核分配；"上游不存在"的那个端口是一个事先定好的数，取临时端口范围之外（见 `common`）。
 #![cfg(feature = "embed-file-server")]
 
 mod common;
 
-use common::{MarkerUpstream, config, free_fixed_port, http_get, proxy_port};
+use common::{IN_PROCESS_UNLISTENED_UPSTREAM_PORT, MarkerUpstream, config, http_get, proxy_port};
 use file_server_proxy::{SERVICE_TYPE_HEADER, SERVICE_TYPE_USERAPP};
 
 const USERAPP_LIST: &str = "/api/v1/userapp/dev/list";
@@ -25,9 +25,8 @@ fn marker_router() -> axum::Router {
 #[tokio::test]
 async fn in_process_router_serves_rust_domain_without_upstream_listener() {
     let ts = MarkerUpstream::start("upstream-ts").await;
-    // rust 上游的端口上故意没人听：直连的铁证（取临时端口范围之外的一个空端口，免得被别的
-    // 进程偶尔占去、把"502"变成真的连上）
-    let rust = free_fixed_port(&[]).await;
+    // rust 上游的端口上故意没人听：直连的铁证（这个端口取临时端口范围之外、本文件专用，见 `common`）
+    let rust = IN_PROCESS_UNLISTENED_UPSTREAM_PORT;
     file_server_proxy::set_in_process_router(marker_router());
 
     // TsFirst：userApp 判据（路径前缀或 header）→ rust（直连）；其余 → TS

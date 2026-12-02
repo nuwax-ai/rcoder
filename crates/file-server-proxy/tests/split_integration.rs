@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{MarkerUpstream, config, free_fixed_port, http_get};
+use common::{MarkerUpstream, SPLIT_PROXY_PORT, config, http_get};
 use file_server_proxy::{SERVICE_TYPE_HEADER, SERVICE_TYPE_USERAPP};
 use tokio::net::TcpListener;
 
@@ -18,8 +18,8 @@ const LEGACY_PATH: &str = "/api/computer/get-file-list";
 async fn service_type_header_decides_upstream_and_lifecycle() {
     let rust = MarkerUpstream::start("upstream-rust").await;
     let ts = MarkerUpstream::start("upstream-ts").await;
-    // 代理监听一个事先定好的端口（生产的配法），取临时端口范围之外的一个空端口（见 `common`）
-    let port = free_fixed_port(&[]).await;
+    // 代理监听一个事先定好的端口（生产的配法），取临时端口范围之外（见 `common`）
+    let port = SPLIT_PROXY_PORT;
     let address = format!("127.0.0.1:{port}");
     file_server_proxy::init(config(port, rust.port, ts.port));
 
