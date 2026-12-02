@@ -2,6 +2,7 @@
 //!
 //! 都是 2026-11-30 在 31.45 上滚动发布十次之后补的（`specs/p1b-e2e/VERIFY-WARM.md` §4）。
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use shared_types::sandbox::{
@@ -98,7 +99,7 @@ async fn a_warm_instance_retired_by_the_reaper_is_replaced_at_once() {
     stop(shutdown, task).await;
 }
 
-/// 认领之后出岔子：那个实例回不了池子，补池器同样马上补。
+/// 认领落库之后出岔子（这里注入一次截止时间下调被拒）：那个实例回不了池子，补池器同样马上补。
 #[tokio::test]
 async fn a_failed_claim_is_replaced_at_once() {
     let h = Harness::with_config(slow_config(1)).await;
@@ -107,8 +108,9 @@ async fn a_failed_claim_is_replaced_at_once() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(warm_rows(&h).len(), 1);
 
-    // 保温期间 Pod 没了：认领落库之后才发现，回落冷启动
-    h.runtime.forget_pod("w-broken");
+    // Pod 还在、行也正常，认领落库之后下调截止时间那一步被 K8s 拒了：回收这个实例，回落冷启动。
+    // （Pod 没了的情形在认领之前就跳过了，不落库也不收走，见 `warm_claim_tests`。）
+    h.runtime.deadline_patch_errors(1);
     let view = h
         .manager
         .create(&h.principal, Harness::request("osb-base"))
@@ -125,6 +127,30 @@ async fn a_failed_claim_is_replaced_at_once() {
     assert_eq!(rows[0].tenant_id, WARM_POOL_TENANT, "补的是保温实例");
 
     stop(shutdown, task).await;
+}
+
+/// 关池排水也收还在建的保温实例：另一个进程补到一半停下的（进程被强行结束，或者它已经丢了
+/// 所有权），没有会再推进它，留着要占到创建预算。
+#[tokio::test]
+async fn a_disabled_pool_drains_an_in_progress_warm_spawn() {
+    let h = Harness::warm(1).await;
+    still_starting(&h, "w-spawning").await;
+    let mut off = Harness::warm_config(0);
+    off.warm_pool.enabled = false;
+    let manager = Arc::new(h.reassemble(&off));
+
+    let (_shutdown, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    tokio::time::timeout(Duration::from_secs(5), manager.run_replenisher(shutdown_rx))
+        .await
+        .expect("the disabled pool drains and exits");
+
+    let row = h.row("w-spawning").await;
+    assert_eq!(row.desired_state, OpensandboxInstanceState::Failed);
+    assert_eq!(
+        row.failure_reason.as_deref(),
+        Some("creation interrupted by a restart")
+    );
+    assert!(h.runtime.pod_of("w-spawning").is_none());
 }
 
 /// 不再该保温的实例（温池关了、模板升了修订号）回收器也收：补池器在温池关着时只扫一次，

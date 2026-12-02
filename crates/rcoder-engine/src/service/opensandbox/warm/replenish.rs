@@ -249,7 +249,23 @@ fn owns_pool_for(manager: &OpensandboxManager, action: &str) -> bool {
     owner
 }
 
-/// 不再该保温的实例立刻回收：镜像升级的时候不该让旧镜像再占一个闲置窗口。
+/// 关池排水要收的行：不再该保温的 WarmReady，以及还在建的系统租户 Pending 行。
+///
+/// 后者是另一个进程补到一半停下的（进程被强行结束，或者它已经丢了所有权）：没有任何人会再推进
+/// 它，留着要占到创建预算，这期间它算在水位里。
+fn drainable<'a>(
+    records: &'a [OpensandboxInstanceRecord],
+    manager: &'a OpensandboxManager,
+) -> impl Iterator<Item = &'a OpensandboxInstanceRecord> {
+    records.iter().filter(move |record| {
+        (record.desired_state == OpensandboxInstanceState::WarmReady && !manager.warm.keeps(record))
+            || (record.desired_state == OpensandboxInstanceState::Pending
+                && record.tenant_id == WARM_POOL_TENANT)
+    })
+}
+
+/// 不再该保温的实例立刻回收：镜像升级的时候不该让旧镜像再占一个闲置窗口。关池时也收还在建的
+/// 保温实例（见 [`drainable`]）。
 ///
 /// 返回这一轮里有没有被所有权检查拦下：`false` = 排到一半丢了所有权，剩下的没排，留给接手的那个进程。
 /// `true` 不代表此刻还是 owner——最后一次回收之后才丢的、扫描本身失败的，都返回 `true`，调用方自己再看一眼。
@@ -261,13 +277,16 @@ async fn drain_stale(manager: &OpensandboxManager) -> bool {
             return true;
         }
     };
-    for record in stale(&records, manager) {
+    for record in drainable(&records, manager) {
         if !owns_pool_for(manager, "reap a stale warm instance") {
             return false;
         }
-        manager
-            .revoke_and_finish(record, Retirement::WarmStale)
-            .await;
+        let retirement = if record.desired_state == OpensandboxInstanceState::Pending {
+            Retirement::CreateInterrupted
+        } else {
+            Retirement::WarmStale
+        };
+        manager.revoke_and_finish(record, retirement).await;
     }
     true
 }
@@ -358,7 +377,7 @@ pub(in crate::service::opensandbox) async fn run(
             if manager.warm_pool_ownership.is_owner() {
                 let drained = drain_stale(&manager).await
                     && match manager.store.list_non_terminal().await {
-                        Ok(records) => stale(&records, &manager).next().is_none(),
+                        Ok(records) => drainable(&records, &manager).next().is_none(),
                         Err(error) => {
                             tracing::warn!(%error, "opensandbox warm pool disabled, drain verification failed");
                             false

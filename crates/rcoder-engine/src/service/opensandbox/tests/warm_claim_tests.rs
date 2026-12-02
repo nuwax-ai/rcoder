@@ -186,6 +186,62 @@ async fn instances_that_cannot_be_claimed_are_left_alone() {
     assert!(h.runtime.deadline_patches().is_empty());
 }
 
+/// 保温期间 Pod 没了：认领之前就跳过（不落库、不收走），回落冷启动；行留给回收器。
+#[tokio::test]
+async fn a_warm_instance_whose_pod_is_gone_is_skipped_without_claiming_it() {
+    let h = Harness::warm(1).await;
+    let warm = warm_ready(&h, WARM_ID, 1).await;
+    h.runtime.forget_pod(WARM_ID);
+
+    let view = create(&h).await.expect("cold start");
+    assert_ne!(view.id, warm.sandbox_id);
+    let row = h.row(&warm.sandbox_id).await;
+    assert_eq!(
+        row.desired_state,
+        OpensandboxInstanceState::WarmReady,
+        "没有认领，也没有收走"
+    );
+    assert_eq!(row.key_id, None);
+    assert_eq!(row.instance_revision, warm.instance_revision, "没有写库");
+    assert!(h.runtime.deadline_patches().is_empty());
+
+    // 回收器按"Pod 已不在"收走它
+    h.manager.sweep().await;
+    let row = h.row(&warm.sandbox_id).await;
+    assert_eq!(row.desired_state, OpensandboxInstanceState::Failed);
+    assert_eq!(
+        row.failure_reason.as_deref(),
+        Some("warm instance lost its pod")
+    );
+}
+
+/// 闲置窗口只剩不到"就绪耗时"时，认领要求把 Pod 的截止时间往上调（K8s 会拒）：跳过它，
+/// 不认领也不收走；闲置到期时由回收器正常收。
+#[tokio::test]
+async fn an_instance_too_close_to_its_idle_expiry_is_left_to_the_idle_reaper() {
+    let h = Harness::warm(1).await;
+    let warm = warm_ready(&h, WARM_ID, 1).await;
+    // 保温时就绪慢（花了 5 秒），闲置又过了 595 秒：闲置窗口 600 秒还没到，Pod 却已经运行了 605 秒。
+    h.runtime.age_pod(WARM_ID, 605);
+
+    let view = create(&h).await.expect("cold start");
+    assert_ne!(view.id, warm.sandbox_id);
+    let row = h.row(&warm.sandbox_id).await;
+    assert_eq!(
+        row.desired_state,
+        OpensandboxInstanceState::WarmReady,
+        "留给回收器"
+    );
+    assert!(h.runtime.deadline_patches().is_empty(), "没有尝试下调");
+
+    // 闲置到期：正常回收，不算失败
+    h.store.expire_now(&warm.sandbox_id);
+    h.manager.sweep().await;
+    let row = h.row(&warm.sandbox_id).await;
+    assert_eq!(row.desired_state, OpensandboxInstanceState::Terminated);
+    assert_eq!(row.failure_reason, None);
+}
+
 /// 并发的两个 create 抢同一个实例：CAS 只让一个赢。输的那个换下一个，没有下一个就冷启动；
 /// 保温实例本身不受影响。
 #[tokio::test]
@@ -228,12 +284,7 @@ type ClaimFailure<'a> = (&'a str, fn(&Harness), &'a str);
 /// 一律回收这个实例、回落冷启动；调用方只会觉得这一次慢了一点。
 #[tokio::test]
 async fn a_claim_that_fails_after_the_cas_gives_the_instance_up_and_starts_cold() {
-    let cases: [ClaimFailure<'_>; 6] = [
-        (
-            "the pod is gone",
-            |h| h.runtime.forget_pod(WARM_ID),
-            "the warm pod is no longer running",
-        ),
+    let cases: [ClaimFailure<'_>; 5] = [
         (
             "the deadline patch is rejected",
             |h| h.runtime.deadline_patch_errors(1),

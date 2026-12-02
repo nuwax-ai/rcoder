@@ -12,6 +12,8 @@ use shared_types::sandbox::{
 
 use shared_types::sandbox::EXECD_TOKEN_HEADER;
 
+use docker_manager::runtime::k8s_sandbox::SandboxPodStatus;
+
 use super::super::{
     MICROS_PER_SECOND, OpensandboxManager, POD_DEADLINE_GRACE_SECONDS,
     create::{self, CreateFailure, internal_failure},
@@ -50,6 +52,35 @@ pub(super) async fn claim_eligible(
     });
 
     for candidate in candidates {
+        // Pod 的截止时间只能往下调。认领后需要的是"存活上限 + 预算 + 余量 + 已运行时长"，
+        // 保温时给 Pod 的是"闲置窗口 + 存活上限 + 预算 + 余量"：已运行时长超过闲置窗口的实例
+        // （就绪耗时把 Pod 已经用掉的时间推过了闲置窗口），认领会要求往上调，K8s 会拒。
+        // 它离闲置到期只差一个就绪耗时，回收器马上会收走——跳过，既不认领也不收走。
+        let status = match manager.runtime.pod_status(&candidate.pod_name).await {
+            Ok(Some(status)) if status.phase == "Running" => status,
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    sandbox_id = %candidate.sandbox_id,
+                    error = %error,
+                    "opensandbox warm: 认领前读 Pod 状态失败，跳过这个实例"
+                );
+                continue;
+            }
+        };
+        let pod_started_us = status
+            .start_time_unix
+            .map(|seconds| seconds.saturating_mul(MICROS_PER_SECOND))
+            .unwrap_or(candidate.created_at_us);
+        let elapsed_seconds = (now_us().saturating_sub(pod_started_us) / MICROS_PER_SECOND).max(0);
+        if elapsed_seconds > manager.warm.idle_ttl.as_secs() as i64 {
+            tracing::info!(
+                sandbox_id = %candidate.sandbox_id,
+                elapsed_seconds,
+                "opensandbox warm: 实例已用掉整个闲置窗口，认领会要求上调 Pod 截止时间，跳过"
+            );
+            continue;
+        }
         let claim = ClaimWarm {
             sandbox_id: candidate.sandbox_id.clone(),
             expected_revision: candidate.instance_revision,
@@ -78,7 +109,7 @@ pub(super) async fn claim_eligible(
             }
         };
         let _unused = claimed.set(record.sandbox_id.clone());
-        return match finish(manager, &record, spec).await {
+        return match finish(manager, &record, spec, &status).await {
             Ok(view) => {
                 tracing::info!(
                     sandbox_id = %record.sandbox_id,
@@ -106,10 +137,14 @@ pub(super) async fn claim_eligible(
 }
 
 /// 认领落库之后的步骤。任一步失败都由调用方回收这个实例并回落冷启动。
+///
+/// `status` 是认领前刚读到的 Pod 状态：Pod 名按 sandbox id 生成，认领不会换 Pod；读不到或不在
+/// Running 的实例在认领之前就被跳过了。
 async fn finish(
     manager: &OpensandboxManager,
     claimed: &OpensandboxInstanceRecord,
     spec: &OpensandboxTemplateSpec,
+    status: &SandboxPodStatus,
 ) -> Result<OpensandboxSandboxView, CreateFailure> {
     let Some(encrypted) = claimed.encrypted_execd_token.as_deref() else {
         return Err(internal_failure(
@@ -122,19 +157,6 @@ async fn finish(
         internal_failure("the warm instance's execd token cannot be decrypted".to_string())
     })?;
 
-    let status = match manager.runtime.pod_status(&claimed.pod_name).await {
-        Ok(Some(status)) if status.phase == "Running" => status,
-        Ok(_) => {
-            return Err(internal_failure(
-                "the warm pod is no longer running".to_string(),
-            ));
-        }
-        Err(error) => {
-            return Err(internal_failure(format!(
-                "the warm pod status cannot be read: {error}"
-            )));
-        }
-    };
     let Some(pod_ip) = status.pod_ip.clone() else {
         return Err(internal_failure(
             "the warm pod has no IP address".to_string(),
@@ -142,9 +164,9 @@ async fn finish(
     };
 
     // Pod 的截止时间：保温时给的是"闲置窗口 + 存活上限 + 预算 + 余量"（从 Pod 启动起算），
-    // 现在下调到"认领时刻 + 存活上限 + 预算 + 余量"。换算成从 Pod 启动起算的秒数就是再加上已经过去的时长；
-    // 它恒不超过保温时的值：能认领的实例，从 Pod 启动到现在至多"就绪耗时（≤ 预算）+ 闲置窗口"，
-    // 而保温时的值还多一段余量。
+    // 现在下调到"认领时刻 + 存活上限 + 预算 + 余量"。换算成从 Pod 启动起算的秒数就是再加上已经过去的时长。
+    // 认领之前已经排除了已运行时长超过闲置窗口的实例，所以这个值不超过保温时的值
+    // （从资格检查到改截止时间之间又跨过一秒的边界除外：那时 K8s 会拒，按认领失败处理）。
     let pod_started_us = status
         .start_time_unix
         .map(|seconds| seconds.saturating_mul(MICROS_PER_SECOND))
