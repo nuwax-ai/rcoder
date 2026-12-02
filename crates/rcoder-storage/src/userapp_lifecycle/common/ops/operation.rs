@@ -356,6 +356,77 @@ pub(crate) async fn bind_operation_lease(
         return Err(Error::VersionConflict);
     }
     crate::userapp_lifecycle::common::compute::check_business_authority(tx, &op).await?;
+    write_operation_lease_binding(tx, backend, context, receipt).await
+}
+
+/// 陈旧 builder 收束专用的回执绑定：后继 compute control 已把该操作列入
+/// interrupted_operations 时，业务写权限已被撤回（check_business_authority
+/// 会拒绝），但恢复仍需要把观察到的原生回执持久下来，交给终态租约扫描器
+/// 精确清理（独立评审 P2，2026-12-02）。这里只做身份与状态校验，不授予
+/// 任何业务写权限。
+pub(crate) async fn bind_recovery_operation_lease(
+    tx: &mut dyn Executor,
+    backend: Backend,
+    snapshot: &UserAppOperationRecord,
+    receipt: &UserAppOperationLeaseReceipt,
+) -> Result<(), Error> {
+    receipt.validate().map_err(Error::InvalidOperation)?;
+    let executor_id = snapshot.executor_id.clone().ok_or(Error::VersionConflict)?;
+    let context = UserAppExecutionContext {
+        app_id: snapshot.app_id.clone(),
+        lifecycle_id: snapshot.lifecycle_id.clone(),
+        operation_id: snapshot.operation_id.clone(),
+        executor_id,
+        request_fingerprint: snapshot.request_fingerprint.clone(),
+    };
+    context
+        .validate_identity(&context.app_id)
+        .map_err(Error::InvalidOperation)?;
+    let (_, op) = current(
+        tx,
+        backend,
+        &context.app_id,
+        &context.operation_id,
+        &context.lifecycle_id,
+    )
+    .await?;
+    if op != *snapshot
+        || !owns(&context, &op)
+        || op.state != UserAppOperationState::Running
+        || !userapp_builder_creation_needs_runtime_receipt(&op)
+        || (op.scope == UserAppOperationScope::Dev)
+            != (*receipt.service_type() == ServiceType::UserappBuilder)
+    {
+        return Err(Error::VersionConflict);
+    }
+    // 同一事务内核实后继撤权：当前 Dev intent 的控制必须把本操作列入
+    // interrupted_operations。引擎层的先行读取只是快速失败，这里才是
+    // 落绑定的权威检查（独立评审 P2，2026-12-02）。
+    let status = super::super::compute::read_status(
+        tx,
+        &op.app_id,
+        &op.lifecycle_id,
+        UserAppOperationScope::Dev,
+    )
+    .await?;
+    let interrupted = status.operation.as_ref().is_some_and(|control| {
+        control
+            .interrupted_operations
+            .iter()
+            .any(|id| id == &op.operation_id)
+    });
+    if !interrupted {
+        return Err(Error::VersionConflict);
+    }
+    write_operation_lease_binding(tx, backend, &context, receipt).await
+}
+
+async fn write_operation_lease_binding(
+    tx: &mut dyn Executor,
+    backend: Backend,
+    context: &UserAppExecutionContext,
+    receipt: &UserAppOperationLeaseReceipt,
+) -> Result<(), Error> {
     let desired = UserAppOperationLeaseBinding {
         context: context.clone(),
         receipt: receipt.clone(),

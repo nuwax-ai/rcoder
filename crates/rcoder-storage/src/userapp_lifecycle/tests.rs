@@ -384,6 +384,243 @@ async fn stale_running_builder_settlement_contract(store: &dyn UserAppLifecycleS
             .state,
         State::RecoveryRequired
     );
+    // `creation_storage_captured` 只在 checkpoint 携带属于本操作的
+    // retained_storage 时进入收束域（生产 app 54 形态）；伪造的存储身份拒绝。
+    let storage_checkpoint = |app: &str, lifecycle: &str| {
+        serde_json::json!({"retained_storage": {
+            "app_id": app,
+            "scope": "Dev",
+            "lifecycle_id": lifecycle,
+            "volumes": [shared_types::AppResourceIdentity {
+                kind: shared_types::AppResourceKind::PersistentVolumeClaim,
+                name: format!("rcoder-app-builder-{app}-workspace"),
+                uid: "retained-pvc-uid".into(),
+                resource_version: None,
+            }],
+            "services": [],
+        }})
+    };
+    let running_storage_captured = |app: &str, lifecycle: &str, checkpoint: serde_json::Value| {
+        let app = app.to_owned();
+        let lifecycle = lifecycle.to_owned();
+        async move {
+            let mut admission = request(&uuid::Uuid::new_v4().to_string(), Kind::EnsureBuilder);
+            admission.app_id = app;
+            admission.lifecycle_id = Some(lifecycle);
+            let pending = operation(store.admit(&admission).await.unwrap());
+            let mut claim = progress(&pending, State::Running);
+            claim.step = "creation_storage_captured".into();
+            claim.checkpoint = checkpoint;
+            store.advance(&claim).await.unwrap()
+        }
+    };
+    let forged_app = format!("stale-storage-forged-{}", uuid::Uuid::new_v4().simple());
+    let forged_lifecycle = store.ensure_identity(&forged_app).await.unwrap();
+    let forged = running_storage_captured(
+        &forged_app,
+        &forged_lifecycle.lifecycle_id,
+        storage_checkpoint("another-app", &forged_lifecycle.lifecycle_id),
+    )
+    .await;
+    assert!(
+        store
+            .settle_stale_running_builder(&forged, &evidence, "forged storage identity")
+            .await
+            .is_err(),
+        "retained storage for another operation must not settle"
+    );
+    assert_eq!(
+        store
+            .get_operation(&forged_app, &forged.operation_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        State::Running
+    );
+    let captured_app = format!("stale-storage-{}", uuid::Uuid::new_v4().simple());
+    let captured_lifecycle = store.ensure_identity(&captured_app).await.unwrap();
+    let genuine = running_storage_captured(
+        &captured_app,
+        &captured_lifecycle.lifecycle_id,
+        storage_checkpoint(&captured_app, &captured_lifecycle.lifecycle_id),
+    )
+    .await;
+    let settled_captured = store
+        .settle_stale_running_builder(&genuine, &evidence, "captured storage orphan")
+        .await
+        .unwrap();
+    assert_eq!(settled_captured.state, State::Failed);
+    assert_eq!(settled_captured.step, "creation_storage_captured");
+    assert_eq!(
+        settled_captured.checkpoint["fence_released_evidence"], evidence,
+        "observation evidence is retained for audit"
+    );
+    // 运行时确认取消时，带捕获存储的记录同样可以收束，并保留存储历史
+    // （独立评审 P1，2026-12-02）。
+    let cancel_app = format!("stale-cancel-{}", uuid::Uuid::new_v4().simple());
+    let cancel_lifecycle = store.ensure_identity(&cancel_app).await.unwrap();
+    let cancellable = running_storage_captured(
+        &cancel_app,
+        &cancel_lifecycle.lifecycle_id,
+        storage_checkpoint(&cancel_app, &cancel_lifecycle.lifecycle_id),
+    )
+    .await;
+    let cancelled = store
+        .finalize_builder_creation_cancellation(&cancellable)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.state, State::Failed);
+    assert_eq!(cancelled.step, "creation_result");
+    assert_eq!(cancelled.checkpoint["creation_cancelled"], true);
+    assert!(
+        cancelled.checkpoint.get("retained_storage").is_some(),
+        "captured storage is kept as history: {}",
+        cancelled.checkpoint
+    );
+    // 旧阶段不因本修复放宽：claimed 携带捕获存储时取消仍被拒绝。
+    let narrow_app = format!("stale-narrow-{}", uuid::Uuid::new_v4().simple());
+    let narrow_lifecycle = store.ensure_identity(&narrow_app).await.unwrap();
+    let mut narrow_admission = request(&uuid::Uuid::new_v4().to_string(), Kind::EnsureBuilder);
+    narrow_admission.app_id = narrow_app.clone();
+    narrow_admission.lifecycle_id = Some(narrow_lifecycle.lifecycle_id.clone());
+    let narrow_pending = operation(store.admit(&narrow_admission).await.unwrap());
+    let mut narrow_claim = progress(&narrow_pending, State::Running);
+    narrow_claim.step = "claimed".into();
+    narrow_claim.checkpoint = storage_checkpoint(&narrow_app, &narrow_lifecycle.lifecycle_id);
+    let narrow = store.advance(&narrow_claim).await.unwrap();
+    assert!(
+        store
+            .finalize_builder_creation_cancellation(&narrow)
+            .await
+            .is_err(),
+        "captured storage alone does not widen older creation stages"
+    );
+    // 明确拒绝（rejection Some）同样允许经校验的超时 checkpoint，并保留历史。
+    let run_to_timeout = |app: String, lifecycle: String| {
+        let checkpoint = storage_checkpoint(&app, &lifecycle);
+        async move {
+            let mut admission = request(&uuid::Uuid::new_v4().to_string(), Kind::EnsureBuilder);
+            admission.app_id = app;
+            admission.lifecycle_id = Some(lifecycle);
+            let pending = operation(store.admit(&admission).await.unwrap());
+            let mut claim = progress(&pending, State::Running);
+            claim.step = "claimed".into();
+            let running = store.advance(&claim).await.unwrap();
+            let mut timeout = progress(&running, State::RecoveryRequired);
+            timeout.step = "creation_confirmation_timed_out".into();
+            timeout.checkpoint = checkpoint;
+            store.advance(&timeout).await.unwrap()
+        }
+    };
+    let reject_app = format!("stale-reject-{}", uuid::Uuid::new_v4().simple());
+    let reject_lifecycle = store.ensure_identity(&reject_app).await.unwrap();
+    let timed_out = run_to_timeout(reject_app.clone(), reject_lifecycle.lifecycle_id.clone()).await;
+    let rejection =
+        shared_types::RuntimeRequestRejection::from_status(409, "rejected".into()).unwrap();
+    let rejected = store
+        .finalize_builder_creation_rejection(&timed_out, &rejection)
+        .await
+        .unwrap();
+    assert_eq!(rejected.state, State::Failed);
+    assert_eq!(rejected.step, "creation_result");
+    assert!(
+        rejected.checkpoint.get("retained_storage").is_some(),
+        "captured storage is kept as history: {}",
+        rejected.checkpoint
+    );
+    // 恢复绑定必须在同一事务核实后继撤权：没有后继控制时拒绝且不落绑定。
+    let bind_app = format!("stale-rebind-{}", uuid::Uuid::new_v4().simple());
+    let bind_lifecycle = store.ensure_identity(&bind_app).await.unwrap();
+    let bind_op = running_storage_captured(
+        &bind_app,
+        &bind_lifecycle.lifecycle_id,
+        storage_checkpoint(&bind_app, &bind_lifecycle.lifecycle_id),
+    )
+    .await;
+    let receipt = shared_types::UserAppOperationLeaseReceipt::Docker {
+        service_type: shared_types::ServiceType::UserappBuilder,
+        device: 7,
+        inode: 7,
+        token: "recovery-executor".into(),
+    };
+    assert!(
+        store
+            .bind_recovery_operation_lease(&bind_op, &receipt)
+            .await
+            .is_err(),
+        "recovery binding without a successor interruption must be refused"
+    );
+    assert!(
+        store
+            .get_operation_lease(&bind_app, &bind_op.operation_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "refused binding leaves no row"
+    );
+    let _successor = store
+        .admit_compute_control(&shared_types::ComputeControlRequest {
+            app_id: bind_app.clone(),
+            lifecycle_id: bind_lifecycle.lifecycle_id.clone(),
+            scope: shared_types::UserAppOperationScope::Dev,
+            operation_id: format!("rebind-successor-{}", uuid::Uuid::new_v4().simple()),
+            request_id: "rebind-successor-request".into(),
+            request_fingerprint: "12".repeat(32),
+            action: shared_types::ComputeControlAction::Restart,
+            restart_image_roll: true,
+            builder_startup_mode: Default::default(),
+        })
+        .await
+        .unwrap();
+    store
+        .bind_recovery_operation_lease(&bind_op, &receipt)
+        .await
+        .unwrap();
+    let bound = store
+        .get_operation_lease(&bind_app, &bind_op.operation_id)
+        .await
+        .unwrap()
+        .expect("recovery binding");
+    assert_eq!(bound.receipt, receipt);
+    // 恢复绑定复用完整恢复谓词：不满足的创建阶段（带 creation_abort 的
+    // creation_result）即使有后继中断也不落绑定（独立评审建议）。
+    let narrow_bind_app = format!("stale-rebind-narrow-{}", uuid::Uuid::new_v4().simple());
+    let narrow_bind_lifecycle = store.ensure_identity(&narrow_bind_app).await.unwrap();
+    let narrow_bind_op = running_storage_captured(
+        &narrow_bind_app,
+        &narrow_bind_lifecycle.lifecycle_id,
+        storage_checkpoint(&narrow_bind_app, &narrow_bind_lifecycle.lifecycle_id),
+    )
+    .await;
+    let mut narrow_bind_advance = progress(&narrow_bind_op, State::Running);
+    narrow_bind_advance.step = "creation_result".into();
+    narrow_bind_advance.checkpoint = serde_json::json!({
+        "retained_storage": storage_checkpoint(&narrow_bind_app, &narrow_bind_lifecycle.lifecycle_id)["retained_storage"],
+        "creation_abort": {"failed_at": "storage_claim"},
+    });
+    let narrow_bind_op = store.advance(&narrow_bind_advance).await.unwrap();
+    let _narrow_successor = store
+        .admit_compute_control(&shared_types::ComputeControlRequest {
+            app_id: narrow_bind_app.clone(),
+            lifecycle_id: narrow_bind_lifecycle.lifecycle_id.clone(),
+            scope: shared_types::UserAppOperationScope::Dev,
+            operation_id: format!("rebind-narrow-successor-{}", uuid::Uuid::new_v4().simple()),
+            request_id: "rebind-narrow-request".into(),
+            request_fingerprint: "34".repeat(32),
+            action: shared_types::ComputeControlAction::Restart,
+            restart_image_roll: true,
+            builder_startup_mode: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        store
+            .bind_recovery_operation_lease(&narrow_bind_op, &receipt)
+            .await
+            .is_err(),
+        "recovery binding follows the full recovery predicate, not just kind/step"
+    );
 }
 
 #[tokio::test]

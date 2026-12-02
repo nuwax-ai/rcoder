@@ -5,6 +5,11 @@ pub(crate) enum FenceEvidence {
     /// 状态确定且可观察（附留痕）——该生命周期已有一次完成的变更落地，
     /// 后继操作可安全重走完整 admission + capture + precondition 流程。
     Observed(serde_json::Value),
+    /// 创建阶段的收束证据：附带的原生栅栏必须持有到终态 CAS（独立评审 P1）。
+    ObservedWithFence(
+        serde_json::Value,
+        Box<dyn container_runtime_api::ComputeHandoffGuard>,
+    ),
     /// 观察失败/身份不符/kind 无谓词：保持围栏（保守面不变）。
     Insufficient,
 }
@@ -152,6 +157,61 @@ pub(crate) async fn observe_fence_evidence(
                         );
                     }
                 }
+            }
+            // 创建阶段可能仍有未确认的创建写在途：只有原执行的物理权威已
+            // 过期或证实缺席，才能用"同生命周期 builder 还活着"作为收束证据；
+            // 且必须把原生栅栏持有到终态 CAS。活租约/外来/无法判断/无栅栏
+            // 一律保持围栏（独立评审 P1×2，2026-12-02）。
+            if shared_types::userapp_builder_creation_stage(&record.step) {
+                let authority_receipt = match state
+                    .runtime()
+                    .observe_unbound_builder_creation_authority(&context)
+                    .await
+                {
+                    Ok(
+                        container_runtime_api::UnboundBuilderCreationAuthority::ExpiredOriginal {
+                            receipt,
+                            ..
+                        },
+                    ) => Some(receipt),
+                    Ok(container_runtime_api::UnboundBuilderCreationAuthority::Absent) => None,
+                    Ok(
+                        container_runtime_api::UnboundBuilderCreationAuthority::ActiveOriginal
+                        | container_runtime_api::UnboundBuilderCreationAuthority::Foreign { .. }
+                        | container_runtime_api::UnboundBuilderCreationAuthority::Unsupported,
+                    )
+                    | Err(_) => return FenceEvidence::Insufficient,
+                };
+                let fence = match state
+                    .runtime()
+                    .prepare_compute_handoff(
+                        &context,
+                        shared_types::UserAppOperationScope::Dev,
+                        authority_receipt.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(container_runtime_api::ComputeHandoff::Acquired { guard, .. }) => guard,
+                    Ok(
+                        container_runtime_api::ComputeHandoff::Vacant { .. }
+                        | container_runtime_api::ComputeHandoff::Held
+                        | container_runtime_api::ComputeHandoff::Deferred(_),
+                    )
+                    | Err(_) => return FenceEvidence::Insufficient,
+                };
+                return match crate::userapp_builder::adoption::capture_bound_target(state, &context)
+                    .await
+                {
+                    Ok(target) if target.workload.is_some() => FenceEvidence::ObservedWithFence(
+                        serde_json::json!({
+                            "kind": "live_builder",
+                            "workload": target.workload,
+                            "observed_at_us": chrono::Utc::now().timestamp_micros(),
+                        }),
+                        fence,
+                    ),
+                    _ => FenceEvidence::Insufficient,
+                };
             }
             match crate::userapp_builder::adoption::capture_bound_target(state, &context).await {
                 // 活体工作负载是唯一可接受证据：identity 不符（Err）或
@@ -509,8 +569,9 @@ pub(crate) async fn reconcile_fenced_ensure(
         observe_fence_evidence(state, &record),
     )
     .await;
-    let evidence = match observation {
-        Ok(FenceEvidence::Observed(evidence)) => evidence,
+    let (evidence, held_fence) = match observation {
+        Ok(FenceEvidence::Observed(evidence)) => (evidence, None),
+        Ok(FenceEvidence::ObservedWithFence(evidence, guard)) => (evidence, Some(guard)),
         Err(_) => {
             tracing::warn!(
                 operation_id = %record.operation_id,
@@ -533,7 +594,12 @@ pub(crate) async fn reconcile_fenced_ensure(
             // holder 死亡兜底：无据可查但持有者已死（无绑定/租约过期）且
             // 围栏超龄 → 有界收束，不再永久占受理 slot（app-166 事故类：
             // 创建报错落围栏后什么都没建出来，live 证据谓词永不满足）。
-            if holder_expired(state, &record).await {
+            // 创建阶段已走专门的权威+原生栅栏取证；证据不足时绝不按年龄兜底，
+            // 否则会绕过原生权威检查（独立评审 P1，2026-12-02）。
+            if !(record.kind == UserAppOperationKind::EnsureBuilder
+                && shared_types::userapp_builder_creation_stage(&record.step))
+                && holder_expired(state, &record).await
+            {
                 let evidence = serde_json::json!({
                     "kind": "holder_expired",
                     "checked_at_us": chrono::Utc::now().timestamp_micros(),
@@ -560,6 +626,7 @@ pub(crate) async fn reconcile_fenced_ensure(
         .userapp_store
         .settle_fenced_operation(&record, &evidence, DEFINITE_RELEASE_NOTE)
         .await?;
+    drop(held_fence);
     tracing::warn!(
         operation_id = %record.operation_id,
         app_id = %record.app_id,
