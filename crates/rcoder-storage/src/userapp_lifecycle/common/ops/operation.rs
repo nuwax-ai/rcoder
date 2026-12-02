@@ -451,13 +451,15 @@ pub(crate) async fn bind_fenced_operation_lease(
         &context.lifecycle_id,
     )
     .await?;
+    let creation_stage = userapp_builder_creation_needs_runtime_receipt(&op);
+    let family_matches = (op.scope == UserAppOperationScope::Dev)
+        == (*receipt.service_type() == ServiceType::UserappBuilder);
     if op != *snapshot
         || !owns(&context, &op)
         || op.kind != UserAppOperationKind::EnsureBuilder
         || op.state != UserAppOperationState::RecoveryRequired
-        || !userapp_builder_creation_needs_runtime_receipt(&op)
-        || (op.scope == UserAppOperationScope::Dev)
-            != (*receipt.service_type() == ServiceType::UserappBuilder)
+        || !creation_stage
+        || !family_matches
     {
         return Err(Error::VersionConflict);
     }
