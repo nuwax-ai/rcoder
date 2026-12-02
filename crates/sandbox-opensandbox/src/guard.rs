@@ -18,7 +18,8 @@ use axum::middleware::Next;
 use axum::response::Response;
 use sandbox_transport::{DataPlaneSpec, TransportError};
 use shared_types::sandbox::{
-    EXECD_TOKEN_HEADER, OpensandboxRoute, OpensandboxTarget, SECURE_ACCESS_HEADER, codes,
+    EXECD_TOKEN_HEADER, OpensandboxError, OpensandboxRoute, OpensandboxTarget,
+    SECURE_ACCESS_HEADER, codes,
 };
 
 use crate::error::{error, unsupported};
@@ -148,6 +149,23 @@ fn is_allowed(method: &Method, path: &str) -> bool {
     })
 }
 
+/// 授权失败怎么回。凭据不对、实例不在，对外都是同一个 401；后端自身故障（存储读失败、
+/// 令牌解不开）不是鉴权结论，回 503——fail-closed，但别让排障时把故障当成凭据问题。
+fn authorize_failure(failure: OpensandboxError) -> Response {
+    if failure.status >= 500 {
+        tracing::warn!(
+            code = %failure.code,
+            "opensandbox 数据面授权时后端故障"
+        );
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            codes::INTERNAL_ERROR,
+            "Sandbox backend temporarily unavailable.",
+        );
+    }
+    denied()
+}
+
 fn denied() -> Response {
     error(
         StatusCode::UNAUTHORIZED,
@@ -211,7 +229,7 @@ pub async fn data_plane_guard(
         .await
     {
         Ok(target) => target,
-        Err(_) => return denied(),
+        Err(failure) => return authorize_failure(failure),
     };
     let OpensandboxTarget::Upstream {
         address,
@@ -276,12 +294,30 @@ pub async fn data_plane_guard(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_allowed, resolve_target};
-    use axum::http::Method;
+    use super::{authorize_failure, is_allowed, resolve_target};
+    use axum::http::{Method, StatusCode};
+    use shared_types::sandbox::{OpensandboxError, codes};
 
     fn route(path: &str) -> Result<Option<(String, u16, String)>, ()> {
         resolve_target(&path.parse().unwrap())
             .map(|route| route.map(|route| (route.sandbox_id, route.port, route.rest)))
+    }
+
+    #[test]
+    fn backend_failures_are_not_reported_as_authorization_failures() {
+        let unauthorized = OpensandboxError::unauthorized(
+            codes::MISSING_OR_INVALID_SECURE_ACCESS,
+            "This sandbox requires the OpenSandbox-Secure-Access header for access.",
+        );
+        assert_eq!(
+            authorize_failure(unauthorized).status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let internal = OpensandboxError::internal();
+        assert_eq!(
+            authorize_failure(internal).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[test]

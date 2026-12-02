@@ -2,6 +2,7 @@
 //!
 //! 回收器每一轮收敛这几类实例，一轮之内走到终态：
 //! - Running 且已到期 → 撤销、删 Pod、置 Terminated；
+//! - Running 但 Pod 已不在（节点故障、被驱逐或抢占）→ 撤销、置 Failed，不等 TTL；
 //! - Pending 且过了创建预算 → 撤销并记下原因（创建方中途死掉，或预算内没走完），落 Failed；
 //! - WarmReady 且过了闲置窗口 → 撤销、删 Pod、置 Terminated（没人认领不是失败）；
 //! - WarmReady 但不再该保温（模板升了修订号、被拿掉、温池被关掉）→ 同上，不等闲置窗口；
@@ -108,8 +109,25 @@ impl OpensandboxManager {
                         }
                     }
                 }
+                // 还没到期：确认 Pod 还活着。节点故障、被驱逐或抢占之后行不会自己消失，
+                // 不收的话租户在 TTL 内一直看到 Running，数据面却全是 401。
+                OpensandboxInstanceState::Running => {
+                    match self.runtime.pod_status(&record.pod_name).await {
+                        Ok(Some(status)) if status.phase == "Running" => None,
+                        Ok(_) => Some(Retirement::PodGone),
+                        Err(error) => {
+                            // 查不到不等于没了：API 抖动时保留，下一轮再判。
+                            tracing::warn!(
+                                sandbox_id = %record.sandbox_id,
+                                error = %error,
+                                "opensandbox reaper: 查询 Pod 失败，保留实例"
+                            );
+                            None
+                        }
+                    }
+                }
                 // 还没到期、还在预算内：这一轮不动。
-                OpensandboxInstanceState::Pending | OpensandboxInstanceState::Running => None,
+                OpensandboxInstanceState::Pending => None,
                 OpensandboxInstanceState::Stopping => {
                     self.finish_stopping(&record).await;
                     None

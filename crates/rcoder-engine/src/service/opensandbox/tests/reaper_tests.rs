@@ -28,6 +28,24 @@ async fn sweep_revokes_expired_instances_and_leaves_live_ones_alone() {
     assert!(h.runtime.pod_of(&live).is_some(), "没到期的 Pod 不动");
 }
 
+/// Running 行的 Pod 被节点驱逐/抢占之后，不等 TTL：回收器按"Pod 已不在"收尾，
+/// 免得租户在 TTL 内一直看到 Running、数据面却全是 401。
+#[tokio::test]
+async fn sweep_collects_a_running_instance_whose_pod_vanished() {
+    let h = Harness::new(5, 1).await;
+    let id = h.create_ok().await;
+    h.runtime.forget_pod(&id);
+
+    h.manager.sweep().await;
+
+    let row = h.row(&id).await;
+    assert_eq!(row.desired_state, OpensandboxInstanceState::Failed);
+    assert_eq!(
+        row.failure_reason.as_deref(),
+        Some("pod is no longer running")
+    );
+}
+
 /// 扫描与撤销之间有并发续期：CAS 冲突，回收器放弃，刚续上的实例不被误杀。
 #[tokio::test]
 async fn sweep_does_not_revoke_an_instance_renewed_meanwhile() {
