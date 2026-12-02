@@ -653,6 +653,24 @@ impl KubernetesRuntime {
             .await
     }
 
+    /// Create the context-bound mutex of an execution whose mutex is absent.
+    /// Never takes an occupied name over: `Ok(None)` means someone holds it now.
+    pub(super) async fn register_operation_fence(
+        &self,
+        app_id: &str,
+        service_type: &ServiceType,
+        context: &shared_types::UserAppExecutionContext,
+    ) -> ContainerRuntimeResult<Option<Box<dyn AppOperationLease>>> {
+        match self
+            .acquire_operation_lease_mode(app_id, service_type, Some(context), false, false, None)
+            .await
+        {
+            Ok(lease) => Ok(Some(lease)),
+            Err(ContainerRuntimeError::OperationInProgress(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) async fn acquire_vacant_application_operation(
         &self,
         app_id: &str,

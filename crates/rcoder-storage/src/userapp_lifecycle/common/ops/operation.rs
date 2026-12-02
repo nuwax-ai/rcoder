@@ -421,6 +421,49 @@ pub(crate) async fn bind_recovery_operation_lease(
     write_operation_lease_binding(tx, backend, &context, receipt).await
 }
 
+/// 围栏收束专用的回执绑定：RecoveryRequired 的创建阶段 EnsureBuilder 由围栏
+/// settler 取证收束，普通绑定只服务 Running 记录。这里只核对身份、状态和
+/// 阶段并把观察到的原生回执记下来，让终态租约扫描器在"已收束但没来得及
+/// 释放"时能按同一身份重试释放；不授予任何写权限，也不覆盖不同的绑定。
+pub(crate) async fn bind_fenced_operation_lease(
+    tx: &mut dyn Executor,
+    backend: Backend,
+    snapshot: &UserAppOperationRecord,
+    receipt: &UserAppOperationLeaseReceipt,
+) -> Result<(), Error> {
+    receipt.validate().map_err(Error::InvalidOperation)?;
+    let executor_id = snapshot.executor_id.clone().ok_or(Error::VersionConflict)?;
+    let context = UserAppExecutionContext {
+        app_id: snapshot.app_id.clone(),
+        lifecycle_id: snapshot.lifecycle_id.clone(),
+        operation_id: snapshot.operation_id.clone(),
+        executor_id,
+        request_fingerprint: snapshot.request_fingerprint.clone(),
+    };
+    context
+        .validate_identity(&context.app_id)
+        .map_err(Error::InvalidOperation)?;
+    let (_, op) = current(
+        tx,
+        backend,
+        &context.app_id,
+        &context.operation_id,
+        &context.lifecycle_id,
+    )
+    .await?;
+    if op != *snapshot
+        || !owns(&context, &op)
+        || op.kind != UserAppOperationKind::EnsureBuilder
+        || op.state != UserAppOperationState::RecoveryRequired
+        || !userapp_builder_creation_needs_runtime_receipt(&op)
+        || (op.scope == UserAppOperationScope::Dev)
+            != (*receipt.service_type() == ServiceType::UserappBuilder)
+    {
+        return Err(Error::VersionConflict);
+    }
+    write_operation_lease_binding(tx, backend, &context, receipt).await
+}
+
 async fn write_operation_lease_binding(
     tx: &mut dyn Executor,
     backend: Backend,

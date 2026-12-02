@@ -253,6 +253,28 @@ impl KubernetesRuntime {
             original_absent: receipt.is_some() && !bound,
         })
     }
+
+    /// The handoff observed no native mutex for this execution. Register one
+    /// under the execution's own durable identity, the same context-bound
+    /// Lease its creator would hold, so a settlement can keep physical
+    /// exclusion across its CAS. Creation by create only: a name that is
+    /// occupied again belongs to whoever holds it now.
+    pub(crate) async fn register_absent_compute_k8s_fence(
+        &self,
+        context: &UserAppExecutionContext,
+        scope: UserAppOperationScope,
+    ) -> ContainerRuntimeResult<Option<Box<dyn AppOperationLease>>> {
+        context
+            .validate_identity(&context.app_id)
+            .map_err(ContainerRuntimeError::ConfigurationError)?;
+        // Only builder creation is settled through this fence. Production
+        // compute leases are attempt-specific and are never registered here.
+        if scope != UserAppOperationScope::Dev {
+            return Ok(None);
+        }
+        self.register_operation_fence(&context.app_id, &ServiceType::UserappBuilder, context)
+            .await
+    }
 }
 
 fn captured(

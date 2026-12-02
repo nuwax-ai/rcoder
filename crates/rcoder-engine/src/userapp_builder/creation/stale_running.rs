@@ -110,8 +110,9 @@ pub(crate) async fn reconcile_stale_running_creation(
             return Ok(());
         }
     };
-    // creation_storage_captured 只在物理围栏被持有到 CAS 时收束：Vacant 形态
-    // 没有 guard，原执行者可能在探测与 CAS 之间重新取得租约（独立评审 P1）。
+    // creation_storage_captured 只在物理围栏被持到 CAS 时收束：没有 guard 时，
+    // 原执行者可能在探测与 CAS 之间重新取得租约（独立评审 P1）。原生互斥对象
+    // 缺席时由 `register_absent_creation_fence` 以原执行身份登记一个。
     if record.step == "creation_storage_captured" && observation.guard.is_none() {
         tracing::warn!(
             operation_id = %record.operation_id,
@@ -261,27 +262,20 @@ async fn observe_stale_creation_evidence(
             "persisted native authority differs from the observed original"
         ));
     }
-    let retained = state
-        .runtime()
-        .prepare_compute_handoff(
-            context,
-            shared_types::UserAppOperationScope::Dev,
-            binding.as_ref().map(|binding| &binding.receipt),
-        )
-        .await?;
     // Revalidate the native holder under physical exclusion. A renewal or a
     // replacement between the first GET and here must not release the slot.
-    let guard = match retained {
-        container_runtime_api::ComputeHandoff::Acquired { guard, .. } => Some(guard),
-        container_runtime_api::ComputeHandoff::Vacant { .. } => None,
-        container_runtime_api::ComputeHandoff::Held => {
-            return Err(anyhow!("native holder became active before settlement"));
-        }
-        container_runtime_api::ComputeHandoff::Deferred(inspection) => {
-            return Err(anyhow!(
-                "native identity changed before settlement: {inspection:?}"
-            ));
-        }
+    // `creation_storage_captured` is the first step whose settlement can race
+    // a physical create write, so an absent mutex is registered from there on.
+    let (guard, fence) = match retain_creation_fence(
+        state,
+        context,
+        binding.as_ref().map(|binding| &binding.receipt),
+        record.step == "creation_storage_captured",
+    )
+    .await?
+    {
+        Some((guard, fence)) => (Some(guard), fence),
+        None => (None, "absent"),
     };
     // 副作用确定性：同生命周期存活 builder（与围栏谓词同一观察），或后端
     // 正向证实缺席。查询失败/身份不符/两者皆非 = 未知，保持。
@@ -310,6 +304,7 @@ async fn observe_stale_creation_evidence(
             "state": authority,
             "holder": holder,
         },
+        "fence": fence,
         "builder": builder,
         "observed_at_us": chrono::Utc::now().timestamp_micros(),
     });

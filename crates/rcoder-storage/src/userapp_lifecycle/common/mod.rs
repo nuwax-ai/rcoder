@@ -1296,6 +1296,21 @@ impl UserAppLifecycleStore for ToastyUserAppStore {
         .await
     }
 
+    async fn bind_fenced_operation_lease(
+        &self,
+        snapshot: &UserAppOperationRecord,
+        receipt: &UserAppOperationLeaseReceipt,
+    ) -> Result<(), UserAppStoreError> {
+        let snapshot = snapshot.clone();
+        let receipt = receipt.clone();
+        self.run(false, move |tx, backend| {
+            Box::pin(async move {
+                ops::bind_fenced_operation_lease(tx, backend, &snapshot, &receipt).await
+            })
+        })
+        .await
+    }
+
     async fn finalize_observed_hot_success(
         &self,
         snapshot: &UserAppOperationRecord,

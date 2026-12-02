@@ -131,8 +131,31 @@ pub(crate) struct FenceRuntime {
     pub(crate) unbound_authority_transport_fails: std::sync::atomic::AtomicBool,
     /// 注入 Vacant 交接（无物理 guard 的既有 K8s 形态）。
     pub(crate) compute_handoff_vacant: std::sync::atomic::AtomicBool,
+    /// `register_absent_compute_fence` 的可控结果：可用时交出一个会记录
+    /// 释放的假租约；不可用（名字又被占用、后端不支持）返回 None。
+    pub(crate) compute_fence_available: std::sync::atomic::AtomicBool,
+    /// 自取围栏的传输失败（未知 ≠ 缺席）。
+    pub(crate) compute_fence_fails: std::sync::atomic::AtomicBool,
+    pub(crate) compute_fences_registered: std::sync::atomic::AtomicUsize,
+    pub(crate) compute_fence_released: Arc<std::sync::atomic::AtomicBool>,
+    /// `release_app_operation_receipt` 实际收到的回执。
+    pub(crate) released_receipts: Mutex<Vec<shared_types::UserAppOperationLeaseReceipt>>,
     /// 注入运行时创建取消回执（CreationCancelled）。
     pub(crate) builder_creation_cancelled: std::sync::atomic::AtomicBool,
+}
+
+/// 恢复器自取围栏的假租约：释放被记录下来，供用例断言"CAS 之后已释放"。
+pub(crate) struct RegisteredFenceFixture(pub(crate) Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait::async_trait]
+impl shared_types::AppOperationLease for RegisteredFenceFixture {
+    fn receipt(&self) -> Option<shared_types::UserAppOperationLeaseReceipt> {
+        None
+    }
+    async fn release(self: Box<Self>) -> Result<(), String> {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 impl FenceRuntime {
@@ -181,6 +204,11 @@ impl FenceRuntime {
             unbound_creation_authority: Mutex::new(None),
             unbound_authority_transport_fails: Default::default(),
             compute_handoff_vacant: Default::default(),
+            compute_fence_available: Default::default(),
+            compute_fence_fails: Default::default(),
+            compute_fences_registered: Default::default(),
+            compute_fence_released: Default::default(),
+            released_receipts: Mutex::new(Vec::new()),
             builder_creation_cancelled: Default::default(),
         })
     }
@@ -675,6 +703,7 @@ impl UserAppDeploymentRuntime for FenceRuntime {
         }
         self.compute_releases
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.released_receipts.lock().unwrap().push(receipt.clone());
         if self
             .compute_release_succeeds
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -685,6 +714,35 @@ impl UserAppDeploymentRuntime for FenceRuntime {
                 "injected lease release failure".into(),
             ))
         }
+    }
+    async fn register_absent_compute_fence(
+        &self,
+        context: &shared_types::UserAppExecutionContext,
+        scope: shared_types::UserAppOperationScope,
+    ) -> ContainerRuntimeResult<Option<Box<dyn shared_types::AppOperationLease>>> {
+        assert_eq!(scope, shared_types::UserAppOperationScope::Dev);
+        context
+            .validate_identity("fenced")
+            .expect("valid captured context");
+        if self
+            .compute_fence_fails
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ContainerRuntimeError::K8sError(
+                "injected fence registration failure".into(),
+            ));
+        }
+        if !self
+            .compute_fence_available
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(None);
+        }
+        self.compute_fences_registered
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Some(Box::new(RegisteredFenceFixture(
+            self.compute_fence_released.clone(),
+        ))))
     }
     async fn release_previous_compute_lease(
         &self,
@@ -2409,14 +2467,16 @@ async fn timed_out_captured_fence(
     timed_out_captured_fence_with(runtime_for_authority(authority), None).await
 }
 
-fn runtime_for_authority(authority: UnboundBuilderCreationAuthority) -> Arc<FenceRuntime> {
+pub(crate) fn runtime_for_authority(
+    authority: UnboundBuilderCreationAuthority,
+) -> Arc<FenceRuntime> {
     let runtime = FenceRuntime::scenario(None, None);
     *runtime.builder_workload.lock().expect("lock") = Some("rcoder-app-builder-fenced".into());
     *runtime.unbound_creation_authority.lock().expect("lock") = Some(authority);
     runtime
 }
 
-async fn timed_out_captured_fence_with(
+pub(crate) async fn timed_out_captured_fence_with(
     runtime: Arc<FenceRuntime>,
     fence_settle_grace_secs: Option<u64>,
 ) -> (Arc<AppState>, UserAppOperationRecord) {
@@ -2464,7 +2524,8 @@ async fn timed_out_captured_fence_with(
 }
 
 /// 独立评审 P1：泛化路径把活体 builder 当收束证据时，必须把原生栅栏
-/// 持有到终态 CAS；Vacant（无栅栏）不得收束。
+/// 持有到终态 CAS；Vacant（无栅栏）且登记不到围栏时不得收束。登记得到
+/// 围栏的形态见 `settlement_fence_tests`。
 #[tokio::test]
 async fn timed_out_creation_without_a_holdable_fence_keeps_the_fence() {
     let runtime = runtime_for_authority(UnboundBuilderCreationAuthority::ExpiredOriginal {

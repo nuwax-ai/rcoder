@@ -103,3 +103,175 @@ async fn compute_handoff_checks_real_renewal_exact_attempt_and_unknown_patch_wit
         }
     }).await.expect("bounded native Lease handoff protocol");
 }
+
+/// K8s 的交接只能观察缺席。恢复器随后以原执行身份登记围栏：只创建、不接管，
+/// 形状与创建执行者自己的租约一致（持有者 `executor:operation`、四个执行注解、
+/// 没有 compute 专用的 token），释放时带 uid + 当前 resourceVersion 前置条件。
+#[tokio::test]
+async fn absent_compute_fence_is_created_under_the_original_identity_and_never_taken_over() {
+    use shared_types::UserAppOperationLeaseReceipt;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        // 没有租约；有一个仍在续约的；有一个早已过期的（过期也不是接管的理由）。
+        for occupied in [None, Some(0), Some(3600)] {
+            let context = context_for("fenceapp", "orphan-operation");
+            let family = shared_types::compute_lease_family(UserAppOperationScope::Dev).unwrap();
+            let name = operation_name(&context.app_id, &family).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let writes = Arc::new(Mutex::new(Vec::<String>::new()));
+            let server_writes = writes.clone();
+            let server_name = name.clone();
+            let server_context = context.clone();
+            let server = tokio::spawn(async move {
+                let mut object = occupied.map(|renew_age_secs| {
+                    lease_json(
+                        "current-holder",
+                        "5",
+                        Some("other-operation"),
+                        renew_age_secs,
+                        3,
+                    )
+                });
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let (head, body) = read_request(&mut stream).await;
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap()
+                        .split('?')
+                        .next()
+                        .unwrap()
+                        .to_owned();
+                    if head.starts_with("GET ") && path.contains("/configmaps/") {
+                        write_reply(&mut stream, 404, &status(404, "not found")).await;
+                    } else if head.starts_with("GET ") {
+                        match &object {
+                            Some(object) => write_reply(&mut stream, 200, object).await,
+                            None => write_reply(&mut stream, 404, &status(404, "not found")).await,
+                        }
+                    } else if head.starts_with("POST ") {
+                        assert!(path.ends_with("/leases"), "{path}");
+                        if object.is_some() {
+                            write_reply(&mut stream, 409, &status(409, "AlreadyExists")).await;
+                            continue;
+                        }
+                        let mut created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(created["metadata"]["name"], server_name);
+                        assert_eq!(
+                            created["metadata"]["labels"]["rcoder.io/operation-app"],
+                            server_context.app_id
+                        );
+                        assert_eq!(
+                            created["metadata"]["labels"]["rcoder.io/operation-family"],
+                            family.to_string()
+                        );
+                        let annotations = created["metadata"]["annotations"]
+                            .as_object()
+                            .expect("execution annotations");
+                        assert_eq!(
+                            annotations["rcoder.io/operation-id"],
+                            server_context.operation_id
+                        );
+                        assert_eq!(
+                            annotations["rcoder.io/lifecycle-id"],
+                            server_context.lifecycle_id
+                        );
+                        assert_eq!(
+                            annotations["rcoder.io/executor-id"],
+                            server_context.executor_id
+                        );
+                        assert_eq!(
+                            annotations["rcoder.io/request-fingerprint"],
+                            server_context.request_fingerprint
+                        );
+                        for compute_only in [
+                            "rcoder.io/compute-lease",
+                            "rcoder.io/lease-token",
+                            "rcoder.io/legacy-operation-id",
+                        ] {
+                            assert!(
+                                annotations.get(compute_only).is_none(),
+                                "{compute_only} must not be stamped on a creation fence"
+                            );
+                        }
+                        assert_eq!(
+                            created["spec"]["holderIdentity"],
+                            format!(
+                                "{}:{}",
+                                server_context.executor_id, server_context.operation_id
+                            )
+                        );
+                        assert_eq!(created["spec"]["leaseTransitions"], 0);
+                        assert_eq!(created["spec"]["leaseDurationSeconds"], LEASE_TTL_SECONDS);
+                        assert!(created["spec"]["acquireTime"].is_string());
+                        created["metadata"]["uid"] = "fence-uid".into();
+                        created["metadata"]["resourceVersion"] = "11".into();
+                        object = Some(created.clone());
+                        write_reply(&mut stream, 201, &created).await;
+                    } else if head.starts_with("DELETE ") {
+                        server_writes.lock().unwrap().push(head.clone());
+                        let params: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let current = object.as_ref().expect("only an owned fence is deleted");
+                        assert_eq!(params["preconditions"]["uid"], current["metadata"]["uid"]);
+                        assert_eq!(
+                            params["preconditions"]["resourceVersion"],
+                            current["metadata"]["resourceVersion"]
+                        );
+                        let current = object.take().unwrap();
+                        write_reply(&mut stream, 200, &current).await;
+                    } else {
+                        server_writes.lock().unwrap().push(head.clone());
+                        panic!("a registered fence never patches or takes over: {head}");
+                    }
+                }
+            });
+            let runtime = runtime_for(client_for(address).await);
+            let fence = runtime
+                .register_absent_compute_k8s_fence(&context, UserAppOperationScope::Dev)
+                .await
+                .unwrap();
+            if occupied.is_some() {
+                assert!(
+                    fence.is_none(),
+                    "a name that is occupied again belongs to its current holder"
+                );
+                assert!(
+                    writes.lock().unwrap().is_empty(),
+                    "an occupied name is neither taken over nor deleted"
+                );
+            } else {
+                let fence = fence.expect("the absent name is registered");
+                assert_eq!(
+                    fence.receipt(),
+                    Some(UserAppOperationLeaseReceipt::Kubernetes {
+                        service_type: family,
+                        namespace: "lease-test".into(),
+                        name: name.clone(),
+                        uid: "fence-uid".into(),
+                        resource_version: "11".into(),
+                        token: context.operation_id.clone(),
+                    })
+                );
+                fence
+                    .release()
+                    .await
+                    .expect("the holder releases its own fence");
+            }
+            let before = writes.lock().unwrap().len();
+            assert!(
+                runtime
+                    .register_absent_compute_k8s_fence(&context, UserAppOperationScope::Prod)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "production compute leases are attempt-specific and never registered"
+            );
+            assert_eq!(writes.lock().unwrap().len(), before);
+            server.abort();
+        }
+    })
+    .await
+    .expect("bounded absent fence registration");
+}

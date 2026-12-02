@@ -2024,6 +2024,21 @@ pub trait UserAppDeploymentRuntime: Send + Sync {
         ))
     }
 
+    /// Register the native mutex of an execution whose mutex the handoff just
+    /// observed absent, under that execution's own durable identity, so a
+    /// settlement can hold physical exclusion across its database CAS. The
+    /// handle authorizes no compute write and is released once that CAS has
+    /// returned. `Ok(None)`: the name is occupied again, or the backend has no
+    /// such mutex for this scope; the caller keeps its record and observes
+    /// again later.
+    async fn register_absent_compute_fence(
+        &self,
+        _context: &shared_types::UserAppExecutionContext,
+        _scope: shared_types::UserAppOperationScope,
+    ) -> ContainerRuntimeResult<Option<Box<dyn shared_types::AppOperationLease>>> {
+        Ok(None)
+    }
+
     /// Inspect only an executor already revoked by an early-stage store CAS.
     /// No fallback from an observation error to an absent or released lease.
     async fn inspect_compute_drain_lease(

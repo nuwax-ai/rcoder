@@ -1776,6 +1776,22 @@ pub trait UserAppLifecycleStore: Send + Sync {
         ))
     }
 
+    /// Persist the exact native lease receipt the fence settler observed for a
+    /// fenced (RecoveryRequired) creation-stage EnsureBuilder, before that
+    /// record is settled. The ordinary binding path only serves `Running`
+    /// records, and without a row the terminal lease scanner cannot retry the
+    /// release after a crash between settlement and cleanup. Bookkeeping only:
+    /// it grants no write authority and never replaces a different binding.
+    async fn bind_fenced_operation_lease(
+        &self,
+        _snapshot: &UserAppOperationRecord,
+        _receipt: &crate::UserAppOperationLeaseReceipt,
+    ) -> Result<(), UserAppStoreError> {
+        Err(UserAppStoreError::InvalidOperation(
+            "Fenced operation lease binding is unsupported by this store".into(),
+        ))
+    }
+
     async fn finalize_observed_wake(
         &self,
         _snapshot: &UserAppOperationRecord,

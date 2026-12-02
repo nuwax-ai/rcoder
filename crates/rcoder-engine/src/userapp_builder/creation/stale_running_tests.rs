@@ -562,7 +562,9 @@ async fn storage_captured_orphan_settles_and_unblocks_builder_restart_drain() {
 }
 
 /// 独立评审 P1：Vacant 交接没有物理 guard，原执行者可能在探测与 CAS 之间
-/// 重新取得租约。`creation_storage_captured` 只在围栏被持有时收束。
+/// 重新取得租约。`creation_storage_captured` 只在围栏被持有时收束；原生互斥
+/// 对象缺席、而又登记不到围栏（名字又被占用、后端不支持）时保持。登记得到
+/// 围栏的形态见 `settlement_fence_tests`。
 #[tokio::test]
 async fn storage_captured_settlement_requires_a_held_physical_fence() {
     let operation_id = "op-storage-vacant";

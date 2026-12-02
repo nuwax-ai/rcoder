@@ -454,6 +454,14 @@ impl UserAppDeploymentRuntime for KubernetesRuntime {
             .await
     }
 
+    async fn register_absent_compute_fence(
+        &self,
+        context: &shared_types::UserAppExecutionContext,
+        scope: shared_types::UserAppOperationScope,
+    ) -> ContainerRuntimeResult<Option<Box<dyn shared_types::AppOperationLease>>> {
+        self.register_absent_compute_k8s_fence(context, scope).await
+    }
+
     async fn release_previous_compute_lease(
         &self,
         current: &shared_types::UserAppExecutionContext,
