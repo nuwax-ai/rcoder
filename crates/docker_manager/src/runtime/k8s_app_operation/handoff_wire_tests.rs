@@ -197,6 +197,17 @@ async fn absent_compute_fence_is_created_under_the_original_identity_and_never_t
                             );
                         }
                         assert_eq!(
+                            annotations
+                                .get(SETTLEMENT_REGISTERED)
+                                .and_then(serde_json::Value::as_str),
+                            Some("true"),
+                            "a registered fence carries the marker its crash recovery relies on"
+                        );
+                        assert!(
+                            annotations.get(SETTLEMENT_RETAINED).is_none(),
+                            "only a retained original wears the retention marker"
+                        );
+                        assert_eq!(
                             created["spec"]["holderIdentity"],
                             format!(
                                 "{}:{}",

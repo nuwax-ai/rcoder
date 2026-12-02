@@ -685,6 +685,10 @@ impl K8sServiceOps for KubernetesRuntime {
     }
 }
 
+#[cfg(all(test, feature = "kubernetes"))]
+#[path = "k8s_service_ordinary_tests.rs"]
+mod ordinary_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

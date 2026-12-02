@@ -29,6 +29,9 @@ struct RetirementRuntime {
     remnant_pass_fails: AtomicBool,
     /// The remnant pass never returns when set (a stalled runtime call).
     remnant_pass_stalls: AtomicBool,
+    /// The pending Service was replaced by a different object before the
+    /// second pass re-observed it.
+    service_replaced_after_stop: AtomicBool,
     remnants_present: AtomicBool,
     remnant_passes: AtomicUsize,
     capture_error: AtomicBool,
@@ -79,7 +82,13 @@ impl AgentContainerRuntime for RetirementRuntime {
                 vec![AgentResourceIdentity {
                     kind: AgentResourceKind::Service,
                     name: "retained-service".into(),
-                    uid: "original-service-uid".into(),
+                    uid: if self.service_replaced_after_stop.load(Ordering::SeqCst)
+                        && self.remnants_present.load(Ordering::SeqCst)
+                    {
+                        "replacement-service-uid".into()
+                    } else {
+                        "original-service-uid".into()
+                    },
                     resource_version: Some("7".into()),
                     created_at: Some(chrono::Utc::now()),
                     owner_uid: None,
@@ -155,6 +164,14 @@ impl AgentContainerRuntime for RetirementRuntime {
         snapshot: &AgentStopSnapshot,
     ) -> ContainerRuntimeResult<AgentStopOutcome> {
         self.remnant_passes.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            snapshot
+                .services
+                .iter()
+                .all(|service| service.uid == "original-service-uid"),
+            "a Service that replaced the pending one is not this stop's remnant: {:?}",
+            snapshot.services
+        );
         if self.remnant_pass_fails.load(Ordering::SeqCst) {
             return Err(ContainerRuntimeError::ConnectionError(
                 "controlled remnant re-observation failure".into(),
@@ -245,6 +262,7 @@ async fn fixture(
         service_remnants_stick: AtomicBool::new(false),
         remnant_pass_fails: AtomicBool::new(false),
         remnant_pass_stalls: AtomicBool::new(false),
+        service_replaced_after_stop: AtomicBool::new(false),
         remnants_present: AtomicBool::new(false),
         remnant_passes: AtomicUsize::new(0),
         capture_error: AtomicBool::new(false),
@@ -695,6 +713,46 @@ async fn restart_stop_phase_keeps_the_first_pass_failures_when_the_settle_budget
         pending[0].error
     );
     assert_eq!(runtime.remnant_passes.load(Ordering::SeqCst), 1);
+}
+
+/// The Service the first pass could not delete was replaced by a different
+/// object before the second pass. That one is not this stop's remnant: it is
+/// neither retired here nor reported as still pending; creation decides
+/// whether it can be reused.
+#[tokio::test]
+async fn restart_stop_phase_leaves_a_replaced_service_to_creation() {
+    let (_fixture, state, runtime) = fixture("actual-physical").await;
+    runtime.partial_stop.store(true, Ordering::SeqCst);
+    runtime
+        .service_replaced_after_stop
+        .store(true, Ordering::SeqCst);
+    let admission = state
+        .acquire_agent_workload(
+            PROJECT,
+            &ServiceType::WebAgentRunner,
+            rcoder_storage::WorkloadAdmissionMode::Exclusive,
+        )
+        .await
+        .unwrap();
+    let (was_existing, pending) =
+        stop_before_restart(&state, &admission, PROJECT, &ServiceType::WebAgentRunner)
+            .await
+            .unwrap();
+    assert!(was_existing);
+    assert_eq!(
+        pending,
+        Some(Vec::new()),
+        "the replacement is not reported as this stop's leftover"
+    );
+    assert_eq!(
+        runtime.remnant_passes.load(Ordering::SeqCst),
+        0,
+        "the second pass must not go after a Service it did not fail to delete"
+    );
+    assert!(
+        runtime.remnants_present.load(Ordering::SeqCst),
+        "the replacement stays in place for creation to validate"
+    );
 }
 
 /// Any other stop failure still ends the restart without creating anything.
