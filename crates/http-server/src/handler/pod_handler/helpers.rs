@@ -17,7 +17,9 @@ pub(super) async fn stop_ordinary_workload(
 /// Stop/Restart 失败阶段的穷尽映射：不再把 Conflict、停止结果未知、退休未决
 /// 等统一重建为通用后端错误；新增阶段变体会迫使本 match 补齐。
 /// 物理退出→条件退休顺序与登记/claim 保护语义不变。
-fn stop_error_to_app_error(error: rcoder_engine::app_state::AgentWorkloadStopError) -> AppError {
+pub(super) fn stop_error_to_app_error(
+    error: rcoder_engine::app_state::AgentWorkloadStopError,
+) -> AppError {
     use rcoder_engine::app_state::AgentWorkloadStopError as Stop;
     use shared_types::error_codes as ec;
 

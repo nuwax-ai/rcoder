@@ -20,7 +20,7 @@ use super::*;
     tag = "pod",
     operation_id = "pod_restart",
     summary = "重启计算资源并保留数据",
-    description = "UserApp dev/prod requests use app_id and app_stage, with optional lifecycle_id and request_id. Normally returns HTTP 202 with operation_id and status_url. In Kubernetes mode the restarted dev StatefulSet and prod Deployment use the current configured platform image while retaining the workspace PVC. Docker dev builders removed by AutoRemove after a completed Stop are recreated on the same mounts and return HTTP 200. With default recovery enabled, missing K8s dev/prod workloads with verified retained PVCs are reconstructed through the existing ensure/deployment coordinator and return HTTP 200 with RestartPodResponse and the admitted operation identity when available. A retry of the same durable intent in RecoveryRequired resumes verification under the original operation_id; an explicitly different request_id remains a conflict. Stop has priority over Restart; new Start/Restart during Stop is rejected without queuing. Ordinary business slots do not block admission to the durable compute coordinator. Unknown writes remain visible as recovery_required. Ordinary agent restart behavior is unchanged."
+    description = "UserApp dev/prod requests use app_id and app_stage, with optional lifecycle_id and request_id. Normally returns HTTP 202 with operation_id and status_url. In Kubernetes mode the restarted dev StatefulSet and prod Deployment use the current configured platform image while retaining the workspace PVC. Docker dev builders removed by AutoRemove after a completed Stop are recreated on the same mounts and return HTTP 200. With default recovery enabled, missing K8s dev/prod workloads with verified retained PVCs are reconstructed through the existing ensure/deployment coordinator and return HTTP 200 with RestartPodResponse and the admitted operation identity when available. A retry of the same durable intent in RecoveryRequired resumes verification under the original operation_id; an explicitly different request_id remains a conflict. Stop has priority over Restart; new Start/Restart during Stop is rejected without queuing. Ordinary business slots do not block admission to the durable compute coordinator. Unknown writes remain visible as recovery_required. Ordinary agent restart stays synchronous: it stops the old compute first and only then creates the replacement; a stop whose result is unknown never creates it. Services the confirmed stop leaves behind do not block the replacement, and the response message reports any cleanup still pending."
 )]
 #[instrument(skip(state), fields(user_id = %request.user_id, project_id = %request.project_id))]
 pub async fn pod_restart(
@@ -331,8 +331,8 @@ where
     // A logical-name in-place restart cannot provide the captured UID fence.
     // In particular an unknown reply must never fall through to destructive
     // recreation. Both explicit operations now share the exact stop contract.
-    let was_existing =
-        stop_ordinary_workload(&state, &admission, &container_identifier, &service_type).await?;
+    let (was_existing, pending_services) =
+        stop_before_restart(&state, &admission, &container_identifier, &service_type).await?;
     let ensure_request = EnsurePodRequest {
         user_id: request.user_id,
         project_id: request.project_id,
@@ -366,8 +366,84 @@ where
         was_existing,
         restarted: true,
         container_info,
-        message: "Container restarted; workspace data preserved".into(),
+        message: restarted_message(pending_services.as_deref()),
     }))
+}
+
+/// How long a restart waits for Services left behind by its own stop to finish
+/// deleting. A Service that is still terminating blocks creation (it cannot be
+/// reused and its name is taken), while an intact one is simply reused.
+const PENDING_SERVICE_SETTLE_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Stop phase of a restart. Compute exit plus registration retirement are the
+/// only preconditions for creating the replacement. Services the stop could not
+/// delete are remnants of the stopped compute, not a reason to return with the
+/// workload stopped: the restart settles what it can and continues.
+pub(super) async fn stop_before_restart(
+    state: &Arc<AppState>,
+    admission: &rcoder_storage::WorkloadAdmissionGuard,
+    identifier: &str,
+    service_type: &ServiceType,
+) -> Result<
+    (
+        bool,
+        Option<Vec<container_runtime_api::AgentServiceCleanupFailure>>,
+    ),
+    AppError,
+> {
+    use rcoder_engine::app_state::AgentWorkloadStopError as Stop;
+    match state
+        .stop_ordinary_agent_workload(admission, identifier, service_type)
+        .await
+    {
+        Ok(was_existing) => Ok((was_existing, None)),
+        Err(Stop::ServicesPending { pending }) => {
+            let reported = pending.len();
+            warn!(
+                identifier,
+                pending = ?pending,
+                "Agent compute stopped and its registration retired, but Service cleanup is pending; settling remnants before the replacement is created"
+            );
+            let settled = tokio::time::timeout(
+                PENDING_SERVICE_SETTLE_BUDGET,
+                state.retire_pending_agent_services(identifier, service_type, pending.clone()),
+            )
+            .await;
+            let pending = match settled {
+                Ok(pending) => pending,
+                Err(_) => {
+                    warn!(
+                        identifier,
+                        "Agent Service remnants did not settle within the restart budget; creation continues"
+                    );
+                    pending
+                }
+            };
+            if pending.is_empty() && reported > 0 {
+                info!(
+                    identifier,
+                    "Leftover Agent Services were deleted before the replacement was created"
+                );
+            }
+            Ok((true, Some(pending)))
+        }
+        Err(error) => Err(stop_error_to_app_error(error)),
+    }
+}
+
+pub(super) fn restarted_message(
+    pending: Option<&[container_runtime_api::AgentServiceCleanupFailure]>,
+) -> String {
+    match pending {
+        None => "Container restarted; workspace data preserved".to_owned(),
+        Some([]) => {
+            "Container restarted; workspace data preserved; leftover Service cleanup completed"
+                .to_owned()
+        }
+        Some(pending) => format!(
+            "Container restarted; workspace data preserved; Service cleanup remains pending and will be retried: {pending:?}"
+        ),
+    }
 }
 
 // ============================================================================

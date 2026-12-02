@@ -21,7 +21,12 @@ struct RetirementRuntime {
     current: Mutex<Option<ContainerBasicInfo>>,
     stop_error: AtomicBool,
     stop_conflict: AtomicBool,
+    /// The stop deletes compute but leaves `retained-service` behind.
     partial_stop: AtomicBool,
+    /// The remnant pass keeps failing when set; otherwise it deletes the Service.
+    service_remnants_stick: AtomicBool,
+    remnants_present: AtomicBool,
+    remnant_passes: AtomicUsize,
     capture_error: AtomicBool,
     creates: AtomicUsize,
     stops: AtomicUsize,
@@ -66,7 +71,7 @@ impl AgentContainerRuntime for RetirementRuntime {
             service_type: *service,
             controller: None,
             pods: vec![],
-            services: if self.partial_stop.load(Ordering::SeqCst) {
+            services: if self.remnants_present.load(Ordering::SeqCst) {
                 vec![AgentResourceIdentity {
                     kind: AgentResourceKind::Service,
                     name: "retained-service".into(),
@@ -129,6 +134,7 @@ impl AgentContainerRuntime for RetirementRuntime {
             callback();
         }
         if self.partial_stop.load(Ordering::SeqCst) {
+            self.remnants_present.store(true, Ordering::SeqCst);
             Ok(AgentStopOutcome::ComputeGoneServicesPending {
                 pending: vec![container_runtime_api::AgentServiceCleanupFailure {
                     name: "retained-service".into(),
@@ -139,6 +145,27 @@ impl AgentContainerRuntime for RetirementRuntime {
         } else {
             Ok(AgentStopOutcome::Complete)
         }
+    }
+    async fn retire_agent_remnants(
+        &self,
+        snapshot: &AgentStopSnapshot,
+    ) -> ContainerRuntimeResult<AgentStopOutcome> {
+        self.remnant_passes.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            !snapshot.has_compute(),
+            "the remnant pass must only ever address Services"
+        );
+        if self.service_remnants_stick.load(Ordering::SeqCst) {
+            return Ok(AgentStopOutcome::ComputeGoneServicesPending {
+                pending: vec![container_runtime_api::AgentServiceCleanupFailure {
+                    name: "retained-service".into(),
+                    uid: "original-service-uid".into(),
+                    error: "controlled Service is still terminating".into(),
+                }],
+            });
+        }
+        self.remnants_present.store(false, Ordering::SeqCst);
+        Ok(AgentStopOutcome::Complete)
     }
     async fn create_container(
         &self,
@@ -203,6 +230,9 @@ async fn fixture(
         stop_error: AtomicBool::new(false),
         stop_conflict: AtomicBool::new(false),
         partial_stop: AtomicBool::new(false),
+        service_remnants_stick: AtomicBool::new(false),
+        remnants_present: AtomicBool::new(false),
+        remnant_passes: AtomicUsize::new(0),
         capture_error: AtomicBool::new(false),
         creates: AtomicUsize::new(0),
         stops: AtomicUsize::new(0),
@@ -464,43 +494,221 @@ async fn historical_wrong_or_missing_uid_does_not_block_exact_owned_stop_and_ret
     }
 }
 
+/// Stop keeps reporting a partial cleanup as an error: the request asked for a
+/// complete stop and the Service is still there. The compute is gone and its
+/// registration retired, so a retry of the same Stop converges.
 #[tokio::test]
-async fn compute_gone_with_pending_service_retires_only_old_registration_and_does_not_restart() {
+async fn stop_reports_pending_services_as_an_error() {
+    let (_fixture, state, runtime) = fixture("actual-physical").await;
+    runtime.partial_stop.store(true, Ordering::SeqCst);
+    let (status, body) = envelope(state.clone(), "/stop").await;
+    assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body["code"], "ERR_BACKEND_ERROR", "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("retained-service"),
+        "{body}"
+    );
+    assert_eq!(runtime.remnant_passes.load(Ordering::SeqCst), 0);
+    assert!(state.get_project(PROJECT).is_none());
+}
+
+/// The stop phase of a restart does not stop at leftover Services. Compute exit
+/// and the retired registration are what the replacement needs; the remnants
+/// get one more pass, and a Service that is gone by then is not reported.
+#[tokio::test]
+async fn restart_stop_phase_settles_pending_services_before_the_replacement() {
+    let (_fixture, state, runtime) = fixture("actual-physical").await;
+    runtime.partial_stop.store(true, Ordering::SeqCst);
+    let admission = state
+        .acquire_agent_workload(
+            PROJECT,
+            &ServiceType::WebAgentRunner,
+            rcoder_storage::WorkloadAdmissionMode::Exclusive,
+        )
+        .await
+        .unwrap();
+    assert!(
+        state.session_stream_registry.claim_first_client(SESSION),
+        "the old generation holds its session claim"
+    );
+    let (was_existing, pending) =
+        stop_before_restart(&state, &admission, PROJECT, &ServiceType::WebAgentRunner)
+            .await
+            .unwrap();
+    assert!(was_existing);
+    assert_eq!(
+        pending,
+        Some(Vec::new()),
+        "the leftover Service was deleted"
+    );
+    assert_eq!(runtime.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.remnant_passes.load(Ordering::SeqCst), 1);
+    assert!(runtime.current.lock().unwrap().is_none());
+    assert!(
+        state.get_project(PROJECT).is_none(),
+        "only the old registration is retired before the replacement exists"
+    );
+    assert!(
+        state.session_stream_registry.claim_first_client(SESSION),
+        "the retired generation's claim is released"
+    );
+    assert_eq!(runtime.creates.load(Ordering::SeqCst), 0);
+}
+
+/// A Service that still cannot be deleted is reported, not fatal: the
+/// replacement is created and the message names what is still pending.
+#[tokio::test]
+async fn restart_stop_phase_keeps_going_when_a_service_remains_stuck() {
+    let (_fixture, state, runtime) = fixture("actual-physical").await;
+    runtime.partial_stop.store(true, Ordering::SeqCst);
+    runtime.service_remnants_stick.store(true, Ordering::SeqCst);
+    let admission = state
+        .acquire_agent_workload(
+            PROJECT,
+            &ServiceType::WebAgentRunner,
+            rcoder_storage::WorkloadAdmissionMode::Exclusive,
+        )
+        .await
+        .unwrap();
+    let (was_existing, pending) =
+        stop_before_restart(&state, &admission, PROJECT, &ServiceType::WebAgentRunner)
+            .await
+            .unwrap();
+    assert!(was_existing);
+    let pending = pending.expect("the stuck Service is still reported");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].name, "retained-service");
+    assert!(
+        pending[0].error.contains("still terminating"),
+        "{}",
+        pending[0].error
+    );
+    assert_eq!(runtime.remnant_passes.load(Ordering::SeqCst), 1);
+    assert!(
+        restarted_message(Some(&pending)).contains("retained-service"),
+        "the caller learns which Service is still pending"
+    );
+    assert!(!restarted_message(Some(&[])).contains("pending"));
+    assert!(!restarted_message(None).contains("pending"));
+}
+
+/// Any other stop failure still ends the restart without creating anything.
+/// Here: a stop whose result is unknown is not a pending Service.
+#[tokio::test]
+async fn restart_stop_phase_still_refuses_unconfirmed_or_superseded_stops() {
+    let (_fixture, state, runtime) = fixture("actual-physical").await;
+    runtime.partial_stop.store(true, Ordering::SeqCst);
+    runtime.stop_error.store(true, Ordering::SeqCst);
+    let admission = state
+        .acquire_agent_workload(
+            PROJECT,
+            &ServiceType::WebAgentRunner,
+            rcoder_storage::WorkloadAdmissionMode::Exclusive,
+        )
+        .await
+        .unwrap();
+    let error = stop_before_restart(&state, &admission, PROJECT, &ServiceType::WebAgentRunner)
+        .await
+        .expect_err("an unknown stop result is not a pending Service");
+    let code = match error {
+        AppError::Structured(detail) => detail.code,
+        other => panic!("structured stop failure expected: {other:?}"),
+    };
+    assert_eq!(
+        code,
+        shared_types::error_codes::ERR_OPERATION_OUTCOME_UNKNOWN
+    );
+    assert_eq!(runtime.remnant_passes.load(Ordering::SeqCst), 0);
+    assert!(
+        state.get_project(PROJECT).is_some(),
+        "the registration of unconfirmed compute is kept"
+    );
+}
+
+// Fresh creation prepares the production /app workspace before invoking the
+// runtime. Execute in the owned Linux validation container with a private /app
+// mount; Darwin's read-only system root is not a supported container host FS.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn compute_gone_with_pending_service_restarts_and_replaces_the_registration() {
     let (_fixture, state, runtime) = fixture("actual-physical").await;
     runtime.partial_stop.store(true, Ordering::SeqCst);
     assert!(state.session_stream_registry.claim_first_client(SESSION));
     let response = request(state.clone(), "/restart").await;
-    assert_eq!(
-        response.status(),
-        axum::http::StatusCode::INTERNAL_SERVER_ERROR
-    );
+    let status = response.status();
     let raw = axum::body::to_bytes(response.into_body(), 65536)
         .await
         .unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(
-        body["success"], false,
-        "partial cleanup must not be reported as complete"
+        status,
+        axum::http::StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&raw)
     );
-    let message = body["message"].as_str().unwrap();
-    assert!(message.contains("captured registration retired"), "{body}");
-    assert!(message.contains("retained-service"), "{body}");
+    let body: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(body["success"], true, "{body}");
+    assert_eq!(body["data"]["was_existing"], true, "{body}");
     assert!(
-        message.contains("controlled Service deletion permission failure"),
+        body["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("leftover Service cleanup completed"),
         "{body}"
     );
     assert_eq!(runtime.stops.load(Ordering::SeqCst), 1);
     assert_eq!(
         runtime.creates.load(Ordering::SeqCst),
-        0,
-        "the partial Restart must stop before Ensure"
+        1,
+        "leftover Services must not leave the workload stopped"
     );
-    assert!(runtime.current.lock().unwrap().is_none());
+    assert_eq!(
+        body["data"]["container_info"]["container_id"], "fresh-physical",
+        "{body}"
+    );
+    assert_eq!(
+        state
+            .get_project(PROJECT)
+            .unwrap()
+            .container_info()
+            .unwrap()
+            .container_id,
+        "fresh-physical"
+    );
     assert!(
-        state.get_project(PROJECT).is_none(),
-        "known-gone compute must not leave canonical references blocking remnant reconciliation"
+        state.session_stream_registry.claim_first_client(SESSION),
+        "only the retired generation's claim is released"
     );
-    assert!(state.session_stream_registry.claim_first_client(SESSION));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn partial_stop_still_restarts_and_names_the_pending_service() {
+    let (_fixture, state, runtime) = fixture("actual-physical").await;
+    runtime.partial_stop.store(true, Ordering::SeqCst);
+    runtime.service_remnants_stick.store(true, Ordering::SeqCst);
+    let (status, body) = envelope(state.clone(), "/restart").await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["success"], true, "{body}");
+    let message = body["data"]["message"].as_str().unwrap();
+    assert!(message.contains("retained-service"), "{body}");
+    assert!(message.contains("pending"), "{body}");
+    assert_eq!(
+        runtime.creates.load(Ordering::SeqCst),
+        1,
+        "a Service that cannot be deleted must not leave the workload stopped"
+    );
+    assert_eq!(
+        state
+            .get_project(PROJECT)
+            .unwrap()
+            .container_info()
+            .unwrap()
+            .container_id,
+        "fresh-physical"
+    );
 }
 
 #[tokio::test]
@@ -663,33 +871,6 @@ async fn stop_stage_failures_keep_their_cause_codes_and_details() {
             "actual-physical"
         );
     }
-}
-
-/// R02: compute 已退出、登记退休但 Service 清理未决 → 明确 pending 诊断,
-/// Restart 不创建第二个 compute。
-#[tokio::test]
-async fn partial_stop_reports_pending_services_without_second_compute() {
-    let (_fixture, state, runtime) = fixture("actual-physical").await;
-    runtime.partial_stop.store(true, Ordering::SeqCst);
-    let (status, body) = envelope(state.clone(), "/restart").await;
-    assert_eq!(
-        status,
-        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-        "{body}"
-    );
-    assert_eq!(body["code"], "ERR_BACKEND_ERROR", "{body}");
-    assert!(
-        body["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("retained-service"),
-        "{body}"
-    );
-    assert_eq!(
-        runtime.creates.load(Ordering::SeqCst),
-        0,
-        "Restart must not create a second compute while Service cleanup is pending"
-    );
 }
 
 #[tokio::test]

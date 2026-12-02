@@ -159,8 +159,10 @@ impl AppState {
         // Both typed success outcomes prove compute is gone. Retire its exact
         // registration even when Services remain, otherwise inventory would
         // keep seeing canonical references and could never retry those routes.
-        // The partial result is still returned as an error after safe cleanup,
-        // so this Restart never proceeds to a second compute creation.
+        // The partial result is still returned as an error after safe cleanup:
+        // Stop must not report it as complete, and Restart decides separately
+        // whether the remnants allow the replacement (see
+        // [`Self::retire_pending_agent_services`]).
         let retirement = self
             .retire_stopped_agent_registration(guard, &frame)
             .await
@@ -191,6 +193,49 @@ impl AppState {
             return Err(AgentWorkloadStopError::ServicesPending { pending });
         }
         Ok(was_existing)
+    }
+
+    /// Second pass over the Services a confirmed stop could not delete. Compute
+    /// is already gone and its registration retired, so only remnants are
+    /// addressed; nothing here can stop or create compute. Returns the Services
+    /// still pending afterwards. An unknown result keeps the first pass's
+    /// failures: creation then re-fences whatever Service object still exists.
+    pub async fn retire_pending_agent_services(
+        &self,
+        identifier: &str,
+        service_type: &ServiceType,
+        pending: Vec<container_runtime_api::AgentServiceCleanupFailure>,
+    ) -> Vec<container_runtime_api::AgentServiceCleanupFailure> {
+        let snapshot = match self
+            .runtime()
+            .capture_agent_stop(identifier, service_type)
+            .await
+        {
+            Ok(snapshot) if snapshot.services.is_empty() => return Vec::new(),
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(
+                    identifier,
+                    %error,
+                    "Agent Service remnants were not re-observed after the confirmed stop"
+                );
+                return pending;
+            }
+        };
+        match self.runtime().retire_agent_remnants(&snapshot).await {
+            Ok(container_runtime_api::AgentStopOutcome::Complete) => Vec::new(),
+            Ok(container_runtime_api::AgentStopOutcome::ComputeGoneServicesPending { pending }) => {
+                pending
+            }
+            Err(error) => {
+                tracing::warn!(
+                    identifier,
+                    %error,
+                    "Agent Service remnants are still pending after the confirmed stop"
+                );
+                pending
+            }
+        }
     }
 
     pub async fn acquire_agent_workload(
