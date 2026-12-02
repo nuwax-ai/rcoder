@@ -25,6 +25,10 @@ struct RetirementRuntime {
     partial_stop: AtomicBool,
     /// The remnant pass keeps failing when set; otherwise it deletes the Service.
     service_remnants_stick: AtomicBool,
+    /// The remnant pass cannot even be observed when set.
+    remnant_pass_fails: AtomicBool,
+    /// The remnant pass never returns when set (a stalled runtime call).
+    remnant_pass_stalls: AtomicBool,
     remnants_present: AtomicBool,
     remnant_passes: AtomicUsize,
     capture_error: AtomicBool,
@@ -151,6 +155,14 @@ impl AgentContainerRuntime for RetirementRuntime {
         snapshot: &AgentStopSnapshot,
     ) -> ContainerRuntimeResult<AgentStopOutcome> {
         self.remnant_passes.fetch_add(1, Ordering::SeqCst);
+        if self.remnant_pass_fails.load(Ordering::SeqCst) {
+            return Err(ContainerRuntimeError::ConnectionError(
+                "controlled remnant re-observation failure".into(),
+            ));
+        }
+        if self.remnant_pass_stalls.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         assert!(
             !snapshot.has_compute(),
             "the remnant pass must only ever address Services"
@@ -231,6 +243,8 @@ async fn fixture(
         stop_conflict: AtomicBool::new(false),
         partial_stop: AtomicBool::new(false),
         service_remnants_stick: AtomicBool::new(false),
+        remnant_pass_fails: AtomicBool::new(false),
+        remnant_pass_stalls: AtomicBool::new(false),
         remnants_present: AtomicBool::new(false),
         remnant_passes: AtomicUsize::new(0),
         capture_error: AtomicBool::new(false),
@@ -593,6 +607,94 @@ async fn restart_stop_phase_keeps_going_when_a_service_remains_stuck() {
     );
     assert!(!restarted_message(Some(&[])).contains("pending"));
     assert!(!restarted_message(None).contains("pending"));
+}
+
+/// A complete stop reports nothing pending: the response stays as it was.
+#[tokio::test]
+async fn restart_stop_phase_reports_nothing_pending_after_a_complete_stop() {
+    let (_fixture, state, runtime) = fixture("actual-physical").await;
+    let admission = state
+        .acquire_agent_workload(
+            PROJECT,
+            &ServiceType::WebAgentRunner,
+            rcoder_storage::WorkloadAdmissionMode::Exclusive,
+        )
+        .await
+        .unwrap();
+    let (was_existing, pending) =
+        stop_before_restart(&state, &admission, PROJECT, &ServiceType::WebAgentRunner)
+            .await
+            .unwrap();
+    assert!(was_existing);
+    assert_eq!(pending, None);
+    assert_eq!(runtime.remnant_passes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        restarted_message(pending.as_deref()),
+        "Container restarted; workspace data preserved"
+    );
+}
+
+/// The second pass can fail to observe the remnants. Its result is then
+/// unknown, not clean: the first pass's failures are what gets reported.
+#[tokio::test]
+async fn restart_stop_phase_keeps_the_first_pass_failures_when_remnants_cannot_be_reobserved() {
+    let (_fixture, state, runtime) = fixture("actual-physical").await;
+    runtime.partial_stop.store(true, Ordering::SeqCst);
+    runtime.remnant_pass_fails.store(true, Ordering::SeqCst);
+    let admission = state
+        .acquire_agent_workload(
+            PROJECT,
+            &ServiceType::WebAgentRunner,
+            rcoder_storage::WorkloadAdmissionMode::Exclusive,
+        )
+        .await
+        .unwrap();
+    let (_, pending) =
+        stop_before_restart(&state, &admission, PROJECT, &ServiceType::WebAgentRunner)
+            .await
+            .unwrap();
+    let pending = pending.expect("an unknown second pass is not a clean result");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].name, "retained-service");
+    assert!(
+        pending[0].error.contains("deletion permission failure"),
+        "{}",
+        pending[0].error
+    );
+}
+
+/// The same when the second pass stalls and the settle budget runs out.
+#[tokio::test]
+async fn restart_stop_phase_keeps_the_first_pass_failures_when_the_settle_budget_runs_out() {
+    let (_fixture, state, runtime) = fixture("actual-physical").await;
+    runtime.partial_stop.store(true, Ordering::SeqCst);
+    runtime.remnant_pass_stalls.store(true, Ordering::SeqCst);
+    let admission = state
+        .acquire_agent_workload(
+            PROJECT,
+            &ServiceType::WebAgentRunner,
+            rcoder_storage::WorkloadAdmissionMode::Exclusive,
+        )
+        .await
+        .unwrap();
+    let (_, pending) = stop_before_restart_within(
+        &state,
+        &admission,
+        PROJECT,
+        &ServiceType::WebAgentRunner,
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    let pending = pending.expect("a stalled second pass is not a clean result");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].name, "retained-service");
+    assert!(
+        pending[0].error.contains("deletion permission failure"),
+        "{}",
+        pending[0].error
+    );
+    assert_eq!(runtime.remnant_passes.load(Ordering::SeqCst), 1);
 }
 
 /// Any other stop failure still ends the restart without creating anything.

@@ -391,6 +391,29 @@ pub(super) async fn stop_before_restart(
     ),
     AppError,
 > {
+    stop_before_restart_within(
+        state,
+        admission,
+        identifier,
+        service_type,
+        PENDING_SERVICE_SETTLE_BUDGET,
+    )
+    .await
+}
+
+pub(super) async fn stop_before_restart_within(
+    state: &Arc<AppState>,
+    admission: &rcoder_storage::WorkloadAdmissionGuard,
+    identifier: &str,
+    service_type: &ServiceType,
+    settle_budget: std::time::Duration,
+) -> Result<
+    (
+        bool,
+        Option<Vec<container_runtime_api::AgentServiceCleanupFailure>>,
+    ),
+    AppError,
+> {
     use rcoder_engine::app_state::AgentWorkloadStopError as Stop;
     match state
         .stop_ordinary_agent_workload(admission, identifier, service_type)
@@ -405,7 +428,7 @@ pub(super) async fn stop_before_restart(
                 "Agent compute stopped and its registration retired, but Service cleanup is pending; settling remnants before the replacement is created"
             );
             let settled = tokio::time::timeout(
-                PENDING_SERVICE_SETTLE_BUDGET,
+                settle_budget,
                 state.retire_pending_agent_services(identifier, service_type, pending.clone()),
             )
             .await;
