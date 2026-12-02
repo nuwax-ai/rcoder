@@ -1760,6 +1760,22 @@ pub trait UserAppLifecycleStore: Send + Sync {
         ))
     }
 
+    /// Persist the exact original operation lease observed by the stale builder
+    /// settler without granting business authority. A successor compute control
+    /// may already have revoked the executor's write authority (its
+    /// `interrupted_operations` lists this operation), so the ordinary binding
+    /// path refuses; this recovery-only binding keeps the native receipt
+    /// discoverable for the terminal lease scanner's exact cleanup.
+    async fn bind_recovery_operation_lease(
+        &self,
+        _snapshot: &UserAppOperationRecord,
+        _receipt: &crate::UserAppOperationLeaseReceipt,
+    ) -> Result<(), UserAppStoreError> {
+        Err(UserAppStoreError::InvalidOperation(
+            "Recovery operation lease binding is unsupported by this store".into(),
+        ))
+    }
+
     async fn finalize_observed_wake(
         &self,
         _snapshot: &UserAppOperationRecord,

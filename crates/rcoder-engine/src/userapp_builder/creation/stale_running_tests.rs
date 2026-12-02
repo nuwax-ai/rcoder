@@ -4,8 +4,10 @@
 
 use super::fence_settler_tests::{
     FenceRuntime, fence_state, runtime_state_with_config, settled, stale_running_state,
+    stale_storage_captured_state,
 };
 use crate::app_state::AppState;
+use crate::userapp_builder::compute_control;
 use container_runtime_api::UnboundBuilderCreationAuthority;
 use shared_types::{UserAppAdmission, UserAppAdmissionOutcome, UserAppOperationKind};
 use std::sync::Arc;
@@ -458,4 +460,306 @@ async fn stale_running_retry_keeps_native_identity_across_renewal_versions() {
             }
         );
     }
+}
+
+/// 生产 app 54 形态（2026-12-02）：EnsureBuilder 停在 `creation_storage_captured`
+/// 后执行者消失——无回执、无租约、无 deadline。修复前它不在恢复谓词里，
+/// 扫描不收口；builder Restart 的中断排干永远拿不到终态证据，操作卡在
+/// `recovery_required / draining_previous`。修复后：证据化收口为 Failed，
+/// 同一 Restart 的 `drain_previous_once` 从 false 变为 true（幂等）。
+#[tokio::test]
+async fn storage_captured_orphan_settles_and_unblocks_builder_restart_drain() {
+    let operation_id = "op-storage-captured";
+    let runtime = FenceRuntime::scenario(None, None);
+    *runtime.builder_workload.lock().expect("lock") = Some("rcoder-app-builder-fenced".into());
+    authority(
+        &runtime,
+        UnboundBuilderCreationAuthority::ExpiredOriginal {
+            holder: "executor-fenced:op-storage-captured".into(),
+            receipt: shared_types::UserAppOperationLeaseReceipt::Docker {
+                service_type: shared_types::ServiceType::UserappBuilder,
+                device: 1,
+                inode: 1,
+                token: "executor-fenced".into(),
+            },
+        },
+    );
+    let (state, _dir) = stale_storage_captured_state(runtime, operation_id, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let snapshot = settled(&state, operation_id).await;
+    assert_eq!(snapshot.step, "creation_storage_captured");
+    assert_eq!(snapshot.state, shared_types::UserAppOperationState::Running);
+    let lifecycle_id = snapshot.lifecycle_id.clone();
+    // 用户点重启：Dev scope 的 Restart 把该业务操作记入 interrupted_operations。
+    let admitted = state
+        .userapp_store
+        .admit_compute_control(&shared_types::ComputeControlRequest {
+            app_id: "fenced".into(),
+            lifecycle_id: lifecycle_id.clone(),
+            scope: shared_types::UserAppOperationScope::Dev,
+            operation_id: "restart-storage-captured".into(),
+            request_id: "restart-storage-captured-request".into(),
+            request_fingerprint: "cd".repeat(32),
+            action: shared_types::ComputeControlAction::Restart,
+            restart_image_roll: true,
+            builder_startup_mode: Default::default(),
+        })
+        .await
+        .expect("admit restart");
+    let identity = shared_types::ComputeExecutorIdentity {
+        app_id: "fenced".into(),
+        lifecycle_id,
+        scope: admitted.scope,
+        operation_id: admitted.operation_id.clone(),
+        generation: admitted.generation,
+        executor_id: "restart-executor".into(),
+    };
+    let claimed = state
+        .userapp_store
+        .claim_compute_control(&identity, admitted.revision)
+        .await
+        .expect("claim restart");
+    assert!(
+        !compute_control::drain_previous_once(&state, &claimed, &identity)
+            .await
+            .unwrap(),
+        "the orphan operation must block the restart drain before settlement"
+    );
+    assert!(
+        shared_types::userapp_builder_creation_needs_runtime_receipt(&snapshot),
+        "fixture must be in the recovery predicate: step={} checkpoint={}",
+        snapshot.step,
+        snapshot.checkpoint
+    );
+    assert!(
+        super::spawn::running_confirmation_may_be_recovered(&state, &snapshot)
+            .await
+            .unwrap(),
+        "fixture must have aged past the confirmation window"
+    );
+    reconcile_stale_running_creation(&state, &snapshot)
+        .await
+        .expect("settle");
+    let record = settled(&state, operation_id).await;
+    assert_eq!(record.state, shared_types::UserAppOperationState::Failed);
+    assert_eq!(record.step, "creation_storage_captured");
+    assert_eq!(
+        record.checkpoint["fence_released_evidence"]["builder"]["state"],
+        "live"
+    );
+    assert!(
+        compute_control::drain_previous_once(&state, &claimed, &identity)
+            .await
+            .unwrap(),
+        "the restart must be able to drain once the orphan is settled"
+    );
+    assert!(
+        compute_control::drain_previous_once(&state, &claimed, &identity)
+            .await
+            .unwrap(),
+        "repeat observation is idempotent"
+    );
+}
+
+/// 独立评审 P1：Vacant 交接没有物理 guard，原执行者可能在探测与 CAS 之间
+/// 重新取得租约。`creation_storage_captured` 只在围栏被持有时收束。
+#[tokio::test]
+async fn storage_captured_settlement_requires_a_held_physical_fence() {
+    let operation_id = "op-storage-vacant";
+    let runtime = FenceRuntime::scenario(None, None);
+    *runtime.builder_workload.lock().expect("lock") = Some("rcoder-app-builder-fenced".into());
+    runtime
+        .compute_handoff_vacant
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    authority(&runtime, UnboundBuilderCreationAuthority::Absent);
+    let (state, _dir) = stale_storage_captured_state(runtime, operation_id, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let snapshot = settled(&state, operation_id).await;
+    assert!(shared_types::userapp_builder_creation_needs_runtime_receipt(&snapshot));
+    reconcile_stale_running_creation(&state, &snapshot)
+        .await
+        .expect("scan");
+    assert_eq!(
+        settled(&state, operation_id).await.state,
+        shared_types::UserAppOperationState::Running,
+        "a vacant handoff holds no fence across the CAS"
+    );
+}
+
+/// 独立评审：`VersionConflict` 不足以证明后继撤权。持久绑定属于别的回执时，
+/// 收束必须报错并保持原状，而不是覆盖或忽略。
+#[tokio::test]
+async fn storage_captured_with_competing_binding_is_kept() {
+    let operation_id = "op-storage-competing";
+    let runtime = FenceRuntime::scenario(None, None);
+    *runtime.builder_workload.lock().expect("lock") = Some("rcoder-app-builder-fenced".into());
+    authority(
+        &runtime,
+        UnboundBuilderCreationAuthority::ExpiredOriginal {
+            holder: "executor-fenced:op-storage-competing".into(),
+            receipt: shared_types::UserAppOperationLeaseReceipt::Docker {
+                service_type: shared_types::ServiceType::UserappBuilder,
+                device: 1,
+                inode: 1,
+                token: "executor-fenced".into(),
+            },
+        },
+    );
+    let (state, _dir) = stale_storage_captured_state(runtime, operation_id, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let snapshot = settled(&state, operation_id).await;
+    let context = shared_types::UserAppExecutionContext {
+        app_id: snapshot.app_id.clone(),
+        lifecycle_id: snapshot.lifecycle_id.clone(),
+        operation_id: snapshot.operation_id.clone(),
+        executor_id: snapshot.executor_id.clone().expect("executor"),
+        request_fingerprint: snapshot.request_fingerprint.clone(),
+    };
+    state
+        .userapp_store
+        .bind_operation_lease(
+            &context,
+            &shared_types::UserAppOperationLeaseReceipt::Docker {
+                service_type: shared_types::ServiceType::UserappBuilder,
+                device: 2,
+                inode: 2,
+                token: "another-executor".into(),
+            },
+        )
+        .await
+        .expect("pre-bind competing receipt");
+    reconcile_stale_running_creation(&state, &snapshot)
+        .await
+        .expect("scan");
+    assert_eq!(
+        settled(&state, operation_id).await.state,
+        shared_types::UserAppOperationState::Running,
+        "a competing persisted binding must keep the record unsettled"
+    );
+    let binding = state
+        .userapp_store
+        .get_operation_lease(&snapshot.app_id, &snapshot.operation_id)
+        .await
+        .expect("read binding")
+        .expect("binding kept");
+    assert_eq!(
+        binding.receipt.service_type(),
+        &shared_types::ServiceType::UserappBuilder
+    );
+    assert!(
+        !crate::userapp_builder::compute_drain_recovery::same_lease_identity(
+            &binding.receipt,
+            &shared_types::UserAppOperationLeaseReceipt::Docker {
+                service_type: shared_types::ServiceType::UserappBuilder,
+                device: 1,
+                inode: 1,
+                token: "executor-fenced".into(),
+            }
+        ),
+        "the competing binding is never overwritten"
+    );
+}
+
+/// 独立评审 P1：运行时确认创建已取消（CreationCancelled）时，带捕获存储的
+/// 记录也必须能以 Failed 收束，保留历史并解除重启排干。
+#[tokio::test]
+async fn confirmed_cancellation_settles_storage_captured_and_unblocks_restart() {
+    let operation_id = "op-storage-cancelled";
+    let runtime = FenceRuntime::scenario(None, None);
+    runtime
+        .builder_creation_cancelled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (state, _dir) = stale_storage_captured_state(runtime, operation_id, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let snapshot = settled(&state, operation_id).await;
+    let lifecycle_id = snapshot.lifecycle_id.clone();
+    let admitted = state
+        .userapp_store
+        .admit_compute_control(&shared_types::ComputeControlRequest {
+            app_id: "fenced".into(),
+            lifecycle_id,
+            scope: shared_types::UserAppOperationScope::Dev,
+            operation_id: "restart-storage-cancelled".into(),
+            request_id: "restart-storage-cancelled-request".into(),
+            request_fingerprint: "ef".repeat(32),
+            action: shared_types::ComputeControlAction::Restart,
+            restart_image_roll: true,
+            builder_startup_mode: Default::default(),
+        })
+        .await
+        .expect("admit restart");
+    let identity = shared_types::ComputeExecutorIdentity {
+        app_id: "fenced".into(),
+        lifecycle_id: snapshot.lifecycle_id.clone(),
+        scope: admitted.scope,
+        operation_id: admitted.operation_id.clone(),
+        generation: admitted.generation,
+        executor_id: "restart-executor".into(),
+    };
+    let claimed = state
+        .userapp_store
+        .claim_compute_control(&identity, admitted.revision)
+        .await
+        .expect("claim restart");
+    assert!(
+        !compute_control::drain_previous_once(&state, &claimed, &identity)
+            .await
+            .unwrap(),
+        "the cancellation orphan must block the restart drain first"
+    );
+    let settled_now = super::spawn::reconcile_runtime_receipt(&state, &snapshot)
+        .await
+        .expect("cancellation reconciliation");
+    assert!(settled_now, "confirmed cancellation must settle");
+    let record = settled(&state, operation_id).await;
+    assert_eq!(record.state, shared_types::UserAppOperationState::Failed);
+    assert_eq!(record.step, "creation_result");
+    assert_eq!(record.checkpoint["creation_cancelled"], true);
+    assert!(
+        record.checkpoint.get("retained_storage").is_some(),
+        "captured storage stays as history: {}",
+        record.checkpoint
+    );
+    assert!(
+        compute_control::drain_previous_once(&state, &claimed, &identity)
+            .await
+            .unwrap(),
+        "the restart must drain after the confirmed cancellation settles"
+    );
+}
+
+/// 独立评审 P2：超时后收到已确认取消时，回执恢复必须先消费该结果——
+/// 记录以 Failed 收束、保留捕获历史，并且不再被通用围栏误判。
+#[tokio::test]
+async fn confirmed_cancellation_after_timeout_settles_and_preserves_history() {
+    let operation_id = "op-timeout-cancelled";
+    let runtime = FenceRuntime::scenario(None, None);
+    runtime
+        .builder_creation_cancelled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (state, _dir) =
+        super::fence_settler_tests::fenced_storage_timeout_state(runtime, operation_id).await;
+    let snapshot = settled(&state, operation_id).await;
+    assert_eq!(
+        snapshot.state,
+        shared_types::UserAppOperationState::RecoveryRequired
+    );
+    assert_eq!(snapshot.step, "creation_confirmation_timed_out");
+    assert!(
+        shared_types::userapp_builder_creation_needs_runtime_receipt(&snapshot),
+        "a timed-out creation with captured storage enters receipt recovery"
+    );
+    let handled = super::spawn::reconcile_runtime_receipt(&state, &snapshot)
+        .await
+        .expect("cancellation reconciliation");
+    assert!(handled, "confirmed cancellation must settle");
+    let record = settled(&state, operation_id).await;
+    assert_eq!(record.state, shared_types::UserAppOperationState::Failed);
+    assert_eq!(record.step, "creation_result");
+    assert_eq!(record.checkpoint["creation_cancelled"], true);
+    assert!(
+        record.checkpoint.get("retained_storage").is_some(),
+        "captured storage stays as history: {}",
+        record.checkpoint
+    );
 }

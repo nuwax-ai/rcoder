@@ -7,7 +7,7 @@ use crate::app_state::AppState;
 use arc_swap::ArcSwap;
 use container_runtime_api::{
     AgentContainerRuntime, ContainerRuntimeError, ContainerRuntimeResult, DeploymentStatus,
-    UserAppDeploymentRuntime, WorkspaceRuntime,
+    UnboundBuilderCreationAuthority, UserAppDeploymentRuntime, WorkspaceRuntime,
 };
 use dashmap::DashMap;
 use shared_types::{
@@ -126,10 +126,13 @@ pub(crate) struct FenceRuntime {
     pub(crate) builder_control_calls: Mutex<Vec<(String, String, bool)>>,
     /// 免回执的原创建运行时权威观测（陈旧 Running 对账用）；
     /// None = trait 默认 Unsupported（保守保持）。
-    pub(crate) unbound_creation_authority:
-        Mutex<Option<container_runtime_api::UnboundBuilderCreationAuthority>>,
+    pub(crate) unbound_creation_authority: Mutex<Option<UnboundBuilderCreationAuthority>>,
     /// 注入免回执权威观测传输失败（fail-safe 反例）。
     pub(crate) unbound_authority_transport_fails: std::sync::atomic::AtomicBool,
+    /// 注入 Vacant 交接（无物理 guard 的既有 K8s 形态）。
+    pub(crate) compute_handoff_vacant: std::sync::atomic::AtomicBool,
+    /// 注入运行时创建取消回执（CreationCancelled）。
+    pub(crate) builder_creation_cancelled: std::sync::atomic::AtomicBool,
 }
 
 impl FenceRuntime {
@@ -177,6 +180,8 @@ impl FenceRuntime {
             builder_control_calls: Mutex::new(Vec::new()),
             unbound_creation_authority: Mutex::new(None),
             unbound_authority_transport_fails: Default::default(),
+            compute_handoff_vacant: Default::default(),
+            builder_creation_cancelled: Default::default(),
         })
     }
 }
@@ -285,7 +290,7 @@ impl AgentContainerRuntime for FenceRuntime {
     async fn observe_unbound_builder_creation_authority(
         &self,
         _context: &shared_types::UserAppExecutionContext,
-    ) -> ContainerRuntimeResult<container_runtime_api::UnboundBuilderCreationAuthority> {
+    ) -> ContainerRuntimeResult<UnboundBuilderCreationAuthority> {
         if self
             .unbound_authority_transport_fails
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -299,7 +304,20 @@ impl AgentContainerRuntime for FenceRuntime {
             .lock()
             .unwrap()
             .clone()
-            .unwrap_or(container_runtime_api::UnboundBuilderCreationAuthority::Unsupported))
+            .unwrap_or(UnboundBuilderCreationAuthority::Unsupported))
+    }
+
+    async fn recover_builder_creation(
+        &self,
+        _context: &shared_types::UserAppExecutionContext,
+    ) -> ContainerRuntimeResult<Option<shared_types::BuilderCreationEvidence>> {
+        if self
+            .builder_creation_cancelled
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ContainerRuntimeError::CreationCancelled);
+        }
+        Ok(None)
     }
 
     async fn verify_absent_builder_recovery(
@@ -603,6 +621,14 @@ impl UserAppDeploymentRuntime for FenceRuntime {
     ) -> ContainerRuntimeResult<container_runtime_api::ComputeHandoff> {
         use container_runtime_api::ComputeHandoff;
         use shared_types::ComputeLeaseInspection;
+        if self
+            .compute_handoff_vacant
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(ComputeHandoff::Vacant {
+                original_absent: true,
+            });
+        }
         let physical = self.physical_compute_runtime.lock().expect("lock").clone();
         if let Some(physical) = physical {
             return physical
@@ -1939,6 +1965,85 @@ pub(crate) async fn stale_running_state(
     (state, tempfile::tempdir().expect("placeholder dir"))
 }
 
+/// 生产 app 54 形态：EnsureBuilder 已完成存储捕获（`creation_storage_captured`）
+/// 后执行者消失——记录停在 Running，checkpoint 只有 retained_storage。
+pub(crate) async fn stale_storage_captured_state(
+    runtime: Arc<FenceRuntime>,
+    operation_id: &str,
+    ensure_timeout_secs: u64,
+) -> (Arc<AppState>, tempfile::TempDir) {
+    let (state, dir) = stale_running_state(runtime, operation_id, ensure_timeout_secs).await;
+    let claimed = state
+        .userapp_store
+        .get_operation("fenced", operation_id)
+        .await
+        .expect("read claimed")
+        .expect("claimed record");
+    let checkpoint = serde_json::json!({
+        "retained_storage": shared_types::UserAppRetainedStorage {
+            app_id: "fenced".into(),
+            scope: shared_types::UserAppOperationScope::Dev,
+            lifecycle_id: Some(claimed.lifecycle_id.clone()),
+            volumes: vec![AppResourceIdentity {
+                kind: AppResourceKind::PersistentVolumeClaim,
+                name: "rcoder-app-builder-fenced-workspace".into(),
+                uid: "retained-pvc-uid".into(),
+                resource_version: None,
+            }],
+            services: vec![],
+        },
+    });
+    state
+        .userapp_store
+        .advance(&UserAppOperationProgress {
+            app_id: claimed.app_id.clone(),
+            lifecycle_id: claimed.lifecycle_id.clone(),
+            operation_id: claimed.operation_id.clone(),
+            expected_revision: claimed.revision,
+            executor_id: "executor-fenced".into(),
+            state: UserAppOperationState::Running,
+            step: "creation_storage_captured".into(),
+            checkpoint,
+            error_code: None,
+            error_message: None,
+        })
+        .await
+        .expect("capture storage");
+    (state, dir)
+}
+
+/// 创建超时后落入围栏（RecoveryRequired / creation_confirmation_timed_out），
+/// checkpoint 保留已捕获的存储。
+pub(crate) async fn fenced_storage_timeout_state(
+    runtime: Arc<FenceRuntime>,
+    operation_id: &str,
+) -> (Arc<AppState>, tempfile::TempDir) {
+    let (state, dir) = stale_storage_captured_state(runtime, operation_id, 1).await;
+    let captured = state
+        .userapp_store
+        .get_operation("fenced", operation_id)
+        .await
+        .expect("read captured")
+        .expect("captured record");
+    state
+        .userapp_store
+        .advance(&UserAppOperationProgress {
+            app_id: captured.app_id.clone(),
+            lifecycle_id: captured.lifecycle_id.clone(),
+            operation_id: captured.operation_id.clone(),
+            expected_revision: captured.revision,
+            executor_id: captured.executor_id.clone().expect("executor"),
+            state: UserAppOperationState::RecoveryRequired,
+            step: "creation_confirmation_timed_out".into(),
+            checkpoint: captured.checkpoint.clone(),
+            error_code: None,
+            error_message: Some("Builder confirmation deadline exceeded".into()),
+        })
+        .await
+        .expect("timeout fence");
+    (state, dir)
+}
+
 struct PreparedComputeFixture(shared_types::UserAppOperationLeaseReceipt);
 #[async_trait::async_trait]
 impl shared_types::AppOperationLease for PreparedComputeFixture {
@@ -2256,4 +2361,147 @@ async fn unclaimed_fences_without_preflight_and_runtime_evidence_stay_fenced() {
             Some(operation_id.as_str())
         );
     }
+}
+
+/// 独立评审 P1：创建超时后记录带捕获 checkpoint，通用围栏不能只凭"同生命
+/// 周期 builder 还活着"就清槽——原租约仍活跃时必须保持围栏。
+#[tokio::test]
+async fn timed_out_creation_with_live_original_lease_keeps_the_fence() {
+    let (active_state, active_record) =
+        timed_out_captured_fence(UnboundBuilderCreationAuthority::ActiveOriginal).await;
+    reconcile_fenced_ensure(&active_state, &active_record)
+        .await
+        .expect("scan");
+    assert_eq!(
+        settled(&active_state, &active_record.operation_id)
+            .await
+            .state,
+        UserAppOperationState::RecoveryRequired,
+        "an active original lease forbids closing the fence"
+    );
+
+    let (expired_state, expired_record) =
+        timed_out_captured_fence(UnboundBuilderCreationAuthority::ExpiredOriginal {
+            holder: "executor-fenced:op-timeout-captured".into(),
+            receipt: shared_types::UserAppOperationLeaseReceipt::Docker {
+                service_type: ServiceType::UserappBuilder,
+                device: 1,
+                inode: 1,
+                token: "executor-fenced".into(),
+            },
+        })
+        .await;
+    reconcile_fenced_ensure(&expired_state, &expired_record)
+        .await
+        .expect("settle");
+    assert_eq!(
+        settled(&expired_state, &expired_record.operation_id)
+            .await
+            .state,
+        UserAppOperationState::Failed,
+        "an expired original lease plus a live builder closes the fence"
+    );
+}
+
+async fn timed_out_captured_fence(
+    authority: UnboundBuilderCreationAuthority,
+) -> (Arc<AppState>, UserAppOperationRecord) {
+    timed_out_captured_fence_with(runtime_for_authority(authority), None).await
+}
+
+fn runtime_for_authority(authority: UnboundBuilderCreationAuthority) -> Arc<FenceRuntime> {
+    let runtime = FenceRuntime::scenario(None, None);
+    *runtime.builder_workload.lock().expect("lock") = Some("rcoder-app-builder-fenced".into());
+    *runtime.unbound_creation_authority.lock().expect("lock") = Some(authority);
+    runtime
+}
+
+async fn timed_out_captured_fence_with(
+    runtime: Arc<FenceRuntime>,
+    fence_settle_grace_secs: Option<u64>,
+) -> (Arc<AppState>, UserAppOperationRecord) {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = Arc::new(
+        rcoder_storage::userapp_lifecycle::TursoUserAppStore::open_exclusive(
+            &dir.path().join("timeout.db"),
+        )
+        .await
+        .expect("store"),
+    );
+    std::mem::forget(dir);
+    let app = store.ensure_identity("fenced").await.expect("identity");
+    let checkpoint = serde_json::json!({
+        "retained_storage": shared_types::UserAppRetainedStorage {
+            app_id: "fenced".into(),
+            scope: shared_types::UserAppOperationScope::Dev,
+            lifecycle_id: Some(app.lifecycle_id.clone()),
+            volumes: vec![AppResourceIdentity {
+                kind: AppResourceKind::PersistentVolumeClaim,
+                name: "rcoder-app-builder-fenced-workspace".into(),
+                uid: "retained-pvc-uid".into(),
+                resource_version: None,
+            }],
+            services: vec![],
+        },
+    });
+    let (state, _keep) = fence_state_on_store(
+        runtime,
+        UserAppOperationKind::EnsureBuilder,
+        "op-timeout-captured",
+        store,
+        fence_settle_grace_secs,
+        None,
+        TerminalSeed {
+            state: UserAppOperationState::RecoveryRequired,
+            step: "creation_confirmation_timed_out",
+            checkpoint: Some(checkpoint),
+            error_message: Some("Builder confirmation deadline exceeded"),
+        },
+    )
+    .await;
+    let record = settled(&state, "op-timeout-captured").await;
+    (state, record)
+}
+
+/// 独立评审 P1：泛化路径把活体 builder 当收束证据时，必须把原生栅栏
+/// 持有到终态 CAS；Vacant（无栅栏）不得收束。
+#[tokio::test]
+async fn timed_out_creation_without_a_holdable_fence_keeps_the_fence() {
+    let runtime = runtime_for_authority(UnboundBuilderCreationAuthority::ExpiredOriginal {
+        holder: "executor-fenced:op-timeout-vacant".into(),
+        receipt: shared_types::UserAppOperationLeaseReceipt::Docker {
+            service_type: ServiceType::UserappBuilder,
+            device: 1,
+            inode: 1,
+            token: "executor-fenced".into(),
+        },
+    });
+    runtime
+        .compute_handoff_vacant
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (state, record) = timed_out_captured_fence_with(runtime, None).await;
+    reconcile_fenced_ensure(&state, &record)
+        .await
+        .expect("scan");
+    assert_eq!(
+        settled(&state, &record.operation_id).await.state,
+        UserAppOperationState::RecoveryRequired,
+        "a vacant handoff holds no native fence across the CAS"
+    );
+}
+
+/// 独立评审 P1：创建阶段的超龄兜底不得绕过原生权威检查——原租约仍活跃
+/// 时，即使围栏已超过 grace，也必须保持。
+#[tokio::test]
+async fn timed_out_creation_age_fallback_does_not_bypass_authority() {
+    let runtime = runtime_for_authority(UnboundBuilderCreationAuthority::ActiveOriginal);
+    let (state, record) = timed_out_captured_fence_with(runtime, Some(0)).await;
+    reconcile_fenced_ensure(&state, &record)
+        .await
+        .expect("scan");
+    assert_eq!(
+        settled(&state, &record.operation_id).await.state,
+        UserAppOperationState::RecoveryRequired,
+        "age alone must not close a creation fence while the lease is active"
+    );
 }

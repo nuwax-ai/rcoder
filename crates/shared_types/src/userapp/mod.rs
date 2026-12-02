@@ -38,6 +38,8 @@ pub mod builder_control;
 pub mod resource_binding;
 
 pub mod operation_lease;
+#[cfg(test)]
+mod operation_lease_tests;
 pub mod runtime_configuration;
 pub mod runtime_control;
 

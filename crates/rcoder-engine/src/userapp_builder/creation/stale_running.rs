@@ -85,7 +85,7 @@ pub(crate) async fn reconcile_stale_running_creation(
     };
     let observation = match tokio::time::timeout(
         STALE_OBSERVATION_TIMEOUT,
-        observe_stale_creation_evidence(state, &context),
+        observe_stale_creation_evidence(state, &record, &context),
     )
     .await
     {
@@ -110,6 +110,16 @@ pub(crate) async fn reconcile_stale_running_creation(
             return Ok(());
         }
     };
+    // creation_storage_captured 只在物理围栏被持有到 CAS 时收束：Vacant 形态
+    // 没有 guard，原执行者可能在探测与 CAS 之间重新取得租约（独立评审 P1）。
+    if record.step == "creation_storage_captured" && observation.guard.is_none() {
+        tracing::warn!(
+            operation_id = %record.operation_id,
+            app_id = %record.app_id,
+            "Stale Running kept: creation storage settlement requires a held physical fence"
+        );
+        return Ok(());
+    }
     state
         .userapp_store
         .settle_stale_running_builder(&record, &observation.evidence, STALE_AUTHORITY_RELEASE_NOTE)
@@ -149,6 +159,7 @@ struct SettlementObservation {
 /// 权威 + 副作用取证。`Err(reason)` 携带明确的保持原因（未知不当缺席）。
 async fn observe_stale_creation_evidence(
     state: &AppState,
+    record: &UserAppOperationRecord,
     context: &shared_types::UserAppExecutionContext,
 ) -> Result<SettlementObservation> {
     // 原执行权威：免回执地按持久身份发现原生互斥对象（K8s Lease /
@@ -207,15 +218,49 @@ async fn observe_stale_creation_evidence(
         // Keep the original cleanup receipt. K8s renewals change RV, not its
         // UID/token authority, and must not make the next scan fail rebinding.
     } else if let Some(receipt) = &receipt {
-        state
+        match state
             .userapp_store
             .bind_operation_lease(context, receipt)
-            .await?;
+            .await
+        {
+            Ok(()) => {}
+            Err(shared_types::UserAppStoreError::VersionConflict) => {
+                // VersionConflict 本身不足以证明后继撤权（身份、状态、租约族或
+                // 竞争绑定都返回它）。先核实当前 Dev intent 的后继控制确实把本
+                // 操作列入 interrupted_operations，再用恢复专用绑定把回执持久
+                // 下来，交给终态租约扫描器精确清理；否则按原错误上抛。
+                if !successor_interrupted(state, record).await? {
+                    return Err(shared_types::UserAppStoreError::VersionConflict.into());
+                }
+                state
+                    .userapp_store
+                    .bind_recovery_operation_lease(record, receipt)
+                    .await?;
+                tracing::warn!(
+                    operation_id = %context.operation_id,
+                    app_id = %context.app_id,
+                    "Operation lease bound by recovery after a successor control interrupted this operation"
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     let binding = state
         .userapp_store
         .get_operation_lease(&context.app_id, &context.operation_id)
         .await?;
+    // 重新读到的绑定必须仍属于本次观察到的执行与原生身份（并发竞争防护）。
+    if let (Some(binding), Some(observed)) = (&binding, receipt.as_ref())
+        && (binding.context != *context
+            || !crate::userapp_builder::compute_drain_recovery::same_lease_identity(
+                &binding.receipt,
+                observed,
+            ))
+    {
+        return Err(anyhow!(
+            "persisted native authority differs from the observed original"
+        ));
+    }
     let retained = state
         .runtime()
         .prepare_compute_handoff(
@@ -269,4 +314,23 @@ async fn observe_stale_creation_evidence(
         "observed_at_us": chrono::Utc::now().timestamp_micros(),
     });
     Ok(SettlementObservation { evidence, guard })
+}
+
+/// 当前 Dev intent 的后继控制是否已把该操作列入 `interrupted_operations`
+/// （存储层据此撤回旧执行者的写权限）。
+async fn successor_interrupted(state: &AppState, record: &UserAppOperationRecord) -> Result<bool> {
+    let status = state
+        .userapp_store
+        .read_compute_status(
+            &record.app_id,
+            &record.lifecycle_id,
+            shared_types::UserAppOperationScope::Dev,
+        )
+        .await?;
+    Ok(status.operation.is_some_and(|control| {
+        control
+            .interrupted_operations
+            .iter()
+            .any(|id| id == &record.operation_id)
+    }))
 }
