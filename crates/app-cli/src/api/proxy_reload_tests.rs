@@ -406,6 +406,11 @@ async fn dropping_http_handler_does_not_drop_owned_reload_execution() {
     let binary = directory.path().join("delayed-official-basic-fixture");
     std::fs::write(&binary, format!(r#"#!/usr/bin/env python3
 import http.server, json, os, pathlib, sys, time
+# HTTPServer.server_bind 在 bind() 与 listen() 之间做一次 socket.getfqdn()；
+# GitHub 托管的 macOS 15+ runner 上回环地址的这次反向解析会停顿约 35 秒
+# （actions/runner-images#14409）。这里只需要回环地址。
+import socket
+socket.getfqdn = lambda name='': name
 if '-t' in sys.argv: sys.exit(0)
 pathlib.Path({marker}).write_text(str(os.getpid()))
 time.sleep(1)

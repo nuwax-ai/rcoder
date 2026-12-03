@@ -169,6 +169,11 @@ fn fixture(directory: &Path, category: &str) -> std::path::PathBuf {
     let script = format!(
         r#"#!/usr/bin/env python3
 import hashlib, http.server, json, os, pathlib, sys
+# HTTPServer.server_bind 在 bind() 与 listen() 之间做一次 socket.getfqdn()；
+# GitHub 托管的 macOS 15+ runner 上回环地址的这次反向解析会停顿约 35 秒，夹具在用例的
+# 整个预算内都不会监听（actions/runner-images#14409）。这里只需要回环地址。
+import socket
+socket.getfqdn = lambda name='': name
 if '-t' in sys.argv:
     conf = pathlib.Path(sys.argv[sys.argv.index('-c') + 1]).read_text()
     sys.exit(17 if 'reject_fixture_constructor' in conf else 0)

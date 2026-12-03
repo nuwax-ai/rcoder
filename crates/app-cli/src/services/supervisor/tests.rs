@@ -710,10 +710,15 @@ async fn migration_timeout_is_advisory_after_confirmed_tree_cleanup() {
         "service-after-migration-timeout",
     )
     .unwrap();
+    // 不直接用 `python3 -m http.server`：它在 bind() 与 listen() 之间做 socket.getfqdn()，
+    // GitHub 托管的 macOS 15+ runner 上回环地址的这次反向解析停顿约 35 秒。跳过解析后
+    // 仍是同一个 http.server 命令行（端口与 --bind 原样交给它）。
     let argv = vec![
         "python3".into(),
-        "-m".into(),
-        "http.server".into(),
+        "-c".into(),
+        "import runpy, socket; socket.getfqdn = lambda name='': name; \
+         runpy.run_module('http.server', run_name='__main__')"
+            .into(),
         spec.port.to_string(),
         "--bind".into(),
         "127.0.0.1".into(),
