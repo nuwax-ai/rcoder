@@ -773,8 +773,15 @@ impl Default for E2bSandboxConfig {
 // OpenSandbox 兼容沙箱（v1：冷启动；启用需 kubernetes + pg）
 // ============================================================
 
+/// 配置里的密钥对环境变量的引用前缀：`env:NAME` 取环境变量 `NAME` 的值。
+const SECRET_ENV_PREFIX: &str = "env:";
+
 /// 配置里的密钥：照常从配置读入、可以当 `&str` 用，但序列化时被字段上的
 /// `skip_serializing` 省略，`Debug` 输出里也不出现明文。配置对象会整份落盘或进日志。
+///
+/// 值可以写成对环境变量的引用 `env:NAME`：Helm chart 把明文放在 Secret 里、经环境变量注入，
+/// 配置文件（ConfigMap）里只留变量名。引用在加载配置时换成变量的值，见
+/// [`OpensandboxSandboxConfig::resolve_secrets`]。
 #[derive(Clone, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(transparent)]
 pub struct ConfigSecret(String);
@@ -787,6 +794,35 @@ impl ConfigSecret {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// 这一段写的是不是对环境变量的引用；是的话取出变量名。
+    fn env_reference(&self) -> Option<&str> {
+        self.0.strip_prefix(SECRET_ENV_PREFIX)
+    }
+
+    /// 把 `env:NAME` 换成 `lookup(NAME)`。不是引用的原样保留（空串也保留，留不留给后面的校验去报）。
+    /// 变量没设或设成了空串、引用本身写坏了，都返回原因。
+    fn resolve_env(&mut self, lookup: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+        let Some(name) = self.env_reference() else {
+            return Ok(());
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(format!(
+                "\"env:{name}\" is not an environment reference; expected env:NAME with letters, digits and underscores"
+            ));
+        }
+        match lookup(name).filter(|value| !value.is_empty()) {
+            Some(value) => {
+                self.0 = value;
+                Ok(())
+            }
+            None => Err(format!("environment variable {name} is not set or empty")),
+        }
     }
 }
 
@@ -937,6 +973,7 @@ pub struct OpensandboxSandboxConfig {
     /// 真实可拨号的沙箱内端口。18080 不算：它只用于 SDK 初始化，由核心单独签发凭据、本地回 400。
     pub allowed_ports: Vec<i32>,
     /// execd 访问令牌的加密密钥（64 位 hex = 32 字节 AES-256-GCM key）。缺失且 enabled=true 时启动失败。
+    /// 可以写成 `env:NAME`：值取自环境变量 `NAME`（见 [`OpensandboxSandboxConfig::resolve_secrets`]）。
     #[serde(skip_serializing)]
     pub token_key_hex: ConfigSecret,
     /// 代理凭据的签名密钥：`active_credential_key_id` 那把用来签发，全部都可用来校验（轮换时先加新钥再切）。
@@ -966,6 +1003,34 @@ impl Default for OpensandboxSandboxConfig {
             templates: Vec::new(),
             warm_pool: OpensandboxWarmPoolConfig::default(),
         }
+    }
+}
+
+impl OpensandboxSandboxConfig {
+    /// 把三个密钥位置（`token_key_hex`、`credential_keys[].secret`、`api_keys[].secret`）上的
+    /// `env:NAME` 换成 `lookup(NAME)` 的值。直接写明文的不动。
+    ///
+    /// Helm chart 就是这么交付密钥的：config.yml（ConfigMap）里只写变量名，值在 Secret 里、
+    /// 经环境变量注入。引用指不到变量就失败，并点名是哪个字段、哪个变量——不让门面带着
+    /// 空的签名密钥起来，也不在报错里带出任何值。
+    pub fn resolve_secrets(
+        &mut self,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<(), String> {
+        self.token_key_hex
+            .resolve_env(lookup)
+            .map_err(|reason| format!("opensandbox_sandbox.token_key_hex: {reason}"))?;
+        for (index, key) in self.credential_keys.iter_mut().enumerate() {
+            key.secret.resolve_env(lookup).map_err(|reason| {
+                format!("opensandbox_sandbox.credential_keys[{index}]: {reason}")
+            })?;
+        }
+        for (index, key) in self.api_keys.iter_mut().enumerate() {
+            key.secret
+                .resolve_env(lookup)
+                .map_err(|reason| format!("opensandbox_sandbox.api_keys[{index}]: {reason}"))?;
+        }
+        Ok(())
     }
 }
 

@@ -131,6 +131,15 @@ pub fn load_config_with_args(cli_args: CliArgs) -> anyhow::Result<AppConfig> {
         .userapp_storage
         .apply_overrides(|key| std::env::var(key).ok())?;
 
+    // OpenSandbox 的密钥可以写成 env:NAME（Helm chart 把值放在 Secret 里经环境注入）。
+    // 只在启用时解析：没启用的段落里留着引用不影响启动。
+    if config.opensandbox_sandbox.enabled {
+        config
+            .opensandbox_sandbox
+            .resolve_secrets(&|name| std::env::var(name).ok())
+            .map_err(anyhow::Error::msg)?;
+    }
+
     // deploy-host Reach 模式：env 覆盖 config（非法 token fail-fast，对齐
     // userapp_storage 覆盖链语义），随后进程级定模式——必须发生在任何容器
     // 创建之前（Docker 创建后不能补绑端口）；tunnel 占位显式拒绝不虚报
@@ -548,3 +557,7 @@ mod tests {
 #[cfg(test)]
 #[path = "loader/budget_tests.rs"]
 mod budget_tests;
+
+#[cfg(test)]
+#[path = "loader/opensandbox_secret_tests.rs"]
+mod opensandbox_secret_tests;
