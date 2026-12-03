@@ -1775,7 +1775,10 @@ async fn same_second_fresh_observation_cannot_retire_binding_but_controlled_can(
     };
     let id = format!("tie-obs-{}", uuid_suffix());
     let container_name = format!("rcoder-{id}");
-    let t0 = chrono::Utc::now();
+    // 这条规则按 k8s creationTimestamp 的秒级精度判定"同秒"，夹具的时间也截到整秒：
+    // `Utc::now()` 在 Linux 上带纳秒位，而绑定行只存微秒，同一个值落库再读出来会比
+    // 观察值旧不到 1 微秒，带亚秒位的时间戳会让 D 被当成更新的带外换代。
+    let t0 = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0);
     let t_b = t0 + chrono::Duration::hours(1);
     let mk = |physical: &str, workload: &str, created: chrono::DateTime<chrono::Utc>| {
         ContainerBasicInfo {

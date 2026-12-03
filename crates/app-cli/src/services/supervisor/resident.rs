@@ -2133,8 +2133,11 @@ mod tests {
         let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = reservation.local_addr().unwrap().port();
         drop(reservation);
+        // HTTPServer.server_bind 会做 socket.getfqdn()；GitHub 托管的 macOS 15+ runner 上
+        // 回环地址的这次反向解析停顿约 35 秒，服务在用例预算内不会开始监听。夹具只需要
+        // 回环地址，跳过反向解析。
         let mut command = tokio::process::Command::new("python3");
-        command.arg("-u").arg("-c").arg(format!("from http.server import BaseHTTPRequestHandler,HTTPServer\nclass H(BaseHTTPRequestHandler):\n def do_GET(self):\n  self.send_response(200);self.end_headers();self.wfile.write(b'old-proxy-http')\nHTTPServer(('127.0.0.1',{port}),H).serve_forever()\n"));
+        command.arg("-u").arg("-c").arg(format!("from http.server import BaseHTTPRequestHandler,HTTPServer\nimport socket\nsocket.getfqdn=lambda name='': name\nclass H(BaseHTTPRequestHandler):\n def do_GET(self):\n  self.send_response(200);self.end_headers();self.wfile.write(b'old-proxy-http')\nHTTPServer(('127.0.0.1',{port}),H).serve_forever()\n"));
         let child = process_utils::managed_tree::spawn_managed(command).unwrap();
         let pid = child.id().unwrap();
         proxy.child = Some(OwnedChild::Direct(child));
