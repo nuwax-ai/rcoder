@@ -163,7 +163,7 @@ arc-swap = "1.9"
 process-wrap = { version = "10.0.1", features = ["tokio1", "process-group", "job-object"] }
 windows = { version = "0.62", features = ["Win32_System_Threading"] }
 
-url = { version = "2.5", features = ["serde"] }
+url = { version = "2.5.9", features = ["serde"] }
 percent-encoding = "2.3"
 
 # TLS/Crypto
