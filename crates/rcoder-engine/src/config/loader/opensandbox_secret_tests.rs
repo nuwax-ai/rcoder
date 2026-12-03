@@ -122,9 +122,31 @@ fn a_reference_to_an_unset_or_empty_variable_names_the_field_and_the_variable() 
 }
 
 /// 引用本身写坏了（没有变量名、带了非法字符）不是"明文"，按引用报错。
+/// 报错只说清坏在哪一字节，不回显原文：写错的可能是把明文密钥写在了 `env:` 后面。
 #[test]
-fn a_malformed_reference_is_rejected() {
-    for written in ["env:", "env:BAD-NAME", "env:two words", "env:键"] {
+fn a_malformed_reference_is_rejected_without_echoing_it() {
+    let cases = [
+        (
+            "env:",
+            "\"env:\" is followed by no variable name; expected env:NAME",
+        ),
+        (
+            "env:BAD-NAME",
+            "the variable name after \"env:\" has a character that is not an ASCII letter, digit or \
+             underscore at byte 4; expected env:NAME",
+        ),
+        (
+            "env:two words",
+            "the variable name after \"env:\" has a character that is not an ASCII letter, digit or \
+             underscore at byte 4; expected env:NAME",
+        ),
+        (
+            "env:键",
+            "the variable name after \"env:\" has a character that is not an ASCII letter, digit or \
+             underscore at byte 1; expected env:NAME",
+        ),
+    ];
+    for (written, reason) in cases {
         let mut section = OpensandboxSandboxConfig {
             token_key_hex: written.into(),
             ..Default::default()
@@ -134,10 +156,13 @@ fn a_malformed_reference_is_rejected() {
             .unwrap_err();
         assert_eq!(
             error,
-            format!(
-                "opensandbox_sandbox.token_key_hex: \"{written}\" is not an environment reference; \
-                 expected env:NAME with letters, digits and underscores"
-            )
+            format!("opensandbox_sandbox.token_key_hex: {reason}"),
+            "{written:?}"
+        );
+        let echoed = written.trim_start_matches("env:");
+        assert!(
+            echoed.is_empty() || !error.contains(echoed),
+            "报错回显了原文：{error}"
         );
         assert_eq!(
             section.token_key_hex.expose(),
@@ -147,9 +172,50 @@ fn a_malformed_reference_is_rejected() {
     }
 }
 
-/// 在子进程里用真实的加载器加载一份 `enabled` 如此、`token_key_hex: env:<VARIABLE>` 的配置。
-/// `value=None` 表示子进程里没有这个变量。
-fn child(enabled: bool, value: Option<&str>) -> std::process::Output {
+/// 值的首尾带空白（Secret 里常见的尾部换行）不能悄悄用掉：API key 是按原值算哈希的，
+/// 带着换行启动照常成功，调用方却全部 401。按引用报错，不回显值。
+#[test]
+fn a_value_with_surrounding_whitespace_is_rejected_without_echoing_it() {
+    // 值里用一个好认的词（字段名和变量名里都没有它），断言它没进报错
+    for value in [
+        " s3cret",
+        "s3cret ",
+        "s3cret\n",
+        "\ts3cret",
+        "s3cret \n",
+        "\n",
+    ] {
+        let mut section = section_with_env_references();
+        let error = section
+            .resolve_secrets(&environment(&[("TOKEN_KEY", value)]))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "opensandbox_sandbox.token_key_hex: environment variable TOKEN_KEY starts or ends with whitespace",
+            "{value:?}"
+        );
+        assert!(!error.contains("s3cret"), "报错回显了值：{error}");
+        assert_eq!(
+            section.token_key_hex.expose(),
+            "env:TOKEN_KEY",
+            "被拒的值不写进配置"
+        );
+    }
+    // 中间的空白不是问题
+    let mut section = section_with_env_references();
+    section
+        .resolve_secrets(&environment(&[
+            ("TOKEN_KEY", "to ken"),
+            ("SIGNING_KEY", "x"),
+            ("API_KEY", "x"),
+        ]))
+        .unwrap();
+    assert_eq!(section.token_key_hex.expose(), "to ken");
+}
+
+/// 在子进程里用真实的加载器加载一份 `token_key_hex: env:<VARIABLE>` 的配置，按 `mode` 决定段落启不启用、
+/// 变量设成什么（`None` = 子进程里没有这个变量）。
+fn child(mode: &str, enabled: bool, value: Option<&str>) -> std::process::Output {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.yml");
     std::fs::write(
@@ -165,19 +231,10 @@ fn child(enabled: bool, value: Option<&str>) -> std::process::Output {
         .args([
             "--exact",
             "config::loader::opensandbox_secret_tests::opensandbox_secret_loader_child_probe",
-            "--nocapture",
         ])
         .env("RCODER_CONFIG_FILE", path)
         .env_remove("RCODER_DEPLOY_HOST_REACH")
-        .env(
-            MODE,
-            match (enabled, value) {
-                (true, Some("")) => "empty",
-                (true, Some(_)) => "set",
-                (true, None) => "missing",
-                (false, _) => "disabled",
-            },
-        );
+        .env(MODE, mode);
     match value {
         Some(value) => {
             command.env(VARIABLE, value);
@@ -187,6 +244,18 @@ fn child(enabled: bool, value: Option<&str>) -> std::process::Output {
         }
     }
     command.output().unwrap()
+}
+
+/// 子进程必须真的跑了那一条探针并且通过。只看退出码不够：探针改名或挪了位置时 `--exact` 一条都匹配不上，
+/// libtest 照样返回 0。
+fn probe_passed(output: std::process::Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "子进程没有通过探针：exit={:?}\n{stdout}\n{stderr}",
+        output.status.code()
+    );
 }
 
 /// 子进程探针：按 `MODE` 加载配置并核对结果。直接跑（没有 `MODE`）时只核对一条默认契约。
@@ -220,6 +289,19 @@ fn opensandbox_secret_loader_child_probe() {
                 "报错里不带配置里的原文：{message}"
             );
         }
+        "padded" => {
+            let error = loaded.expect_err("值的首尾带空白必须让启动失败");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("opensandbox_sandbox.token_key_hex")
+                    && message.contains("starts or ends with whitespace"),
+                "错误要点名配置字段与原因：{message}"
+            );
+            assert!(
+                !message.contains("token-from-env"),
+                "报错里不带值：{message}"
+            );
+        }
         "disabled" => {
             let config = loaded.expect("没启用的段落不需要变量");
             assert_eq!(
@@ -234,45 +316,26 @@ fn opensandbox_secret_loader_child_probe() {
 
 #[test]
 fn enabled_section_takes_its_secret_from_the_environment() {
-    let output = child(true, Some("token-from-env"));
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    probe_passed(child("set", true, Some("token-from-env")));
 }
 
 #[test]
 fn enabled_section_fails_when_the_variable_is_missing() {
-    let output = child(true, None);
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    probe_passed(child("missing", true, None));
 }
 
 #[test]
 fn enabled_section_fails_when_the_variable_is_empty() {
-    let output = child(true, Some(""));
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    probe_passed(child("empty", true, Some("")));
+}
+
+#[test]
+fn enabled_section_fails_when_the_value_has_surrounding_whitespace() {
+    probe_passed(child("padded", true, Some("token-from-env\n")));
 }
 
 /// 别的进程、CLI 也读同一份配置：没启用的段落里留着引用，不该因为它们没有这些变量而起不来。
 #[test]
 fn disabled_section_keeps_its_references_and_needs_no_variable() {
-    let output = child(false, None);
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    probe_passed(child("disabled", false, None));
 }

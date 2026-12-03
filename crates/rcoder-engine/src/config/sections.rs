@@ -781,7 +781,8 @@ const SECRET_ENV_PREFIX: &str = "env:";
 ///
 /// 值可以写成对环境变量的引用 `env:NAME`：Helm chart 把明文放在 Secret 里、经环境变量注入，
 /// 配置文件（ConfigMap）里只留变量名。引用在加载配置时换成变量的值，见
-/// [`OpensandboxSandboxConfig::resolve_secrets`]。
+/// [`OpensandboxSandboxConfig::resolve_secrets`]——所以启用了这一段的配置，只能在带齐这些环境变量的
+/// 环境里加载（容器内）；在别处拿同一份配置跑管理子命令，会因缺变量被拒。
 #[derive(Clone, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(transparent)]
 pub struct ConfigSecret(String);
@@ -802,21 +803,30 @@ impl ConfigSecret {
     }
 
     /// 把 `env:NAME` 换成 `lookup(NAME)`。不是引用的原样保留（空串也保留，留不留给后面的校验去报）。
-    /// 变量没设或设成了空串、引用本身写坏了，都返回原因。
+    /// 变量没设或设成了空串、值的首尾带空白、引用本身写坏了，都返回原因。原因里只带变量名：
+    /// 写错了的可能是把明文密钥写在了 `env:` 后面，原文不能回显。
     fn resolve_env(&mut self, lookup: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
         let Some(name) = self.env_reference() else {
             return Ok(());
         };
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        if name.is_empty() {
+            return Err("\"env:\" is followed by no variable name; expected env:NAME".to_string());
+        }
+        if let Some(position) = name
+            .bytes()
+            .position(|byte| !(byte.is_ascii_alphanumeric() || byte == b'_'))
         {
             return Err(format!(
-                "\"env:{name}\" is not an environment reference; expected env:NAME with letters, digits and underscores"
+                "the variable name after \"env:\" has a character that is not an ASCII letter, \
+                 digit or underscore at byte {}; expected env:NAME",
+                position + 1
             ));
         }
         match lookup(name).filter(|value| !value.is_empty()) {
+            // API key 是按原值算哈希的：首尾多一个换行，启动照常成功，调用方却全部 401
+            Some(value) if value.trim() != value => Err(format!(
+                "environment variable {name} starts or ends with whitespace"
+            )),
             Some(value) => {
                 self.0 = value;
                 Ok(())
