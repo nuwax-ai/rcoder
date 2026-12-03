@@ -177,7 +177,7 @@ lockmap = "0.2.3"
 imbl = { version = "7.0", features = ["serde"] }
 
 # Kubernetes
-kube = { version = "5.1", features = ["runtime", "client", "kube-runtime", "config", "ws"] }
+kube = { version = "5.2", features = ["runtime", "client", "kube-runtime", "config", "ws"] }
 k8s-openapi = { version = "0.29", features = ["v1_33"] }
 
 
