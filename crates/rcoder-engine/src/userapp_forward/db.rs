@@ -461,7 +461,7 @@ pub(crate) async fn create_database(
         body.database,
         body.owner
     );
-    Ok(HttpResult::success("数据库已创建".to_string()))
+    Ok(HttpResult::success("Database created".to_string()))
 }
 
 #[cfg(test)]
@@ -655,7 +655,11 @@ mod command_diagnostic_tests {
         assert_eq!(detail.task_id.as_deref(), Some("original-database-task"));
         assert_eq!(detail.service_id.as_deref(), Some("postgres"));
         assert!(detail.detail.contains("Database startup has not completed"));
-        assert!(!format!("{detail:?}").contains("private_response_marker"));
+        // 脱敏已移除：诊断结构里的原始文本必须保留。
+        assert!(
+            format!("{detail:?}").contains("private_response_marker"),
+            "diagnostic must keep the original text: {detail:?}"
+        );
         assert!(detail.retryable);
         server.abort();
         drop(server.await);

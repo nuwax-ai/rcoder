@@ -14,6 +14,9 @@ mod observed_expired_tests;
 #[path = "handoff_wire_tests.rs"]
 mod handoff_wire_tests;
 
+#[path = "settlement_fence_wire_tests.rs"]
+mod settlement_fence_wire_tests;
+
 fn runtime_for(client: kube::Client) -> KubernetesRuntime {
     use crate::runtime::kubernetes_runtime::{KubernetesRuntime, KubernetesRuntimeConfig};
     KubernetesRuntime {
@@ -35,6 +38,8 @@ fn runtime_for(client: kube::Client) -> KubernetesRuntime {
         },
         pod_cache: Default::default(),
         subvolume_path_cache: Default::default(),
+        workspace_exists_cache: Default::default(),
+        workspace_provisioned: Default::default(),
         event_publisher: Default::default(),
         event_counters: Arc::new(crate::runtime::k8s_event_publisher::PublisherCounters::default()),
     }

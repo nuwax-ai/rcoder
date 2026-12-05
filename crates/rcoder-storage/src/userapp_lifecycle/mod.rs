@@ -70,4 +70,6 @@ fn storage(error: impl Into<anyhow::Error>) -> shared_types::UserAppStoreError {
 }
 
 #[cfg(all(test, feature = "userapp-turso"))]
+mod fenced_lease_tests;
+#[cfg(all(test, feature = "userapp-turso"))]
 mod tests;

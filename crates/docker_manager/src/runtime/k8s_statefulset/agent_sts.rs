@@ -1,3 +1,6 @@
+use shared_types::ServiceResourceLimits;
+
+use super::agent_resources::{describe_agent_resources, describe_pod_resources};
 use super::*;
 
 impl KubernetesRuntime {
@@ -171,12 +174,17 @@ impl KubernetesRuntime {
     /// - 不存在 → 创建(replicas=期望);
     /// - 存在但 service_type 不匹配(历史重名) → 删旧重建;
     /// - 存在且匹配 → patch replicas 到期望(纠正漂移,如被外部 scale 过;正常 1→1 为 no-op)。
+    ///
+    /// 建出来（创建、删旧重建）的那一刻记一行日志：最终写进 PodSpec 的 requests/limits，连同上限
+    /// 的来路。规格在创建时就定死，事后 pod 重启不变，所以只在这里留痕。
+    /// `resource_limits` 是 `pod_spec` 的 requests/limits 所依据的上限，只为这行日志用。
     pub(crate) async fn ensure_agent_statefulset(
         &self,
         identifier: &str,
         service_type: &ServiceType,
         pod_spec: PodSpec,
         replicas: i32,
+        resource_limits: Option<&ServiceResourceLimits>,
     ) -> ContainerRuntimeResult<()> {
         let sts_name = self.pod_name(identifier, service_type)?;
         let sts_api = self.statefulsets();
@@ -201,8 +209,14 @@ impl KubernetesRuntime {
                         "[K8S-STS] {} exists but service_type mismatch (existing={:?}, requested={:?}); recreating",
                         sts_name, existing_st, service_type
                     );
-                    self.recreate_agent_statefulset(identifier, service_type, pod_spec, replicas)
-                        .await?;
+                    self.recreate_agent_statefulset(
+                        identifier,
+                        service_type,
+                        pod_spec,
+                        replicas,
+                        resource_limits,
+                    )
+                    .await?;
                 } else if desired_ws_claim.is_some() && desired_ws_claim != existing_ws_claim {
                     // workspace 卷漂移（如 builder per-app PVC → 开发共享卷的拓扑变更）:
                     // STS template 不滚动更新, 不重建会与新代码定位分裂数据面（build 读不到源码）。
@@ -210,8 +224,14 @@ impl KubernetesRuntime {
                         "[K8S-STS] {} workspace PVC drift (existing={:?}, desired={:?}); recreating",
                         sts_name, existing_ws_claim, desired_ws_claim
                     );
-                    self.recreate_agent_statefulset(identifier, service_type, pod_spec, replicas)
-                        .await?;
+                    self.recreate_agent_statefulset(
+                        identifier,
+                        service_type,
+                        pod_spec,
+                        replicas,
+                        resource_limits,
+                    )
+                    .await?;
                 } else {
                     // 模板漂移可见化（第三维）：镜像/env/command 等模板内容升级后，
                     // 存量 STS 不会自动更新（STS 模板仅在创建时固化）——对比指纹
@@ -238,12 +258,16 @@ impl KubernetesRuntime {
                 }
             }
             Err(kube::Error::Api(ae)) if ae.code == 404 => {
+                let note = describe_agent_resources(
+                    Some(&pod_spec),
+                    &self.agent_resource_limits_origin(service_type, resource_limits),
+                );
                 let sts =
                     self.build_agent_statefulset(identifier, service_type, pod_spec, replicas)?;
                 match sts_api.create(&PostParams::default(), &sts).await {
                     Ok(_) => info!(
-                        "[K8S-STS] StatefulSet created: {} (replicas={}, type={:?})",
-                        sts_name, replicas, service_type
+                        "[K8S-STS] StatefulSet created: {} (replicas={}, type={:?}) {}",
+                        sts_name, replicas, service_type, note
                     ),
                     Err(kube::Error::Api(ae)) if ae.code == 409 => {
                         // step-D winner 校验（对齐 builder STS）：接管窗口下并发
@@ -258,8 +282,15 @@ impl KubernetesRuntime {
                         self.scale_captured_statefulset(&winner, service_type, replicas)
                             .await?;
                         info!(
-                            "[K8S-STS] StatefulSet adopted from concurrent create (winner validated): {}",
-                            sts_name
+                            "[K8S-STS] StatefulSet adopted from concurrent create (winner validated): {} resources: {}; this request would have created {}",
+                            sts_name,
+                            describe_pod_resources(
+                                winner
+                                    .spec
+                                    .as_ref()
+                                    .and_then(|spec| spec.template.spec.as_ref())
+                            ),
+                            note
                         );
                     }
                     Err(e) => {
@@ -280,6 +311,25 @@ impl KubernetesRuntime {
         Ok(())
     }
 
+    /// 创建流程用的入口：`pod_spec` 是按 `params` 构造的，上限也从同一份 `params` 取，
+    /// 日志里的来路说的就是真正用过的那份
+    pub(crate) async fn ensure_agent_statefulset_for(
+        &self,
+        identifier: &str,
+        service_type: &ServiceType,
+        params: &container_runtime_api::ContainerCreateParams,
+        pod_spec: PodSpec,
+    ) -> ContainerRuntimeResult<()> {
+        self.ensure_agent_statefulset(
+            identifier,
+            service_type,
+            pod_spec,
+            1,
+            params.resource_limits.as_ref(),
+        )
+        .await
+    }
+
     /// 删旧重建 StatefulSet（service_type/卷漂移共用路径; PVC 数据不动）。
     async fn recreate_agent_statefulset(
         &self,
@@ -287,8 +337,13 @@ impl KubernetesRuntime {
         service_type: &ServiceType,
         pod_spec: PodSpec,
         replicas: i32,
+        resource_limits: Option<&ServiceResourceLimits>,
     ) -> ContainerRuntimeResult<()> {
         let sts_name = self.pod_name(identifier, service_type)?;
+        let note = describe_agent_resources(
+            Some(&pod_spec),
+            &self.agent_resource_limits_origin(service_type, resource_limits),
+        );
         self.delete_agent_statefulset(identifier, service_type)
             .await?;
         let sts = self.build_agent_statefulset(identifier, service_type, pod_spec, replicas)?;
@@ -326,7 +381,10 @@ impl KubernetesRuntime {
                 }
             }
         }
-        info!("[K8S-STS] recreated {} (type={:?})", sts_name, service_type);
+        info!(
+            "[K8S-STS] recreated {} (type={:?}) {}",
+            sts_name, service_type, note
+        );
         Ok(())
     }
 

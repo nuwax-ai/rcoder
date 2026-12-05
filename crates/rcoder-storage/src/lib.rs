@@ -46,3 +46,11 @@ pub mod userapp_lifecycle;
 // Custom Page 预览权威注册表（PG 实现；Compose 进程内实现在 preview-coordinator crate）。
 #[cfg(feature = "pg")]
 pub mod preview_lifecycle;
+#[cfg(feature = "pg")]
+pub mod sandbox_store;
+#[cfg(feature = "pg")]
+pub mod warm_pool_ownership;
+
+// OpenSandbox 兼容沙箱的存储（独立的组件与库）。
+#[cfg(feature = "pg")]
+pub mod opensandbox_store;
