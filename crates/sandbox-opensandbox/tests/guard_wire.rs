@@ -14,7 +14,7 @@ use axum::Router;
 use axum::middleware::from_fn_with_state;
 use common::{
     BOOTSTRAP_PORT, CREDENTIAL, Call, EXECD_PORT, EXECD_TOKEN, Echo, FakeCore, KEY, Wire,
-    credential_of, echo_upstream, open, read_within, request, serve, unused_address,
+    credential_of, echo_upstream, open, read_raw_head, read_within, request, serve, unused_address,
 };
 use sandbox_opensandbox::{OpensandboxCore, OpensandboxDeps, data_plane_guard, routes};
 
@@ -342,6 +342,48 @@ async fn paths_outside_the_allowlist_never_reach_the_sandbox() {
         );
     }
     assert!(upstream(&seen).is_empty());
+}
+
+#[tokio::test]
+async fn an_empty_upstream_body_keeps_its_content_length() {
+    // execd 的无返回值接口（interrupt / deleteSession / setPermissions / createDirectories …）回
+    // 空体。官方 JS SDK 的 openapi-fetch 只认 `Content-Length: 0`：空体若被转成 chunked，
+    // 客户端读到终止块之前就去解析 JSON，服务端其实已经执行成功却抛 SyntaxError。
+    let (address, _, seen, _upstream) = app().await;
+    let mut stream = open(
+        address,
+        "DELETE",
+        "/sandboxes/sbx-a/port/44772/command",
+        &[(SECURE, CREDENTIAL)],
+        None,
+    )
+    .await;
+    let (head, after_head) = read_raw_head(&mut stream).await;
+    let mut later = Vec::new();
+    let trailing = read_within(&mut stream, &mut later, Duration::from_millis(300)).await;
+
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        lower.contains("\r\ncontent-type: application/json\r\n"),
+        "{head}"
+    );
+    assert!(lower.contains("\r\ncontent-length: 0\r\n"), "{head}");
+    assert!(
+        !lower.contains("transfer-encoding"),
+        "空体不能变成 chunked：{head}"
+    );
+    assert!(
+        after_head.is_empty() && trailing.is_none(),
+        "Content-Length: 0 之后线上不该有任何字节：{after_head:?} {later:?}"
+    );
+    assert_eq!(
+        (
+            upstream(&seen)[0].method.as_str(),
+            upstream(&seen)[0].path.as_str()
+        ),
+        ("DELETE", "/command")
+    );
 }
 
 #[tokio::test]

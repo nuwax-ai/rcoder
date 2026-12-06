@@ -2,7 +2,7 @@
 
 use super::{DataPlaneSpec, TransportError};
 use axum::body::Body;
-use axum::http::{HeaderName, HeaderValue, Request, StatusCode};
+use axum::http::{HeaderName, HeaderValue, Request, StatusCode, header};
 use axum::response::Response;
 use futures::StreamExt;
 
@@ -79,8 +79,14 @@ impl DataPlaneSpec {
         let status =
             StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         let mut builder = Response::builder().status(status);
+        let mut empty_with_length = false;
         for (name, value) in response.headers().iter() {
             if HOP_BY_HOP.contains(&name.as_str()) {
+                // 上游声明了空响应体时，`Content-Length: 0` 要原样带给客户端：流式转发会把空体变成
+                // chunked，只认 Content-Length 的客户端（openapi-fetch）会把 chunked 空体当成残缺的 JSON。
+                if name.as_str() == "content-length" && value.as_bytes() == b"0" {
+                    empty_with_length = true;
+                }
                 continue;
             }
             if let (Ok(name), Ok(value)) = (
@@ -89,6 +95,12 @@ impl DataPlaneSpec {
             ) {
                 builder = builder.header(name, value);
             }
+        }
+        if empty_with_length {
+            return builder
+                .header(header::CONTENT_LENGTH, "0")
+                .body(Body::empty())
+                .map_err(|_| TransportError::ResponseInvalid);
         }
         let byte_stream = response
             .bytes_stream()

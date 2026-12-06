@@ -1,7 +1,8 @@
 //! 传输层的端到端用例：对真实的本地 TCP 上游转发，不经过任何沙箱或集群。
 //!
-//! HTTP 侧的假上游和客户端都用裸 TCP 写 HTTP/1.1 文本；只有 WebSocket 那组需要真的
-//! 协议升级，所以起一个带 `with_upgrades` 的 hyper 服务，由它去调 `tunnel`。
+//! 假上游和客户端都用裸 TCP 写 HTTP/1.1 文本——响应头怎么定界，只有在套接字上读原始
+//! 字节才看得出来。经过网关的用例起一个 hyper 服务，由它去调 `proxy` / `tunnel`
+//! （WebSocket 那组需要真的协议升级）。
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -10,6 +11,8 @@ use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 use sandbox_transport::{DataPlaneSpec, TransportError};
 use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -103,6 +106,79 @@ fn lower_head(head: &str) -> String {
     head.to_ascii_lowercase()
 }
 
+// ---------------------------------------------------------------- 测试用的网关与假上游
+
+/// 一次数据面转发：`proxy` 或 `tunnel`。
+type Forward = fn(
+    DataPlaneSpec,
+    Request<Body>,
+) -> Pin<Box<dyn Future<Output = Result<Response, TransportError>> + Send>>;
+
+/// 起一个带协议升级的 hyper 服务，所有请求都交给 `forward`。
+async fn serve(
+    spec: DataPlaneSpec,
+    forward: Forward,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let spec = spec.clone();
+            tokio::spawn(async move {
+                let service =
+                    hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
+                        let spec = spec.clone();
+                        async move {
+                            let response: Response = match forward(spec, request.map(Body::new))
+                                .await
+                            {
+                                Ok(response) => response,
+                                Err(error) => {
+                                    (StatusCode::BAD_GATEWAY, format!("forward failed: {error}"))
+                                        .into_response()
+                                }
+                            };
+                            Ok::<_, Infallible>(response)
+                        }
+                    });
+                let _unused = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection_with_upgrades(TokioIo::new(stream), service)
+                .await;
+            });
+        }
+    });
+    (address, server)
+}
+
+/// 假上游只应答一次，然后把连接读到客户端关闭为止。
+async fn reply_once(response: &'static [u8]) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _head = read_head(&mut stream).await;
+        stream.write_all(response).await.unwrap();
+        // 连接保持打开：响应体的边界只能靠 Content-Length / chunked 判定
+        let mut chunk = [0u8; 64];
+        let _unused = stream.read(&mut chunk).await;
+    });
+    target
+}
+
+/// 裸 TCP 发一个请求，读回响应头与其后的原始字节。
+async fn raw_exchange(address: std::net::SocketAddr, request: &[u8]) -> (String, Vec<u8>) {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    let (head, rest) = read_head(&mut stream).await;
+    stream.shutdown().await.unwrap();
+    (head, rest)
+}
+
 // ---------------------------------------------------------------- HTTP
 
 #[tokio::test]
@@ -177,45 +253,107 @@ async fn proxy_reports_a_send_failure_when_the_upstream_refuses() {
     assert!(matches!(error, TransportError::Send(_)), "{error:?}");
 }
 
-// ---------------------------------------------------------------- WebSocket
+#[tokio::test]
+async fn proxy_relays_an_empty_upstream_body_as_content_length_zero() {
+    // execd 的无返回值接口：Go 的 net/http 对空体写的就是 `Content-Length: 0`
+    let target = reply_once(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
+    let (address, server) = serve(spec(target), |spec, request| {
+        Box::pin(async move { spec.proxy(request, "/command").await })
+    })
+    .await;
+    let (head, rest) = raw_exchange(
+        address,
+        b"DELETE /sandboxes/abc123/44772/command HTTP/1.1\r\nHost: gateway\r\n\r\n",
+    )
+    .await;
+    server.abort();
 
-/// 起一个带协议升级的 hyper 服务，所有请求都交给 `tunnel`。
-async fn serve_tunnel(spec: DataPlaneSpec) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let spec = spec.clone();
-            tokio::spawn(async move {
-                let service =
-                    hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
-                        let spec = spec.clone();
-                        async move {
-                            let response: Response =
-                                match spec.tunnel(request.map(Body::new), "/ws").await {
-                                    Ok(response) => response,
-                                    Err(error) => {
-                                        (StatusCode::BAD_GATEWAY, format!("tunnel failed: {error}"))
-                                            .into_response()
-                                    }
-                                };
-                            Ok::<_, Infallible>(response)
-                        }
-                    });
-                let _unused = hyper_util::server::conn::auto::Builder::new(
-                    hyper_util::rt::TokioExecutor::new(),
-                )
-                .serve_connection_with_upgrades(TokioIo::new(stream), service)
-                .await;
-            });
-        }
-    });
-    (address, server)
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    let lower = lower_head(&head);
+    assert!(lower.contains("\ncontent-length: 0\r\n"), "{head}");
+    // 不能变成 chunked 的空体：那要多出终止块，只认 Content-Length 的客户端会把它当成残缺的 JSON
+    assert!(!lower.contains("transfer-encoding"), "{head}");
+    assert!(
+        lower.contains("\ncontent-type: application/json\r\n"),
+        "{head}"
+    );
+    assert!(
+        rest.is_empty(),
+        "Content-Length: 0 之后不该有任何字节：{rest:?}"
+    );
 }
 
+#[tokio::test]
+async fn proxy_still_streams_a_body_that_has_a_length() {
+    // 非空响应体照旧流式转发：不因为有 Content-Length 就等上游读完，定界也还是 chunked
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap().to_string();
+    let upstream = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (head, rest) = read_head(&mut stream).await;
+        let body = read_body(&mut stream, rest, &head).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\n\r\n01234",
+            )
+            .await
+            .unwrap();
+        // 确认信号走另一条连接：客户端读到前一半之后再连进来，这里才写后一半
+        let (_confirm, _) = listener.accept().await.unwrap();
+        stream.write_all(b"56789").await.unwrap();
+        (head, body)
+    });
+    let (address, server) = serve(spec(target.clone()), |spec, request| {
+        Box::pin(async move { spec.proxy(request, "/files/download").await })
+    })
+    .await;
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"GET /sandboxes/abc123/44772/files/download HTTP/1.1\r\nHost: gateway\r\n\r\n")
+        .await
+        .unwrap();
+    let budget = std::time::Duration::from_secs(20);
+    let (head, mut seen) = tokio::time::timeout(budget, read_head(&mut stream))
+        .await
+        .expect("代理应在上游写完后一半之前回响应头");
+    let lower = lower_head(&head);
+    assert!(lower.contains("\ntransfer-encoding: chunked\r\n"), "{head}");
+    assert!(!lower.contains("\ncontent-length:"), "{head}");
+    let mut chunk = [0u8; 256];
+    while !seen.ends_with(b"5\r\n01234\r\n") {
+        let read = tokio::time::timeout(budget, stream.read(&mut chunk))
+            .await
+            .expect("第一块应在上游写完后一半之前到达")
+            .unwrap();
+        assert!(read > 0, "响应体在第一块到达之前关闭了");
+        seen.extend_from_slice(&chunk[..read]);
+    }
+    assert!(
+        !seen.windows(5).any(|window| window == b"56789"),
+        "后一半不该在上游写出之前到达：{seen:?}"
+    );
+    let _confirm = TcpStream::connect(&target).await.unwrap();
+    while !seen.ends_with(b"0\r\n\r\n") {
+        let read = stream.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "响应体在终止块之前关闭了");
+        seen.extend_from_slice(&chunk[..read]);
+    }
+    stream.shutdown().await.unwrap();
+    let (upstream_head, body) = upstream.await.unwrap();
+    server.abort();
+
+    assert!(
+        upstream_head.starts_with("GET /files/download HTTP/1.1\r\n"),
+        "{upstream_head}"
+    );
+    assert!(body.is_empty());
+    assert_eq!(seen, b"5\r\n01234\r\n5\r\n56789\r\n0\r\n\r\n");
+}
+
+// ---------------------------------------------------------------- WebSocket
 /// 裸 TCP 的 WebSocket 客户端。握手应答之后的第一帧可能和响应头落在同一次 read 里，
 /// 所以头区之后读到的字节要留着，不能丢。
 struct Client {
@@ -275,7 +413,10 @@ async fn tunnel_relays_the_upstream_handshake_and_then_passes_bytes_both_ways() 
         head
     });
 
-    let (address, server) = serve_tunnel(spec(target)).await;
+    let (address, server) = serve(spec(target), |spec, request| {
+        Box::pin(async move { spec.tunnel(request, "/ws").await })
+    })
+    .await;
     let (head, mut client) = open_tunnel(address).await;
     assert!(
         head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
@@ -338,20 +479,6 @@ fn upgrade_request() -> Request<Body> {
         .header("X-Access-Token", "client-side-token")
         .body(Body::empty())
         .unwrap()
-}
-
-async fn reply_once(response: &'static [u8]) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let target = listener.local_addr().unwrap().to_string();
-    tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let _handshake = read_head(&mut stream).await;
-        stream.write_all(response).await.unwrap();
-        // 连接保持打开：响应体的边界只能靠 Content-Length / chunked 判定
-        let mut chunk = [0u8; 64];
-        let _unused = stream.read(&mut chunk).await;
-    });
-    target
 }
 
 #[tokio::test]

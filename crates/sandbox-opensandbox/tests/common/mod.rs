@@ -653,8 +653,8 @@ async fn read_response(reader: &mut Reader, head_only: bool) -> Wire {
     }
 }
 
-/// 假 execd：把收到的请求回显成 JSON。两处例外：`/ready` 回 418；`/metrics/watch` 分两块回，
-/// 中间隔 600 毫秒。
+/// 假 execd：把收到的请求回显成 JSON。三处例外：`/ready` 回 418；`/metrics/watch` 分两块回，
+/// 中间隔 600 毫秒；`DELETE /command` 与 `DELETE /session/*` 回空体（无返回值接口的形状）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Echo {
     pub method: String,
@@ -704,12 +704,19 @@ pub async fn echo_upstream() -> (&'static str, u16, Arc<Mutex<Vec<Echo>>>) {
                             body: String::from_utf8_lossy(&bytes).into_owned(),
                         };
                         let is_stream = echo.path.starts_with("/metrics/watch");
+                        let is_void = echo.method == "DELETE"
+                            && (echo.path == "/command" || echo.path.starts_with("/session/"));
                         recorder.lock().expect("echo lock").push(echo.clone());
                         let response = if is_stream {
                             Response::builder()
                                 .status(200)
                                 .header("content-type", "text/event-stream")
                                 .body(boxed(Ticks::default()))
+                        } else if is_void {
+                            Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(boxed(Full::new(Bytes::new())))
                         } else {
                             let status = if echo.path == "/ready" {
                                 StatusCode::IM_A_TEAPOT
@@ -792,6 +799,25 @@ pub async fn read_within(
             Some(read)
         }
         _ => None,
+    }
+}
+
+/// 读到响应头结束，返回头区文本与其后已读到的字节（不定界响应体）：给要看响应头怎么写的用例用。
+pub async fn read_raw_head(stream: &mut TcpStream) -> (String, Vec<u8>) {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(at) = find(&buffer, b"\r\n\r\n") {
+            let head =
+                String::from_utf8(buffer[..at + 4].to_vec()).expect("response head is utf-8");
+            return (head, buffer.split_off(at + 4));
+        }
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .expect("gateway keeps the connection until the response head is sent");
+        assert!(read > 0, "connection closed before the response head ended");
+        buffer.extend_from_slice(&chunk[..read]);
     }
 }
 

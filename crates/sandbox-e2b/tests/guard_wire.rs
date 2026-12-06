@@ -19,6 +19,7 @@ use sandbox_e2b::{SandboxCore, SandboxDeps, data_plane_guard};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tower::ServiceExt;
 
 // Connection: close 让反代客户端读完响应就关连接，假上游随即返回。
@@ -392,6 +393,56 @@ async fn an_upstream_that_refuses_the_connection_is_502() {
             shared_types::error_codes::ERR_E2B_DATA_PLANE_UNREACHABLE,
             "en-US"
         )
+    );
+}
+
+/// envd 的"无返回值"接口回空体 + `Content-Length: 0`。E2B 的 JS SDK 与 OpenSandbox 的一样走
+/// openapi-fetch：空体若被转成 chunked，客户端读到终止块之前就去解析 JSON 而报错。
+const EMPTY: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+#[tokio::test]
+async fn an_empty_upstream_body_keeps_its_content_length_on_the_wire() {
+    let (ip, port, upstream) = http_upstream(EMPTY).await;
+    let core = Arc::new(FakeCore {
+        pod_ip: Some(ip),
+        ..FakeCore::new()
+    });
+    let address = serve(app(deps(core, vec![port as i32]))).await;
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "DELETE /sandboxes/sbx1/{port}/files HTTP/1.1\r\nHost: gateway\r\n\
+                 X-Access-Token: {TOKEN}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (head, rest) = read_head(&mut stream).await;
+    stream.shutdown().await.unwrap();
+
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        lower.contains("\r\ncontent-type: application/json\r\n"),
+        "{head}"
+    );
+    assert!(lower.contains("\r\ncontent-length: 0\r\n"), "{head}");
+    assert!(
+        !lower.contains("transfer-encoding"),
+        "空体不能变成 chunked：{head}"
+    );
+    assert!(
+        rest.is_empty(),
+        "Content-Length: 0 之后线上不该有任何字节：{rest:?}"
+    );
+    assert!(
+        upstream
+            .await
+            .unwrap()
+            .starts_with("DELETE /files HTTP/1.1\r\n"),
+        "路径路由只剥掉路由前缀"
     );
 }
 
