@@ -193,7 +193,8 @@ mod tests {
             .lines()
             .filter_map(|line| {
                 let line = line.trim_end();
-                if line.is_empty() || line.starts_with('#') {
+                let content = line.trim_start();
+                if content.is_empty() || content.starts_with('#') {
                     return None;
                 }
                 assert!(
