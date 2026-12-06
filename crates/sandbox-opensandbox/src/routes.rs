@@ -16,6 +16,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use shared_types::sandbox::{API_KEY_HEADER, OpensandboxControl, OpensandboxDataPlane, codes};
+use utoipa::ToSchema;
 
 use crate::diagnostics as diag;
 use crate::error::{core_error, error};
@@ -107,8 +108,27 @@ async fn openapi_document() -> Response {
     Json(crate::openapi::document()).into_response()
 }
 
+/// 上游 `/health` 的应答。
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct HealthWire {
+    /// 恒为 `healthy`：进程在应答就算活着，不检查核心与集群。
+    pub status: &'static str,
+}
+
+#[utoipa::path(
+    get,
+    path = "/health",
+    tag = "opensandbox-sandbox",
+    operation_id = "opensandbox_health",
+    responses((status = 200, description = "进程在应答。不检查核心与集群，不代表能建出沙箱。", body = HealthWire)),
+)]
+/// 存活探针，与上游同款：不做任何检查。
+pub async fn health() -> Json<HealthWire> {
+    Json(HealthWire { status: "healthy" })
+}
+
 /// 控制面路由：`/v1/…` 全部挂在同一鉴权中间件之后，其余路径落到 `not_supported`；
-/// `/openapi.json` 在鉴权之外。
+/// `/openapi.json` 与 `/health` 在鉴权之外。
 pub fn routes(deps: OpensandboxDeps) -> Router {
     let control = Router::new()
         .route(
@@ -153,5 +173,6 @@ pub fn routes(deps: OpensandboxDeps) -> Router {
         .with_state(deps);
     Router::new()
         .route("/openapi.json", get(openapi_document))
+        .route("/health", get(health))
         .merge(control)
 }

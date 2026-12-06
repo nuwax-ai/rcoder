@@ -1030,6 +1030,30 @@ async fn the_openapi_document_is_served_without_authentication() {
     assert!(core.calls().is_empty(), "取文档不碰核心");
 }
 
+/// 上游的 `/health` 免鉴权：存活探针，不做任何检查。
+#[tokio::test]
+async fn health_answers_without_authentication_and_without_touching_the_core() {
+    let (address, core) = app().await;
+    for headers in [vec![], vec![("OPEN-SANDBOX-API-KEY", "definitely-wrong")]] {
+        let wire = request(address, "GET", "/health", &headers, None).await;
+        assert_eq!(wire.status, 200, "{}", wire.body);
+        assert_eq!(wire.header("content-type"), Some("application/json"));
+        assert_eq!(
+            wire.json(),
+            json!({"status": "healthy"}),
+            "应答体只有 status 一个字段"
+        );
+    }
+    // GET 路由自动带 HEAD（Starlette 的行为）
+    let head = request(address, "HEAD", "/health", &[], None).await;
+    assert_eq!(head.status, 200, "{}", head.body);
+    assert!(head.body.is_empty(), "HEAD 没有应答体");
+    // 其余免鉴权之外的路径照旧要 key
+    let version = request(address, "GET", "/version", &[], None).await;
+    assert_error(&version, 401, "MISSING_API_KEY");
+    assert!(core.calls().is_empty(), "探活不碰核心");
+}
+
 #[tokio::test]
 async fn a_request_id_is_echoed_back() {
     let (address, _) = app().await;

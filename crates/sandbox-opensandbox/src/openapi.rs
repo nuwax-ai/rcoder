@@ -9,6 +9,7 @@ use utoipa::OpenApi;
 
 use crate::error::{ErrorBody, ValidationBody};
 use crate::handlers::RenewRequestBody;
+use crate::routes::HealthWire;
 use crate::wire::{
     CreateResponseWire, CreateSandboxBody, DiagnosticContentWire, DiagnosticContextWire,
     EndpointWire, ListResponseWire, PlatformWire, RenewResponseWire, SandboxWire,
@@ -17,6 +18,7 @@ use crate::wire::{
 #[derive(OpenApi)]
 #[openapi(
     paths(
+        crate::routes::health,
         crate::handlers::create_sandbox,
         crate::handlers::list_sandboxes,
         crate::handlers::get_sandbox,
@@ -34,6 +36,7 @@ use crate::wire::{
         CreateResponseWire,
         PlatformWire,
         SandboxWire,
+        HealthWire,
         ListResponseWire,
         RenewRequestBody,
         RenewResponseWire,
@@ -95,6 +98,7 @@ mod tests {
             operations(),
             vec![
                 ("DELETE", "/v1/sandboxes/{sandbox_id}".to_string()),
+                ("GET", "/health".to_string()),
                 ("GET", "/v1/sandboxes".to_string()),
                 ("GET", "/v1/sandboxes/{sandbox_id}".to_string()),
                 (
@@ -128,6 +132,10 @@ mod tests {
     fn every_operation_takes_the_api_key_header_and_names_its_error_codes() {
         let document = document();
         for (path, item) in &document.paths.paths {
+            // 存活探针免鉴权（上游同款），其余接口都要 key
+            if path == "/health" {
+                continue;
+            }
             for operation in [&item.get, &item.post, &item.delete, &item.patch]
                 .into_iter()
                 .flatten()
