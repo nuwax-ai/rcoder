@@ -208,6 +208,10 @@ grpc.status.vnc_not_ready: "VNC 服務尚未就緒（啟動中或啟動失敗）
 grpc.status.vnc_backend_not_ready: "noVNC 代理就緒，但 Xvnc 後端（5900）無回應 — 後端可能卡死或已崩潰"
 
 
+# Agent Management 轉發層 (P0-4)
+error.project_not_found: "專案不存在或已停止"
+error.agent_runner_unavailable: "Agent Runner 容器不可用"
+
 # UserApp workspace 就緒性（dev/start、build 受理前置校驗）
 error.workspace_empty: "應用工作區為空：尚未建立或匯入專案"
 error.workspace_no_services: "應用工作區無可用服務：manifest 缺失、損壞或所有專案已停用"
