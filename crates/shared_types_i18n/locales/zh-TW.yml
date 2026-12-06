@@ -73,6 +73,13 @@ error.internal_server_error: "內部伺服器錯誤"
 # 代理服務
 error.proxy_disabled: "代理服務未啟用"
 error.proxy_service_unavailable: "代理服務無法使用"
+error.userapp_builder_running: "UserApp dev 計算容器正在執行；業務服務狀態請單獨查詢"
+error.userapp_builder_rebuilt: "UserApp dev 容器已使用原工作區重建"
+error.userapp_builder_ready: "Userapp dev 容器已就緒（虛擬終端/檔案服務經反向代理）"
+error.userapp_prod_requested: "UserApp prod 計算資源已請求執行；業務服務狀態請單獨查詢"
+error.userapp_prod_precreated: "Userapp 生產容器已預建立（應用未部署，PG/終端服務可用）"
+error.db_password_reset: "密碼已重設"
+error.db_created: "資料庫已建立"
 
 # 工作階段相關
 error.session_not_found: "工作階段不存在或已完成"
@@ -95,6 +102,7 @@ error.undefined: "未定義的錯誤碼"
 error.user_id_required: "user_id 不能為空"
 error.project_id_required: "project_id 不能為空"
 error.session_id_required: "session_id 不能為空"
+error.user_id_or_project_id_required: "user_id 或 project_id 不能為空"
 
 # Docker 相關
 error.docker_manager_failed: "取得 DockerManager 失敗"
@@ -136,6 +144,12 @@ error.agent_process_exit_code: "Agent 處理序異常結束，結束碼: {}"
 error.session_cancelled: "工作階段已取消"
 error.cancel_response_timeout: "取消後等待回應逾時"
 error.agent_init_timeout: "智慧體初始化逾時，請重試（過多的MCP可能導致逾時）。如果持續失敗請重啟智慧體電腦（點選PC端右上圖示展開後，在[...]裡點選重啟智慧體電腦）"
+# 初始化逾時錯誤裡附帶的啟動預檢結論。狀態詞是技術結論，排查提示只寫在伺服器日誌裡。
+error.agent_init_timeout_precheck: "啟動預檢：模型介面=%{model}，inotify=%{inotify}。"
+precheck.ok: "正常"
+precheck.failed: "失敗（%{reason}）"
+precheck.pending: "未完成"
+precheck.skipped: "已略過"
 error.session_cancelled_timeout: "使用者取消任務（Agent 回應逾時）"
 
 # 權限審批
@@ -194,6 +208,10 @@ grpc.status.vnc_port_unreachable: "VNC 標記存在，但 noVNC 埠 6080 無法�
 grpc.status.vnc_not_ready: "VNC 服務尚未就緒（啟動中或啟動失敗）"
 grpc.status.vnc_backend_not_ready: "noVNC 代理就緒，但 Xvnc 後端（5900）無回應 — 後端可能卡死或已崩潰"
 
+
+# Agent Management 轉發層 (P0-4)
+error.project_not_found: "專案不存在或已停止"
+error.agent_runner_unavailable: "Agent Runner 容器不可用"
 
 # UserApp workspace 就緒性（dev/start、build 受理前置校驗）
 error.workspace_empty: "應用工作區為空：尚未建立或匯入專案"
@@ -277,6 +295,7 @@ userapp_error_page.provisioning.message: "應用的開發環境正在準備執�
 # Ordinary Computer ownership conflict
 error.computer_owner_conflict: "目前專案的計算資源歸屬與請求身分不一致，訊息未傳送。"
 hint.computer_owner_conflict: "請聯絡管理員核對專案歸屬與請求身分，修正後再傳送；不要自動重試。"
+error.computer_restart_owner_conflict: "目前專案的計算資源歸屬與請求身分不一致，未重新啟動 agent。"
 error.computer_owner_user_mismatch: "目前會話關聯的執行帳號與本次請求不一致，訊息未傳送。"
 error.computer_owner_pod_mismatch: "目前會話關聯的執行個體與本次請求不一致，訊息未傳送。"
 error.computer_owner_service_family_mismatch: "目前會話的服務類型與本次請求不一致，訊息未傳送。"
@@ -285,3 +304,38 @@ hint.container_workload_replaced: "同名容器被外部重建且持久綁定仍
 hint.computer_owner_user_mismatch: "請聯絡管理員核對會話關聯的執行帳號與本次請求帳號，修正後再傳送；不要自動重試。"
 hint.computer_owner_pod_mismatch: "請聯絡管理員核對會話關聯的執行個體與本次請求個體，修正後再傳送；不要自動重試。"
 hint.computer_owner_service_family_mismatch: "請聯絡管理員核對會話服務類型與本次請求類型，修正後再傳送；不要自動重試。"
+
+# Generic conflict
+error.conflict: "請求與目前狀態衝突"
+
+# Agent 管理（安裝、解除安裝、檢查）
+error.agent_mgmt_not_found: "Agent 不存在"
+error.agent_mgmt_already_installed: "Agent 已安裝"
+error.agent_mgmt_invalid_manifest: "Agent manifest 無效"
+error.agent_mgmt_checksum_mismatch: "下載檔案的 checksum 與指定值不一致"
+error.agent_mgmt_archive_bomb: "壓縮檔解壓縮後大小超限"
+error.agent_mgmt_path_traversal: "壓縮檔包含路徑穿越項目"
+error.agent_mgmt_command_timeout: "命令執行逾時"
+error.agent_mgmt_install_failed: "Agent 安裝失敗"
+error.agent_mgmt_uninstall_failed: "Agent 解除安裝失敗"
+error.agent_mgmt_check_failed: "Agent 健康檢查失敗"
+error.agent_mgmt_binary_too_large: "二進位檔超過大小上限"
+error.agent_mgmt_unsupported_type: "不支援的安裝類型"
+error.agent_mgmt_builtin_protected: "內建 Agent 受保護，不能解除安裝"
+error.agent_mgmt_stream_truncated: "串流上傳在傳輸途中中斷"
+error.agent_mgmt_disk_full: "磁碟空間不足"
+error.agent_mgmt_permission_denied: "權限不足：無法寫入安裝目錄"
+error.agent_mgmt_unknown_agent: "未知的 agent_id"
+error.agent_mgmt_invalid_chunk: "上傳區塊格式無效"
+error.agent_mgmt_platform_not_found: "沒有適用於目前平台的安裝包"
+error.agent_mgmt_invalid_version: "Agent 版本格式無效"
+
+# 應用管理與通用失敗
+error.not_found: "資源不存在"
+error.app_not_found: "應用不存在"
+error.app_already_exists: "應用已存在"
+error.invalid_state: "目前狀態不允許該操作"
+error.operation_not_supported: "不支援該操作"
+error.file_not_found: "檔案不存在"
+error.image_pull_failed: "鏡像拉取失敗"
+error.resource_exhausted: "叢集資源不足"

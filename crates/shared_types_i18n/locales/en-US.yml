@@ -73,6 +73,13 @@ error.internal_server_error: "Internal server error"
 # Proxy
 error.proxy_disabled: "Proxy service is disabled"
 error.proxy_service_unavailable: "Proxy service unavailable"
+error.userapp_builder_running: "UserApp dev compute container is running; query business service status separately"
+error.userapp_builder_rebuilt: "UserApp dev container rebuilt with its original workspace"
+error.userapp_builder_ready: "UserApp dev container is ready (terminal/file services via reverse proxy)"
+error.userapp_prod_requested: "UserApp prod compute has been requested; query business service status separately"
+error.userapp_prod_precreated: "UserApp prod container pre-created (app not deployed; PG/terminal available)"
+error.db_password_reset: "Password reset successfully"
+error.db_created: "Database created"
 
 # Session
 error.session_not_found: "Session not found or completed"
@@ -95,6 +102,7 @@ error.undefined: "Undefined error code"
 error.user_id_required: "user_id is required"
 error.project_id_required: "project_id is required"
 error.session_id_required: "session_id is required"
+error.user_id_or_project_id_required: "user_id or project_id is required"
 
 # Docker related
 error.docker_manager_failed: "Failed to get DockerManager"
@@ -136,6 +144,12 @@ error.agent_process_exit_code: "Agent process exited abnormally with exit code: 
 error.session_cancelled: "Session cancelled"
 error.cancel_response_timeout: "Response timeout after cancellation"
 error.agent_init_timeout: "Agent initialization timed out, please retry. Too many MCPs may cause timeout. If this persists, restart the agent computer (click the icon in the upper right corner of PC, then click [...] and select Restart Agent Computer)"
+# Startup precheck attached to the init-timeout error. States are technical; troubleshooting hints stay in server logs.
+error.agent_init_timeout_precheck: "Startup precheck: model endpoint %{model}, inotify %{inotify}."
+precheck.ok: "ok"
+precheck.failed: "failed (%{reason})"
+precheck.pending: "not finished"
+precheck.skipped: "skipped"
 error.session_cancelled_timeout: "Session cancelled (Agent response timeout)"
 
 # Permission
@@ -281,6 +295,7 @@ userapp_error_page.provisioning.message: "The development environment for this a
 # Ordinary Computer ownership conflict
 error.computer_owner_conflict: "The project compute ownership does not match this request. No message was sent."
 hint.computer_owner_conflict: "Ask an administrator to check the project ownership and request identity before sending again. Do not retry automatically."
+error.computer_restart_owner_conflict: "The project compute ownership does not match this request. The agent was not restarted."
 error.computer_owner_user_mismatch: "The runtime account linked to this conversation does not match this request. No message was sent."
 error.computer_owner_pod_mismatch: "The runtime instance linked to this conversation does not match this request. No message was sent."
 error.computer_owner_service_family_mismatch: "The service type linked to this conversation does not match this request. No message was sent."
@@ -289,3 +304,38 @@ hint.container_workload_replaced: "The same-name container was rebuilt externall
 hint.computer_owner_user_mismatch: "Ask an administrator to check the conversation runtime account against the request account before sending again. Do not retry automatically."
 hint.computer_owner_pod_mismatch: "Ask an administrator to check the conversation runtime instance against the request instance before sending again. Do not retry automatically."
 hint.computer_owner_service_family_mismatch: "Ask an administrator to check the conversation service type against the request type before sending again. Do not retry automatically."
+
+# Generic conflict
+error.conflict: "Request conflicts with the current state"
+
+# Agent management (install, uninstall, check)
+error.agent_mgmt_not_found: "Agent not found"
+error.agent_mgmt_already_installed: "Agent already installed"
+error.agent_mgmt_invalid_manifest: "Invalid agent manifest"
+error.agent_mgmt_checksum_mismatch: "Checksum mismatch"
+error.agent_mgmt_archive_bomb: "Archive too large (possible zip bomb)"
+error.agent_mgmt_path_traversal: "Archive contains path traversal entries"
+error.agent_mgmt_command_timeout: "Command execution timeout"
+error.agent_mgmt_install_failed: "Agent installation failed"
+error.agent_mgmt_uninstall_failed: "Agent uninstallation failed"
+error.agent_mgmt_check_failed: "Agent health check failed"
+error.agent_mgmt_binary_too_large: "Binary file exceeds size limit"
+error.agent_mgmt_unsupported_type: "Unsupported install type"
+error.agent_mgmt_builtin_protected: "Builtin agent is protected from uninstallation"
+error.agent_mgmt_stream_truncated: "Upload stream truncated"
+error.agent_mgmt_disk_full: "Insufficient disk space"
+error.agent_mgmt_permission_denied: "Permission denied"
+error.agent_mgmt_unknown_agent: "Unknown agent_id"
+error.agent_mgmt_invalid_chunk: "Invalid upload chunk"
+error.agent_mgmt_platform_not_found: "No agent package for the current platform"
+error.agent_mgmt_invalid_version: "Invalid agent version"
+
+# Application management and generic failures
+error.not_found: "Resource not found"
+error.app_not_found: "Application not found"
+error.app_already_exists: "Application already exists"
+error.invalid_state: "Operation not allowed in current state"
+error.operation_not_supported: "Operation not supported"
+error.file_not_found: "File not found"
+error.image_pull_failed: "Image pull failed"
+error.resource_exhausted: "Cluster resources exhausted"

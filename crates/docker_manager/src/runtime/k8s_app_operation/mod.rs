@@ -36,6 +36,8 @@ use shared_types::{AppOperationLease, ServiceType};
 
 mod compute;
 mod helpers;
+#[cfg(test)]
+mod holder_generation_tests;
 mod lease;
 mod observation;
 mod ops;

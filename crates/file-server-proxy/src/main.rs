@@ -490,6 +490,9 @@ async fn run() {
         // 独立形态（npm/Electron）无预览协调器（rcoder 主进程装配），恒关；
         // rcoder 嵌入形态由 config.yml 渲染该开关。
         coordinated_dev_lifecycle: false,
+        // computer 域交给 Rust 的规则照旧（独立形态没有"容器里的 TS"一说）。
+        computer_domain_requires_rust: true,
+        ..FileServerProxyConfig::default()
     });
     match file_server_proxy::try_start().await {
         Ok(address) => {

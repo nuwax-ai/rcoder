@@ -10,6 +10,12 @@ pub const USERAPP_PATH_PREFIX: &str = "/api/v1/userapp";
 /// 60000（对外入口）与 60001（TS 内部端口）的单一事实源见 shared_types。
 pub use shared_types::{AGENT_FILE_SERVER_PORT, NUWAX_FILE_SERVER_INTERNAL_PORT};
 
+/// 等上游响应头的默认上限（秒）——`upstream_response_timeout_secs` 的缺省值。
+pub const DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS: u64 = 300;
+
+/// 响应体流空闲的默认上限（秒）——`response_body_idle_secs` 的缺省值。
+pub const DEFAULT_RESPONSE_BODY_IDLE_SECS: u64 = 120;
+
 /// 分流代理配置（config.yml 顶层 `file_server_proxy:` 段 / agent_runner env 构造）。
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FileServerProxyConfig {
@@ -49,6 +55,24 @@ pub struct FileServerProxyConfig {
     /// 同源配置渲染）。默认 false=分流行为与历史完全一致。
     #[serde(default)]
     pub coordinated_dev_lifecycle: bool,
+    /// ts_first 下，带 computer 域 `x-service-type` 的请求是否交给 Rust。**默认 true**：
+    /// rcoder 主 pod 的 TS 读不到 agent 容器里的 per-agent 卷，这类请求必须进 rcoder
+    /// 的转发层。agent 容器形态设为 false——容器里的 TS 就在自己那块卷上，这类请求
+    /// 按"其余 → TS"走。旧 config.yml 无此字段 → true。
+    #[serde(default = "default_computer_domain_requires_rust")]
+    pub computer_domain_requires_rust: bool,
+    /// 等上游响应头的上限（秒）：从请求发出到收到上游响应头，**含请求体上传与上游
+    /// 处理时间**；到点本次请求以 502 `file-server upstream timeout` 收尾。
+    /// 默认 300。转发的接口里 `execute-command` / `install-project` 的 handler 自身
+    /// 允许跑到 `DEV_COMMAND_TIMEOUT_SECS`（默认 600 秒），超出本上限就会被掐断——
+    /// 调大的两条通道：config.yml 同名字段，或 env `FILE_SERVER_UPSTREAM_TIMEOUT_SECS`
+    /// （三种形态都认，`init` 时统一施加，env 优先）。旧 config.yml 无此字段 → 300。
+    #[serde(default = "default_upstream_response_timeout_secs")]
+    pub upstream_response_timeout_secs: u64,
+    /// 响应体流空闲上限（秒）：响应体相邻两个字节之间的最大间隔（SSE 豁免）；到点
+    /// 本次响应以 `TimedOut` 结束。默认 120；env `FILE_SERVER_RESPONSE_IDLE_SECS` 同上。
+    #[serde(default = "default_response_body_idle_secs")]
+    pub response_body_idle_secs: u64,
 }
 
 impl std::fmt::Debug for FileServerProxyConfig {
@@ -66,6 +90,15 @@ impl std::fmt::Debug for FileServerProxyConfig {
             )
             .field("public_bind_declared", &self.public_bind_declared)
             .field("coordinated_dev_lifecycle", &self.coordinated_dev_lifecycle)
+            .field(
+                "computer_domain_requires_rust",
+                &self.computer_domain_requires_rust,
+            )
+            .field(
+                "upstream_response_timeout_secs",
+                &self.upstream_response_timeout_secs,
+            )
+            .field("response_body_idle_secs", &self.response_body_idle_secs)
             .finish()
     }
 }
@@ -76,6 +109,48 @@ fn default_listen_host() -> String {
 
 fn default_public_bind_declared() -> bool {
     true
+}
+
+fn default_computer_domain_requires_rust() -> bool {
+    true
+}
+
+fn default_upstream_response_timeout_secs() -> u64 {
+    DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS
+}
+
+fn default_response_body_idle_secs() -> u64 {
+    DEFAULT_RESPONSE_BODY_IDLE_SECS
+}
+
+/// 解析秒数 env 值：合法的正整数返回 `Some`；缺省、空白、非数字、0 都返回 `None`
+/// （0 不是"关闭超时"——上游超时为 0 时每个请求立即 502，空闲预算为 0 时响应体
+/// 在第一帧 Pending 就被终止）。
+fn parse_timeout_secs(raw: Option<&str>) -> Option<u64> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+}
+
+/// 超时上限的 env 覆盖规则（纯函数，env 值由调用方传入）：未设保持 `configured`；
+/// 合法正整数覆盖；显式设了非法值（非数字、0、非 UTF-8）保持 `configured` 并留痕。
+fn resolve_timeout_secs(name: &str, configured: u64, raw: Option<std::ffi::OsString>) -> u64 {
+    let Some(raw) = raw else {
+        return configured;
+    };
+    let Some(text) = raw.to_str() else {
+        tracing::warn!("invalid {name} (not valid UTF-8), keeping {configured}");
+        return configured;
+    };
+    match parse_timeout_secs(Some(text)) {
+        Some(secs) => secs,
+        None if text.trim().is_empty() => configured,
+        None => {
+            tracing::warn!("invalid {name}={text:?}, keeping {configured}");
+            configured
+        }
+    }
 }
 
 impl Default for FileServerProxyConfig {
@@ -92,6 +167,9 @@ impl Default for FileServerProxyConfig {
             auth_token: None,
             public_bind_declared: default_public_bind_declared(),
             coordinated_dev_lifecycle: false,
+            computer_domain_requires_rust: default_computer_domain_requires_rust(),
+            upstream_response_timeout_secs: default_upstream_response_timeout_secs(),
+            response_body_idle_secs: default_response_body_idle_secs(),
         }
     }
 }
@@ -169,6 +247,15 @@ fn is_userapp_path(path: &str) -> bool {
 /// [`shared_types::is_userapp_service_type_value`]）。
 fn is_userapp_service_type(header_value: Option<&str>) -> bool {
     header_value.is_some_and(shared_types::is_userapp_service_type_value)
+}
+
+/// computer 域判定的 header 判据：`x-service-type` 值为 `computer-agent-runner` /
+/// `computer-normal-project`（归一后比较，单一事实源
+/// [`shared_types::is_computer_domain_service_type_value`]）。这个判据本身只回答
+/// "是不是 computer 域"；要不要因此进 Rust 由
+/// [`FileServerProxyConfig::computer_domain_requires_rust`] 决定。
+fn is_computer_domain_service_type(header_value: Option<&str>) -> bool {
+    header_value.is_some_and(shared_types::is_computer_domain_service_type_value)
 }
 
 /// dev 生命周期精确端点集合（`/api/build/*` 下由预览协调器收口的子集；
@@ -266,9 +353,51 @@ impl FileServerProxyConfig {
         Ok(())
     }
 
+    /// 两个超时上限的 env 覆盖，三种部署形态共用（`init` 时统一施加，与令牌同一条通道）：
+    /// `FILE_SERVER_UPSTREAM_TIMEOUT_SECS` / `FILE_SERVER_RESPONSE_IDLE_SECS`。
+    /// 未设保持配置里的值；合法正整数覆盖；非法值保持原值并留痕（见 [`resolve_timeout_secs`]）。
+    pub fn apply_timeout_env(&mut self) {
+        self.upstream_response_timeout_secs = resolve_timeout_secs(
+            "FILE_SERVER_UPSTREAM_TIMEOUT_SECS",
+            self.upstream_response_timeout_secs,
+            std::env::var_os("FILE_SERVER_UPSTREAM_TIMEOUT_SECS"),
+        );
+        self.response_body_idle_secs = resolve_timeout_secs(
+            "FILE_SERVER_RESPONSE_IDLE_SECS",
+            self.response_body_idle_secs,
+            std::env::var_os("FILE_SERVER_RESPONSE_IDLE_SECS"),
+        );
+    }
+
+    /// 两个超时上限都必须大于 0。config.yml 能写出 0（env 通道不会）：上游超时为 0 时
+    /// 每个请求立即 502，空闲预算为 0 时响应体在第一帧 Pending 就被终止——这种配置
+    /// 在启动时拒绝，不让它变成一串查不出原因的 502。
+    pub fn validate_timeouts(&self) -> Result<(), String> {
+        if self.upstream_response_timeout_secs == 0 {
+            return Err(
+                "file-server proxy upstream_response_timeout_secs must be greater than zero \
+                 (0 would time out every request; omit the field for the default)"
+                    .into(),
+            );
+        }
+        if self.response_body_idle_secs == 0 {
+            return Err(
+                "file-server proxy response_body_idle_secs must be greater than zero \
+                 (0 would cut every streaming response; omit the field for the default)"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     /// 分流规则纯函数（按 [`RoutePolicy`] 分派）：
-    /// - [`RoutePolicy::TsFirst`]：`/api/v1/userapp*` 前缀或
-    ///   `x-service-type: userapp` header（任一命中）→ Rust 上游，其余 → TS 上游
+    /// - [`RoutePolicy::TsFirst`]：`/api/v1/userapp*` 前缀、`x-service-type: userapp`
+    ///   header → Rust 上游，其余 → TS 上游。另有一条只在
+    ///   [`Self::computer_domain_requires_rust`] 为 true 时生效的规则：computer 域
+    ///   `x-service-type`（`computer-agent-runner` / `computer-normal-project`）→ Rust。
+    ///   rcoder 主 pod 需要它：per-agent RBD 下用户工作区只在 agent 容器里，主 pod 的
+    ///   TS 读不到，这些请求必须进 rcoder 的转发层（[RBD 用户]→容器 / [共享用户]→本地
+    ///   共享卷）。agent 容器里不成立：TS 就在自己那块卷上，交给它服务
     /// - [`RoutePolicy::AllRust`]：一律 Rust 上游
     /// - [`RoutePolicy::AllTs`]：一律 TS 上游
     ///
@@ -281,7 +410,10 @@ impl FileServerProxyConfig {
         }
         let to_rust = match self.policy {
             RoutePolicy::TsFirst => {
-                is_userapp_path(path) || is_userapp_service_type(service_type_header)
+                is_userapp_path(path)
+                    || is_userapp_service_type(service_type_header)
+                    || (self.computer_domain_requires_rust
+                        && is_computer_domain_service_type(service_type_header))
             }
             RoutePolicy::AllRust => true,
             RoutePolicy::AllTs => false,
@@ -389,6 +521,212 @@ mod coordinated_dev_tests {
                 "{path} must stay on ts when coordination disabled"
             );
         }
+    }
+
+    /// rcoder 主 pod 形态：computer 域（Java 下发的容器运行时类型）在 ts_first 下进 Rust 上游，
+    /// 转发层必须可见——per-agent RBD 的用户工作区只在 agent 容器里，主 pod 的 TS 读不到。
+    #[test]
+    fn ts_first_routes_computer_domain_service_type_to_rust() {
+        let ts_first = config(RoutePolicy::TsFirst, false);
+        for (path, header) in [
+            ("/api/computer/get-file-list", "computer-agent-runner"),
+            ("/api/computer/files-update", "computer-normal-project"),
+            ("/api/git/commit", "taskAgent"),
+            ("/api/computer/static/6/c1/f.txt", "normalProject"),
+        ] {
+            assert!(
+                matches!(
+                    ts_first.upstream_port_for(path, Some(header)),
+                    Upstream::Rust(_)
+                ),
+                "{path} + x-service-type={header} must route to rust"
+            );
+        }
+        // userApp / pageApp / 无 header 仍走 TS（存量域不变）
+        for (path, header) in [
+            ("/api/project/list", Some("pageApp")),
+            ("/api/project/list", Some("web-agent-runner")),
+            ("/api/project/list", None),
+        ] {
+            assert!(
+                matches!(ts_first.upstream_port_for(path, header), Upstream::Ts(_)),
+                "{path} + header={header:?} must stay on ts"
+            );
+        }
+    }
+
+    /// agent 容器形态（`computer_domain_requires_rust = false`）：rcoder 把 RBD 用户的文件
+    /// 请求转发到容器 :60000，由这里的代理按请求分流——computer 域和 git 交给 TS，
+    /// 带 userApp 标记的仍交给 Rust。
+    #[test]
+    fn computer_domain_requests_go_to_ts_when_the_form_does_not_require_rust() {
+        let container = FileServerProxyConfig {
+            computer_domain_requires_rust: false,
+            ..config(RoutePolicy::TsFirst, false)
+        };
+        for (path, header) in [
+            ("/api/computer/get-file-list", "computer-agent-runner"),
+            ("/api/computer/files-update", "computer-normal-project"),
+            ("/api/git/commit", "taskAgent"),
+            ("/api/computer/static/6/c1/f.txt", "normalProject"),
+        ] {
+            assert!(
+                matches!(
+                    container.upstream_port_for(path, Some(header)),
+                    Upstream::Ts(_)
+                ),
+                "{path} + x-service-type={header} must route to ts in the agent container"
+            );
+        }
+        for (path, header) in [
+            ("/api/v1/userapp/dev/list", None),
+            ("/api/project/list", Some("userapp")),
+        ] {
+            assert!(
+                matches!(container.upstream_port_for(path, header), Upstream::Rust(_)),
+                "{path} + header={header:?} must still route to rust"
+            );
+        }
+    }
+
+    #[test]
+    fn the_switch_only_matters_for_ts_first() {
+        for (policy, to_rust) in [(RoutePolicy::AllRust, true), (RoutePolicy::AllTs, false)] {
+            let container = FileServerProxyConfig {
+                computer_domain_requires_rust: false,
+                ..config(policy, false)
+            };
+            assert_eq!(
+                matches!(
+                    container.upstream_port_for(
+                        "/api/computer/get-file-list",
+                        Some("computer-agent-runner")
+                    ),
+                    Upstream::Rust(_)
+                ),
+                to_rust,
+                "{policy:?} ignores the switch"
+            );
+        }
+    }
+
+    /// 加这个字段之前写下的 config.yml 没有它：读出来必须是 true，主 pod 的分流不变。
+    #[test]
+    fn a_config_without_the_field_keeps_computer_domain_on_rust() {
+        let parsed: FileServerProxyConfig = serde_json::from_str(
+            r#"{"listen_port":60000,"rust_upstream_port":8086,"ts_upstream_port":60001,"policy":"ts_first"}"#,
+        )
+        .expect("a config written before the switch existed still parses");
+        assert!(parsed.computer_domain_requires_rust);
+        assert!(matches!(
+            parsed.upstream_port_for("/api/computer/get-file-list", Some("computer-agent-runner")),
+            Upstream::Rust(_)
+        ));
+        assert!(FileServerProxyConfig::default().computer_domain_requires_rust);
+    }
+}
+
+/// 两个超时上限的契约：config.yml 不写这两个字段时缺省值与旧行为一致（300 / 120），
+/// 显式值要能读进来（主 pod config.yml 与容器 env 是同一份契约）。
+#[cfg(test)]
+mod timeout_configuration_tests {
+    use super::*;
+
+    #[test]
+    fn timeouts_default_to_the_documented_values() {
+        let parsed: FileServerProxyConfig = serde_json::from_str(
+            r#"{"listen_port":60000,"rust_upstream_port":8086,"ts_upstream_port":60001,"policy":"ts_first"}"#,
+        )
+        .expect("a config written before the timeouts existed still parses");
+        assert_eq!(
+            parsed.upstream_response_timeout_secs,
+            DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            parsed.response_body_idle_secs,
+            DEFAULT_RESPONSE_BODY_IDLE_SECS
+        );
+        assert_eq!(
+            FileServerProxyConfig::default().upstream_response_timeout_secs,
+            DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            FileServerProxyConfig::default().response_body_idle_secs,
+            DEFAULT_RESPONSE_BODY_IDLE_SECS
+        );
+    }
+
+    #[test]
+    fn explicit_timeout_values_are_honoured() {
+        let parsed: FileServerProxyConfig = serde_json::from_str(
+            r#"{"listen_port":60000,"rust_upstream_port":8086,"ts_upstream_port":60001,
+                "policy":"all_rust","upstream_response_timeout_secs":1800,
+                "response_body_idle_secs":600}"#,
+        )
+        .expect("explicit timeout values parse");
+        assert_eq!(parsed.upstream_response_timeout_secs, 1800);
+        assert_eq!(parsed.response_body_idle_secs, 600);
+    }
+
+    /// env 覆盖规则（env 值由调用方传入）：未设与空白保持原值，合法正整数覆盖，
+    /// 非法与 0 保持原值——0 不是"关闭超时"，那会让每个请求立即失败。
+    #[test]
+    fn timeout_env_values_override_only_when_valid() {
+        for (environment, expected) in [
+            (None, 300),
+            (Some(""), 300),
+            (Some("   "), 300),
+            (Some(" 1800 "), 1800),
+            (Some("1"), 1),
+            (Some("0"), 300),
+            (Some("abc"), 300),
+            (Some("-1"), 300),
+            (Some("1e3"), 300),
+            (Some("99999999999999999999999"), 300),
+        ] {
+            assert_eq!(
+                resolve_timeout_secs(
+                    "FILE_SERVER_UPSTREAM_TIMEOUT_SECS",
+                    300,
+                    environment.map(std::ffi::OsString::from),
+                ),
+                expected,
+                "env={environment:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_timeout_env_keeps_the_configured_value() {
+        use std::os::unix::ffi::OsStringExt;
+        assert_eq!(
+            resolve_timeout_secs(
+                "FILE_SERVER_UPSTREAM_TIMEOUT_SECS",
+                300,
+                Some(std::ffi::OsString::from_vec(vec![0xff, 0xfe])),
+            ),
+            300
+        );
+    }
+
+    /// 0 在 config.yml 里写得出来，启动前必须被拒：上游超时为 0 每个请求立即 502，
+    /// 空闲预算为 0 响应体在第一帧 Pending 就被终止。
+    #[test]
+    fn zero_timeouts_are_rejected_before_start() {
+        let mut config = FileServerProxyConfig::default();
+        config.validate_timeouts().expect("defaults are positive");
+
+        config.upstream_response_timeout_secs = 0;
+        let error = config
+            .validate_timeouts()
+            .expect_err("zero upstream timeout");
+        assert!(error.contains("upstream_response_timeout_secs"), "{error}");
+
+        config.upstream_response_timeout_secs = DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS;
+        config.response_body_idle_secs = 0;
+        let error = config.validate_timeouts().expect_err("zero idle budget");
+        assert!(error.contains("response_body_idle_secs"), "{error}");
     }
 }
 

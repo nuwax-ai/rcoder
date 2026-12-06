@@ -134,6 +134,26 @@ pub fn parse_accept_language(accept_language: Option<&str>) -> &'static str {
     }
 }
 
+/// 像文案键的字面量：带点的全小写标识符（`error.xxx`、`hint.xxx`），或裸的 `success`。
+#[cfg(test)]
+pub(crate) fn looks_like_message_key(literal: &str) -> bool {
+    literal == "success"
+        || (literal.starts_with(|c: char| c.is_ascii_lowercase())
+            && literal.contains('.')
+            && literal
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.'))
+}
+
+/// 这门语言自己的条目，而且非空。`t()` 缺条目时回英文或裸键，空条目回空串，这几种在这里都算没有。
+#[cfg(test)]
+pub(crate) fn catalog_has_entry(locale: &str, key: &str) -> bool {
+    matches!(
+        crate::_rust_i18n_backend().translate(locale, key),
+        Some(text) if !text.is_empty()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +204,84 @@ mod tests {
         assert_eq!(miss, "error.definitely_missing_key_xyz");
         let miss_zh = t("error.definitely_missing_key_xyz", "zh-CN");
         assert_eq!(miss_zh, "error.definitely_missing_key_xyz");
+    }
+
+    /// 语言文件的顶层键。三份文件都是平铺的 `key: "文案"`，这里只认这一种写法：
+    /// 出现缩进的续行或嵌套时当场失败，那种写法要先扩这个函数。
+    fn catalog_keys(source: &str) -> Vec<&str> {
+        source
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim_end();
+                let content = line.trim_start();
+                if content.is_empty() || content.starts_with('#') {
+                    return None;
+                }
+                assert!(
+                    !line.starts_with([' ', '\t']),
+                    "locale files must stay flat, indented line: {line:?}"
+                );
+                let (key, _) = line
+                    .split_once(':')
+                    .unwrap_or_else(|| panic!("locale file line is not `key: value`: {line:?}"));
+                Some(key)
+            })
+            .collect()
+    }
+
+    /// 三份语言文件的键集合必须相同。`t()` 在某个语言缺条目时走 en-US 兜底，回的是一段
+    /// 非空的英文——"文案非空""不是裸 key"这类断言拦不住缺条目：缺条目的语言不报错，用户直接看到英文。
+    #[test]
+    fn every_catalog_carries_the_same_keys() {
+        let catalogs = [
+            ("en-US", include_str!("../locales/en-US.yml")),
+            ("zh-CN", include_str!("../locales/zh-CN.yml")),
+            ("zh-TW", include_str!("../locales/zh-TW.yml")),
+        ]
+        .map(|(locale, source)| (locale, catalog_keys(source)));
+
+        let mut covered: Vec<&str> = catalogs.iter().map(|(locale, _)| *locale).collect();
+        let mut supported = SUPPORTED_LOCALES.to_vec();
+        covered.sort_unstable();
+        supported.sort_unstable();
+        assert_eq!(
+            covered, supported,
+            "every supported locale needs its catalog file listed here"
+        );
+
+        // 取出来的每个键都是 rust-i18n 在这门语言里自己的非空条目（不走兜底）：取键取错、
+        // 文件里写了嵌套、带引号的键或空值，在这里暴露，不会被"集合相同"蒙过去
+        for (locale, keys) in &catalogs {
+            for key in keys {
+                assert!(
+                    catalog_has_entry(locale, key),
+                    "{locale} catalog has no non-empty entry for {key:?}"
+                );
+                // 形状规则要认得每一个键，不然按字面量形状扫源码的用例会扫漏它
+                assert!(
+                    looks_like_message_key(key),
+                    "{key:?} in {locale} is not recognised as a message key"
+                );
+            }
+        }
+
+        let (reference_locale, reference) = &catalogs[0];
+        for (locale, keys) in &catalogs[1..] {
+            let missing: Vec<&str> = reference
+                .iter()
+                .filter(|key| !keys.contains(key))
+                .copied()
+                .collect();
+            let extra: Vec<&str> = keys
+                .iter()
+                .filter(|key| !reference.contains(key))
+                .copied()
+                .collect();
+            assert!(
+                missing.is_empty() && extra.is_empty(),
+                "{locale} vs {reference_locale}: missing {missing:?}, extra {extra:?}"
+            );
+        }
     }
 
     #[test]

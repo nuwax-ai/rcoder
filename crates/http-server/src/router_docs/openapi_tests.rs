@@ -708,6 +708,81 @@ fn primary_userapp_paths_are_fully_handled_by_route_tables() {
     }
 }
 
+/// computer/git 路由与 per-agent RBD 转发清单双向闭包：file-server 文档里每条
+/// `/api/computer`、`/api/git` 路径都要登记进 `COMPUTER_PASS_THROUGH_PATHS`
+/// （漏登记 = RBD 用户的请求留在本地），转发清单每条都要是已注册路由，且它的每个
+/// 方法都要过得了文件入口白名单——转发经容器 :60000 分流代理，`all_rust` 下由它把关。
+/// 清单曾把 `fs/roots` 等四条写成连字符，与路由对不上，没有守卫所以没人发现。
+#[test]
+fn computer_and_git_routes_close_over_the_rbd_forward_table() {
+    use crate::computer_forward::{COMPUTER_PASS_THROUGH_PATHS, is_pass_through_path};
+    use shared_types::file_entry_policy;
+    use std::collections::BTreeMap;
+
+    // OpenAPI 的尾部通配段写作 `{rest}`，axum 路由与转发清单写作 `{*rest}`
+    fn canonical(path: &str) -> String {
+        path.replace("{*", "{")
+    }
+
+    // 把路由模板实例化，入口白名单按具体路径判定
+    fn instantiate(template: &str) -> String {
+        template
+            .split('/')
+            .map(|segment| {
+                if segment.starts_with("{*") {
+                    "a/b.txt"
+                } else if segment.starts_with('{') {
+                    "sample"
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    let document = file_server_document();
+    let mut registered: BTreeMap<&str, &utoipa::openapi::PathItem> = document
+        .paths
+        .paths
+        .iter()
+        .filter(|(path, _)| path.starts_with("/api/computer/") || path.starts_with("/api/git/"))
+        .map(|(path, item)| (path.as_str(), item))
+        .collect();
+    assert!(
+        !registered.is_empty(),
+        "file-server document lists no computer/git routes"
+    );
+
+    for entry in COMPUTER_PASS_THROUGH_PATHS {
+        let document_path = registered
+            .keys()
+            .copied()
+            .find(|path| canonical(path) == canonical(entry))
+            .unwrap_or_else(|| panic!("forward entry is not a registered route: {entry}"));
+        assert!(
+            is_pass_through_path(entry),
+            "forward entry does not match itself: {entry}"
+        );
+        for (method, _operation) in operations_of(registered[document_path]) {
+            let method = axum::http::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+                .expect("documented methods are valid HTTP methods");
+            assert!(
+                file_entry_policy::allows(&method, &instantiate(entry)),
+                "forwarded route is rejected by the file entry: {} {}",
+                method,
+                entry
+            );
+        }
+        registered.remove(document_path);
+    }
+    let unlisted: Vec<&str> = registered.keys().copied().collect();
+    assert!(
+        unlisted.is_empty(),
+        "registered computer/git route is missing from the forward table: {unlisted:?}"
+    );
+}
+
 #[test]
 fn primary_log_contract_uses_stage_facade_and_file_server_keeps_dev_targets() {
     let primary = primary_document();
@@ -887,21 +962,26 @@ async fn swagger_ui_serves_both_documents() {
 }
 
 /// Scalar 文档页 HTTP 层验证：两个页面均实际提供服务，spec 内嵌于
-/// HTML（含各文档语义锚点路径）。与 SwaggerUi 同 Router merge 构造
-/// 即验证 `/api/docs/{*rest}` 通配与 `/api/docs/scalar` static 共存
-/// 不冲突（冲突会在 merge 时 panic）。
+/// HTML（含各文档语义锚点路径），UI JS 指向编译期内嵌 bundle 的同源
+/// 路由（零 CDN 外链，离线可用），静态资产路由实际可达。与 SwaggerUi
+/// 同 Router merge 构造即验证 `/api/docs/{*rest}` 通配与 `/api/docs/scalar`
+/// static 共存不冲突（冲突会在 merge 时 panic）。
 #[tokio::test]
 async fn scalar_docs_serve_both_documents() {
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
+    let js_path = format!(
+        "/api/docs/scalar/assets/scalar-api-reference-{}.js",
+        scalar_assets::SCALAR_ASSET_VERSION
+    );
     let app = Router::new()
         .merge(create_swagger_ui())
         .merge(create_scalar_docs());
     for (path, needle) in [
-        // 主文档页：Scalar 引导脚本 + spec 锚点（应用管理 + userApp）
-        ("/api/docs/scalar", "@scalar/api-reference"),
+        // 主文档页：本地 bundle 引导脚本 + spec 锚点（应用管理 + userApp）
+        ("/api/docs/scalar", js_path.as_str()),
         ("/api/docs/scalar", "/api/v1/userapp"),
         ("/api/docs/scalar", "/api/v1/userapp/dev/start"),
         // file-server 页：全量文档锚点
@@ -916,6 +996,27 @@ async fn scalar_docs_serve_both_documents() {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains(needle), "{path} 响应缺少 {needle}");
+        if path == "/api/docs/scalar" {
+            // 资源引用必须零外链：spec JSON 内的业务 URL（servers/contact/文档
+            // 示例等）不受此约束，只禁页面加载的资源来源。
+            assert!(!text.contains("cdn.jsdelivr"), "页面不得从 CDN 加载资源");
+            assert!(
+                !text.contains("<script src=\"http"),
+                "页面不得加载外网脚本: {text}"
+            );
+        }
+    }
+    // 内嵌资产路由：bundle 与字体实际可达
+    for path in [
+        js_path.as_str(),
+        "/api/docs/scalar/assets/fonts/inter-latin.woff2",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "GET {path} 非 200");
     }
     // Swagger UI 原有路由不受 Scalar 挂载影响（static 优先不改变通配兜底）
     let response = app
@@ -1059,7 +1160,7 @@ fn pod_endpoints_fields_are_documented() {
             }
         }
     }
-    // 请求体 DTO（POST 四兄弟）的 schema 字段（$ref 字段如 resource_limits 跳过）
+    // 请求体 DTO（POST 五个接口）的 schema 字段（$ref 字段如 resource_limits 跳过）
     for (name, schema) in &document
         .components
         .as_ref()
@@ -1068,7 +1169,11 @@ fn pod_endpoints_fields_are_documented() {
     {
         if !matches!(
             name.as_str(),
-            "EnsurePodRequest" | "KeepalivePodRequest" | "RestartPodRequest" | "StopPodRequest"
+            "EnsurePodRequest"
+                | "KeepalivePodRequest"
+                | "RestartPodRequest"
+                | "StopPodRequest"
+                | "RestartAllPodsRequest"
         ) {
             continue;
         }
@@ -1324,4 +1429,31 @@ fn computer_agent_restart_path_documents_resume_contract() {
         serde_json::to_string(props).unwrap().contains("可恢复会话"),
         "resumed_session_id must explain its None semantics"
     );
+}
+
+#[test]
+fn overview_params_are_complete() {
+    let doc = ApiDoc::openapi();
+    let item = doc.paths.paths.get("/computer/pod/overview").expect("path");
+    let params: Vec<String> = item
+        .get
+        .as_ref()
+        .and_then(|g| g.parameters.as_ref())
+        .map(|ps| ps.iter().map(|p| inline(p).name.clone()).collect())
+        .unwrap_or_default();
+    for want in [
+        "search",
+        "events_limit",
+        "service_type",
+        "user_id",
+        "app_id",
+        "project_id",
+        "include_sidecars",
+        "limit",
+    ] {
+        assert!(
+            params.iter().any(|p| p == want),
+            "缺少参数 {want}: {params:?}"
+        );
+    }
 }

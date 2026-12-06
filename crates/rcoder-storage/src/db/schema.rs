@@ -14,20 +14,50 @@ pub(crate) enum Backend {
     Postgres,
     Turso,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Component {
-    Userapp,
-    Project,
-    Preview,
-}
-impl Component {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Userapp => "userapp",
-            Self::Project => "project",
-            Self::Preview => "preview",
+/// Component 枚举的单一数据源：变体列表只在此处定义一次，
+/// `name()`/`from_name()`/`ALL` 全部由宏自动生成——新增变体只加一行，
+/// 漏配映射是编译错误（match 非穷举），而非运行时 bail。
+macro_rules! define_components {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        pub(crate) enum Component {
+            $($variant),+
         }
-    }
+        impl Component {
+            /// 全部变体（迭代/测试用；仅测试消费，非测试构建允许未使用）。
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub(crate) const ALL: &'static [Component] = &[$(Component::$variant),+];
+            fn name(self) -> &'static str {
+                match self {
+                    $(Component::$variant => $name),+
+                }
+            }
+            fn from_name(name: &str) -> Result<Self> {
+                match name {
+                    $($name => Ok(Component::$variant)),+,
+                    other => bail!("unknown database schema component: {other}"),
+                }
+            }
+        }
+    };
+}
+
+define_components! {
+    Userapp => "userapp",
+    Project => "project",
+    Preview => "preview",
+    // 已下线的 E2B 兼容沙箱。读写这些表的代码已经删除，但启用过它的库里还留着这一行的 ledger
+    // 和表：校验按"这个库里记录了哪些组件"来，不认识的组件会让启动直接被拒。
+    // 所以继续认识它，DDL 也必须逐字节不变（校验和记在库里）；生产代码不再启用它。
+    // 以后要清掉它，账本行和它的表得一起清：校验是双向的，只删表报"缺表"，只删这一行报"多出没人认领的表"，
+    // 两种都会让启动被拒。
+    Sandbox => "sandbox",
+    // OpenSandbox 门面：表在独立的数据库里（D3），主库里不会有它的 ledger 行。
+    // 仍然要认识它：校验按"这个库里记录了哪些组件"来，不认识的组件会让启动被拒。
+    Opensandbox => "opensandbox",
+}
+
+impl Component {
     fn ddl(self, backend: Backend) -> Result<&'static str> {
         match (self, backend) {
             (Self::Userapp, Backend::Postgres) => {
@@ -41,6 +71,12 @@ impl Component {
             }
             (Self::Preview, Backend::Postgres) => {
                 Ok(include_str!("../../schema/preview-pg-v1.sql"))
+            }
+            (Self::Sandbox, Backend::Postgres) => {
+                Ok(include_str!("../../schema/sandbox-pg-v1.sql"))
+            }
+            (Self::Opensandbox, Backend::Postgres) => {
+                Ok(include_str!("../../schema/opensandbox-pg-v1.sql"))
             }
             _ => bail!("requested database component is unsupported by this backend"),
         }
@@ -73,6 +109,8 @@ fn latest_version(component: Component) -> i64 {
         Component::Userapp => 4,
         Component::Project => 2,
         Component::Preview => 1,
+        Component::Sandbox => 1,
+        Component::Opensandbox => 1,
     }
 }
 fn migration_name(component: Component, version: i64) -> &'static str {
@@ -249,12 +287,7 @@ async fn initialize_component(
         let [name, version, migration_name, checksum, fingerprint] = row.as_slice() else {
             bail!("invalid migration ledger shape");
         };
-        let known = match name.as_str() {
-            "userapp" => Component::Userapp,
-            "project" => Component::Project,
-            "preview" => Component::Preview,
-            _ => bail!("unknown database schema component"),
-        };
+        let known = Component::from_name(name)?;
         let version: i64 = version.parse().context("invalid schema version")?;
         let ddl = migration_ddl(known, backend, version)?;
         ensure!(
@@ -393,4 +426,34 @@ async fn catalog_fingerprint(
         }
     }
     Ok(digest(&bytes))
+}
+
+#[cfg(test)]
+mod component_tests {
+    use super::{Backend, Component};
+
+    /// 所有变体 name↔from_name 往返一致。新增变体忘了加映射会在此测试失败
+    /// （不是完美的编译时检查，但比运行时 bail 好得多）。
+    #[test]
+    fn component_names_round_trip() {
+        for &component in Component::ALL {
+            let name = component.name();
+            assert_eq!(
+                Component::from_name(name).unwrap(),
+                component,
+                "name() 产出 \"{name}\" 但 from_name 无法解析回去"
+            );
+        }
+    }
+
+    /// 已下线的 E2B 沙箱基线：启用过它的库把这份 DDL 的校验和记在了 ledger 里。改动这个文件
+    /// （哪怕只是一行注释）会让那些库上的 rcoder 以"checksum differs"拒绝启动。
+    #[test]
+    fn the_retired_sandbox_baseline_is_frozen() {
+        let ddl = Component::Sandbox.ddl(Backend::Postgres).unwrap();
+        assert_eq!(
+            super::digest(ddl),
+            "6fcc37c3b48a04d984d6ed2ff074242bc0e2a389952175d02d3ea1508d972183"
+        );
+    }
 }

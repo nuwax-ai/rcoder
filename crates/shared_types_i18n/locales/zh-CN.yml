@@ -73,6 +73,13 @@ error.internal_server_error: "内部服务器错误"
 # 代理服务
 error.proxy_disabled: "代理服务未启用"
 error.proxy_service_unavailable: "代理服务不可用"
+error.userapp_builder_running: "UserApp dev 计算容器正在运行；业务服务状态请单独查询"
+error.userapp_builder_rebuilt: "UserApp dev 容器已使用原工作区重建"
+error.userapp_builder_ready: "Userapp dev 容器已就绪（虚拟终端/文件服务经反向代理访问）"
+error.userapp_prod_requested: "UserApp prod 计算资源已请求运行；业务服务状态请单独查询"
+error.userapp_prod_precreated: "Userapp 生产容器已预创建（应用未部署，PG/终端服务可用）"
+error.db_password_reset: "密码已重置"
+error.db_created: "数据库已创建"
 
 # 会话相关
 error.session_not_found: "会话不存在或已完成"
@@ -95,6 +102,7 @@ error.undefined: "未定义的错误码"
 error.user_id_required: "user_id 不能为空"
 error.project_id_required: "project_id 不能为空"
 error.session_id_required: "session_id 不能为空"
+error.user_id_or_project_id_required: "user_id 或 project_id 不能为空"
 
 # Docker 相关
 error.docker_manager_failed: "获取 DockerManager 失败"
@@ -136,6 +144,12 @@ error.agent_process_exit_code: "Agent 进程异常退出，退出码: {}"
 error.session_cancelled: "会话已取消"
 error.cancel_response_timeout: "取消后等待响应超时"
 error.agent_init_timeout: "智能体初始化超时，请重试（过多的MCP可能导致超时）。如果持续失败请重启智能体电脑（点击PC端右上图标展开后，在[...]里点击重启智能体电脑）"
+# 初始化超时报错里附带的启动预检结论。状态词是技术结论，排查提示只写在服务端日志里。
+error.agent_init_timeout_precheck: "启动预检：模型接口=%{model}，inotify=%{inotify}。"
+precheck.ok: "正常"
+precheck.failed: "失败（%{reason}）"
+precheck.pending: "未完成"
+precheck.skipped: "已跳过"
 error.session_cancelled_timeout: "用户取消任务（Agent 响应超时）"
 
 # 权限审批
@@ -281,6 +295,7 @@ userapp_error_page.provisioning.message: "应用的开发环境正在准备运�
 # Ordinary Computer ownership conflict
 error.computer_owner_conflict: "当前项目的计算资源归属与请求身份不一致，消息未发送。"
 hint.computer_owner_conflict: "请联系管理员核对项目归属与请求身份，修正后再发送；不要自动重试。"
+error.computer_restart_owner_conflict: "当前项目的计算资源归属与请求身份不一致，未重启 agent。"
 error.computer_owner_user_mismatch: "当前会话关联的运行账号与本次请求不一致，消息未发送。"
 error.computer_owner_pod_mismatch: "当前会话关联的运行实例与本次请求不一致，消息未发送。"
 error.computer_owner_service_family_mismatch: "当前会话的服务类型与本次请求不一致，消息未发送。"
@@ -289,3 +304,38 @@ hint.container_workload_replaced: "同名容器被外部重建且持久绑定仍
 hint.computer_owner_user_mismatch: "请联系管理员核对会话关联的运行账号与本次请求账号，修正后再发送；不要自动重试。"
 hint.computer_owner_pod_mismatch: "请联系管理员核对会话关联的运行实例与本次请求实例，修正后再发送；不要自动重试。"
 hint.computer_owner_service_family_mismatch: "请联系管理员核对会话服务类型与本次请求类型，修正后再发送；不要自动重试。"
+
+# Generic conflict
+error.conflict: "请求与当前状态冲突"
+
+# Agent 管理（安装、卸载、检查）
+error.agent_mgmt_not_found: "Agent 不存在"
+error.agent_mgmt_already_installed: "Agent 已安装"
+error.agent_mgmt_invalid_manifest: "Agent manifest 无效"
+error.agent_mgmt_checksum_mismatch: "下载文件的 checksum 与指定值不一致"
+error.agent_mgmt_archive_bomb: "压缩包解压后大小超限"
+error.agent_mgmt_path_traversal: "压缩包包含路径穿越条目"
+error.agent_mgmt_command_timeout: "命令执行超时"
+error.agent_mgmt_install_failed: "Agent 安装失败"
+error.agent_mgmt_uninstall_failed: "Agent 卸载失败"
+error.agent_mgmt_check_failed: "Agent 健康检查失败"
+error.agent_mgmt_binary_too_large: "二进制文件超过大小上限"
+error.agent_mgmt_unsupported_type: "不支持的安装类型"
+error.agent_mgmt_builtin_protected: "内置 Agent 受保护，不能卸载"
+error.agent_mgmt_stream_truncated: "流式上传在传输中途断开"
+error.agent_mgmt_disk_full: "磁盘空间不足"
+error.agent_mgmt_permission_denied: "权限不足：无法写入安装目录"
+error.agent_mgmt_unknown_agent: "未知的 agent_id"
+error.agent_mgmt_invalid_chunk: "上传分块格式无效"
+error.agent_mgmt_platform_not_found: "没有适配当前平台的安装包"
+error.agent_mgmt_invalid_version: "Agent 版本格式无效"
+
+# 应用管理与通用失败
+error.not_found: "资源不存在"
+error.app_not_found: "应用不存在"
+error.app_already_exists: "应用已存在"
+error.invalid_state: "当前状态不允许该操作"
+error.operation_not_supported: "不支持该操作"
+error.file_not_found: "文件不存在"
+error.image_pull_failed: "镜像拉取失败"
+error.resource_exhausted: "集群资源不足"

@@ -92,10 +92,17 @@ fn file_server_routes_with_intercept(
     state: &Arc<AppState>,
     merged: crate::file_server_embed::MergedFileServer,
 ) -> Router {
-    merged.router.layer(axum::middleware::from_fn_with_state(
-        state.clone(),
-        crate::userapp_forward::computer_intercept,
-    ))
+    merged
+        .router
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::userapp_forward::computer_intercept,
+        ))
+        // per-agent RBD 转发拦截（flag 关闭时逐字节放行; 详见 computer_forward::intercept）
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::computer_forward::computer_rbd_intercept,
+        ))
 }
 
 /// 创建 Axum 路由
@@ -110,6 +117,7 @@ pub fn create_router(
         .merge(computer::computer_routes(state.clone()))
         .merge(devcomputer::devcomputer_routes(state.clone()))
         .merge(userapp_proxy::proxy_api_routes(state.clone()))
+        .merge(handler::migration_api::routes().with_state(state.clone()))
         .merge(agent_mgmt::agent_mgmt_routes(state.clone()))
         .merge(app_manager_routes(&state))
         .merge(crate::userapp_builder::adoption::routes().with_state(state.clone()))
@@ -143,7 +151,7 @@ pub fn create_router(
     // 🆕 克隆共享的 API Key 配置用于中间件
     let api_key_config = Arc::clone(&state.api_key_config);
 
-    hotpath::axum!(apply_route_security(
+    let app = hotpath::axum!(apply_route_security(
         router,
         create_internal_routes(state.clone()),
         merged_fs
@@ -152,8 +160,8 @@ pub fn create_router(
             .map_or_else(Router::new, preview_coordinator::internal_router),
         file_server_routes_with_intercept(&state, merged_fs),
         api_key_config,
-    ))
-    .layer(axum::middleware::from_fn_with_state(
+    ));
+    app.layer(axum::middleware::from_fn_with_state(
         state.userapp_op_flight.clone(),
         admission_during_shutdown,
     ))

@@ -38,7 +38,8 @@ dial9 = ["dep:dial9", "rcoder-obs/dial9"]
 # 启用后可通过 CONTAINER_RUNTIME=kubernetes 环境变量切换到 K8s 模式
 userapp-turso = ["rcoder-storage/userapp-turso"]
 
-kubernetes = ["rcoder-storage/pg", "docker_manager/kubernetes", "shared_types/kubernetes", "app_manager/kubernetes", "file-server/kubernetes", "kube", "k8s-openapi"]
+# hmac 只给 OpenSandbox 核心的代理凭据签名用（该模块在本 feature 下才编译）
+kubernetes = ["rcoder-storage/pg", "docker_manager/kubernetes", "shared_types/kubernetes", "app_manager/kubernetes", "file-server/kubernetes", "kube", "k8s-openapi", "dep:hmac"]
 
 # Agent 项目/会话 PostgreSQL 后端；运行期由 [storage].backend 选择。
 # userApp 后端独立配置，不因 Agent 仍使用 memory 而回退到内存。
@@ -48,8 +49,11 @@ rcoder-pg = ["kubernetes", "rcoder-storage/pg"]
 deploy-host = ["shared_types/deploy-host", "docker_manager/deploy-host", "rcoder-storage/deploy-host", "rcoder-proxy/deploy-host", "app_manager/deploy-host"]
 
 [dev-dependencies]
+# 真实 Docker 见证需要显式注入挂载表
+docker_manager = { workspace = true, features = ["test-support"] }
+# 围栏测试需要构造"历史数据/人工 SQL"的无执行者声明形态
+rcoder-storage = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
-filetime = { workspace = true }
 http-body-util = { workspace = true }
 toasty = { workspace = true }
 toasty-driver-turso = { workspace = true }
@@ -59,6 +63,8 @@ workspace = true
 
 [dependencies]
 sha2 = { workspace = true }
+hmac = { workspace = true, optional = true }
+aes-gcm = "0.10"
 hex = { workspace = true }
 # Internal crates
 shared_types = { workspace = true }
@@ -137,7 +143,6 @@ dashmap = { workspace = true }
 notify = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
-piper = { workspace = true }
 base64 = { workspace = true }
 reqwest = { workspace = true }
 url = { workspace = true }
@@ -148,7 +153,6 @@ rustls = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 tracing-opentelemetry = { workspace = true }
-axum-tracing-opentelemetry = { workspace = true }
 
 # File system
 path-clean = { workspace = true }
@@ -156,13 +160,10 @@ path-clean = { workspace = true }
 # OpenAPI documentation
 utoipa = { workspace = true }
 utoipa-swagger-ui = { workspace = true }
-utoipa-scalar = { workspace = true }
 
-ringbuf = { workspace = true }
 
 # Random and hashing
 rand = { workspace = true }
-md5 = { workspace = true }
 
 # Cache
 moka = { workspace = true }
