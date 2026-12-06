@@ -15,15 +15,17 @@ use rand::RngExt;
 
 /// execd 读 env 文件的路径（上游 `bootstrap.sh` 的默认值）。目录归 root：租户改得了内容，删不掉文件。
 pub(super) const EXECD_ENV_FILE: &str = "/opt/opensandbox/.env";
-/// 告诉 execd 去哪里读 env 文件的变量名；它在 execd 的凭据剥离名单里，租户进程看不到。
+/// 告诉 execd 去哪里读 env 文件的变量名。只是一个路径，不含凭据；沙箱镜像的加固底座关着时，
+/// 命令进程会继承到它。
 pub(super) const EXECD_ENVS_VAR: &str = "EXECD_ENVS";
 const MAX_ENTRIES: usize = 128;
 const MAX_KEY_BYTES: usize = 256;
 const MAX_VALUE_BYTES: usize = 16 * 1024;
 const MAX_FILE_BYTES: usize = 64 * 1024;
 
-/// execd 自己的配置变量（钉版 `isolation/config.go` 的 `execdConfigEnvBlacklist`）：设了也会被
-/// execd 从用户进程里剥掉，不如在这里说清楚。
+/// execd 自己的配置变量（钉版 `isolation/config.go` 的 `execdConfigEnvBlacklist`）。沙箱镜像的加固底座
+/// （`[hardening]`）关着时 execd 不从用户进程里剥掉它们：写进 env 文件会原样进到用户进程的环境里，
+/// 盖住 execd 自己的那一个，所以在这里直接拒绝。
 const RESERVED_NAMES: &[&str] = &[
     "EXECD_ACCESS_TOKEN",
     "JUPYTER_HOST",
