@@ -26,7 +26,7 @@ use crate::error::{error, unsupported};
 use crate::routes::OpensandboxDeps;
 
 /// 不转给 execd 的请求头。逐跳头由传输层处理；这里是上游代理会剥掉的那几类：
-/// 调用方的凭据与 cookie、路由与代理控制的头、客户端自带的 forwarded 头（上游会重建，这里不重建），
+/// 调用方的凭据与 cookie、代理控制的头与 forwarded 头（上游会重建，这里不重建），
 /// 以及客户端自己伪造的 execd 令牌——转发时只注入核心给的那一个。
 const STRIPPED_REQUEST_HEADERS: &[&str] = &[
     "authorization",
@@ -242,12 +242,17 @@ pub async fn data_plane_guard(
     match spec.proxy(request, &route.rest).await {
         Ok(response) => response,
         Err(failure) => {
+            // 写全每一个变体、不用通配：传输层新增一类失败时，这里必须当场决定怎么回。
             let status = match failure {
                 TransportError::ClientInit(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 TransportError::ConnectTimeout | TransportError::HeadTimeout => {
                     StatusCode::GATEWAY_TIMEOUT
                 }
-                _ => StatusCode::BAD_GATEWAY,
+                TransportError::Connect(_)
+                | TransportError::HandshakeWrite(_)
+                | TransportError::HeadUnreadable
+                | TransportError::Send(_)
+                | TransportError::ResponseInvalid => StatusCode::BAD_GATEWAY,
             };
             // 客户端都建不起来是进程级故障，单独升级日志级别。
             if matches!(failure, TransportError::ClientInit(_)) {

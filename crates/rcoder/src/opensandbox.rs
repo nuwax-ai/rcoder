@@ -442,7 +442,7 @@ mod listener_tests {
     /// 装配形态由 OpenSandbox 自己的开关决定：关着就没有监听（与没有这个功能时一致），
     /// 开着就在它的专用端口上。
     #[test]
-    fn the_listener_follows_the_opensandbox_switch_alone() {
+    fn the_listener_follows_the_opensandbox_switch() {
         let mut config = config();
         assert_eq!(listener_port(&config).unwrap(), None);
 

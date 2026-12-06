@@ -8,15 +8,12 @@ use rand::RngExt;
 
 const NONCE_LEN: usize = 12;
 
-/// 加解密失败。两类的处置不同：解不开是"这份密文不是本进程的密钥签的"，按未授权处理；
-/// 密文本身坏了、或加解密做不了，才是服务不可用。
+/// 加解密失败：密文不是这个进程的密钥签的（密钥换过）、密文坏了，或者加解密本身做不了。
+/// 唯一的调用方是 OpenSandbox 门面，对它来说这几种是同一回事——后端自身的故障，
+/// 一律按内部错误处理，不当成鉴权结论。
 #[derive(Debug, thiserror::Error)]
-pub enum TokenCipherError {
-    #[error("token cannot be decrypted with this key")]
-    Unauthorized,
-    #[error("token cipher unavailable: {0}")]
-    Unavailable(String),
-}
+#[error("sandbox daemon token cannot be encrypted or decrypted with this key")]
+pub struct TokenCipherError;
 
 pub struct SandboxTokenCipher {
     cipher: Aes256Gcm,
@@ -45,7 +42,7 @@ impl SandboxTokenCipher {
         let ciphertext = self
             .cipher
             .encrypt(Nonce::from_slice(&nonce_bytes), token.as_bytes())
-            .map_err(|error| TokenCipherError::Unavailable(format!("token encrypt: {error}")))?;
+            .map_err(|_| TokenCipherError)?;
         let mut packed = nonce_bytes.to_vec();
         packed.extend_from_slice(&ciphertext);
         Ok(base64::Engine::encode(
@@ -54,26 +51,23 @@ impl SandboxTokenCipher {
         ))
     }
 
-    /// 解不开密文（不是本进程的密钥签的）按未授权处理；密文本身坏了才是不可用。
     pub fn decrypt(&self, packed: &str) -> Result<String, TokenCipherError> {
         let packed = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, packed)
-            .map_err(|error| TokenCipherError::Unavailable(format!("token b64: {error}")))?;
+            .map_err(|_| TokenCipherError)?;
         if packed.len() < NONCE_LEN {
-            return Err(TokenCipherError::Unavailable(
-                "token ciphertext is corrupted".into(),
-            ));
+            return Err(TokenCipherError);
         }
         let (nonce_bytes, ciphertext) = packed.split_at(NONCE_LEN);
         self.cipher
             .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .map_err(|_| TokenCipherError::Unauthorized)
+            .map_err(|_| TokenCipherError)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SandboxTokenCipher, TokenCipherError};
+    use super::SandboxTokenCipher;
 
     const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     const OTHER_KEY: &str = "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -88,9 +82,9 @@ mod tests {
         assert_eq!(cipher.decrypt(&second).unwrap(), "access-token-1");
     }
 
-    /// 换了密钥的进程读不出旧密文：这是未授权（令牌不属于任何可用的凭据），不是服务不可用。
+    /// 换了密钥的进程读不出旧密文：报错返回，不是 panic，也不会把密文当成令牌交出去。
     #[test]
-    fn a_ciphertext_from_another_key_is_unauthorized() {
+    fn a_ciphertext_from_another_key_is_an_error() {
         let packed = SandboxTokenCipher::new(KEY, "test")
             .unwrap()
             .encrypt("token")
@@ -99,17 +93,21 @@ mod tests {
             .unwrap()
             .decrypt(&packed)
             .unwrap_err();
-        assert!(matches!(error, TokenCipherError::Unauthorized));
+        assert_eq!(
+            error.to_string(),
+            "sandbox daemon token cannot be encrypted or decrypted with this key"
+        );
     }
 
     #[test]
-    fn malformed_ciphertexts_are_unavailable_not_panics() {
+    fn malformed_ciphertexts_are_errors_not_panics() {
         let cipher = SandboxTokenCipher::new(KEY, "test").unwrap();
         for packed in ["", "not base64!", "AAAA"] {
             let error = cipher.decrypt(packed).unwrap_err();
-            assert!(
-                matches!(error, TokenCipherError::Unavailable(_)),
-                "{packed:?}: {error:?}"
+            assert_eq!(
+                error.to_string(),
+                "sandbox daemon token cannot be encrypted or decrypted with this key",
+                "{packed:?}"
             );
         }
     }

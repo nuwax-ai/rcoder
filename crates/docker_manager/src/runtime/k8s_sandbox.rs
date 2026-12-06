@@ -16,7 +16,6 @@ use k8s_openapi::api::core::v1::{
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::{Api, Client, api::ObjectMeta};
-use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
 #[error("sandbox k8s: {0}")]
@@ -54,7 +53,7 @@ pub struct SandboxPodParams {
     pub access_token_hash: String,
     /// Pod 最长存活秒数（activeDeadlineSeconds，不可续期的硬顶）。
     pub max_lifetime_seconds: i64,
-    /// 透传给 execd 的容器级环境（通常为空；租户的进程 env 不进 Pod）。
+    /// 透传给 execd 的容器级环境：引擎用它告诉 execd env 文件在哪。租户的进程 env 不进 Pod。
     pub env: Vec<(String, String)>,
     /// 温池实例的低优先级类；冷启动与用户 Pod 为 None。PriorityClass 必须预先存在，
     /// 且 rcoder 的 ServiceAccount 要有 `use` 权限，否则 API server 拒绝创建。
@@ -189,10 +188,6 @@ fn sandbox_pod(params: &SandboxPodParams) -> Pod {
 }
 
 impl SandboxK8s {
-    pub fn new(client: Client, namespace: String) -> Self {
-        Self { client, namespace }
-    }
-
     /// 独立发现 kube 配置并自建 client（不依赖 KubernetesRuntime 实例；
     /// 组合根装配用，与主运行时共享同一集群凭据来源）。
     pub async fn discover(namespace: String) -> Result<Self, SandboxK8sError> {
@@ -200,19 +195,7 @@ impl SandboxK8s {
             .await
             .map_err(|error| err("kube config", error))?;
         let client = Client::try_from(config).map_err(|error| err("kube client", error))?;
-        Ok(Self::new(client, namespace))
-    }
-
-    /// 复用既有 KubernetesRuntime 的 client/namespace（字段 crate 可见）。
-    pub fn from_runtime(
-        runtime: &super::kubernetes_runtime::KubernetesRuntime,
-        namespace: &str,
-    ) -> Self {
-        Self::new(runtime.client.clone(), namespace.to_string())
-    }
-
-    pub fn namespace(&self) -> &str {
-        &self.namespace
+        Ok(Self { client, namespace })
     }
 
     /// 诊断读取（日志、事件）在 [`super::k8s_sandbox_diagnostics`] 里，经这里拿 client 与 namespace。
@@ -289,37 +272,6 @@ impl SandboxK8s {
             })),
             Err(kube::Error::Api(response)) if response.code == 404 => Ok(None),
             Err(error) => Err(err("get pod", error)),
-        }
-    }
-
-    /// 轮询至 Running 且分配 PodIP（简单轮询；watch 化是后续优化项）。
-    pub async fn wait_ready(
-        &self,
-        name: &str,
-        deadline: Duration,
-    ) -> Result<SandboxPodStatus, SandboxK8sError> {
-        let started = std::time::Instant::now();
-        loop {
-            let status = self.pod_status(name).await?;
-            match status {
-                Some(status) if status.phase == "Running" && status.pod_ip.is_some() => {
-                    return Ok(status);
-                }
-                Some(status) if matches!(status.phase.as_str(), "Failed" | "Succeeded") => {
-                    return Err(SandboxK8sError(format!(
-                        "sandbox pod {name} reached terminal phase {}",
-                        status.phase
-                    )));
-                }
-                _ => {}
-            }
-            if started.elapsed() >= deadline {
-                return Err(SandboxK8sError(format!(
-                    "sandbox pod {name} not ready within {:?}",
-                    deadline
-                )));
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 }

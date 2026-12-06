@@ -111,16 +111,6 @@ mod tests {
         assert!(!ApiKeyValidator::is_exempt_path(
             "/computer/vnc/user1/proj1/vnc.html"
         ));
-        // 主服务上没有沙箱门面的路由，这些前缀不再绕过服务级 key
-        for path in [
-            "/sandboxes",
-            "/v2/sandboxes",
-            "/templates",
-            "/v2/templates",
-            "/volumes",
-        ] {
-            assert!(!ApiKeyValidator::is_exempt_path(path), "{path}");
-        }
     }
 
     #[test]

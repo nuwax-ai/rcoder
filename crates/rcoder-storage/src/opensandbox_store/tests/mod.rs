@@ -14,6 +14,7 @@ use super::PgOpensandboxStore;
 use crate::db::schema::Component;
 use crate::pg::test_support;
 
+mod ledger;
 mod template_seed;
 mod warm_pool;
 

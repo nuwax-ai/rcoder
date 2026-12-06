@@ -377,11 +377,13 @@ impl Client {
 
 async fn open_tunnel(address: std::net::SocketAddr) -> (String, Client) {
     let mut stream = TcpStream::connect(address).await.unwrap();
+    // 带上路由头和客户端自己的凭据头：这两个都在 spec 的剥除名单里，不该到达上游
     stream
         .write_all(
             b"GET /sandboxes/abc123/8788/ws?session=1 HTTP/1.1\r\nHost: gateway\r\n\
               Connection: Upgrade\r\nUpgrade: websocket\r\n\
-              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+              X-Sandbox-Route-Id: abc123\r\nX-Access-Token: client-side-token\r\n\r\n",
         )
         .await
         .unwrap();
@@ -454,8 +456,15 @@ async fn tunnel_relays_the_upstream_handshake_and_then_passes_bytes_both_ways() 
         "{handshake}"
     );
     assert!(lower.contains("upgrade: websocket\r\n"), "{handshake}");
-    // 路由头不透传；凭据头按给出的大小写写在校验值的位置
-    assert!(!lower.contains("x-sandbox-route"), "{handshake}");
+    // 客户端带来的路由头和它自己的凭据头都不透传；凭据只按给出的大小写写上核心给的那一个
+    assert!(
+        !lower.contains("x-sandbox-route-id"),
+        "路由头不得透传: {handshake}"
+    );
+    assert!(
+        !lower.contains("client-side-token"),
+        "客户端自己的凭据头不得透传: {handshake}"
+    );
     assert_eq!(lower.matches("x-access-token:").count(), 1, "{handshake}");
     assert!(
         lower.contains("\nx-access-token: verified\r\n"),

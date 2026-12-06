@@ -899,6 +899,9 @@ impl Default for OpensandboxSandboxConfig {
             unschedulable_grace_seconds: 5,
             postgres_database: "rcoder_opensandbox".to_string(),
             reaper_interval_seconds: 10,
+            // 沿用集群里已经建好的沙箱命名空间。名字来自早期的 E2B 门面，不改成 opensandbox：
+            // rcoder 对它的授权、它里面的网络策略都是按这个名字建的，改默认值不会让存量部署
+            // 自动跟过去，按默认值新建的沙箱会落进一个没配置的命名空间。
             namespace: "nuwax-e2b".to_string(),
             allowed_ports: vec![44772],
             token_key_hex: ConfigSecret::default(),
@@ -1009,6 +1012,7 @@ mod opensandbox_config_tests {
             (8089, 25, 5, 10)
         );
         assert_eq!(section.postgres_database, "rcoder_opensandbox");
+        // 默认命名空间在集群上真实存在；要改先看默认值处的说明
         assert_eq!(section.namespace, "nuwax-e2b");
         assert_eq!(section.allowed_ports, vec![44772]);
         assert!(section.credential_keys.is_empty());

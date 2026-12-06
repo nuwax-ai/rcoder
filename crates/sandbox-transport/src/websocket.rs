@@ -143,7 +143,7 @@ impl DataPlaneSpec {
 
 impl DataPlaneSpec {
     /// 把客户端的升级请求重新序列化为 HTTP/1.1 原始字节。
-    /// 请求行用**已解析的 rest**（守卫已去掉路由前缀）；路由头与客户端自带的凭据头
+    /// 请求行用**已解析的 rest**（守卫已去掉路由前缀）；剥除名单里的头（客户端自带的凭据头等）
     /// 剔除后注入守卫给定的凭据——查询参数里的令牌（rest 携带）之外，上游同时得到
     /// 标准头形式。Sec-WebSocket-Key/Protocol/Version 必须原样到达上游。
     fn serialize_upgrade_request(&self, parts: &axum::http::request::Parts, rest: &str) -> Vec<u8> {

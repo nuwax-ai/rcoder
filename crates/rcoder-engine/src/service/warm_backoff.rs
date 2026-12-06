@@ -1,4 +1,4 @@
-//! 温池补池失败共用的按模板退避状态。
+//! 温池补池失败后的按模板退避状态（OpenSandbox 温池的补池器在用）。
 
 use std::collections::BTreeMap;
 use std::time::Duration;
