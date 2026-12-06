@@ -11,7 +11,7 @@ use crate::error::{ErrorBody, ValidationBody};
 use crate::handlers::RenewRequestBody;
 use crate::wire::{
     CreateResponseWire, CreateSandboxBody, DiagnosticContentWire, DiagnosticContextWire,
-    EndpointWire, ListResponseWire, RenewResponseWire, SandboxWire,
+    EndpointWire, ListResponseWire, PlatformWire, RenewResponseWire, SandboxWire,
 };
 
 #[derive(OpenApi)]
@@ -32,6 +32,7 @@ use crate::wire::{
     components(schemas(
         CreateSandboxBody,
         CreateResponseWire,
+        PlatformWire,
         SandboxWire,
         ListResponseWire,
         RenewRequestBody,

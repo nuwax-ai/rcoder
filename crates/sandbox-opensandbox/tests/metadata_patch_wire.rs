@@ -82,6 +82,7 @@ async fn the_patch_reaches_the_core_with_nulls_kept_and_the_whole_sandbox_comes_
         json!({
             "id": "sbx-1",
             "image": {"uri": "registry.example/opensandbox-sandbox:v1"},
+            "platform": {"os": "linux", "arch": "amd64"},
             "status": {"state": "Running", "lastTransitionAt": "2023-11-14T22:13:21.123456Z"},
             "metadata": {"project": "new", "env": "production"},
             "entrypoint": ["tail", "-f", "/dev/null"],

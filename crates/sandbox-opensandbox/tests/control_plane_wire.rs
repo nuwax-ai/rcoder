@@ -155,11 +155,12 @@ async fn create_answers_202_with_the_pinned_shape_once_the_instance_is_running()
                 "lastTransitionAt": "2023-11-14T22:13:21.123456Z",
             },
             "metadata": {},
+            "platform": {"os": "linux", "arch": "amd64"},
             "entrypoint": ["tail", "-f", "/dev/null"],
             "expiresAt": "2023-11-14T22:23:20Z",
             "createdAt": "2023-11-14T22:13:20Z",
         }),
-        "entrypoint 是钉版 SDK 1.2.1 的必填字段；整秒的时间戳不带小数"
+        "entrypoint 是钉版 SDK 1.2.1 的必填字段；整秒的时间戳不带小数；platform 回显沙箱运行的平台"
     );
     assert_eq!(
         core.calls(),
@@ -266,6 +267,15 @@ async fn create_accepts_the_omitted_resource_limits_entrypoint_and_platform() {
         panic!("{:?}", core.calls());
     };
     assert_eq!((request.cpu_millicores, request.memory_mib), (None, None));
+    // 上游回显的是请求或工作负载模板的平台约束，写成小写：请求省略（上面那个 202 的）与
+    // 写成 `Linux` / `AMD64` 的，回的都是同一份
+    assert_eq!(
+        linux.json()["platform"],
+        json!({"os": "linux", "arch": "amd64"})
+    );
+    let omitted = create(address, SDK_DEFAULT_BODY).await;
+    assert_eq!(omitted.status, 202, "{}", omitted.body);
+    assert_eq!(omitted.json()["platform"], linux.json()["platform"]);
 }
 
 #[tokio::test]
@@ -572,6 +582,7 @@ async fn get_returns_the_sandbox_and_kill_returns_nothing() {
         json!({
             "id": "sbx-a",
             "image": {"uri": "registry.example/opensandbox-sandbox:v1"},
+            "platform": {"os": "linux", "arch": "amd64"},
             "status": {"state": "Running", "lastTransitionAt": "2023-11-14T22:13:21.123456Z"},
             "metadata": {"team": "core"},
             "entrypoint": ["tail", "-f", "/dev/null"],
@@ -745,6 +756,10 @@ async fn list_passes_filters_and_pagination_through_and_echoes_the_page() {
     );
     assert_eq!(wire.json()["items"][0]["id"], "sbx-b");
     assert_eq!(wire.json()["items"][1]["status"]["state"], "Pending");
+    // 列表项与查询是同一个形状
+    for item in wire.json()["items"].as_array().expect("items") {
+        assert_eq!(item["platform"], json!({"os": "linux", "arch": "amd64"}));
+    }
     match &core.calls()[1] {
         Call::List { tenant, query } => {
             assert_eq!(tenant, "tenant-a");

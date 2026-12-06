@@ -21,8 +21,8 @@ use crate::routes::OpensandboxDeps;
 use crate::validation::{parse_create, parse_metadata_patch, parse_renew};
 use crate::wire::{
     CreateResponseWire, CreateSandboxBody, EndpointWire, ListResponseWire, PaginationWire,
-    RenewResponseWire, SandboxWire, metadata_filter, pagination, query_bool, query_pairs, rfc3339,
-    sandbox_wire, status_wire,
+    PlatformWire, RenewResponseWire, SandboxWire, metadata_filter, pagination, query_bool,
+    query_pairs, rfc3339, sandbox_wire, status_wire,
 };
 
 // ---------------------------------------------------------------- handlers
@@ -68,6 +68,7 @@ pub async fn create_sandbox(
                 id: view.id.clone(),
                 status: status_wire(&view),
                 metadata: echoed_metadata,
+                platform: PlatformWire::current(),
                 entrypoint: fields.entrypoint,
                 expires_at: view.expires_at.map(rfc3339),
                 created_at: rfc3339(view.created_at),

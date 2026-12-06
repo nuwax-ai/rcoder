@@ -21,6 +21,11 @@ use crate::quantity::{cpu_millicores, memory_mib};
 
 /// 本平台只跑这一个 entrypoint：沙箱里不由镜像启动业务进程，业务都经 execd 的接口执行。
 pub(crate) const DEFAULT_ENTRYPOINT: &[&str] = &["tail", "-f", "/dev/null"];
+
+/// 本平台的节点与镜像只有这一种平台。create 请求里写了别的值会被拒；回给客户端的 `platform`
+/// （上游回显的是"请求或工作负载模板的平台约束"）也取它。
+pub(crate) const PLATFORM_OS: &str = "linux";
+pub(crate) const PLATFORM_ARCH: &str = "amd64";
 /// 钉版 spec：`timeout` 的下限（`ge=60`）。
 const MIN_TIMEOUT_SECONDS: i64 = 60;
 
@@ -332,10 +337,10 @@ pub(crate) fn parse_create(body: &Value) -> Result<CreateFields, Rejected> {
     if let Some(metadata) = &metadata {
         check_metadata(metadata)?;
     }
-    // 上游 `ensure_platform_valid`：不分大小写；本平台的节点与镜像只有 linux/amd64。
+    // 上游 `ensure_platform_valid`：不分大小写；本平台只有 [`PLATFORM_OS`] / [`PLATFORM_ARCH`]。
     for (field, raw, supported) in [
-        ("os", platform_os, "linux"),
-        ("arch", platform_arch, "amd64"),
+        ("os", platform_os, PLATFORM_OS),
+        ("arch", platform_arch, PLATFORM_ARCH),
     ] {
         let Some(raw) = raw else {
             continue;

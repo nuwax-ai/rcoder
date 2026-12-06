@@ -11,7 +11,7 @@ use shared_types::sandbox::{OpensandboxInstanceState, OpensandboxSandboxView};
 use utoipa::ToSchema;
 
 use crate::error::Issues;
-use crate::validation::DEFAULT_ENTRYPOINT;
+use crate::validation::{DEFAULT_ENTRYPOINT, PLATFORM_ARCH, PLATFORM_OS};
 
 /// 上游 `SandboxStatus`。本平台不会返回 `reason` / `message`，所以不出现。
 #[derive(Debug, Clone, serde::Serialize, ToSchema)]
@@ -29,12 +29,34 @@ pub struct ImageWire {
     pub uri: String,
 }
 
+/// 上游 `PlatformSpec`：沙箱实际运行的平台。
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
+pub struct PlatformWire {
+    /// 恒为 `linux`。
+    pub os: &'static str,
+    /// 恒为 `amd64`。
+    pub arch: &'static str,
+}
+
+impl PlatformWire {
+    /// 上游回显的是"请求或工作负载模板的平台约束"。本平台只有 linux/amd64，写别的值在校验时
+    /// 就被拒了，所以 create 的回显与查询、列表项一样，都取它（请求里写的是 `Linux` / `AMD64`
+    /// 也归一成小写）。
+    pub(crate) fn current() -> Self {
+        Self {
+            os: PLATFORM_OS,
+            arch: PLATFORM_ARCH,
+        }
+    }
+}
+
 /// 上游 `Sandbox`（查询与列表项）。
 #[derive(Debug, serde::Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SandboxWire {
     pub id: String,
     pub image: ImageWire,
+    pub platform: PlatformWire,
     pub status: StatusWire,
     /// 没有元数据时不出现。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,6 +77,7 @@ pub struct CreateResponseWire {
     /// 请求里带了 `metadata` 就原样回显（哪怕是空对象），没带就不出现。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<BTreeMap<String, String>>,
+    pub platform: PlatformWire,
     pub entrypoint: Vec<String>,
     /// RFC3339。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,7 +172,7 @@ pub struct CreateSandboxBody {
     pub metadata: Option<BTreeMap<String, String>>,
     /// 只接受 `["tail","-f","/dev/null"]`；省略时同此。
     pub entrypoint: Option<Vec<String>>,
-    /// 平台：`{"os":"linux","arch":"amd64"}`，或省略。
+    /// 平台：`{"os":"linux","arch":"amd64"}`，或省略。响应里回显沙箱实际运行的平台。
     #[schema(value_type = Option<BTreeMap<String, String>>)]
     pub platform: Option<serde_json::Value>,
 }
@@ -207,6 +230,7 @@ pub(crate) fn sandbox_wire(view: &OpensandboxSandboxView) -> SandboxWire {
         image: ImageWire {
             uri: view.image.clone(),
         },
+        platform: PlatformWire::current(),
         status: status_wire(view),
         metadata: (!view.metadata.is_empty()).then(|| view.metadata.clone()),
         entrypoint: default_entrypoint(),
