@@ -102,6 +102,7 @@ error.undefined: "Undefined error code"
 error.user_id_required: "user_id is required"
 error.project_id_required: "project_id is required"
 error.session_id_required: "session_id is required"
+error.user_id_or_project_id_required: "user_id or project_id is required"
 
 # Docker related
 error.docker_manager_failed: "Failed to get DockerManager"
@@ -306,3 +307,35 @@ hint.computer_owner_service_family_mismatch: "Ask an administrator to check the 
 
 # Generic conflict
 error.conflict: "Request conflicts with the current state"
+
+# Agent management (install, uninstall, check)
+error.agent_mgmt_not_found: "Agent not found"
+error.agent_mgmt_already_installed: "Agent already installed"
+error.agent_mgmt_invalid_manifest: "Invalid agent manifest"
+error.agent_mgmt_checksum_mismatch: "Checksum mismatch"
+error.agent_mgmt_archive_bomb: "Archive too large (possible zip bomb)"
+error.agent_mgmt_path_traversal: "Archive contains path traversal entries"
+error.agent_mgmt_command_timeout: "Command execution timeout"
+error.agent_mgmt_install_failed: "Agent installation failed"
+error.agent_mgmt_uninstall_failed: "Agent uninstallation failed"
+error.agent_mgmt_check_failed: "Agent health check failed"
+error.agent_mgmt_binary_too_large: "Binary file exceeds size limit"
+error.agent_mgmt_unsupported_type: "Unsupported install type"
+error.agent_mgmt_builtin_protected: "Builtin agent is protected from uninstallation"
+error.agent_mgmt_stream_truncated: "Upload stream truncated"
+error.agent_mgmt_disk_full: "Insufficient disk space"
+error.agent_mgmt_permission_denied: "Permission denied"
+error.agent_mgmt_unknown_agent: "Unknown agent_id"
+error.agent_mgmt_invalid_chunk: "Invalid upload chunk"
+error.agent_mgmt_platform_not_found: "No agent package for the current platform"
+error.agent_mgmt_invalid_version: "Invalid agent version"
+
+# Application management and generic failures
+error.not_found: "Resource not found"
+error.app_not_found: "Application not found"
+error.app_already_exists: "Application already exists"
+error.invalid_state: "Operation not allowed in current state"
+error.operation_not_supported: "Operation not supported"
+error.file_not_found: "File not found"
+error.image_pull_failed: "Image pull failed"
+error.resource_exhausted: "Cluster resources exhausted"

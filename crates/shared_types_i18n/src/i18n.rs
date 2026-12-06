@@ -134,6 +134,26 @@ pub fn parse_accept_language(accept_language: Option<&str>) -> &'static str {
     }
 }
 
+/// 像文案键的字面量：带点的全小写标识符（`error.xxx`、`hint.xxx`），或裸的 `success`。
+#[cfg(test)]
+pub(crate) fn looks_like_message_key(literal: &str) -> bool {
+    literal == "success"
+        || (literal.starts_with(|c: char| c.is_ascii_lowercase())
+            && literal.contains('.')
+            && literal
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.'))
+}
+
+/// 这门语言自己的条目，而且非空。`t()` 缺条目时回英文或裸键，空条目回空串，这几种在这里都算没有。
+#[cfg(test)]
+pub(crate) fn catalog_has_entry(locale: &str, key: &str) -> bool {
+    matches!(
+        crate::_rust_i18n_backend().translate(locale, key),
+        Some(text) if !text.is_empty()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,13 +249,18 @@ mod tests {
             "every supported locale needs its catalog file listed here"
         );
 
-        // 取出来的每个键都是 rust-i18n 在这门语言里自己的条目（不走兜底）：
-        // 取键取错、文件里写了嵌套或带引号的键，在这里暴露，不会被"集合相同"蒙过去
+        // 取出来的每个键都是 rust-i18n 在这门语言里自己的非空条目（不走兜底）：取键取错、
+        // 文件里写了嵌套、带引号的键或空值，在这里暴露，不会被"集合相同"蒙过去
         for (locale, keys) in &catalogs {
             for key in keys {
                 assert!(
-                    crate::_rust_i18n_backend().translate(locale, key).is_some(),
-                    "{locale} catalog has no entry for {key:?}"
+                    catalog_has_entry(locale, key),
+                    "{locale} catalog has no non-empty entry for {key:?}"
+                );
+                // 形状规则要认得每一个键，不然按字面量形状扫源码的用例会扫漏它
+                assert!(
+                    looks_like_message_key(key),
+                    "{key:?} in {locale} is not recognised as a message key"
                 );
             }
         }

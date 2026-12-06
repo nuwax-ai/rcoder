@@ -102,6 +102,7 @@ error.undefined: "未定义的错误码"
 error.user_id_required: "user_id 不能为空"
 error.project_id_required: "project_id 不能为空"
 error.session_id_required: "session_id 不能为空"
+error.user_id_or_project_id_required: "user_id 或 project_id 不能为空"
 
 # Docker 相关
 error.docker_manager_failed: "获取 DockerManager 失败"
@@ -306,3 +307,35 @@ hint.computer_owner_service_family_mismatch: "请联系管理员核对会话服�
 
 # Generic conflict
 error.conflict: "请求与当前状态冲突"
+
+# Agent 管理（安装、卸载、检查）
+error.agent_mgmt_not_found: "Agent 不存在"
+error.agent_mgmt_already_installed: "Agent 已安装"
+error.agent_mgmt_invalid_manifest: "Agent manifest 无效"
+error.agent_mgmt_checksum_mismatch: "下载文件的 checksum 与指定值不一致"
+error.agent_mgmt_archive_bomb: "压缩包解压后大小超限"
+error.agent_mgmt_path_traversal: "压缩包包含路径穿越条目"
+error.agent_mgmt_command_timeout: "命令执行超时"
+error.agent_mgmt_install_failed: "Agent 安装失败"
+error.agent_mgmt_uninstall_failed: "Agent 卸载失败"
+error.agent_mgmt_check_failed: "Agent 健康检查失败"
+error.agent_mgmt_binary_too_large: "二进制文件超过大小上限"
+error.agent_mgmt_unsupported_type: "不支持的安装类型"
+error.agent_mgmt_builtin_protected: "内置 Agent 受保护，不能卸载"
+error.agent_mgmt_stream_truncated: "流式上传在传输中途断开"
+error.agent_mgmt_disk_full: "磁盘空间不足"
+error.agent_mgmt_permission_denied: "权限不足：无法写入安装目录"
+error.agent_mgmt_unknown_agent: "未知的 agent_id"
+error.agent_mgmt_invalid_chunk: "上传分块格式无效"
+error.agent_mgmt_platform_not_found: "没有适配当前平台的安装包"
+error.agent_mgmt_invalid_version: "Agent 版本格式无效"
+
+# 应用管理与通用失败
+error.not_found: "资源不存在"
+error.app_not_found: "应用不存在"
+error.app_already_exists: "应用已存在"
+error.invalid_state: "当前状态不允许该操作"
+error.operation_not_supported: "不支持该操作"
+error.file_not_found: "文件不存在"
+error.image_pull_failed: "镜像拉取失败"
+error.resource_exhausted: "集群资源不足"

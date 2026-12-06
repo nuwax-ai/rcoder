@@ -717,6 +717,72 @@ mod tests {
         }
     }
 
+    /// 去掉行尾注释：第一个出现在字符串外面的 `//` 之后的内容。整行注释在这里变成空行。
+    fn before_trailing_comment(line: &str) -> &str {
+        let mut inside_string = false;
+        for (idx, ch) in line.char_indices() {
+            match ch {
+                '"' => inside_string = !inside_string,
+                '/' if !inside_string && line[idx..].starts_with("//") => return &line[..idx],
+                _ => {}
+            }
+        }
+        line
+    }
+
+    /// `error_codes.rs` 测试模块之前写下的、形状像文案键的字面量。不认语法：映射臂怎么排版、
+    /// 是直接写还是直接传给 `t()` 都取得到；经常量转一手的，只有常量值写在本文件里才算。
+    /// `//` 注释里的不算。引号读不成对的行当场失败，不然那一行上的键会被静默跳过。
+    fn message_keys_in(source: &str) -> std::collections::BTreeSet<&str> {
+        let production = source.split("\n#[cfg(test)]\n").next().unwrap_or(source);
+        let mut keys = std::collections::BTreeSet::new();
+        for line in production.lines() {
+            let code = before_trailing_comment(line);
+            let quote_count = code.matches('"').count();
+            assert!(
+                quote_count.is_multiple_of(2) && !code.contains("\\\"") && !code.contains("\"'"),
+                "message_keys_in cannot read this line, keep message keys on a plain line: {line:?}"
+            );
+            for literal in code.split('"').skip(1).step_by(2) {
+                if crate::i18n::looks_like_message_key(literal) {
+                    keys.insert(literal);
+                }
+            }
+        }
+        keys
+    }
+
+    /// 这个文件的生产代码里每个形状像文案键的字面量，在每门支持的语言里都得有一条非空的条目。
+    /// `get_error_message()` 对没有条目的键原样返回裸键名——不是英文——"文案非空"那类断言拦不住。
+    /// 也不能靠三份语言文件互相比对：三份都没有的键，比不出差别。
+    #[test]
+    fn every_message_key_written_here_is_a_catalog_entry_in_every_locale() {
+        let keys = message_keys_in(include_str!("error_codes.rs"));
+        for anchor in ["error.undefined", "hint.runtime_failure"] {
+            assert!(
+                keys.contains(anchor),
+                "scan of error_codes.rs missed {anchor}; update message_keys_in"
+            );
+        }
+
+        let mut unresolved = Vec::new();
+        for key in keys {
+            let missing: Vec<&str> = crate::SUPPORTED_LOCALES
+                .iter()
+                .copied()
+                .filter(|locale| !crate::i18n::catalog_has_entry(locale, key))
+                .collect();
+            if !missing.is_empty() {
+                unresolved.push(format!("{key}: {missing:?}"));
+            }
+        }
+        assert!(
+            unresolved.is_empty(),
+            "literals in error_codes.rs that look like message keys but are missing or empty in locales/*.yml; add them to all three, or fix the literal if it is not a key:\n{}",
+            unresolved.join("\n")
+        );
+    }
+
     #[test]
     fn operation_in_progress_text_uses_requested_locale_and_keeps_retry_evidence_separate() {
         for locale in crate::SUPPORTED_LOCALES {
