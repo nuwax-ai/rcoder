@@ -1027,6 +1027,12 @@ async fn the_openapi_document_is_served_without_authentication() {
     }
     assert!(!paths.contains_key("/v1/sandboxes/{sandbox_id}/pause"));
     assert!(!paths.contains_key("/v1/snapshots"));
+    // 文档免鉴权对外提供：不带 workspace 作者的个人姓名与邮箱
+    assert!(
+        document["info"].get("contact").is_none(),
+        "{}",
+        document["info"]
+    );
     assert!(core.calls().is_empty(), "取文档不碰核心");
 }
 
