@@ -116,12 +116,10 @@ fn file_server_document() -> utoipa::openapi::OpenApi {
     doc
 }
 
-/// 主文档 = rcoder 应用管理 + userApp 业务域（选择性合入）+ E2B 兼容沙箱门面
-/// （只在 kubernetes feature 下有这些路由，文档也随之合入）。
+/// 主文档 = rcoder 应用管理 + userApp 业务域（选择性合入）。
+/// OpenSandbox 兼容门面有自己的监听和自己的 OpenAPI，不在这里。
 fn primary_document() -> utoipa::openapi::OpenApi {
     let mut doc = ApiDoc::openapi();
-    #[cfg(feature = "kubernetes")]
-    doc.merge(sandbox_e2b::document());
     let mut userapp = file_server_userapp::document();
     strip_internal_userapp_paths(&mut userapp);
     // app_manager owns the public stage-aware log API. Concrete dev paths are

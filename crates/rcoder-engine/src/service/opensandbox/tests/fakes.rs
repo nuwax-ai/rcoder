@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use docker_manager::runtime::k8s_sandbox::{SandboxPodParams, SandboxPodStatus, SandboxRuntime};
+use docker_manager::runtime::k8s_sandbox::{EXECD_PORT, SandboxPodParams, SandboxPodStatus};
 use shared_types::sandbox::{
     ClaimWarm, OpensandboxApiKeyRecord, OpensandboxInstanceRecord, OpensandboxInstanceState,
     OpensandboxStore, OpensandboxTemplateSpec, SandboxStoreError, sha256_hex,
@@ -830,19 +830,11 @@ impl OpensandboxRuntime for FakeRuntime {
         if let Some(error) = &state.create_error {
             return Err(error.clone());
         }
-        let SandboxRuntime::ExecD { access_token_hash } = &params.runtime else {
-            return Err("opensandbox pods must use the ExecD runtime".to_string());
-        };
         state.next_ip += 1;
         let (timeline, execd) = (state.default_timeline.clone(), state.default_execd);
         let ip = format!("10.0.0.{}", state.next_ip);
         state.pods.push(FakePod {
-            pod: SandboxPodParams {
-                runtime: SandboxRuntime::ExecD {
-                    access_token_hash: access_token_hash.clone(),
-                },
-                ..params.clone()
-            },
+            pod: params.clone(),
             created_at: Instant::now(),
             started_at_unix: chrono::Utc::now().timestamp(),
             timeline: if timeline.is_empty() {
@@ -1008,7 +1000,7 @@ impl OpensandboxRuntime for FakeRuntime {
             state
                 .pods
                 .iter()
-                .find(|pod| pod.ip == host.0 && runtime_port(&pod.pod).to_string() == host.1)
+                .find(|pod| pod.ip == host.0 && EXECD_PORT.to_string() == host.1)
                 .cloned()
         }
         .ok_or_else(|| "connection refused".to_string())?;
@@ -1028,9 +1020,7 @@ impl OpensandboxRuntime for FakeRuntime {
                 return Err("connection reset by peer".to_string());
             }
         }
-        let SandboxRuntime::ExecD { access_token_hash } = pod.pod.runtime else {
-            return Err("not an execd pod".to_string());
-        };
+        let access_token_hash = &pod.pod.access_token_hash;
         match pod.execd {
             Execd::Silent => Err("connection refused".to_string()),
             Execd::Ready | Execd::NoAuth | Execd::RejectsAll if url.ends_with("/ping") => Ok(200),
@@ -1043,7 +1033,7 @@ impl OpensandboxRuntime for FakeRuntime {
                     .map(|(_, value)| *value);
                 // 与 execd 的校验子一致：Pod 里只有摘要，出示的明文按摘要比对。
                 Ok(
-                    if presented.is_some_and(|token| sha256_hex(token) == access_token_hash) {
+                    if presented.is_some_and(|token| sha256_hex(token) == *access_token_hash) {
                         200
                     } else {
                         401
@@ -1051,13 +1041,5 @@ impl OpensandboxRuntime for FakeRuntime {
                 )
             }
         }
-    }
-}
-
-/// execd 在这个 Pod 里监听的端口（Pod 参数里带着）。
-fn runtime_port(params: &SandboxPodParams) -> i32 {
-    match params.runtime {
-        SandboxRuntime::ExecD { .. } => 44772,
-        SandboxRuntime::EnvD { port } => port,
     }
 }

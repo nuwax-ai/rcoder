@@ -1,7 +1,7 @@
 //! 沙箱 Pod 的诊断读取：主容器的日志与相关的 K8s 事件。
 //!
-//! OpenSandbox 门面的 diagnostics 接口用（上游 `services/k8s/k8s_diagnostics.py` 的两个读取）；
-//! E2B 门面不调用。只读，不改任何资源。
+//! OpenSandbox 门面的 diagnostics 接口用（上游 `services/k8s/k8s_diagnostics.py` 的两个读取）。
+//! 只读，不改任何资源。
 
 use k8s_openapi::api::core::v1::Event;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime;

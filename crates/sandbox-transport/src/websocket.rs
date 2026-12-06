@@ -317,8 +317,12 @@ mod tests {
 
     fn spec() -> DataPlaneSpec {
         DataPlaneSpec {
-            target: "10.42.0.7:49983".to_string(),
-            strip_request_headers: &["e2b-sandbox-id", "e2b-sandbox-port", "x-access-token"],
+            target: "10.42.0.7:44772".to_string(),
+            strip_request_headers: &[
+                "x-sandbox-route-id",
+                "x-sandbox-route-port",
+                "x-access-token",
+            ],
             upstream_credential: ("X-Access-Token", "verified-token".to_string()),
         }
     }
@@ -348,10 +352,10 @@ mod tests {
     #[test]
     fn serialize_upgrade_request_keeps_handshake_and_strips_routing_headers() {
         let parts = upgrade_parts(
-            "/sandboxes/abc123/49983/mcp?session=1",
+            "/sandboxes/abc123/44772/mcp?session=1",
             &[
-                ("e2b-sandbox-id", "abc123"),
-                ("e2b-sandbox-port", "49983"),
+                ("x-sandbox-route-id", "abc123"),
+                ("x-sandbox-route-port", "44772"),
                 ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
                 ("sec-websocket-version", "13"),
                 ("x-access-token", "client-side-token"),
@@ -374,7 +378,7 @@ mod tests {
                 .count(),
             1
         );
-        assert!(!text.contains("e2b-sandbox"), "路由头不得透传");
+        assert!(!text.contains("x-sandbox-route"), "路由头不得透传");
         // 凭据头按给出的大小写原样写出，并且是头区的最后一行
         assert!(raw.ends_with(b"X-Access-Token: verified-token\r\n\r\n"));
     }

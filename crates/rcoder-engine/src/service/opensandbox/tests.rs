@@ -17,7 +17,7 @@ mod warm_pool_tests;
 
 use std::sync::Arc;
 
-use docker_manager::runtime::k8s_sandbox::{SandboxPodParams, SandboxRuntime};
+use docker_manager::runtime::k8s_sandbox::SandboxPodParams;
 use shared_types::sandbox::{
     OpensandboxControl, OpensandboxCreateRequest, OpensandboxDataPlane, OpensandboxError,
     OpensandboxInstanceRecord, OpensandboxInstanceState, OpensandboxRoute, OpensandboxStore,
@@ -394,12 +394,9 @@ fn pod_params(pod_name: &str, execd_token: &str) -> SandboxPodParams {
         runtime_class: None,
         cpu_millicores: 1000,
         memory_mib: 2048,
-        runtime: SandboxRuntime::ExecD {
-            access_token_hash: sha256_hex(execd_token),
-        },
+        access_token_hash: sha256_hex(execd_token),
         max_lifetime_seconds: 3_600,
         env: Vec::new(),
-        volume_mounts: Vec::new(),
         priority_class_name: None,
     }
 }

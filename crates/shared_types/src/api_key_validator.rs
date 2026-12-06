@@ -60,17 +60,6 @@ impl ApiKeyValidator {
             return true;
         }
 
-        // E2B 兼容沙箱控制面：独立 e2b key 鉴权链（sandbox-e2b crate 的 routes），
-        // 不走 rcoder 服务级 key；数据面由最外层守卫短路，不经此校验。
-        if path.starts_with("/sandboxes")
-            || path.starts_with("/v2/sandboxes")
-            || path.starts_with("/templates")
-            || path.starts_with("/v2/templates")
-            || path.starts_with("/volumes")
-        {
-            return true;
-        }
-
         false
     }
 
@@ -122,6 +111,16 @@ mod tests {
         assert!(!ApiKeyValidator::is_exempt_path(
             "/computer/vnc/user1/proj1/vnc.html"
         ));
+        // 主服务上没有沙箱门面的路由，这些前缀不再绕过服务级 key
+        for path in [
+            "/sandboxes",
+            "/v2/sandboxes",
+            "/templates",
+            "/v2/templates",
+            "/volumes",
+        ] {
+            assert!(!ApiKeyValidator::is_exempt_path(path), "{path}");
+        }
     }
 
     #[test]

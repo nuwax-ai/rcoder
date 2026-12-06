@@ -1,6 +1,6 @@
 //! OpenSandbox 兼容沙箱的 PG 存储（Component::Opensandbox）。
 //!
-//! 这些表在独立的数据库里（自己的 ledger），与 E2B 的 schema 互不可见。
+//! 这些表在独立的数据库里（自己的 ledger），不与别的组件的表放在一起。
 //! 读走 Toasty 模型（filter_by_*），CAS 更新走裸语句；变更严格在事务提交之后才返回。
 
 use crate::db::{

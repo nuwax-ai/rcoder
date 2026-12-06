@@ -408,27 +408,6 @@ async fn websocket_upgrades_are_refused() {
 }
 
 #[tokio::test]
-async fn e2b_routing_headers_on_this_entry_are_refused() {
-    let (address, core, seen, _upstream) = app().await;
-    let wire = data(
-        address,
-        "GET",
-        "/sandboxes/sbx-a/port/44772/ping",
-        Some(CREDENTIAL),
-        &[("E2b-Sandbox-Id", "e2b-sandbox")],
-        None,
-    )
-    .await;
-    assert_error(&wire, 400, "SANDBOX::INVALID_PARAMETER");
-    assert_eq!(
-        wire.json()["message"],
-        "ambiguous routing: E2B sandbox headers on the OpenSandbox entry"
-    );
-    assert!(core.calls().is_empty(), "跨协议的请求连核心都不查");
-    assert!(upstream(&seen).is_empty());
-}
-
-#[tokio::test]
 async fn malformed_ports_are_not_found_and_control_plane_paths_reach_the_router() {
     let (address, core, _, _upstream) = app().await;
     for path in [
@@ -445,9 +424,9 @@ async fn malformed_ports_are_not_found_and_control_plane_paths_reach_the_router(
     // 控制面路径不被守卫拦截，照常进路由树（于是要求 API key）
     let control = request(address, "GET", "/v1/sandboxes", &[], None).await;
     assert_error(&control, 401, "MISSING_API_KEY");
-    // E2B 的路径路由（第二段是端口）不归这个守卫管
-    let e2b_shape = request(address, "GET", "/sandboxes/sbx-a/49983/health", &[], None).await;
-    assert_error(&e2b_shape, 401, "MISSING_API_KEY");
+    // 第二段直接是端口的路径形态不是数据面路由：不归这个守卫管，照常进路由树
+    let port_in_path = request(address, "GET", "/sandboxes/sbx-a/49983/health", &[], None).await;
+    assert_error(&port_in_path, 401, "MISSING_API_KEY");
 }
 
 #[tokio::test]

@@ -46,11 +46,11 @@ define_components! {
     Userapp => "userapp",
     Project => "project",
     Preview => "preview",
-    // E2B sandbox 域：主服务不一定启用 sandbox API，但必须认识该组件——
-    // 与 e2b 部署共享同一数据库时，不认识的 component 会让 schema 校验
-    // 直接拒绝启动（"unknown database schema component"，31.45 实测）。
+    // 已下线的 E2B 兼容沙箱。读写这些表的代码已经删除，但启用过它的库里还留着这一行的 ledger
+    // 和表：校验按"这个库里记录了哪些组件"来，不认识的组件会让启动直接被拒。
+    // 所以继续认识它，DDL 也必须逐字节不变（校验和记在库里）；生产代码不再启用它。
     Sandbox => "sandbox",
-    // OpenSandbox 门面：表在独立的数据库里（D3），主库与 E2B 的库都不会有它的 ledger 行。
+    // OpenSandbox 门面：表在独立的数据库里（D3），主库里不会有它的 ledger 行。
     // 仍然要认识它：校验按"这个库里记录了哪些组件"来，不认识的组件会让启动被拒。
     Opensandbox => "opensandbox",
 }
@@ -428,7 +428,7 @@ async fn catalog_fingerprint(
 
 #[cfg(test)]
 mod component_tests {
-    use super::Component;
+    use super::{Backend, Component};
 
     /// 所有变体 name↔from_name 往返一致。新增变体忘了加映射会在此测试失败
     /// （不是完美的编译时检查，但比运行时 bail 好得多）。
@@ -442,5 +442,16 @@ mod component_tests {
                 "name() 产出 \"{name}\" 但 from_name 无法解析回去"
             );
         }
+    }
+
+    /// 已下线的 E2B 沙箱基线：启用过它的库把这份 DDL 的校验和记在了 ledger 里。改动这个文件
+    /// （哪怕只是一行注释）会让那些库上的 rcoder 以"checksum differs"拒绝启动。
+    #[test]
+    fn the_retired_sandbox_baseline_is_frozen() {
+        let ddl = Component::Sandbox.ddl(Backend::Postgres).unwrap();
+        assert_eq!(
+            super::digest(ddl),
+            "6fcc37c3b48a04d984d6ed2ff074242bc0e2a389952175d02d3ea1508d972183"
+        );
     }
 }

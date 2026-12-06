@@ -2,7 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-use docker_manager::runtime::k8s_sandbox::SandboxRuntime;
 use shared_types::sandbox::{
     OpensandboxControl, OpensandboxCreateRequest, OpensandboxError, OpensandboxInstanceState,
     OpensandboxStore, codes, sha256_hex,
@@ -91,15 +90,12 @@ async fn create_returns_a_running_instance_shaped_by_the_request() {
         )],
         "Pod 的环境变量里只有 env 文件的位置：租户 env 不进 Pod"
     );
-    assert!(pod.pod.volume_mounts.is_empty());
     assert_eq!(
         pod.pod.max_lifetime_seconds,
         3_600 + 5 + 120,
         "Pod 的硬顶 = 实例硬顶 + 创建预算 + 余量"
     );
-    let SandboxRuntime::ExecD { access_token_hash } = &pod.pod.runtime else {
-        panic!("opensandbox pods run execd");
-    };
+    let access_token_hash = &pod.pod.access_token_hash;
     // Pod 规格里只有令牌的 sha256 校验子：从库里的密文还原出明文，确认它不在 Pod 规格里
     let plaintext = h
         .cipher
@@ -560,9 +556,7 @@ async fn the_tenant_env_is_written_into_the_sandbox_env_file() {
     assert_eq!(*timeout, Duration::from_secs(10));
     let pod = h.runtime.pod_of(&view.id).unwrap();
     let row = h.row(&view.id).await;
-    let SandboxRuntime::ExecD { access_token_hash } = &pod.pod.runtime else {
-        panic!("opensandbox pods run execd");
-    };
+    let access_token_hash = &pod.pod.access_token_hash;
     let plaintext = h
         .cipher
         .decrypt(row.encrypted_execd_token.as_deref().unwrap())

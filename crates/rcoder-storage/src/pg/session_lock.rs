@@ -242,9 +242,9 @@ mod tests {
             ..Default::default()
         };
         let key = 0x7465_7374_6c6f_636b;
-        let first = PgSessionLock::spawn(config.clone(), Component::Sandbox, key);
+        let first = PgSessionLock::spawn(config.clone(), Component::Opensandbox, key);
         wait_for_owner(&first, true).await;
-        let second = PgSessionLock::spawn(config, Component::Sandbox, key);
+        let second = PgSessionLock::spawn(config, Component::Opensandbox, key);
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert!(!second.is_owner(), "a second owner must not appear");
 
@@ -273,7 +273,7 @@ mod tests {
                 url: Some(scoped),
                 ..Default::default()
             },
-            Component::Sandbox,
+            Component::Opensandbox,
             0x7465_7374_6b69_6c6c,
         );
         wait_for_owner(&holder, true).await;

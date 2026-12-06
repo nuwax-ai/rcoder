@@ -58,7 +58,6 @@ workspace = true
 sha2 = { workspace = true }
 # Internal crates
 shared_types = { workspace = true }
-sandbox-e2b = { workspace = true }
 sandbox-opensandbox = { workspace = true, optional = true }
 rcoder-storage = { workspace = true }
 rcoder-proxy = { workspace = true }

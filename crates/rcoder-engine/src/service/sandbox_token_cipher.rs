@@ -1,14 +1,22 @@
 //! 沙箱守护进程访问令牌的加解密：AES-256-GCM，随机 12 字节 nonce 前置后整体 base64。
 //!
-//! 密钥由引擎配置注入，不进存储层；库里只落密文与 sha256 摘要。E2B 与 OpenSandbox 共用。
+//! 密钥由引擎配置注入，不进存储层；库里只落密文与 sha256 摘要。
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use rand::RngExt;
 
-use shared_types::sandbox::SandboxApiError;
-
 const NONCE_LEN: usize = 12;
+
+/// 加解密失败。两类的处置不同：解不开是"这份密文不是本进程的密钥签的"，按未授权处理；
+/// 密文本身坏了、或加解密做不了，才是服务不可用。
+#[derive(Debug, thiserror::Error)]
+pub enum TokenCipherError {
+    #[error("token cannot be decrypted with this key")]
+    Unauthorized,
+    #[error("token cipher unavailable: {0}")]
+    Unavailable(String),
+}
 
 pub struct SandboxTokenCipher {
     cipher: Aes256Gcm,
@@ -32,12 +40,12 @@ impl SandboxTokenCipher {
         })
     }
 
-    pub fn encrypt(&self, token: &str) -> Result<String, SandboxApiError> {
+    pub fn encrypt(&self, token: &str) -> Result<String, TokenCipherError> {
         let nonce_bytes = rand::rng().random::<[u8; NONCE_LEN]>();
         let ciphertext = self
             .cipher
             .encrypt(Nonce::from_slice(&nonce_bytes), token.as_bytes())
-            .map_err(|error| SandboxApiError::Unavailable(format!("token encrypt: {error}")))?;
+            .map_err(|error| TokenCipherError::Unavailable(format!("token encrypt: {error}")))?;
         let mut packed = nonce_bytes.to_vec();
         packed.extend_from_slice(&ciphertext);
         Ok(base64::Engine::encode(
@@ -47,11 +55,11 @@ impl SandboxTokenCipher {
     }
 
     /// 解不开密文（不是本进程的密钥签的）按未授权处理；密文本身坏了才是不可用。
-    pub fn decrypt(&self, packed: &str) -> Result<String, SandboxApiError> {
+    pub fn decrypt(&self, packed: &str) -> Result<String, TokenCipherError> {
         let packed = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, packed)
-            .map_err(|error| SandboxApiError::Unavailable(format!("token b64: {error}")))?;
+            .map_err(|error| TokenCipherError::Unavailable(format!("token b64: {error}")))?;
         if packed.len() < NONCE_LEN {
-            return Err(SandboxApiError::Unavailable(
+            return Err(TokenCipherError::Unavailable(
                 "token ciphertext is corrupted".into(),
             ));
         }
@@ -59,13 +67,13 @@ impl SandboxTokenCipher {
         self.cipher
             .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .map_err(|_| SandboxApiError::Unauthorized)
+            .map_err(|_| TokenCipherError::Unauthorized)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SandboxTokenCipher;
+    use super::{SandboxTokenCipher, TokenCipherError};
 
     const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     const OTHER_KEY: &str = "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -91,10 +99,7 @@ mod tests {
             .unwrap()
             .decrypt(&packed)
             .unwrap_err();
-        assert!(matches!(
-            error,
-            shared_types::sandbox::SandboxApiError::Unauthorized
-        ));
+        assert!(matches!(error, TokenCipherError::Unauthorized));
     }
 
     #[test]
@@ -103,10 +108,7 @@ mod tests {
         for packed in ["", "not base64!", "AAAA"] {
             let error = cipher.decrypt(packed).unwrap_err();
             assert!(
-                matches!(
-                    error,
-                    shared_types::sandbox::SandboxApiError::Unavailable(_)
-                ),
+                matches!(error, TokenCipherError::Unavailable(_)),
                 "{packed:?}: {error:?}"
             );
         }

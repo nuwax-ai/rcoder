@@ -16,7 +16,7 @@ use std::pin::Pin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-const STRIP: &[&str] = &["e2b-sandbox-id", "x-access-token"];
+const STRIP: &[&str] = &["x-sandbox-route-id", "x-access-token"];
 
 fn spec(target: String) -> DataPlaneSpec {
     DataPlaneSpec {
@@ -205,7 +205,7 @@ async fn proxy_forwards_the_request_and_streams_the_response() {
     let request = Request::builder()
         .method("POST")
         .uri("/things?x=1")
-        .header("E2b-Sandbox-Id", "abc123")
+        .header("X-Sandbox-Route-Id", "abc123")
         .header("X-Access-Token", "client-side-token")
         .header("X-Custom", "kept")
         .header("Connection", "keep-alive")
@@ -220,7 +220,7 @@ async fn proxy_forwards_the_request_and_streams_the_response() {
     assert!(lower.contains("\nx-access-token: verified\r\n"), "{head}");
     assert_eq!(lower.matches("x-access-token:").count(), 1, "{head}");
     assert!(!lower.contains("client-side-token"), "{head}");
-    assert!(!lower.contains("e2b-sandbox-id"), "{head}");
+    assert!(!lower.contains("x-sandbox-route-id"), "{head}");
     assert!(lower.contains("\nx-custom: kept\r\n"), "{head}");
     // 逐跳头不转发
     assert!(!lower.contains("connection: keep-alive"), "{head}");
@@ -455,7 +455,7 @@ async fn tunnel_relays_the_upstream_handshake_and_then_passes_bytes_both_ways() 
     );
     assert!(lower.contains("upgrade: websocket\r\n"), "{handshake}");
     // 路由头不透传；凭据头按给出的大小写写在校验值的位置
-    assert!(!lower.contains("e2b-sandbox"), "{handshake}");
+    assert!(!lower.contains("x-sandbox-route"), "{handshake}");
     assert_eq!(lower.matches("x-access-token:").count(), 1, "{handshake}");
     assert!(
         lower.contains("\nx-access-token: verified\r\n"),
@@ -559,7 +559,7 @@ async fn tunnel_does_not_write_a_request_body_or_follow_the_original_path() {
         .uri("/sandboxes/abc123/8788/mcp?session=1")
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")
-        .header("E2b-Sandbox-Id", "abc123")
+        .header("X-Sandbox-Route-Id", "abc123")
         .body(Body::empty())
         .unwrap();
     let response = spec(target)

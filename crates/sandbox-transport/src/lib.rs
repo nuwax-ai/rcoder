@@ -1,8 +1,8 @@
 //! 沙箱数据面的传输层：把已经授权的请求转给沙箱 Pod。
 //!
 //! 只管"怎么送"。目标地址、要剥除的路由与凭据头、要注入的上游凭据，都由协议守卫在
-//! [`DataPlaneSpec`] 里给全；鉴权、端口白名单、错误文案都留给守卫。E2B 与 OpenSandbox
-//! 两个门面的数据面共用这一份。
+//! [`DataPlaneSpec`] 里给全；鉴权、端口白名单、错误文案都留给守卫。OpenSandbox 门面的
+//! 数据面用这一份。
 //!
 //! - HTTP / Connect：流式反向代理，请求体与响应体都不缓冲。
 //! - WebSocket：把客户端的升级请求按 HTTP/1.1 原始字节转给上游，上游的应答原样回传；
@@ -14,7 +14,7 @@ mod websocket;
 /// 一次数据面转发的全部参数。
 #[derive(Debug, Clone)]
 pub struct DataPlaneSpec {
-    /// 上游地址，形如 `10.42.0.7:49983`。
+    /// 上游地址，形如 `10.42.0.7:44772`。
     pub target: String,
     /// 不向上游透传的请求头（小写名）：路由头，以及客户端自带的凭据头。
     pub strip_request_headers: &'static [&'static str],

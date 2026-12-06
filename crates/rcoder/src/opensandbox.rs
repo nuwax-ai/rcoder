@@ -439,18 +439,15 @@ mod listener_tests {
         }
     }
 
-    /// 装配形态由 OpenSandbox 自己的开关决定：E2B 开不开，不影响它的监听决定。
-    /// 两个都关 = 与现在完全一致（没有监听）；只开 E2B、只开 OpenSandbox、都开，各自的端口互不相干。
+    /// 装配形态由 OpenSandbox 自己的开关决定：关着就没有监听（与没有这个功能时一致），
+    /// 开着就在它的专用端口上。
     #[test]
     fn the_listener_follows_the_opensandbox_switch_alone() {
-        for e2b in [false, true] {
-            let mut config = config();
-            config.e2b_sandbox.enabled = e2b;
-            assert_eq!(listener_port(&config).unwrap(), None, "e2b={e2b}");
+        let mut config = config();
+        assert_eq!(listener_port(&config).unwrap(), None);
 
-            config.opensandbox_sandbox.enabled = true;
-            assert_eq!(listener_port(&config).unwrap(), Some(8089), "e2b={e2b}");
-        }
+        config.opensandbox_sandbox.enabled = true;
+        assert_eq!(listener_port(&config).unwrap(), Some(8089));
     }
 
     #[test]

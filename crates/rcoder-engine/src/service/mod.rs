@@ -29,8 +29,6 @@ pub use container_sync::{ContainerSyncConfig, start_container_sync_task};
 #[cfg(feature = "kubernetes")]
 pub mod opensandbox;
 #[cfg(feature = "kubernetes")]
-pub mod sandbox_manager;
-#[cfg(feature = "kubernetes")]
 pub mod sandbox_token_cipher;
 
 #[cfg(all(test, feature = "kubernetes"))]

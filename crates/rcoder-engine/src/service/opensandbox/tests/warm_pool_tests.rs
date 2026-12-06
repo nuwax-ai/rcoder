@@ -4,7 +4,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use docker_manager::runtime::k8s_sandbox::SandboxRuntime;
 use shared_types::sandbox::{
     OpensandboxApiKeyRecord, OpensandboxControl, OpensandboxInstanceState, OpensandboxStore, codes,
     sha256_hex,
@@ -79,10 +78,7 @@ async fn the_pool_fills_up_to_the_target_and_then_stops() {
             600 + 3_600 + 8 + 120,
             "闲置窗口 + 存活上限 + 创建预算 + 余量"
         );
-        let SandboxRuntime::ExecD { access_token_hash } = &pod.pod.runtime else {
-            panic!("opensandbox pods run execd");
-        };
-        assert_eq!(access_token_hash, &record.execd_token_hash);
+        assert_eq!(pod.pod.access_token_hash, record.execd_token_hash);
         assert_eq!(
             pod.pod.env,
             vec![(

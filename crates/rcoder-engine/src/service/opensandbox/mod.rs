@@ -341,16 +341,13 @@ pub(super) fn pod_params(
         runtime_class: record.runtime_class.clone(),
         cpu_millicores: record.cpu_millicores,
         memory_mib: record.memory_mib,
-        runtime: docker_manager::runtime::k8s_sandbox::SandboxRuntime::ExecD {
-            access_token_hash: record.execd_token_hash.clone(),
-        },
+        access_token_hash: record.execd_token_hash.clone(),
         max_lifetime_seconds: pod_lifetime_seconds(record, create_budget),
         // 租户的 env 不进 Pod，只告诉 execd 去哪里读 env 文件（见 `env_file`）。
         env: vec![(
             env_file::EXECD_ENVS_VAR.to_string(),
             env_file::EXECD_ENV_FILE.to_string(),
         )],
-        volume_mounts: Vec::new(),
         priority_class_name,
     }
 }

@@ -1,19 +1,18 @@
-//! E2B 兼容沙箱的 K8s 编排适配器（feature `kubernetes`）。
+//! OpenSandbox 兼容沙箱的 K8s 编排适配器（feature `kubernetes`）。
 //!
-//! 与 agent-runner 的 STS 路径正交：ephemeral 沙箱是**裸 Pod**（无 PVC/STS/svc），
-//! 生命周期完全由 SandboxStore 状态机 + 超时回收器驱动。
+//! 与 agent-runner 的 STS 路径正交：沙箱是**裸 Pod**（无 PVC/STS/Service），
+//! 生命周期完全由 OpensandboxStore 的状态机 + 超时回收器驱动。
 //!
-//! Guaranteed QoS 是硬约束：requests == limits（Burstable 下 envd 的 oom wrapper
-//! 会被 kubelet floor 拒绝，实测结论，见 build_config/e2b-sandbox/ENDPOINTS.md §7）。
-//! RuntimeClass（如 kata-clh-runtime-rs）由模板规格透传；模板不可用应在注册表
-//! 层拒绝，而非静默回退 runc。
+//! Guaranteed QoS：requests 与 limits 严格同值（申请多少就占多少）。RuntimeClass（如 kata）
+//! 由模板规格透传；模板不可用应在注册表层拒绝，而非静默回退 runc。
 //!
-//! 两种沙箱各有一套 runtime profile（[`SandboxRuntime`]），在代码里定义、不从配置读：
+//! 整个 Pod 以 uid 1000、零 capability 运行，没有 root 进程——沙箱内进程与 execd 同身份，
+//! 隔离靠"谁都没有特权"，加 execd 自身的 non-dumpable 与 Pod 的 RuntimeDefault seccomp
+//! （runc 与 Kata 上实测过的 Pod 清单）。
 
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, ContainerPort, PersistentVolumeClaim, PersistentVolumeClaimSpec, Pod,
-    PodCondition, PodSecurityContext, PodSpec, ResourceRequirements, SeccompProfile,
-    SecurityContext, Volume, VolumeMount,
+    Capabilities, Container, ContainerPort, EnvVar, Pod, PodCondition, PodSecurityContext, PodSpec,
+    ResourceRequirements, SeccompProfile, SecurityContext,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::{Api, Client, api::ObjectMeta};
@@ -27,28 +26,20 @@ fn err(context: &str, source: impl std::fmt::Display) -> SandboxK8sError {
     SandboxK8sError(format!("{context}: {source}"))
 }
 
-/// execd（OpenSandbox 沙箱里的守护进程）的端口。
+/// execd（沙箱里的守护进程）监听的端口。
 pub const EXECD_PORT: i32 = 44772;
 /// execd 从这个环境变量读访问令牌的 sha256 校验子（值形如 `sha256:<hex>`）。
 const EXECD_ACCESS_TOKEN_ENV: &str = "EXECD_ACCESS_TOKEN";
 const EXECD_TOKEN_HASH_PREFIX: &str = "sha256:";
-/// 标记 Pod 属于哪套沙箱协议；两种沙箱共用一个命名空间时靠它区分。
+const APP_LABEL: &str = "opensandbox-sandbox";
+const ID_LABEL: &str = "opensandbox-sandbox-id";
+/// 标记 Pod 属于哪套沙箱协议；命名空间里还有别的沙箱时靠它区分。
 const PROTOCOL_LABEL: &str = "sandbox-protocol";
+const PROTOCOL: &str = "opensandbox";
+/// 整个 Pod 的 uid / gid。
+const SANDBOX_UID_GID: i64 = 1000;
 
-/// 沙箱里守护进程的种类。决定容器名、端口、标签与安全态势。
-#[derive(Debug, Clone)]
-pub enum SandboxRuntime {
-    /// E2B：envd。身份与 capability 交给镜像，见 [`sandbox_pod`] 里的说明。
-    EnvD { port: i32 },
-    /// OpenSandbox：execd 以 uid 1000、零 capability 运行。Pod 里只放访问令牌的 sha256 校验子
-    /// （`EXECD_ACCESS_TOKEN=sha256:<hex>`，execd release-1.3.0-rc.4 起支持）；明文令牌只在 rcoder
-    /// 手里，不出现在 Pod 规格里。
-    /// 整个 Pod 里没有 root 进程——沙箱内进程与 execd 同身份，隔离靠"谁都没有特权"
-    /// 加 execd 自身的 non-dumpable 与 seccomp 底座（P0 在 runc 与 Kata 上实测）。
-    ExecD { access_token_hash: String },
-}
-
-/// 裸沙箱 Pod 的创建参数（由引擎服务从模板规格+请求组装）。
+/// 裸沙箱 Pod 的创建参数（由引擎服务从模板规格 + 请求组装）。
 #[derive(Debug, Clone)]
 pub struct SandboxPodParams {
     pub name: String,
@@ -57,13 +48,14 @@ pub struct SandboxPodParams {
     pub runtime_class: Option<String>,
     pub cpu_millicores: i64,
     pub memory_mib: i64,
-    pub runtime: SandboxRuntime,
+    /// execd 访问令牌的 sha256 校验子（64 位 hex，不含前缀）。Pod 里只放它
+    /// （`EXECD_ACCESS_TOKEN=sha256:<hex>`，execd release-1.3.0-rc.4 起支持）；
+    /// 明文令牌只在 rcoder 手里，不出现在 Pod 规格里。
+    pub access_token_hash: String,
     /// Pod 最长存活秒数（activeDeadlineSeconds，不可续期的硬顶）。
     pub max_lifetime_seconds: i64,
-    /// 透传给守护进程的容器级环境（通常为空；租户的进程 env 不进 Pod）。
+    /// 透传给 execd 的容器级环境（通常为空；租户的进程 env 不进 Pod）。
     pub env: Vec<(String, String)>,
-    /// 卷挂载：(PVC 名称, 容器内挂载路径)。
-    pub volume_mounts: Vec<(String, String)>,
     /// 温池实例的低优先级类；冷启动与用户 Pod 为 None。PriorityClass 必须预先存在，
     /// 且 rcoder 的 ServiceAccount 要有 `use` 权限，否则 API server 拒绝创建。
     pub priority_class_name: Option<String>,
@@ -102,47 +94,8 @@ pub struct SandboxK8s {
 }
 
 /// 组装裸沙箱 Pod（纯函数，便于单测；创建见 [`SandboxK8s::create_pod`]）。
+/// 清单逐字节钉在 `opensandbox_pod_matches_its_frozen_manifest` 里。
 fn sandbox_pod(params: &SandboxPodParams) -> Pod {
-    let (app_label, id_label, container_name, port_name, port, container_env, container_security) =
-        match &params.runtime {
-            SandboxRuntime::EnvD { port } => (
-                "e2b-sandbox",
-                "e2b-sandbox-id",
-                "envd",
-                "envd",
-                *port,
-                params.env.clone(),
-                None,
-            ),
-            SandboxRuntime::ExecD { access_token_hash } => (
-                "opensandbox-sandbox",
-                "opensandbox-sandbox-id",
-                "execd",
-                "execd",
-                EXECD_PORT,
-                [
-                    params.env.clone(),
-                    vec![(
-                        EXECD_ACCESS_TOKEN_ENV.to_string(),
-                        format!("{EXECD_TOKEN_HASH_PREFIX}{access_token_hash}"),
-                    )],
-                ]
-                .concat(),
-                Some(SecurityContext {
-                    allow_privilege_escalation: Some(false),
-                    capabilities: Some(Capabilities {
-                        drop: Some(vec!["ALL".to_string()]),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-            ),
-        };
-    let protocol = match params.runtime {
-        SandboxRuntime::EnvD { .. } => "e2b",
-        SandboxRuntime::ExecD { .. } => "opensandbox",
-    };
-    let is_execd = matches!(params.runtime, SandboxRuntime::ExecD { .. });
     let cpu = format!("{}m", params.cpu_millicores);
     let memory = format!("{}Mi", params.memory_mib);
     // Guaranteed：requests 与 limits 严格同值。
@@ -157,73 +110,46 @@ fn sandbox_pod(params: &SandboxPodParams) -> Pod {
         ])),
         ..Default::default()
     };
-    let container = Container {
-        name: container_name.to_string(),
-        image: Some(params.image.clone()),
-        image_pull_policy: Some("IfNotPresent".to_string()),
-        ports: Some(vec![ContainerPort {
-            container_port: port,
-            protocol: Some("TCP".to_string()),
-            name: Some(port_name.to_string()),
-            ..Default::default()
-        }]),
-        security_context: container_security,
-        resources: Some(resources),
-        volume_mounts: if params.volume_mounts.is_empty() {
-            None
-        } else {
-            Some(
-                params
-                    .volume_mounts
-                    .iter()
-                    .map(|(pvc_name, mount_path)| VolumeMount {
-                        // strip_prefix 而非 trim_start_matches——后者会重复剥
-                        // （"e2b-vol-e2b-vol-x" → "x"）且不校验前缀存在。
-                        name: format!(
-                            "vol-{}",
-                            pvc_name.strip_prefix("e2b-vol-").unwrap_or(pvc_name)
-                        ),
-                        mount_path: mount_path.clone(),
-                        ..Default::default()
-                    })
-                    .collect(),
-            )
-        },
-        env: Some(
-            container_env
-                .iter()
-                .map(|(key, value)| k8s_openapi::api::core::v1::EnvVar {
-                    name: key.clone(),
-                    value: Some(value.clone()),
-                    ..Default::default()
-                })
-                .collect(),
-        ),
-        ..Default::default()
-    };
-    let volumes: Vec<Volume> = params
-        .volume_mounts
+    let mut env: Vec<EnvVar> = params
+        .env
         .iter()
-        .map(|(pvc_name, _)| Volume {
-            name: format!(
-                "vol-{}",
-                pvc_name.strip_prefix("e2b-vol-").unwrap_or(pvc_name)
-            ),
-            persistent_volume_claim: Some(
-                k8s_openapi::api::core::v1::PersistentVolumeClaimVolumeSource {
-                    claim_name: pvc_name.clone(),
-                    ..Default::default()
-                },
-            ),
+        .map(|(key, value)| EnvVar {
+            name: key.clone(),
+            value: Some(value.clone()),
             ..Default::default()
         })
         .collect();
+    env.push(EnvVar {
+        name: EXECD_ACCESS_TOKEN_ENV.to_string(),
+        value: Some(format!(
+            "{EXECD_TOKEN_HASH_PREFIX}{}",
+            params.access_token_hash
+        )),
+        ..Default::default()
+    });
+    let container = Container {
+        name: "execd".to_string(),
+        image: Some(params.image.clone()),
+        image_pull_policy: Some("IfNotPresent".to_string()),
+        ports: Some(vec![ContainerPort {
+            container_port: EXECD_PORT,
+            protocol: Some("TCP".to_string()),
+            name: Some("execd".to_string()),
+            ..Default::default()
+        }]),
+        security_context: Some(SecurityContext {
+            allow_privilege_escalation: Some(false),
+            capabilities: Some(Capabilities {
+                drop: Some(vec!["ALL".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        resources: Some(resources),
+        env: Some(env),
+        ..Default::default()
+    };
     let spec = PodSpec {
-        volumes: if volumes.is_empty() {
-            None
-        } else {
-            Some(volumes)
-        },
         containers: vec![container],
         runtime_class_name: params.runtime_class.clone(),
         priority_class_name: params.priority_class_name.clone(),
@@ -231,22 +157,18 @@ fn sandbox_pod(params: &SandboxPodParams) -> Pod {
         restart_policy: Some("Never".to_string()),
         // 沙箱里跑的是调用方的任意代码。rcoder 的 ServiceAccount 对 secrets、
         // pods/exec、statefulsets 等有完整读写权限——token 自动挂载等于把这份
-        // 凭据交给沙箱内的进程。envd 与业务进程都不需要访问 K8s API（对沙箱的
+        // 凭据交给沙箱内的进程。沙箱里的进程不需要访问 K8s API（对沙箱的
         // 全部操作由 rcoder 在外部完成），关掉。
         automount_service_account_token: Some(false),
-        // seccomp：显式取 RuntimeDefault（K8s ≥1.27 未指定时的默认值），不依赖
-        // 集群版本。
         security_context: Some(PodSecurityContext {
+            // seccomp：显式取 RuntimeDefault（K8s ≥1.27 未指定时的默认值），不依赖集群版本。
             seccomp_profile: Some(SeccompProfile {
                 type_: "RuntimeDefault".to_string(),
                 localhost_profile: None,
             }),
-            // E2B 的其余加固项**有意不加**：runAsNonRoot / drop ALL capabilities 会破坏
-            // 沙箱镜像里以 root 启动、或依赖 sudo 的常见用法，属于产品取舍。
-            // OpenSandbox 的镜像与 execd 本来就按非 root 运行，整个 Pod 固定为 uid 1000。
-            run_as_user: is_execd.then_some(1000),
-            run_as_group: is_execd.then_some(1000),
-            run_as_non_root: is_execd.then_some(true),
+            run_as_user: Some(SANDBOX_UID_GID),
+            run_as_group: Some(SANDBOX_UID_GID),
+            run_as_non_root: Some(true),
             ..Default::default()
         }),
         ..Default::default()
@@ -255,9 +177,9 @@ fn sandbox_pod(params: &SandboxPodParams) -> Pod {
         metadata: ObjectMeta {
             name: Some(params.name.clone()),
             labels: Some(std::collections::BTreeMap::from([
-                ("app".to_string(), app_label.to_string()),
-                (id_label.to_string(), params.name.clone()),
-                (PROTOCOL_LABEL.to_string(), protocol.to_string()),
+                ("app".to_string(), APP_LABEL.to_string()),
+                (ID_LABEL.to_string(), params.name.clone()),
+                (PROTOCOL_LABEL.to_string(), PROTOCOL.to_string()),
             ])),
             ..Default::default()
         },
@@ -296,69 +218,6 @@ impl SandboxK8s {
     /// 诊断读取（日志、事件）在 [`super::k8s_sandbox_diagnostics`] 里，经这里拿 client 与 namespace。
     pub(super) fn api_handle(&self) -> (&Client, &str) {
         (&self.client, &self.namespace)
-    }
-
-    /// 创建 CephFS PVC（RWX，多沙箱可并发挂载）。
-    pub async fn create_pvc(
-        &self,
-        pvc_name: &str,
-        storage_class: &str,
-        size_gib: i32,
-    ) -> Result<(), SandboxK8sError> {
-        let pvc = PersistentVolumeClaim {
-            metadata: ObjectMeta {
-                name: Some(pvc_name.to_string()),
-                labels: Some(std::collections::BTreeMap::from([
-                    ("app".to_string(), "e2b-sandbox".to_string()),
-                    ("e2b-volume".to_string(), "true".to_string()),
-                ])),
-                ..Default::default()
-            },
-            spec: Some(PersistentVolumeClaimSpec {
-                access_modes: Some(vec!["ReadWriteMany".to_string()]),
-                storage_class_name: Some(storage_class.to_string()),
-                resources: Some(k8s_openapi::api::core::v1::VolumeResourceRequirements {
-                    requests: Some(std::collections::BTreeMap::from([(
-                        "storage".to_string(),
-                        Quantity(format!("{}Gi", size_gib)),
-                    )])),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), &self.namespace)
-            .create(&kube::api::PostParams::default(), &pvc)
-            .await
-            .map(|_| ())
-            .map_err(|error| err("create pvc", error))
-    }
-
-    /// 删除 PVC；404 视为已删除。
-    pub async fn delete_pvc(&self, pvc_name: &str) -> Result<bool, SandboxK8sError> {
-        match Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), &self.namespace)
-            .delete(pvc_name, &kube::api::DeleteParams::default())
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(kube::Error::Api(response)) if response.code == 404 => Ok(false),
-            Err(error) => Err(err("delete pvc", error)),
-        }
-    }
-
-    /// 列出本沙箱命名空间的卷 PVC（label 由 create_pvc 打上）。
-    /// 回收器用它对账"行已软删/不存在"的孤儿 PVC。
-    pub async fn list_volume_pvcs(&self) -> Result<Vec<String>, SandboxK8sError> {
-        let params = kube::api::ListParams::default().labels("app=e2b-sandbox,e2b-volume=true");
-        let pvcs = Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), &self.namespace)
-            .list(&params)
-            .await
-            .map_err(|error| err("list pvcs", error))?;
-        Ok(pvcs
-            .iter()
-            .filter_map(|pvc| pvc.metadata.name.clone())
-            .collect())
     }
 
     fn pods(&self) -> Api<Pod> {
@@ -433,7 +292,7 @@ impl SandboxK8s {
         }
     }
 
-    /// 轮询至 Running 且分配 PodIP（M1 简单轮询；watch 化是 M3 优化项）。
+    /// 轮询至 Running 且分配 PodIP（简单轮询；watch 化是后续优化项）。
     pub async fn wait_ready(
         &self,
         name: &str,
@@ -472,30 +331,19 @@ mod tests {
     fn params() -> SandboxPodParams {
         SandboxPodParams {
             name: "sbx-test".to_string(),
-            image: "envd:test".to_string(),
+            image: "opensandbox-sandbox:test".to_string(),
             runtime_class: None,
             cpu_millicores: 1000,
             memory_mib: 1024,
-            runtime: SandboxRuntime::EnvD { port: 49983 },
+            access_token_hash: "0123456789abcdef".repeat(4),
             max_lifetime_seconds: 300,
             env: Vec::new(),
-            volume_mounts: Vec::new(),
             priority_class_name: None,
         }
     }
 
-    fn execd_params() -> SandboxPodParams {
-        SandboxPodParams {
-            image: "opensandbox-sandbox:test".to_string(),
-            runtime: SandboxRuntime::ExecD {
-                access_token_hash: "0123456789abcdef".repeat(4),
-            },
-            ..params()
-        }
-    }
-
-    /// 反例（评审 L11）：沙箱 Pod 此前默认挂载 rcoder 的 ServiceAccount token，
-    /// 而该账号对 secrets / pods/exec / statefulsets 有完整读写权限。
+    /// 反例：沙箱 Pod 若默认挂载 rcoder 的 ServiceAccount token，而该账号对 secrets /
+    /// pods/exec / statefulsets 有完整读写权限，等于把这份凭据交给沙箱内的进程。
     #[test]
     fn sandbox_pod_does_not_mount_the_service_account_token() {
         let spec = sandbox_pod(&params()).spec.expect("pod spec");
@@ -515,69 +363,11 @@ mod tests {
         );
     }
 
-    /// 有意不加的加固项不能悄悄出现：runAsNonRoot 会破坏以 root / sudo 运行
-    /// 的沙箱镜像，是否开启是产品取舍，不在这里默认打开。
-    #[test]
-    fn sandbox_pod_leaves_user_and_capabilities_to_the_image() {
-        let spec = sandbox_pod(&params()).spec.expect("pod spec");
-        let context = spec.security_context.expect("pod security context");
-        assert!(context.run_as_non_root.is_none());
-        assert!(context.run_as_user.is_none());
-        assert!(
-            spec.containers[0]
-                .security_context
-                .as_ref()
-                .and_then(|context| context.capabilities.as_ref())
-                .is_none(),
-            "容器级不应默认 drop capabilities"
-        );
-    }
-
-    #[test]
-    fn sandbox_pod_keeps_its_existing_shape() {
-        let pod = sandbox_pod(&params());
-        assert_eq!(pod.metadata.name.as_deref(), Some("sbx-test"));
-        assert_eq!(
-            pod.metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get("e2b-sandbox-id")),
-            Some(&"sbx-test".to_string())
-        );
-        let spec = pod.spec.expect("pod spec");
-        assert_eq!(spec.restart_policy.as_deref(), Some("Never"));
-        assert_eq!(spec.active_deadline_seconds, Some(300));
-        assert!(spec.runtime_class_name.is_none());
-        let container = &spec.containers[0];
-        assert_eq!(container.name, "envd");
-        assert_eq!(container.image.as_deref(), Some("envd:test"));
-        let resources = container.resources.as_ref().expect("resources");
-        assert_eq!(
-            resources.requests, resources.limits,
-            "Guaranteed：requests 与 limits 严格同值"
-        );
-    }
-
-    #[test]
-    fn sandbox_pod_carries_the_protocol_label() {
-        let label = |pod: &Pod| {
-            pod.metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get("sandbox-protocol").cloned())
-        };
-        assert_eq!(label(&sandbox_pod(&params())).as_deref(), Some("e2b"));
-        assert_eq!(
-            label(&sandbox_pod(&execd_params())).as_deref(),
-            Some("opensandbox")
-        );
-    }
-
     /// OpenSandbox 沙箱：整个 Pod 以 uid 1000、零 capability 运行，令牌只经环境变量交给 execd。
-    /// 这份姿态与 P0 在 runc 与 Kata 上实测过的 Pod 清单一致。
+    /// 这份姿态与在 runc 与 Kata 上实测过的 Pod 清单一致。
     #[test]
     fn opensandbox_pod_runs_execd_unprivileged_with_only_the_token_env() {
-        let pod = sandbox_pod(&execd_params());
+        let pod = sandbox_pod(&params());
         assert_eq!(pod.metadata.name.as_deref(), Some("sbx-test"));
         let labels = pod.metadata.labels.as_ref().expect("labels");
         assert_eq!(
@@ -588,7 +378,6 @@ mod tests {
             labels.get("opensandbox-sandbox-id").map(String::as_str),
             Some("sbx-test")
         );
-        assert!(labels.get("e2b-sandbox-id").is_none());
 
         let spec = pod.spec.expect("pod spec");
         assert_eq!(spec.automount_service_account_token, Some(false));
@@ -640,6 +429,22 @@ mod tests {
         assert_eq!(resources.requests, resources.limits);
     }
 
+    /// 可选项全给上的完整清单，逐字节钉死：rcoder 建出来的沙箱 Pod 不能因为重构适配器而变样。
+    #[test]
+    fn opensandbox_pod_matches_its_frozen_manifest() {
+        let pod = sandbox_pod(&SandboxPodParams {
+            image: "registry/opensandbox-sandbox:tag@sha256:abc".to_string(),
+            runtime_class: Some("kata-clh-runtime-rs".to_string()),
+            cpu_millicores: 1000,
+            memory_mib: 2048,
+            env: vec![("TZ".to_string(), "UTC".to_string())],
+            priority_class_name: Some("nuwax-warm-pool".to_string()),
+            ..params()
+        });
+        let expected = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"labels":{"app":"opensandbox-sandbox","opensandbox-sandbox-id":"sbx-test","sandbox-protocol":"opensandbox"},"name":"sbx-test"},"spec":{"activeDeadlineSeconds":300,"automountServiceAccountToken":false,"containers":[{"env":[{"name":"TZ","value":"UTC"},{"name":"EXECD_ACCESS_TOKEN","value":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}],"image":"registry/opensandbox-sandbox:tag@sha256:abc","imagePullPolicy":"IfNotPresent","name":"execd","ports":[{"containerPort":44772,"name":"execd","protocol":"TCP"}],"resources":{"limits":{"cpu":"1000m","memory":"2048Mi"},"requests":{"cpu":"1000m","memory":"2048Mi"}},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}],"priorityClassName":"nuwax-warm-pool","restartPolicy":"Never","runtimeClassName":"kata-clh-runtime-rs","securityContext":{"runAsGroup":1000,"runAsNonRoot":true,"runAsUser":1000,"seccompProfile":{"type":"RuntimeDefault"}}}}"#;
+        assert_eq!(serde_json::to_string(&pod).expect("pod json"), expected);
+    }
+
     #[test]
     fn sandbox_pod_sets_the_requested_priority_class() {
         let params = SandboxPodParams {
@@ -660,7 +465,7 @@ mod tests {
     fn opensandbox_pod_keeps_extra_container_env() {
         let params = SandboxPodParams {
             env: vec![("TZ".to_string(), "UTC".to_string())],
-            ..execd_params()
+            ..params()
         };
         let spec = sandbox_pod(&params).spec.expect("pod spec");
         let names: Vec<&str> = spec.containers[0]
@@ -724,29 +529,5 @@ mod tests {
             None,
         )]));
         assert!(message.is_some(), "条件命中就必须报，不能当成正常等待");
-    }
-    /// 引入 runtime profile 之前 E2B 沙箱 Pod 的完整清单（带 Kata、一个卷、一个环境变量）。
-    /// 引入之后 E2B 的 Pod 只多一个标签 `sandbox-protocol=e2b`，其余逐字节不变。
-    #[test]
-    fn e2b_pod_matches_the_pre_profile_manifest_except_the_protocol_label() {
-        let expected: serde_json::Value = serde_json::from_str(r#"{"apiVersion":"v1","kind":"Pod","metadata":{"labels":{"app":"e2b-sandbox","e2b-sandbox-id":"sbx-test"},"name":"sbx-test"},"spec":{"activeDeadlineSeconds":300,"automountServiceAccountToken":false,"containers":[{"env":[{"name":"TZ","value":"UTC"}],"image":"envd:test","imagePullPolicy":"IfNotPresent","name":"envd","ports":[{"containerPort":49983,"name":"envd","protocol":"TCP"}],"resources":{"limits":{"cpu":"1000m","memory":"1024Mi"},"requests":{"cpu":"1000m","memory":"1024Mi"}},"volumeMounts":[{"mountPath":"/data","name":"vol-abc"}]}],"restartPolicy":"Never","runtimeClassName":"kata-clh-runtime-rs","securityContext":{"seccompProfile":{"type":"RuntimeDefault"}},"volumes":[{"name":"vol-abc","persistentVolumeClaim":{"claimName":"e2b-vol-abc"}}]}}"#).expect("pre-profile manifest");
-        let pod = sandbox_pod(&SandboxPodParams {
-            name: "sbx-test".to_string(),
-            image: "envd:test".to_string(),
-            runtime_class: Some("kata-clh-runtime-rs".to_string()),
-            cpu_millicores: 1000,
-            memory_mib: 1024,
-            runtime: SandboxRuntime::EnvD { port: 49983 },
-            max_lifetime_seconds: 300,
-            env: vec![("TZ".to_string(), "UTC".to_string())],
-            volume_mounts: vec![("e2b-vol-abc".to_string(), "/data".to_string())],
-            priority_class_name: None,
-        });
-        let mut actual = serde_json::to_value(&pod).expect("pod json");
-        let labels = actual["metadata"]["labels"]
-            .as_object_mut()
-            .expect("labels");
-        assert_eq!(labels.remove("sandbox-protocol"), Some("e2b".into()));
-        assert_eq!(actual, expected);
     }
 }

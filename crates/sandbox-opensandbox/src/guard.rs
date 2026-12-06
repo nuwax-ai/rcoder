@@ -1,8 +1,8 @@
 //! OpenSandbox 数据面守卫。由宿主作为最外层 layer 挂在 OpenSandbox 的专用监听上。
 //!
 //! 拦截 `/sandboxes/{id}/port/{port}/…`（端口必须是纯数字），其余请求原样放行给路由树。
-//! 命中之后的顺序：跨协议检查 → 代理凭据 → 核心授权 → 18080 本地拒绝 → 方法 + 精确路径白名单
-//! → 转发。凭据不对、实例不在，对外都是同一个 401，不区分原因。
+//! 命中之后的顺序：代理凭据 → 核心授权 → 18080 本地拒绝 → 方法 + 精确路径白名单 → 转发。
+//! 凭据不对、实例不在，对外都是同一个 401，不区分原因。
 //!
 //! 与上游的差异（方案 v3 的收紧）：上游把 `/sandboxes/{id}/proxy/{port}/…` 之下的所有路径都
 //! 转给 execd；这里只放行公开 API 的白名单。`/internal/init`、`/code`、`/pty`、`/v1/isolated`、
@@ -174,12 +174,6 @@ fn denied() -> Response {
     )
 }
 
-fn has_e2b_routing_headers(headers: &axum::http::HeaderMap) -> bool {
-    headers
-        .keys()
-        .any(|name| name.as_str().starts_with("e2b-sandbox-"))
-}
-
 fn is_upgrade(headers: &axum::http::HeaderMap) -> bool {
     headers
         .get_all("connection")
@@ -199,15 +193,6 @@ pub async fn data_plane_guard(
         Ok(None) => return next.run(request).await,
         Err(()) => return error(StatusCode::NOT_FOUND, codes::NOT_FOUND, "Not Found"),
     };
-    // 两套沙箱协议各有各的监听。E2B 的路由头出现在 OpenSandbox 的入口上，两边都不认：直接拒绝，
-    // 免得同一请求被两套规则各解释一遍。
-    if has_e2b_routing_headers(request.headers()) {
-        return error(
-            StatusCode::BAD_REQUEST,
-            codes::INVALID_PARAMETER,
-            "ambiguous routing: E2B sandbox headers on the OpenSandbox entry",
-        );
-    }
     let Some(credential) = request
         .headers()
         .get(SECURE_ACCESS_HEADER)
@@ -345,7 +330,7 @@ mod tests {
             "/sandboxes/abc123/port",
             "/sandboxes",
             "/health",
-            // E2B 的路径路由（第二段是端口）：不归这个守卫管
+            // 第二段直接是端口的路径形态不是数据面路由：不归这个守卫管
             "/sandboxes/abc123/49983/health",
         ] {
             assert_eq!(route(path).unwrap(), None, "{path}");

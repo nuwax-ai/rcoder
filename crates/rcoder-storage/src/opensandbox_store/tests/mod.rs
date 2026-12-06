@@ -7,10 +7,11 @@ use std::collections::BTreeMap;
 
 use shared_types::sandbox::{
     OpensandboxApiKeyRecord, OpensandboxInstanceRecord, OpensandboxInstanceState, OpensandboxStore,
-    OpensandboxTemplateSpec, SandboxStore, SandboxStoreError,
+    OpensandboxTemplateSpec, SandboxStoreError,
 };
 
 use super::PgOpensandboxStore;
+use crate::db::schema::Component;
 use crate::pg::test_support;
 
 mod template_seed;
@@ -219,25 +220,27 @@ async fn active_ids(fixture: &Fixture, tenant_id: &str) -> Vec<String> {
         .collect()
 }
 
-/// 某个 schema 的 ledger 里登记了哪些组件。
-async fn ledger_components(dsn: &str, schema: &str) -> Vec<String> {
+/// 某个 schema 的 ledger 里登记了哪些行，写成 `组件:版本`，按组件、版本排序。
+async fn ledger_rows(dsn: &str, schema: &str) -> Vec<String> {
     let mut db = toasty::Db::builder()
         .connect(&scoped_config(dsn, schema).url.unwrap())
         .await
         .unwrap();
-    toasty::sql::query("SELECT component FROM rcoder_schema_migrations ORDER BY component")
-        .exec(&mut db)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|value| match value {
-            toasty_core::stmt::Value::Record(record) => match record.fields.as_slice() {
-                [toasty_core::stmt::Value::String(component)] => component.clone(),
-                other => panic!("unexpected ledger row: {other:?}"),
-            },
+    toasty::sql::query(
+        "SELECT component || ':' || CAST(version AS TEXT) FROM rcoder_schema_migrations ORDER BY component, version",
+    )
+    .exec(&mut db)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|value| match value {
+        toasty_core::stmt::Value::Record(record) => match record.fields.as_slice() {
+            [toasty_core::stmt::Value::String(row)] => row.clone(),
             other => panic!("unexpected ledger row: {other:?}"),
-        })
-        .collect()
+        },
+        other => panic!("unexpected ledger row: {other:?}"),
+    })
+    .collect()
 }
 
 fn assert_conflict<T: std::fmt::Debug>(result: Result<T, SandboxStoreError>, what: &str) {
@@ -599,36 +602,64 @@ async fn lists_separate_active_from_terminal_and_tenant_from_tenant() {
     fixture.cleanup().await;
 }
 
-/// E2B 与 OpenSandbox 各自打开自己的 schema：两边的 ledger 互不出现对方，写入互不影响。
-/// 两种协议同部署时各用各的库，就是这条约束保证的。
+/// 按启用过 E2B 时的做法，给一个私有 schema 装上已下线的 `sandbox` 基线：表和 ledger 行都在。
+async fn schema_with_the_retired_sandbox_baseline(dsn: &str, label: &str) -> String {
+    let schema = fresh_schema(dsn, label).await;
+    let owner = crate::db::postgres::open(&scoped_config(dsn, &schema), vec![Component::Sandbox])
+        .await
+        .unwrap();
+    owner.shutdown().await.unwrap();
+    schema
+}
+
+/// E2B 门面的代码已经删掉，启用过它的主库里却还留着 `sandbox` 组件的 ledger 行和表。
+/// 之后的 rcoder 接到这样的库上必须照常通过 schema 校验——不认识这个组件，启动就会被拒——
+/// 并且照常补上自己的迁移，不动那一行。
 #[tokio::test]
-async fn the_e2b_and_opensandbox_components_stay_in_separate_schemas() {
+async fn the_main_service_opens_a_database_that_still_records_the_retired_sandbox_component() {
     let Some(dsn) = test_support::test_dsn().await else {
         return;
     };
-    let e2b_schema = fresh_schema(&dsn, "split_e2b").await;
-    let osb = Fixture::new(&dsn, "split_osb").await;
-    let e2b_store =
-        crate::sandbox_store::PgSandboxStore::connect(&scoped_config(&dsn, &e2b_schema))
-            .await
-            .unwrap();
+    let schema = schema_with_the_retired_sandbox_baseline(&dsn, "retired_main").await;
 
-    osb.store
+    let owner = crate::db::postgres::open(&scoped_config(&dsn, &schema), vec![Component::Project])
+        .await
+        .unwrap();
+    owner.shutdown().await.unwrap();
+
+    assert_eq!(
+        ledger_rows(&dsn, &schema).await,
+        ["project:1", "project:2", "sandbox:1"]
+    );
+    drop_schema(&dsn, schema).await;
+}
+
+/// 同一个约束落在 OpenSandbox 的存储上：同一个 schema 里有已下线组件的 ledger 行时照常打开、照常读写。
+#[tokio::test]
+async fn the_opensandbox_store_opens_a_schema_that_still_records_the_retired_sandbox_component() {
+    let Some(dsn) = test_support::test_dsn().await else {
+        return;
+    };
+    let schema = schema_with_the_retired_sandbox_baseline(&dsn, "retired_osb").await;
+    let fixture = Fixture {
+        store: PgOpensandboxStore::connect(&scoped_config(&dsn, &schema))
+            .await
+            .unwrap(),
+        dsn: dsn.to_string(),
+        schema: schema.clone(),
+    };
+
+    fixture
+        .store
         .seed_template(&Fixture::spec("osb-base", 1, "image:v1"), true)
         .await
         .unwrap();
-    assert_eq!(osb.store.list_templates().await.unwrap().len(), 1);
-    assert!(
-        e2b_store.list_templates().await.unwrap().is_empty(),
-        "E2B 的库里没有 OSB 的模板"
+    assert_eq!(fixture.store.list_templates().await.unwrap().len(), 1);
+    assert_eq!(
+        ledger_rows(&dsn, &schema).await,
+        ["opensandbox:1", "sandbox:1"]
     );
-
-    assert_eq!(ledger_components(&dsn, &e2b_schema).await, ["sandbox"]);
-    assert_eq!(ledger_components(&dsn, &osb.schema).await, ["opensandbox"]);
-
-    e2b_store.close().await.unwrap();
-    osb.cleanup().await;
-    drop_schema(&dsn, e2b_schema).await;
+    fixture.cleanup().await;
 }
 
 /// 创建途中的实例被放弃：Pending 也能撤销，原因留在行上，回收器据此落 Failed。

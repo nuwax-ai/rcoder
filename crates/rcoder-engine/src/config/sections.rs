@@ -665,111 +665,6 @@ impl DockerConfig {
 }
 
 // ============================================================
-// E2B 兼容沙箱（M1：单副本；启用需 kubernetes + pg）
-// ============================================================
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct E2bSandboxConfig {
-    /// 总开关：false 时完全不装配（无路由、无任务、无存储连接）。
-    pub enabled: bool,
-    /// 沙箱 Pod 所在 namespace（独立于业务 runner）。
-    pub namespace: String,
-    /// token 加密密钥（64 位 hex = 32 字节 AES-256-GCM key）。
-    /// 生产经环境注入；缺失且 enabled=true 时启动 fail-fast。
-    pub token_key_hex: String,
-    pub default_ttl_seconds: i64,
-    pub max_ttl_seconds: i64,
-    pub reaper_interval_seconds: u64,
-    /// create 等待 Pod Ready 的上限（秒）。
-    pub create_ready_timeout_seconds: u64,
-    /// envd /init 重试次数（同 token + 新 timestamp，源码实证幂等）。
-    pub envd_init_retries: u32,
-    /// create 响应里的 domain 字段（SDK 侧主要用 E2B_DOMAIN，此值用于展示）。
-    pub public_domain: String,
-    /// 温池总开关（M4）：false 时不启动补池器，create 走冷启动。
-    pub warm_pool_enabled: bool,
-    /// 补池器巡检周期（秒）。
-    pub warm_pool_interval_seconds: u64,
-    /// 温池实例未被认领的最长闲置秒数（Pod activeDeadline 与 expires 同源）。
-    pub warm_idle_ttl_seconds: i64,
-    /// 温池实例的 PriorityClass（默认 None = 不设置）。Class 必须存在且 rcoder 有 use 权限；
-    /// 认领后的实例会沿用这个低优先级（Pod 的 priorityClassName 不可变）。
-    pub warm_pool_priority_class_name: Option<String>,
-    /// Volume 使用的 StorageClass（默认 cephfs，RWX 多沙箱并发挂载）。
-    pub volume_storage_class: String,
-    /// Volume 最大容量（GiB）。
-    pub volume_max_size_gib: i32,
-    /// 数据面端口白名单：路径/头路由只代理这些沙箱内端口
-    /// （49983 envd / 8787 CDP / 8788 MCP）。任意端口默认 403，防 SSRF 与
-    /// 任意端口转发；模板需要新端口须显式加白。
-    pub allowed_ports: Vec<i32>,
-    pub api_keys: Vec<E2bSandboxApiKeySeed>,
-    pub templates: Vec<E2bSandboxTemplateSeed>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct E2bSandboxApiKeySeed {
-    pub key_id: String,
-    pub tenant_id: String,
-    /// 明文 key（仅用于计算哈希入库与运维对照；库中只存 sha256）。
-    pub secret: String,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct E2bSandboxTemplateSeed {
-    pub template_id: String,
-    /// 修订号：镜像/envd/规格变更必须 +1（修订行不可变，同号冲突被忽略）。
-    #[serde(default = "default_template_revision")]
-    pub revision: i64,
-    pub display_name: Option<String>,
-    pub enabled: bool,
-    pub image: String,
-    pub image_digest: Option<String>,
-    pub envd_version: String,
-    /// None/空 = runc；如 kata-clh-runtime-rs。
-    pub runtime_class: Option<String>,
-    pub cpu_millicores: i64,
-    pub memory_mib: i64,
-    pub default_user: String,
-    pub default_workdir: String,
-    #[serde(default)]
-    pub default_env: std::collections::BTreeMap<String, String>,
-    pub ttl_max_seconds: i64,
-    #[serde(default)]
-    pub warm_target: i64,
-}
-
-fn default_template_revision() -> i64 {
-    1
-}
-
-impl Default for E2bSandboxConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            namespace: "nuwax-e2b".to_string(),
-            token_key_hex: String::new(),
-            default_ttl_seconds: 300,
-            max_ttl_seconds: 3600,
-            reaper_interval_seconds: 10,
-            create_ready_timeout_seconds: 90,
-            envd_init_retries: 5,
-            public_domain: String::new(),
-            warm_pool_enabled: false,
-            warm_pool_interval_seconds: 30,
-            warm_idle_ttl_seconds: 3600,
-            warm_pool_priority_class_name: None,
-            volume_storage_class: "cephfs".to_string(),
-            volume_max_size_gib: 10,
-            allowed_ports: vec![49983, 8787, 8788, 49999],
-            api_keys: Vec::new(),
-            templates: Vec::new(),
-        }
-    }
-}
-
-// ============================================================
 // OpenSandbox 兼容沙箱（v1：冷启动；启用需 kubernetes + pg）
 // ============================================================
 
@@ -966,7 +861,7 @@ impl Default for OpensandboxWarmPoolConfig {
 pub struct OpensandboxSandboxConfig {
     /// 总开关：false 时完全不装配（无监听、无任务、无存储连接）。
     pub enabled: bool,
-    /// 专用监听端口：lifecycle 与数据面都挂在它上面，E2B 仍在主端口（默认 8087）。
+    /// 专用监听端口：lifecycle 与数据面都挂在它上面，不占主服务的端口（默认 8087）。
     pub listen_port: u16,
     /// endpoint 里返回的 authority（不带 scheme），指向专用监听的对外地址。
     /// 不从请求的 Host 推导：那会让凭据绑定到调用方自己声称的地址上。
@@ -978,7 +873,7 @@ pub struct OpensandboxSandboxConfig {
     /// 独立数据库的名字；连接参数复用主 PG 配置。
     pub postgres_database: String,
     pub reaper_interval_seconds: u64,
-    /// 沙箱 Pod 所在 namespace（v1 与 E2B 共用沙箱命名空间）。
+    /// 沙箱 Pod 所在 namespace（独立于业务 runner）。
     pub namespace: String,
     /// 真实可拨号的沙箱内端口。18080 不算：它只用于 SDK 初始化，由核心单独签发凭据、本地回 400。
     pub allowed_ports: Vec<i32>,
@@ -1083,6 +978,18 @@ mod opensandbox_config_tests {
         assert_ne!(config.opensandbox_sandbox.listen_port, config.port);
     }
 
+    /// 启用过 E2B 门面的部署，配置文件里可能还留着 `e2b_sandbox` 这一段。门面的代码已经删掉，
+    /// 这一段必须被忽略而不是让解析失败——否则这些部署一升级就起不来。
+    #[test]
+    fn a_retired_e2b_sandbox_section_is_ignored() {
+        let config: super::super::AppConfig = serde_yaml::from_str(
+            "projects_dir: /tmp/rcoder\nport: 8087\ne2b_sandbox:\n  enabled: true\n  templates:\n    - template_id: t1\n      image: registry/envd:v1\n",
+        )
+        .unwrap();
+        assert_eq!(config.port, 8087);
+        assert!(!config.opensandbox_sandbox.enabled, "别的段不受它影响");
+    }
+
     #[test]
     fn a_partial_section_takes_the_remaining_values_from_the_defaults() {
         let config: super::super::AppConfig = serde_yaml::from_str(
@@ -1107,7 +1014,7 @@ mod opensandbox_config_tests {
         assert!(section.credential_keys.is_empty());
         assert!(section.api_keys.is_empty());
         assert!(section.templates.is_empty());
-        // 温池默认关闭；默认值与 E2B 的那一套一一对应
+        // 温池默认关闭
         let warm = &section.warm_pool;
         assert!(!warm.enabled);
         assert_eq!(

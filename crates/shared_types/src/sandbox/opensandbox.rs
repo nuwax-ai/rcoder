@@ -1,9 +1,9 @@
 //! OpenSandbox 兼容沙箱的领域类型与存储契约。
 //!
-//! 行为契约与 E2B 的 [`super::SandboxStore`] 同标准：变更方法的成功响应严格发生在事务提交之后；
-//! 存储错误不等价于缺席；状态转移一律带 `instance_revision` 的 CAS。
+//! 行为契约：变更方法的成功响应严格发生在事务提交之后；存储错误不等价于缺席；
+//! 状态转移一律带 `instance_revision` 的 CAS。
 //!
-//! 这些表属于独立的数据库（新组件 `opensandbox`，自己的 ledger），不与 E2B 的表共用 schema。
+//! 这些表属于独立的数据库（组件 `opensandbox`，自己的 ledger），不与别的沙箱表共用 schema。
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
