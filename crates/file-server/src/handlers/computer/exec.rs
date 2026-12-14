@@ -23,6 +23,7 @@ use super::{resolve_computer_target, ws_path};
 /// 对齐 nuwax executeCommand; shell 执行 + 超时 + 捕获输出。
 /// command 是 agent 提供的 shell 命令串, 故经 shell -c (与 nuwax child_process.exec 一致)。
 /// shell 优先用 `BASH_PATH` (未配置则 sh); stdout/stderr 截断到 50MB (对齐 nuwax maxBuffer)。
+#[allow(dead_code)]
 #[utoipa::path(post, path = "/execute-command", request_body = ExecCommandBody, responses((status = 200, description = "命令结果（退出码表示成败）", body = ExecuteCommandResult), crate::openapi::ErrorApiResponses), tag = "Computer")]
 pub(crate) async fn execute_command(
     State(state): State<AppState>,

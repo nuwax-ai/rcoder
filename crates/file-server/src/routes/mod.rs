@@ -136,7 +136,7 @@ fn computer_router() -> OpenApiRouter<AppState> {
         .routes(routes!(computer::files_read::get_file_meta))
         .routes(routes!(computer::files::delete_workspace))
         .routes(routes!(computer::exec::get_logs))
-        .routes(routes!(computer::exec::execute_command))
+        // .routes(routes!(computer::exec::execute_command)) // 已下线
         .routes(routes!(computer::packages::install_project))
         .routes(routes!(computer::archive::zip_workspace))
         .routes(routes!(computer::archive::download_all_files))

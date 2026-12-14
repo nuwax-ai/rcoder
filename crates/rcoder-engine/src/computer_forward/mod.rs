@@ -45,7 +45,7 @@ pub const COMPUTER_PASS_THROUGH_PATHS: &[&str] = &[
     "/api/computer/get-file-meta",
     "/api/computer/delete-workspace",
     "/api/computer/get-logs",
-    "/api/computer/execute-command",
+    // "/api/computer/execute-command", // 已下线
     "/api/computer/install-project",
     "/api/computer/zip-workspace",
     "/api/computer/download-all-files",

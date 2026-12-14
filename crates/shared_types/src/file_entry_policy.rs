@@ -69,7 +69,8 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/computer/create-workspace-v2", Verb::Post),
     Route::new("/api/computer/delete-workspace", Verb::Post),
     Route::new("/api/computer/download-all-files", Verb::Get),
-    Route::new("/api/computer/execute-command", Verb::Post),
+    // 已下线：禁止在主服务暴露任意 shell 执行入口
+    // Route::new("/api/computer/execute-command", Verb::Post),
     Route::new("/api/computer/files-update", Verb::Post),
     Route::new("/api/computer/fs/children", Verb::Get),
     Route::new("/api/computer/fs/mkdir", Verb::Post),
@@ -155,7 +156,8 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/v1/userapp/dev/stop", Verb::Post),
     Route::new("/api/v1/userapp/download-all-files", Verb::Get),
     Route::new("/api/v1/userapp/ensure-workspace", Verb::Post),
-    Route::new("/api/v1/userapp/execute-command", Verb::Post),
+    // 已下线：禁止暴露任意 shell 执行入口
+    // Route::new("/api/v1/userapp/execute-command", Verb::Post),
     Route::new("/api/v1/userapp/files-update", Verb::Post),
     Route::new("/api/v1/userapp/generate-file", Verb::Post),
     Route::new("/api/v1/userapp/get-file-list", Verb::Get),

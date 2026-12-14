@@ -77,7 +77,7 @@ pub const CONTAINER_PASS_THROUGH_PATHS: &[&str] = &[
     // 与 dev storage/clear 面（容器契约端点保留，对外平铺不再注册）
     // 开发工具链
     "/api/v1/userapp/ensure-workspace",
-    "/api/v1/userapp/execute-command",
+    // "/api/v1/userapp/execute-command", // 对外已下线（仅保留容器侧内部供 userapp_forward::db 调用）
     "/api/v1/userapp/get-logs",
     "/api/v1/userapp/zip-workspace",
     "/api/v1/userapp/download-all-files",
