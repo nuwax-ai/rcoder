@@ -709,8 +709,14 @@ impl KubernetesRuntime {
         Ok(PodSpec {
             volumes,
             image_pull_secrets,
+            automount_service_account_token: Some(false),
+            enable_service_links: Some(false),
             security_context: Some(PodSecurityContext {
                 run_as_non_root: Some(false),
+                seccomp_profile: Some(k8s_openapi::api::core::v1::SeccompProfile {
+                    type_: "RuntimeDefault".to_string(),
+                    localhost_profile: None,
+                }),
                 ..Default::default()
             }),
             termination_grace_period_seconds: Some(15),
@@ -719,6 +725,13 @@ impl KubernetesRuntime {
                 let mut containers_vec = vec![K8sContainer {
                     name: "agent".to_string(),
                     image: Some(image),
+                    security_context: Some(k8s_openapi::api::core::v1::SecurityContext {
+                        capabilities: Some(k8s_openapi::api::core::v1::Capabilities {
+                            drop: Some(vec!["NET_RAW".to_string()]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
                     // IfNotPresent: 动态 pod 频繁创建（每 chat/computer-chat 一个），
                     // 节点已缓存就直接用，避免每次都去 registry 验 token/manifest。
                     // image 更新由主 Deployment 触发拉取（用户做 rollout restart 时），

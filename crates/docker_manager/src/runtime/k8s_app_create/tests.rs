@@ -1548,4 +1548,58 @@ mod conditional_tests {
             }
         }).await.expect("bounded deletion scenarios");
     }
+
+    #[tokio::test]
+    async fn tenant_pods_disable_sa_mount_service_links_and_net_raw() {
+        drop(rustls::crypto::ring::default_provider().install_default());
+        let config = kube::Config::new("http://127.0.0.1:1".parse().unwrap());
+        let runtime = runtime(kube::Client::try_from(config).unwrap());
+
+        let assert_hardened = |pod: &PodSpec| {
+            assert_eq!(pod.automount_service_account_token, Some(false));
+            assert_eq!(pod.enable_service_links, Some(false));
+            let pod_ctx = pod.security_context.as_ref().expect("pod securityContext");
+            assert_eq!(
+                pod_ctx.seccomp_profile.as_ref().map(|p| p.type_.as_str()),
+                Some("RuntimeDefault")
+            );
+            let main_container = &pod.containers[0];
+            let sec_ctx = main_container
+                .security_context
+                .as_ref()
+                .expect("container securityContext");
+            assert_eq!(
+                sec_ctx
+                    .capabilities
+                    .as_ref()
+                    .and_then(|c| c.drop.as_deref()),
+                Some(&["NET_RAW".to_string()][..])
+            );
+            assert_eq!(sec_ctx.allow_privilege_escalation, None);
+        };
+
+        let mut app_params = ContainerCreateParams::builder()
+            .project_id("197")
+            .service_type(ServiceType::Userapp)
+            .build();
+        app_params.image_override = Some("test-runtime:first".into());
+        let app_dep = runtime.build_app_deployment("197", &app_params).unwrap();
+        assert_hardened(app_dep.spec.unwrap().template.spec.as_ref().unwrap());
+
+        for (id, st) in [
+            ("user-6", ServiceType::ComputerAgentRunner),
+            ("app-197", ServiceType::UserappBuilder),
+        ] {
+            let mut agent_params = ContainerCreateParams::builder()
+                .project_id(id)
+                .user_id("6")
+                .service_type(st)
+                .build();
+            agent_params.image_override = Some("test-agent:first".into());
+            let pod = runtime
+                .build_agent_pod_spec(id, &st, &agent_params, false)
+                .unwrap();
+            assert_hardened(&pod);
+        }
+    }
 }

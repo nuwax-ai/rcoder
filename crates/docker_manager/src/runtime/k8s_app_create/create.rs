@@ -191,6 +191,13 @@ impl KubernetesRuntime {
             name: APP_CONTAINER_NAME.to_string(),
             image: Some(image),
             image_pull_policy: Some("IfNotPresent".to_string()),
+            security_context: Some(k8s_openapi::api::core::v1::SecurityContext {
+                capabilities: Some(k8s_openapi::api::core::v1::Capabilities {
+                    drop: Some(vec!["NET_RAW".to_string()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
             // K8s:command 不设 → 用镜像 ENTRYPOINT(app-runtime 镜像 = start-app.sh,
             // 负责起 PG/dbx/ttyd 后 exec 用户 command)。
             // args = 用户 command(等同 docker CMD 语义:有 ENTRYPOINT 时作其参数,
@@ -210,6 +217,16 @@ impl KubernetesRuntime {
 
         let pod_spec = PodSpec {
             volumes,
+            automount_service_account_token: Some(false),
+            enable_service_links: Some(false),
+            security_context: Some(k8s_openapi::api::core::v1::PodSecurityContext {
+                run_as_non_root: Some(false),
+                seccomp_profile: Some(k8s_openapi::api::core::v1::SeccompProfile {
+                    type_: "RuntimeDefault".to_string(),
+                    localhost_profile: None,
+                }),
+                ..Default::default()
+            }),
             containers: vec![container],
             restart_policy: Some("Always".to_string()),
             // topologySpreadConstraints：所有 Userapp 共享 label app.kubernetes.io/name=user-app
