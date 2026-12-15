@@ -26,14 +26,15 @@ use crate::app_state::AppState;
 use crate::userapp_builder::ensure_userapp_builder_probed;
 use crate::{AppError, HttpResult};
 
-/// rcoder 侧 PG 命令执行通道：`ContainerRuntime::exec`（容器内 `sh -c`）。
 /// rcoder 侧 PG 命令执行通道（对齐 shared_types::db_align 模块契约注释）：
-/// - dev：开发容器内 file-server `execute-command`（HTTP，容器内 `sh -c`
-///   同语义）——`ContainerRuntime::exec` 是 **Userapp 运行容器**的 app_id
-///   语义（目标拼 `rcoder-app-{id}`），传 builder 完整容器名会被再拼一层
-///   前缀致 404，不能用于 dev
-/// - prod：`ContainerRuntime::exec`（app_id → Userapp 运行容器，与
-///   app_manager 的 RuntimeExecRunner 同款）
+/// - dev：开发容器内 file-server 的类型化 PG 命令接口
+///   `POST /api/v1/userapp/pg-command`（HTTP，只收 [`shared_types::PgCommand`]，
+///   容器侧不经 shell）——`ContainerRuntime::exec` 是 **Userapp 运行容器**的 app_id
+///   语义（目标拼 `rcoder-app-{id}`），传 builder 完整容器名会被再拼一层前缀
+///   致 404，不能用于 dev。该通道对 shell 字符串 Fail Fast（已下线的
+///   `execute-command` 不再有等价入口）。
+/// - prod：`ContainerRuntime::exec`（app_id → Userapp 运行容器，与 app_manager 的
+///   RuntimeExecRunner 同款；类型化命令渲染为 shell 脚本）
 pub(super) enum ExecChannel<'a> {
     DevHttp {
         /// dev 容器 file-server 基址（`dev_file_server_addr` 产出）
@@ -48,6 +49,9 @@ pub(super) enum ExecChannel<'a> {
     },
 }
 
+/// 容器侧 pg-command 接口的单命令预算上限（与 file-server-userapp 请求校验一致）。
+const PG_COMMAND_MAX_TIMEOUT_SECS: u64 = 7200;
+
 #[async_trait]
 impl shared_types::PgCommandRunner for ExecChannel<'_> {
     async fn run(
@@ -55,7 +59,35 @@ impl shared_types::PgCommandRunner for ExecChannel<'_> {
         command: &str,
         mode: shared_types::PgCommandMode,
     ) -> Result<shared_types::CommandOutcome, shared_types::PgCommandError> {
-        use shared_types::{PgCommandError, PgCommandEvidence};
+        match self {
+            // 容器 HTTP 通道不接受 shell 文本：任意字符串命令都在派发前拒绝（Fail Fast），
+            // 不让"任意命令过网络"的入口以任何形式回来。
+            Self::DevHttp { .. } => Err(shared_types::PgCommandError::new(
+                shared_types::ERR_RUNTIME_CONFIGURATION,
+                "Shell commands cannot be dispatched over the dev container HTTP channel; use a typed PgCommand",
+                shared_types::PgCommandEvidence::NotDispatched,
+            )),
+            Self::ProdRuntime { runtime, app_id } => {
+                let result = runtime
+                    .exec(app_id, vec!["sh".into(), "-c".into(), command.into()])
+                    .await
+                    .map_err(|error| {
+                        container_runtime_api::runtime_pg_command_error(&error, mode)
+                    })?;
+                Ok(shared_types::CommandOutcome {
+                    exit_code: result.exit_code,
+                    stdout: result.stdout,
+                    stderr: result.stderr,
+                })
+            }
+        }
+    }
+
+    async fn run_pg(
+        &self,
+        command: &shared_types::PgCommand,
+    ) -> Result<shared_types::CommandOutcome, shared_types::PgCommandError> {
+        let mode = command.mode();
         match self {
             Self::DevHttp {
                 base,
@@ -63,10 +95,17 @@ impl shared_types::PgCommandRunner for ExecChannel<'_> {
                 credentials,
                 command_timeout,
             } => {
+                use shared_types::{PgCommandError, PgCommandEvidence};
+                // 容器侧预算与本地等待同源；本地多留 10s，让容器侧的超时结果能传回，
+                // 而不是本地先超时把已派发的写入变成"结果未知"。
                 let request = crate::http_client::shared_client()
-                    .post(format!("{base}/api/v1/userapp/execute-command"))
-                    .json(&serde_json::json!({"app_id": app_id, "command": command}))
-                    .timeout(*command_timeout);
+                    .post(format!("{base}/api/v1/userapp/pg-command"))
+                    .json(&serde_json::json!({
+                        "app_id": app_id,
+                        "timeout_secs": command_timeout.as_secs().clamp(1, PG_COMMAND_MAX_TIMEOUT_SECS),
+                        "command": command,
+                    }))
+                    .timeout(*command_timeout + std::time::Duration::from_secs(10));
                 let request = credentials.apply(request);
                 let resp = request.send().await.map_err(|error| {
                     let code = if error.is_builder() {
@@ -102,19 +141,25 @@ impl shared_types::PgCommandRunner for ExecChannel<'_> {
                         },
                     )
                 })?;
-                if !status.is_success() || body["success"].as_bool() != Some(true) {
-                    // A generic error envelope cannot prove whether execute-command
-                    // was dispatched. Only the endpoint's validation denial is definitive.
-                    let definitive =
-                        status.is_client_error() && !matches!(status.as_u16(), 408 | 499);
-                    let diagnostic = command_response_diagnostic(&body, command);
+                let code = body["code"].as_str().unwrap_or_default();
+                let succeeded = status.is_success()
+                    && body["success"].as_bool() == Some(true)
+                    && code == shared_types::error_codes::SUCCESS;
+                if !succeeded {
+                    // 明确拒绝只有两种证据：4xx（408/499 除外），或 HTTP 200 + ERR_VALIDATION
+                    // 信封——容器域失败也是 200 + success=false，其中只有输入校验失败
+                    // 能证明命令未派发；其余（执行器故障等）一律按结果未知处理。
+                    let definitive = (status.is_client_error()
+                        && !matches!(status.as_u16(), 408 | 499))
+                        || (status.is_success() && code == shared_types::ERR_VALIDATION);
+                    let diagnostic = command_response_diagnostic(&body, None);
                     let error = PgCommandError::new(
                         if mode == shared_types::PgCommandMode::Write && !definitive {
                             shared_types::ERR_OPERATION_OUTCOME_UNKNOWN
                         } else {
                             shared_types::ERR_CONTAINER_EXEC_FAILED
                         },
-                        format!("PostgreSQL command rejected: HTTP {status}"),
+                        format!("PostgreSQL command rejected: HTTP {status}, code={code}"),
                         if definitive {
                             PgCommandEvidence::DefinitivelyRejected
                         } else {
@@ -126,7 +171,8 @@ impl shared_types::PgCommandRunner for ExecChannel<'_> {
                         None => error,
                     });
                 }
-                let exit_code = body["exit_code"].as_i64().ok_or_else(|| {
+                let data = &body["data"];
+                let exit_code = data["exit_code"].as_i64().ok_or_else(|| {
                     PgCommandError::transport(
                         mode,
                         shared_types::ERR_CONTAINER_EXEC_FAILED,
@@ -135,23 +181,11 @@ impl shared_types::PgCommandRunner for ExecChannel<'_> {
                 })?;
                 Ok(shared_types::CommandOutcome {
                     exit_code,
-                    stdout: body["stdout"].as_str().unwrap_or_default().into(),
-                    stderr: body["stderr"].as_str().unwrap_or_default().into(),
+                    stdout: data["stdout"].as_str().unwrap_or_default().into(),
+                    stderr: data["stderr"].as_str().unwrap_or_default().into(),
                 })
             }
-            Self::ProdRuntime { runtime, app_id } => {
-                let result = runtime
-                    .exec(app_id, vec!["sh".into(), "-c".into(), command.into()])
-                    .await
-                    .map_err(|error| {
-                        container_runtime_api::runtime_pg_command_error(&error, mode)
-                    })?;
-                Ok(shared_types::CommandOutcome {
-                    exit_code: result.exit_code,
-                    stdout: result.stdout,
-                    stderr: result.stderr,
-                })
-            }
+            Self::ProdRuntime { .. } => self.run(&command.shell(), mode).await,
         }
     }
 }
@@ -184,7 +218,7 @@ pub(super) async fn resolve_exec_target_with_timeout<'a>(
             let (info, _recreated) = ensure_userapp_builder_probed(state, app_id)
                 .await
                 .map_err(|error| crate::userapp_builder::control_error(&error))?;
-            // dev 通道：dev 容器 file-server execute-command（契约见 ExecChannel）
+            // dev 通道：dev 容器 file-server 的类型化 pg-command 接口（契约见 ExecChannel）
             let channel = ExecChannel::DevHttp {
                 base: crate::userapp_builder::dev_file_server_addr(state, &info)?,
                 app_id: app_id.to_string(),
@@ -202,10 +236,7 @@ pub(super) async fn resolve_exec_target_with_timeout<'a>(
             };
             // builder 内 PG 可能刚 initdb（新容器/重建后），等就绪再执行改密命令
             let wait = channel
-                .run(
-                    &shared_types::pg_utils::pg_wait_ready_cmd(60),
-                    shared_types::PgCommandMode::ReadOnly,
-                )
+                .run_pg(&shared_types::PgCommand::WaitReady { timeout_secs: 60 })
                 .await
                 .map_err(|error| error.into_app_error("database_readiness"))?;
             if wait.exit_code != 0 {
@@ -239,10 +270,7 @@ pub(super) async fn resolve_exec_target_with_timeout<'a>(
                 app_id: app_id.to_string(),
             };
             let wait = channel
-                .run(
-                    &shared_types::pg_utils::pg_wait_ready_cmd(60),
-                    shared_types::PgCommandMode::ReadOnly,
-                )
+                .run_pg(&shared_types::PgCommand::WaitReady { timeout_secs: 60 })
                 .await
                 .map_err(|error| error.into_app_error("database_readiness"))?;
             if wait.exit_code != 0 {
@@ -297,9 +325,11 @@ fn db_admin_app_error(error: shared_types::DbAdminError) -> AppError {
     AppError::with_message(code, message)
 }
 
+/// `secret`：需要在对端诊断文本里脱敏的请求片段；类型化请求不携带 shell 命令，
+/// 常规调用传 `None`（保留钩子以防将来有需要脱敏的请求内容）。
 fn command_response_diagnostic(
     body: &serde_json::Value,
-    command: &str,
+    secret: Option<&str>,
 ) -> Option<shared_types::PgCommandDiagnostic> {
     let code = body
         .get("code")
@@ -320,9 +350,10 @@ fn command_response_diagnostic(
         .cloned()
         .and_then(|value| serde_json::from_value(value).ok());
     if let Some(detail) = &mut error_detail {
-        // Never echo the credential-bearing command sent to execute-command.
-        detail.detail = detail.detail.replace(command, "[REDACTED COMMAND]");
-        detail.hint = detail.hint.replace(command, "[REDACTED COMMAND]");
+        if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
+            detail.detail = detail.detail.replace(secret, "[REDACTED COMMAND]");
+            detail.hint = detail.hint.replace(secret, "[REDACTED COMMAND]");
+        }
         *detail = detail.localized(shared_types::current_request_locale());
     }
     if code.is_empty() && operation_id.is_none() && blocker.is_none() && error_detail.is_none() {
@@ -481,7 +512,23 @@ pub(crate) async fn create_database(
 #[cfg(test)]
 mod execution_key_tests {
     use super::*;
+    use shared_types::PgCommand;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn dev_channel(
+        base: String,
+        token: Option<&str>,
+        timeout: std::time::Duration,
+    ) -> ExecChannel<'static> {
+        ExecChannel::DevHttp {
+            base,
+            app_id: "business".into(),
+            credentials: shared_types::FileServerRequestCredentials {
+                proxy_token: token.map(str::to_owned),
+            },
+            command_timeout: timeout,
+        }
+    }
 
     #[tokio::test]
     async fn database_http_execution_uses_optional_file_token_peer() {
@@ -498,26 +545,43 @@ mod execution_key_tests {
                 .await
                 .expect("fixture");
             let base = format!("http://{}", listener.local_addr().expect("address"));
-            let router = Router::new().route("/api/v1/userapp/execute-command", post(move |headers: HeaderMap| async move {
-                assert!(!headers.contains_key("x-api-key"));
-                if required && headers.get("x-proxy-token").and_then(|value| value.to_str().ok()) != Some("fixture-file-token") {
-                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"success":false})));
-                }
-                (StatusCode::OK, Json(serde_json::json!({"success":true,"exit_code":0,"stdout":"1","stderr":""})))
-            }));
+            let router = Router::new().route(
+                "/api/v1/userapp/pg-command",
+                post(
+                    move |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                        assert!(!headers.contains_key("x-api-key"));
+                        // 线上传输的是类型化命令，不再是 shell 文本
+                        assert_eq!(body["command"]["op"], "database_exists");
+                        assert_eq!(body["command"]["database"], "fixturedb");
+                        assert_eq!(body["timeout_secs"], 5);
+                        if required
+                            && headers
+                                .get("x-proxy-token")
+                                .and_then(|value| value.to_str().ok())
+                                != Some("fixture-file-token")
+                        {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({"success":false})),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "success":true, "code": shared_types::error_codes::SUCCESS,
+                                "data": {"exit_code":0, "stdout":"1", "stderr":""}
+                            })),
+                        )
+                    },
+                ),
+            );
             let server = tokio::spawn(async move {
                 axum::serve(listener, router).await.expect("fixture server");
             });
-            let channel = ExecChannel::DevHttp {
-                base,
-                app_id: "business".into(),
-                credentials: shared_types::FileServerRequestCredentials {
-                    proxy_token: configured.map(str::to_owned),
-                },
-                command_timeout: std::time::Duration::from_secs(5),
-            };
-            let result = channel
-                .run("read-only fixture", shared_types::PgCommandMode::ReadOnly)
+            let result = dev_channel(base, configured, std::time::Duration::from_secs(5))
+                .run_pg(&PgCommand::DatabaseExists {
+                    database: "fixturedb".into(),
+                })
                 .await;
             assert_eq!(
                 result.is_ok(),
@@ -539,10 +603,22 @@ mod execution_key_tests {
 
     #[tokio::test]
     async fn database_http_body_timeout_preserves_cause_and_unknown_write() {
-        for mode in [
-            shared_types::PgCommandMode::ReadOnly,
-            shared_types::PgCommandMode::Write,
+        for (command, op) in [
+            (
+                PgCommand::DatabaseExists {
+                    database: "fixturedb".into(),
+                },
+                "database_exists",
+            ),
+            (
+                PgCommand::CreateDatabase {
+                    database: "fixturedb".into(),
+                    owner: None,
+                },
+                "create_database",
+            ),
         ] {
+            let mode = command.mode();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("fixture");
@@ -574,18 +650,15 @@ mod execution_key_tests {
                         }
                     }
                 }
-                assert!(String::from_utf8_lossy(&input).contains("same-fixture-command"));
+                let request = String::from_utf8_lossy(&input);
+                assert!(request.contains("\"op\""), "typed command body: {request}");
+                assert!(request.contains(op), "typed command body: {request}");
                 socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n{\"success\":true,").await.expect("partial response");
                 stopped.await.expect("release fixture");
             });
-            let channel = ExecChannel::DevHttp {
-                base,
-                app_id: "business".into(),
-                credentials: shared_types::FileServerRequestCredentials::default(),
-                command_timeout: std::time::Duration::from_millis(100),
-            };
+            let channel = dev_channel(base, None, std::time::Duration::from_millis(100));
             let error = channel
-                .run("same-fixture-command", mode)
+                .run_pg(&command)
                 .await
                 .expect_err("missing response body");
             stop.send(()).expect("stop fixture");
@@ -618,39 +691,49 @@ mod command_diagnostic_tests {
     use super::*;
     use axum::routing::post;
     use axum::{Json, Router};
-    use shared_types::{PgCommandEvidence, PgCommandMode};
+    use shared_types::{PgCommand, PgCommandEvidence, PgCommandMode};
 
     async fn server(status: axum::http::StatusCode) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("fixture listener");
         let base = format!("http://{}", listener.local_addr().expect("fixture address"));
-        let app = Router::new().route("/api/v1/userapp/execute-command", post(move || async move {
-            (status, Json(serde_json::json!({
-                "success": false, "code": shared_types::ERR_DATABASE_NOT_READY,
-                "operation_id": "original-db-operation",
-                "blocker": { "scope":"Prod", "operation_id":"blocking-stop", "kind":"Stop", "state":"Running", "step":"stop" },
-                "error_detail": { "reason_code":shared_types::ERR_DATABASE_NOT_READY,
-                    "stage":"database_readiness", "detail":"Database startup has not completed; password=private_response_marker",
-                    "hint":"Wait for the original operation", "retryable":true,
-                    "task_id":"original-database-task", "service_id":"postgres" }
-            })))
-        }));
+        let app = Router::new().route(
+            "/api/v1/userapp/pg-command",
+            post(move || async move {
+                (
+                    status,
+                    Json(serde_json::json!({
+                        "success": false, "code": shared_types::ERR_DATABASE_NOT_READY,
+                        "operation_id": "original-db-operation",
+                        "blocker": { "scope":"Prod", "operation_id":"blocking-stop", "kind":"Stop", "state":"Running", "step":"stop" },
+                        "error_detail": { "reason_code":shared_types::ERR_DATABASE_NOT_READY,
+                            "stage":"database_readiness", "detail":"Database startup has not completed; password=private_response_marker",
+                            "hint":"Wait for the original operation", "retryable":true,
+                            "task_id":"original-database-task", "service_id":"postgres" }
+                    })),
+                )
+            }),
+        );
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("fixture server");
         });
         (base, task)
     }
 
-    #[tokio::test]
-    async fn devhttp_json_failure_preserves_original_error_and_operation() {
-        let (base, server) = server(axum::http::StatusCode::OK).await;
-        let channel = ExecChannel::DevHttp {
+    fn dev_channel(base: String) -> ExecChannel<'static> {
+        ExecChannel::DevHttp {
             base,
             app_id: "fixtureapp".into(),
             credentials: shared_types::FileServerRequestCredentials::default(),
             command_timeout: std::time::Duration::from_secs(5),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn devhttp_json_failure_preserves_original_error_and_operation() {
+        let (base, server) = server(axum::http::StatusCode::OK).await;
+        let channel = dev_channel(base);
         let error = shared_types::create_pg_database(&channel, "fixturedb", None)
             .await
             .expect_err("read rejected");
@@ -686,14 +769,12 @@ mod command_diagnostic_tests {
             (axum::http::StatusCode::UNAUTHORIZED, false),
         ] {
             let (base, server) = server(status).await;
-            let channel = ExecChannel::DevHttp {
-                base,
-                app_id: "fixtureapp".into(),
-                credentials: shared_types::FileServerRequestCredentials::default(),
-                command_timeout: std::time::Duration::from_secs(5),
-            };
+            let channel = dev_channel(base);
             let error = channel
-                .run("same-single-write", PgCommandMode::Write)
+                .run_pg(&PgCommand::CreateDatabase {
+                    database: "fixturedb".into(),
+                    owner: None,
+                })
                 .await
                 .expect_err("write failed");
             assert_eq!(
@@ -728,106 +809,85 @@ mod command_diagnostic_tests {
         }
     }
 
+    /// 容器域的输入校验失败是 HTTP 200 + `ERR_VALIDATION` 信封：命令未派发，是明确拒绝
+    /// （不是结果未知）；其余 200 + 失败信封（执行器故障等）保持结果未知。
     #[tokio::test]
-    async fn devhttp_password_upsert_redacts_peer_carrier_without_losing_write_evidence() {
-        use std::sync::Mutex;
-
-        let password = "peer-se'cret";
-        let fragment = shared_types::pg_utils::pg_shell_quote(password);
-        for locale in ["en-US", "zh-CN"] {
+    async fn devhttp_validation_envelope_is_a_definitive_rejection() {
+        for (code, definitive) in [
+            (shared_types::ERR_VALIDATION, true),
+            (shared_types::ERR_INTERNAL_SERVER_ERROR, false),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("fixture listener");
             let base = format!("http://{}", listener.local_addr().expect("fixture address"));
-            let commands = Arc::new(Mutex::new(Vec::<String>::new()));
-            let observed = commands.clone();
-            let fragment = fragment.clone();
             let app = Router::new().route(
-                "/api/v1/userapp/execute-command",
-                post(move |Json(body): Json<serde_json::Value>| {
-                    let observed = observed.clone();
-                    let fragment = fragment.clone();
-                    async move {
-                        let first = {
-                            let mut commands = observed.lock().unwrap();
-                            commands.push(body["command"].as_str().unwrap().to_owned());
-                            commands.len() == 1
-                        };
-                        if first {
-                            return Json(serde_json::json!({
-                                "success":true, "exit_code":0, "stdout":"1", "stderr":""
-                            }));
-                        }
+                "/api/v1/userapp/pg-command",
+                post(move || async move {
+                    (
+                        axum::http::StatusCode::OK,
                         Json(serde_json::json!({
-                            "success":false, "code":shared_types::ERR_RUNTIME_TIMEOUT,
-                            "operation_id":"peer-password-operation",
-                            "blocker":{ "scope":"Prod", "operation_id":"blocking-password-write",
-                                "kind":"ResetProdDatabasePassword", "state":"RecoveryRequired", "step":"password_write_submitted" },
-                            "error_detail":{ "reason_code":shared_types::ERR_RUNTIME_TIMEOUT,
-                                "stage":"peer_exec_result", "detail":format!("Remote diagnostic fragment: {fragment}"),
-                                "hint":format!("Inspect the captured fragment {fragment}"), "retryable":true,
-                                "task_id":"peer-password-task", "service_id":"postgres" }
-                        }))
-                    }
+                            "success": false, "code": code, "message": "pg command rejected"
+                        })),
+                    )
                 }),
             );
             let server = tokio::spawn(async move {
                 axum::serve(listener, app).await.expect("fixture server");
             });
-            let channel = ExecChannel::DevHttp {
-                base,
-                app_id: "fixtureapp".into(),
-                credentials: shared_types::FileServerRequestCredentials::default(),
-                command_timeout: std::time::Duration::from_secs(5),
-            };
-            let error = shared_types::scope_request_locale(
-                locale,
-                shared_types::upsert_pg_user(&channel, "business", password),
-            )
-            .await
-            .expect_err("password write reply was not confirmed");
-            let domain_debug = format!("{error:?}");
-            let error = db_admin_app_error(error);
-            let public_debug = format!("{error:?}");
-            let response = error.into_http_result::<()>(locale);
-            assert_eq!(response.code, shared_types::ERR_OPERATION_OUTCOME_UNKNOWN);
+            let error = dev_channel(base)
+                .run_pg(&PgCommand::CreateDatabase {
+                    database: "fixturedb".into(),
+                    owner: None,
+                })
+                .await
+                .expect_err("rejected");
             assert_eq!(
-                response.operation_id.as_deref(),
-                Some("peer-password-operation")
+                error.evidence,
+                if definitive {
+                    PgCommandEvidence::DefinitivelyRejected
+                } else {
+                    PgCommandEvidence::OutcomeUnknown
+                },
+                "code={code}"
             );
             assert_eq!(
-                response.blocker.as_ref().unwrap().operation_id,
-                "blocking-password-write"
+                error.code,
+                if definitive {
+                    shared_types::ERR_CONTAINER_EXEC_FAILED
+                } else {
+                    shared_types::ERR_OPERATION_OUTCOME_UNKNOWN
+                },
+                "code={code}"
             );
-            let diagnostic = response.error_detail.as_ref().unwrap();
-            assert_eq!(diagnostic.reason_code, shared_types::ERR_RUNTIME_TIMEOUT);
-            assert_eq!(diagnostic.stage, "peer_exec_result");
-            assert_eq!(diagnostic.task_id.as_deref(), Some("peer-password-task"));
-            assert_eq!(diagnostic.service_id.as_deref(), Some("postgres"));
-            assert!(!diagnostic.retryable);
-            let json = serde_json::to_string(&response).unwrap();
-            for output in [&domain_debug, &public_debug, &json] {
-                assert!(
-                    !output.contains("peer-se"),
-                    "password peer carrier leaked: {output}"
-                );
-            }
-            assert_eq!(
-                diagnostic.hint,
-                shared_types::get_error_hint(shared_types::ERR_RUNTIME_TIMEOUT, locale)
-            );
-            {
-                let commands = commands.lock().unwrap();
-                assert_eq!(
-                    commands.len(),
-                    2,
-                    "unknown password writes must not be replayed"
-                );
-                assert!(commands[0].contains("pg_roles"));
-                assert!(commands[1].contains("ALTER USER"));
-            }
             server.abort();
             drop(server.await);
         }
+    }
+
+    /// 已下线的 execute-command 没有等价入口：dev HTTP 通道对任何 shell 文本都在派发前
+    /// 拒绝，连请求都不会发出——带密码的命令串不可能再经这条通道过网络。
+    #[tokio::test]
+    async fn dev_channel_refuses_shell_commands_before_dispatch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fixture listener");
+        let base = format!("http://{}", listener.local_addr().expect("fixture address"));
+        let channel = dev_channel(base);
+        let error = channel
+            .run(
+                "psql -c \"ALTER USER biz WITH PASSWORD 'peer-se'cret'\"",
+                PgCommandMode::Write,
+            )
+            .await
+            .expect_err("shell text must be refused");
+        assert_eq!(error.evidence, PgCommandEvidence::NotDispatched);
+        assert_eq!(error.code, shared_types::ERR_RUNTIME_CONFIGURATION);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept())
+                .await
+                .is_err(),
+            "no request may be dispatched"
+        );
     }
 }

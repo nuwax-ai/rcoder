@@ -50,7 +50,9 @@
 }
 ```
 
-流程：**prod 容器内** `curl` 下载该 URL 到临时文件（初始请求与重定向均仅 http/https、限 `RCODER_USERAPP_SCHEMA_MAX_BYTES`（已知长度超限中途终止）、限时 `RCODER_USERAPP_SCHEMA_DOWNLOAD_TIMEOUT_SECONDS`）→ rcoder 经 exec 读取 → 先校验 dev 快照可解析 → 等 PG 就绪 → 导出 prod 当前快照 → diff → 执行 → 重新导出核对。rcoder 服务端不访问该 URL。URL 可用 `POST /api/v1/userapp/dev/schema/export` 的 `data.sql` 落文件后托管到任意容器可达的 http(s) 地址得到。
+流程：**prod 容器内** `curl` 下载该 URL 到临时文件（初始请求与重定向均仅 http/https、限 `RCODER_USERAPP_SCHEMA_MAX_BYTES`（已知长度超限中途终止）、限时 `RCODER_USERAPP_SCHEMA_DOWNLOAD_TIMEOUT_SECONDS`）→ rcoder 经 exec 读取 → 先校验 dev 快照可解析 → 等 PG 就绪 → 导出 prod 当前快照 → diff → 执行 → 重新导出核对。rcoder 服务端不访问该 URL。URL 可用 `POST /api/v1/userapp/db/dev/schema/export` 的 `data.sql` 落文件后托管到任意容器可达的 http(s) 地址得到。
+
+执行通道：**dev** 阶段的导出/执行/建库由 rcoder 调开发容器内 file-server 的类型化 PG 命令接口（只传结构化的 `psql`/`pg_dump` 参数，容器侧直接起进程、不经 shell；原 `execute-command` 已下线）；**prod** 阶段走容器 exec。两条通道由同一份命令定义渲染，行为一致。
 
 响应新增 `schema_sync` 报告（`None` = 未请求）：
 

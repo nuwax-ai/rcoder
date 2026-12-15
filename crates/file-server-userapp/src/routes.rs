@@ -8,7 +8,7 @@ use utoipa_axum::routes;
 use crate::UserAppState;
 use crate::handlers::{
     static_files, userapp, userapp_app_files, userapp_dev, userapp_dev_server, userapp_files,
-    userapp_logs,
+    userapp_logs, userapp_pg,
 };
 
 /// `/api/v1/userapp` 路由（workspace 多项目打包 + 文件操作镜像族 + 取整体包）。
@@ -39,7 +39,6 @@ fn userapp_router() -> OpenApiRouter<UserAppState> {
         .routes(routes!(userapp_app_files::clear))
         .routes(routes!(userapp_app_files::clear_target))
         .routes(routes!(userapp_dev::ensure_workspace))
-        .routes(routes!(userapp_dev::execute_command))
         .routes(routes!(userapp_dev::get_logs))
         .routes(routes!(userapp_dev::install_project))
         .routes(routes!(userapp_dev::zip_workspace))
@@ -55,6 +54,15 @@ fn userapp_router() -> OpenApiRouter<UserAppState> {
         .routes(routes!(static_files::serve_userapp))
         .routes(routes!(static_files::artifact_meta))
         .route("/static/{app_id}", options(static_files::serve_userapp))
+}
+
+/// rcoder dev 通道专用的类型化 PostgreSQL 命令接口（取代已下线的 `execute-command`）。
+///
+/// 只随 [`crate::container_router`]（agent_runner embed，dev 构建容器形态）装配；
+/// prod 容器的全量 router 不提供——prod 的 PG 命令走平台 runtime exec。rcoder 主服务的
+/// 透传白名单里也没有这条路径，外部无法经 rcoder 到达。
+pub(crate) fn pg_command_router() -> OpenApiRouter<UserAppState> {
+    OpenApiRouter::new().routes(routes!(userapp_pg::pg_command))
 }
 
 /// userApp 域顶层：nest `/api/v1/userapp` 前缀（路径注解为相对路径，文档收集时
@@ -75,7 +83,8 @@ pub(crate) fn userapp_top_router() -> OpenApiRouter<UserAppState> {
     info(title = "file-server-userapp", description = "Userapp 域接口（构建任务 / dev server 进程 / 文件镜像 / 工作区与工具链）——容器内 file-server 服务，由 rcoder 门面与透传面转发"),
     tags(
         (name = "Userapp · dev · 构建任务", description = "dev 专属（目标容器恒为 UserappBuilder 开发容器）：构建触发、任务查询/取消与进度 SSE、制品包下载"),
-        (name = "Userapp · dev · 工作区与工具链", description = "dev 专属（目标容器 UserappBuilder 开发容器）：workspace 创建、命令执行、打包下载、模板与技能安装、项目类型探测确认"),
+        (name = "Userapp · dev · 工作区与工具链", description = "dev 专属（目标容器 UserappBuilder 开发容器）：workspace 创建、打包下载、模板与技能安装、项目类型探测确认"),
+        (name = "Userapp · dev · 数据库", description = "dev 专属（目标容器 UserappBuilder 开发容器）：rcoder 通道专用的类型化 PostgreSQL 命令（不经 shell）"),
         (name = "Userapp · dev · 日志查询", description = "只读磁盘日志；业务和管理服务未运行时仍可查询"),
         (name = "Userapp · dev · 进程管理", description = "dev 专属（目标容器 UserappBuilder 开发容器，路径自带 dev）：dev server 进程启停/列表/日志"),
         (name = "Userapp · 双态 · 文件镜像", description = "dev/prod 双态（X-App-Stage header 分派，缺省 dev）：TS 老接口族文件操作（wire 键已随 userApp 域 snake 统一）"),
@@ -89,6 +98,7 @@ pub fn document() -> utoipa::openapi::OpenApi {
     use utoipa::OpenApi as _;
     let mut doc = ApiDoc::openapi();
     doc.merge(userapp_top_router().into_openapi());
+    doc.merge(pg_command_router().into_openapi());
     doc
 }
 
@@ -138,7 +148,7 @@ mod tests {
             "/api/v1/userapp/app-files/clear",
             "/api/v1/userapp/app-files/clear-target",
             "/api/v1/userapp/ensure-workspace",
-            "/api/v1/userapp/execute-command",
+            "/api/v1/userapp/pg-command",
             "/api/v1/userapp/get-logs",
             "/api/v1/userapp/{app_id}/{app_stage}/install-project",
             "/api/v1/userapp/zip-workspace",
@@ -437,13 +447,13 @@ mod tests {
 
     /// 新契约接口响应必须包 HttpResult 信封（`{code, message, data, tid, success}`），
     /// 防响应形态漂移回裸 JSON / TS 风格。TS 迁移镜像族（userapp_files/app_files、
-    /// execute-command 等 15 个）豁免——保持 nuwax-file-server 原形态。
+    /// get-logs 等 14 个）豁免——保持 nuwax-file-server 原形态。
     /// 自 file-server openapi.rs 迁入。
     #[test]
     fn userapp_new_contract_endpoints_are_http_result_enveloped() {
         let value = serde_json::to_value(document()).expect("serialize OpenAPI");
         let paths = value["paths"].as_object().expect("paths object");
-        // 6 个 Rust 新契约接口（TS 无对应端点）：dev 生命周期 5 + ensure-workspace
+        // 7 个 Rust 新契约接口（TS 无对应端点）：dev 生命周期 5 + ensure-workspace + pg-command
         let expected_refs = [
             ("/api/v1/userapp/dev/start", "HttpResult_DevAdmissionData"),
             ("/api/v1/userapp/dev/stop", "HttpResult_UserappDevStopped"),
@@ -456,6 +466,10 @@ mod tests {
             (
                 "/api/v1/userapp/ensure-workspace",
                 "HttpResult_UserappEnsureWorkspaceData",
+            ),
+            (
+                "/api/v1/userapp/pg-command",
+                "HttpResult_UserappPgCommandData",
             ),
         ];
         for (path, expected_schema) in expected_refs {

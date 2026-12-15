@@ -41,13 +41,18 @@ pub fn container_router(server: &file_server::FileServer) -> Result<Router> {
         .layer(axum::middleware::from_fn(request_activity::track)))
 }
 
-/// `/api/v1/userapp` 子树（独立 state：UserAppState；公共中间件栈与 file-server
-/// 侧同源——`apply_common_layers` 单一事实源）。
+/// `/api/v1/userapp` 子树 + rcoder dev 通道的类型化 PG 命令接口（独立 state：
+/// UserAppState；公共中间件栈与 file-server 侧同源——`apply_common_layers` 单一事实源）。
+/// 只被 [`container_router`] 装配：pg-command 不进 prod 容器的全量 router。
 fn userapp_subrouter(server: &file_server::FileServer) -> Result<Router> {
     let limits = server.body_limits()?;
     let (router, _openapi) = routes::userapp_top_router().split_for_parts();
+    let (pg_command, _pg_openapi) = routes::pg_command_router().split_for_parts();
     let state = UserAppState::new(server.state());
-    Ok(file_server::server::apply_common_layers(router, limits).with_state(state))
+    Ok(
+        file_server::server::apply_common_layers(router.merge(pg_command), limits)
+            .with_state(state),
+    )
 }
 
 /// Lifecycle handle for the exact state assembled into a standalone router.

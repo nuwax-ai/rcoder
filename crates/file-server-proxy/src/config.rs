@@ -63,8 +63,9 @@ pub struct FileServerProxyConfig {
     pub computer_domain_requires_rust: bool,
     /// 等上游响应头的上限（秒）：从请求发出到收到上游响应头，**含请求体上传与上游
     /// 处理时间**；到点本次请求以 502 `file-server upstream timeout` 收尾。
-    /// 默认 300。转发的接口里 `execute-command` / `install-project` 的 handler 自身
-    /// 允许跑到 `DEV_COMMAND_TIMEOUT_SECS`（默认 600 秒），超出本上限就会被掐断——
+    /// 默认 300。转发的接口里 `pg-command`（库表 apply 预算可到 7200 秒）/
+    /// `install-project`（`DEV_COMMAND_TIMEOUT_SECS` 默认 600 秒）的 handler 自身
+    /// 允许跑到数百秒以上，超出本上限就会被掐断——
     /// 调大的两条通道：config.yml 同名字段，或 env `FILE_SERVER_UPSTREAM_TIMEOUT_SECS`
     /// （三种形态都认，`init` 时统一施加，env 优先）。旧 config.yml 无此字段 → 300。
     #[serde(default = "default_upstream_response_timeout_secs")]

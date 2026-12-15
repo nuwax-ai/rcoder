@@ -23,7 +23,7 @@ pub(crate) type ProxyClient = hyper_util::client::legacy::Client<
 // 上游响应头预算与响应体空闲预算由 [`FileServerProxyConfig`] 的
 // `upstream_response_timeout_secs` / `response_body_idle_secs` 给出（缺省值见
 // config 模块的 `DEFAULT_*` 常量）——容器形态经 env 调大，覆盖
-// `execute-command` 这类 handler 自身允许跑数百秒的接口。
+// `pg-command` 这类 handler 自身允许跑数百秒的接口。
 
 /// 进程内直连通道（feature `embed-file-server`；npm/Electron 独立形态）。
 ///
@@ -267,7 +267,7 @@ async fn proxy_request(
     };
 
     // 等上游响应头超时（含请求体上传与上游处理; 防"上游接受连接后不响应"无限堆积）——
-    // 上限来自配置，容器形态可调大以覆盖 execute-command / install-project 这类
+    // 上限来自配置，容器形态可调大以覆盖 pg-command / install-project 这类
     // handler 自身允许跑数百秒的接口
     let upstream_result =
         match tokio::time::timeout(upstream_timeout, client.request(upstream_req)).await {
