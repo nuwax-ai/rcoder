@@ -144,12 +144,21 @@ pub mod api_key_validator;
 pub use api_key_validator::{ApiKeyAuthConfig, ApiKeyAuthError, ApiKeyValidator};
 
 pub mod permission_types;
+pub mod pg_schema;
 pub mod pg_utils;
 pub mod shell;
 pub use permission_types::{
     PermissionResolveRequest, ResolvePermissionHttpRequest, ResolvePermissionRequestDto,
     ResolvePermissionResponseDto,
 };
+pub use pg_schema::http::{
+    DEFAULT_SCHEMA_SNAPSHOT_MAX_BYTES, ExecutedStatement, SchemaDiffOptions, SchemaVerification,
+    SnapshotExportSource, SnapshotSource, StatementFailure, UserappDbSchemaApplyRequest,
+    UserappDbSchemaApplyResponse, UserappDbSchemaDiffRequest, UserappDbSchemaDiffResponse,
+    UserappDbSchemaExportRequest, UserappDbSchemaExportResponse,
+};
+pub use pg_schema::model::{IgnoredStatement, QualifiedName, SchemaModel};
+pub use pg_schema::plan::{ChangeKind, DiffSummary, ObjectKind, Risk, SchemaChange, SchemaPlan};
 
 // 常量定义模块
 pub mod constants;
@@ -187,9 +196,10 @@ pub use shared_types_i18n::{
     ERR_INTERNAL_SERVER_ERROR, ERR_INVALID_PARAMS, ERR_INVALID_RESOURCE_LIMITS, ERR_INVALID_STATE,
     ERR_MODEL_UNAVAILABLE, ERR_NOT_FOUND, ERR_OPERATION_IN_PROGRESS, ERR_OPERATION_NOT_SUPPORTED,
     ERR_OPERATION_OUTCOME_UNKNOWN, ERR_PERMISSION_EXPIRED, ERR_PERMISSION_NOT_FOUND,
-    ERR_PERMISSION_RESOLVE_FAILED, ERR_PROJECT_NOT_FOUND, ERR_PROXY_DISABLED,
-    ERR_PROXY_SERVICE_UNAVAILABLE, ERR_RESOURCE_EXHAUSTED, ERR_RESUME_FAILED, ERR_RETRY_EXHAUSTED,
-    ERR_RUNTIME_ABSENT, ERR_RUNTIME_CONFIGURATION, ERR_RUNTIME_TIMEOUT, ERR_RUNTIME_UNAVAILABLE,
+    ERR_PERMISSION_RESOLVE_FAILED, ERR_PG_SCHEMA_APPLY_FAILED, ERR_PG_SCHEMA_SNAPSHOT_INVALID,
+    ERR_PROJECT_NOT_FOUND, ERR_PROXY_DISABLED, ERR_PROXY_SERVICE_UNAVAILABLE,
+    ERR_RESOURCE_EXHAUSTED, ERR_RESUME_FAILED, ERR_RETRY_EXHAUSTED, ERR_RUNTIME_ABSENT,
+    ERR_RUNTIME_CONFIGURATION, ERR_RUNTIME_TIMEOUT, ERR_RUNTIME_UNAVAILABLE,
     ERR_SERVICE_UNAVAILABLE, ERR_SESSION_NOT_FOUND, ERR_STOP_FAILED, ERR_TOO_MANY_REQUESTS,
     ERR_UNKNOWN, ERR_USERAPP_WAIT_TIMEOUT, ERR_USERAPP_WAKE_FAILED, ERR_VALIDATION,
     ERR_WORKSPACE_ERROR, SUCCESS, error_codes, get_error_description, get_error_hint,

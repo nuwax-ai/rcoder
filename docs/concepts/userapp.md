@@ -122,11 +122,13 @@ DELETE /api/v1/admin/userapp/error-page   # 幂等恢复内置页
 | `POST /{app_id}/recreate` | 已删除应用确认无计算资源后创建新生命周期，同请求重试返回原结果 |
 | `GET /{app_id}/{app_stage}/storage` 等存储族 | 存储查询/清空/销毁 |
 | `POST /{app_id}/{app_stage}/upload` 等文件族 | 文件上传/列表/删除 |
+| `POST /db/{app_stage}/schema/export`、`/db/schema/diff`、`/db/{app_stage}/schema/apply` | 库表结构导出 / 两份快照对比 / 对齐执行（见[库表结构对比与对齐](../userapp-schema-diff.md)） |
 | `/api/v1/userapp/proxy/app/{stage}/{user_id}/{app_id}/{*path}`（数据面） | 应用流量路径；直接访问 Pingora/Gateway 对外入口，端口关系见上文“访问方式” |
 
 ## 相关文档
 
 - [开发环境 owner 恢复](../userapp-dev-owner-recovery.md)：管理进程丢失后的自动恢复、停止语义与 Python 缓存
 - [子路径预览与静态资源](userapp-subpath-routing.md)：Vite dev/prod 路径配对、存量项目升级与真实进程回归
+- [库表结构对比与对齐](../userapp-schema-diff.md)：导出快照、对比两份快照生成 DDL、在 prod 执行并核对
 - [架构总览](../architecture/overview.md)：UserApp 域的 crate 划分（app_manager / app-cli / workspace-manifest / file-server-userapp 等）
 - [gRPC 内部通信](../architecture/grpc.md)：rcoder 与构建/运行容器之间的通信基座

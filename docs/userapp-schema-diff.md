@@ -1,0 +1,49 @@
+# UserApp 库表结构对比与对齐
+
+把一个 UserApp 的 PostgreSQL 库表结构（表、列、主键/唯一/检查/外键/排他约束、索引、序列、枚举、域、扩展、schema）对齐到一份目标快照。输入是**两份完整快照 SQL**（通常是 `pg_dump --schema-only` 的导出），不直接比较两个活库；典型用法是 dev 环境导出当作目标、prod 环境导出当作当前，生成差异 DDL 后在 prod 执行。
+
+三个接口都在 `/api/v1/userapp/db/` 下，鉴权与错误信封同其它 UserApp 接口；请求/响应字段以运行时 OpenAPI（`/api/docs`）为准。
+
+| 接口 | 作用 |
+|---|---|
+| `POST /api/v1/userapp/db/{app_stage}/schema/export` | 容器内执行 `pg_dump --schema-only --no-owner --no-privileges`，返回快照 SQL、库名、服务端版本、语句数。`app_stage` 为 `dev`/`prod`，prod 未运行时自动唤醒并等 PG 就绪 |
+| `POST /api/v1/userapp/db/schema/diff` | 纯计算，不触碰数据库：两份快照 → 结构化变更 + DDL + `plan_hash` |
+| `POST /api/v1/userapp/db/{app_stage}/schema/apply` | 用相同输入重算计划并校验 `expected_plan_hash`，在目标环境容器内执行，执行后重新导出核对 |
+
+## 快照源
+
+每个快照源二选一：`{"sql": "<内容>"}` 直接给 SQL；`{"export": {"app_stage": "dev", "database": "可选"}}` 让服务端从对应环境导出（请求需带 `app_id`，两个源的环境必须一致）。单份快照超过 `RCODER_USERAPP_SCHEMA_MAX_BYTES`（默认 16 MiB）直接报错，不截断。
+
+## 快照解析规则
+
+- 必须是**完整快照**：接受 `CREATE` 以及 pg_dump 会出现的 `ALTER TABLE ... ADD CONSTRAINT / ALTER COLUMN ... / ATTACH PARTITION`、`ALTER SEQUENCE ... OWNED BY`、`ALTER TYPE ... ADD VALUE`；含 `DROP`/`RENAME` 等增量语句返回 `ERR_PG_SCHEMA_SNAPSHOT_INVALID` 并定位到第几条语句。
+- 同一结构的不同写法会归一：`serial` ↔ 展开的序列 + `nextval` 默认值、内联主键/外键 ↔ `ALTER TABLE ADD CONSTRAINT`、类型别名（`int`/`integer`/`int4`、`timestamptz`）、`'x'` ↔ `'x'::text`、`IN (...)` ↔ `= ANY (ARRAY[...])`、`NOT IN` ↔ `<> ALL (...)`、`ILIKE` ↔ `~~*`、`BETWEEN` ↔ `>= AND <=`、`CURRENT_TIMESTAMP` ↔ `now()`、varchar/text 列比较时分析器补的 `(col)::text`、域列强制成基类型的 `(col)::numeric`、`ARRAY[...]::T[]` ↔ 元素带 cast 的 `ARRAY[...::T]`、identity 列的 `GENERATED ... AS IDENTITY` ↔ pg_dump 的 `ALTER COLUMN ... ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ... START WITH ...)`、`INHERITS`/`PARTITION OF` 子表只列本地列 ↔ pg_dump 的 `CREATE TABLE ... INHERITS/ATTACH PARTITION` 形态、`NOT VALID`/`NO INHERIT`、排序规则名大小写（`"C"`）。因此手写快照与 pg_dump 导出可以直接对比。
+- 未命名的约束按 PG 的默认名规则取名（`t_pkey`、`t_a_b_key`、`t_a_b_fkey`、`t_check`、`t_col_check`），用于删除时的 `DROP CONSTRAINT`。
+- 同一对象在快照里定义两次（重复列、约束名、索引名、枚举标签）视为无效快照。
+- 二期对象（视图/物化视图/函数/过程/触发器/RLS 策略/注释/权限/属主/操作符/聚合/FDW 等）不参与对比，列在响应的 `current_ignored`/`target_ignored` 中并给出告警；**这些对象不保证一致**。
+
+## 执行计划
+
+`changes` 按执行顺序排列，每条带 `object_kind`、`qualified_name`、`change`（create/alter/drop）、`risk`（safe/risky/destructive）、`transactional`、`sql`。顺序遵循依赖：扩展 → schema → 枚举追加 → 域 → 删外键 → 删索引 → 删其它约束 → 删表 → 删列 → 建序列 → 建表（分区父表先于子表）→ 列变更 → 加约束 → 建索引 → 加外键 → 序列归属/选项 → 删序列 → 删域/枚举/扩展 → 删 schema。
+
+- **破坏性语句（DROP 表/列/索引/约束/类型）照常生成并执行**，以 `risk=destructive` 标出；调用方应先审阅 diff 结果。
+- PG 无法原地完成的差异（枚举标签删除/重排、分区键变更、给已有列加生成表达式）列为 `manual_reason`，不生成 SQL，核对结果 `converged=false`。
+- `options.index_concurrently=true` 时 `CREATE/DROP INDEX` 加 `CONCURRENTLY`，放到 `concurrent_sql` 单独逐条执行。
+
+## apply 的结果语义
+
+- 事务组写入容器临时文件，由 `psql -1 -v ON_ERROR_STOP=1` 单事务执行；任一语句失败即整体回滚，响应 `applied=false`、`failure` 指向失败语句并带 PG 错误与 psql 行号。
+- concurrent 组在事务提交后逐条执行，失败即停：`concurrent_executed` 列出已生效的语句，`concurrent_failure` 指出停止位置；此时 `applied=false` 但前面的事务组已经提交。
+- 执行后自动重新导出并与目标快照核对：`verification.converged=true` 表示一期范围内已一致；`false` 时 `remaining_changes` 列出未对齐项。核对本身失败（如容器临时不可达）时 `verification` 为空，已提交的执行不受影响，调用方重新导出核对即可。
+- `expected_plan_hash` 与本次重算的 `plan_hash` 不一致返回 `ERR_CONFLICT`，防止"看过的"与"执行的"不是同一份计划；提供 `lifecycle_id` 时拒绝已换代的应用。
+- 执行超时（`RCODER_USERAPP_SCHEMA_APPLY_TIMEOUT_SECONDS`，默认 600 秒）或通道断连按 `ERR_OPERATION_OUTCOME_UNKNOWN` 返回：psql 可能仍在容器内运行，不要直接重试，先重新导出再 diff 对账。
+
+## 已知限制
+
+- 注释（`COMMENT ON ...`）、视图/物化视图/函数/触发器/RLS 策略/权限/属主属于二期范围：快照里能正常解析并进入 `ignored`，不参与对比、也不生成语句（改注释不会产生差异，apply 后也不会同步注释）。
+- identity 列隐式序列的选项（`START WITH/INCREMENT BY/MINVALUE/MAXVALUE/CACHE/CYCLE`）参与对比与对齐；但序列**名字**不追踪（PG 默认命名 `<表>_<列>_seq`，显式改名不会被还原）。
+- `ALTER TABLE ... ALTER COLUMN TYPE` 不生成 `USING`，加 `NOT NULL` 不走 `NOT VALID` 分步：大表可能锁久或因存量数据失败，失败即回滚并如实返回。
+- 同一事务内既 `ALTER TYPE ... ADD VALUE` 又使用新标签（如新 CHECK 里引用）会被 PG 拒绝（"unsafe use of new value"），整份计划回滚；需要分两次对齐。
+- `CURRENT_DATE`、`SIMILAR TO` 等被分析器改写成其它形态的表达式会以差异形式报出（宁可多报不漏报）。
+- 不同小版本的 pg_dump 对分区子表有两种导出形态（`CREATE TABLE child PARTITION OF ...`，或 `CREATE TABLE child (...)` + `ALTER TABLE parent ATTACH PARTITION child ...`），两种形态都解析为同一结构。
+- prod 环境与 dev 环境的 PG 大版本应一致（导出用的 `pg_dump` 来自目标容器自身）。

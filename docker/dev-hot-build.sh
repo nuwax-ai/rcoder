@@ -24,10 +24,10 @@ echo "🔥 rcoder 容器内热编译"
 # 1. 补装 build 依赖（dev-master-rcoder 运行镜像缺 cmake/protoc；幂等）
 #    rcoder 依赖 tonic（gRPC → protoc/libprotobuf）+ duckdb（→ cmake）
 if ! command -v protoc >/dev/null 2>&1; then
-    echo "📦 首次补装 build 依赖 (cmake / protobuf-compiler / libprotobuf-dev)..."
+    echo "📦 首次补装 build 依赖 (cmake / protobuf-compiler / libprotobuf-dev / libclang-dev)..."
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq --no-install-recommends cmake protobuf-compiler libprotobuf-dev pkg-config
+    apt-get install -y -qq --no-install-recommends cmake protobuf-compiler libprotobuf-dev libclang-dev pkg-config
 else
     echo "✅ build 依赖已就绪 (protoc 存在)"
 fi

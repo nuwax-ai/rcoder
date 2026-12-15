@@ -127,6 +127,9 @@ use crate::handler;
         crate::userapp_forward::db::recover_password,
         crate::userapp_forward::db::recover_deploy_pg,
         crate::userapp_forward::db::create_database,
+        crate::userapp_forward::db_schema::export_schema,
+        crate::userapp_forward::db_schema::diff_schema,
+        crate::userapp_forward::db_schema::apply_schema,
     ),
     components(
         schemas(
@@ -141,6 +144,12 @@ use crate::handler;
             shared_types::UserappDeployPgRecoveryRequest,
             shared_types::UserappDeployPgRecoveryResponse,
             shared_types::UserappDbCreateDatabaseRequest,
+            shared_types::UserappDbSchemaExportRequest,
+            shared_types::UserappDbSchemaExportResponse,
+            shared_types::UserappDbSchemaDiffRequest,
+            shared_types::UserappDbSchemaDiffResponse,
+            shared_types::UserappDbSchemaApplyRequest,
+            shared_types::UserappDbSchemaApplyResponse,
             // 日志域 wire DTO（与容器内 app-cli 同源；logs/sources/query + logs/query 响应面）
             shared_types::LogQueryRequest,
             shared_types::LogSelector,

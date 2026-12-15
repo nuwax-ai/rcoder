@@ -111,6 +111,88 @@ pub fn pg_quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// 常见保留字：作为标识符时必须加引号。
+const PG_RESERVED_KEYWORDS: [&str; 58] = [
+    "all",
+    "and",
+    "any",
+    "array",
+    "as",
+    "both",
+    "case",
+    "check",
+    "collate",
+    "column",
+    "constraint",
+    "create",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "default",
+    "deferrable",
+    "distinct",
+    "else",
+    "end",
+    "false",
+    "for",
+    "foreign",
+    "from",
+    "grant",
+    "group",
+    "having",
+    "in",
+    "index",
+    "initially",
+    "into",
+    "key",
+    "like",
+    "localtime",
+    "localtimestamp",
+    "not",
+    "null",
+    "on",
+    "only",
+    "or",
+    "order",
+    "primary",
+    "references",
+    "select",
+    "session_user",
+    "some",
+    "table",
+    "then",
+    "to",
+    "true",
+    "union",
+    "unique",
+    "user",
+    "when",
+    "where",
+    "with",
+    // 内部单字节类型 `"char"`（普通 `char` 已被分析器规范化为 bpchar，不受影响）
+    "char",
+];
+
+/// 与 pg_dump 一致的标识符引用：小写下划线名且非保留字时不加引号，否则加双引号。
+/// 用于类型名、`nextval('public.t_id_seq'::regclass)` 这类需要与 pg_dump 文本一致的输出。
+pub fn pg_quote_ident_auto(name: &str) -> String {
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !PG_RESERVED_KEYWORDS.contains(&name);
+    if plain {
+        name.to_owned()
+    } else {
+        pg_quote_ident(name)
+    }
+}
+
 /// PG 就绪等待命令（容器内轮询，`timeout_secs` 预算）——
 /// 唤醒/刚建的容器 phase=Running 不等于容器内 PG 已可连（initdb/启动窗口），
 /// 改密类 exec 前置执行可避免竞态。exit 0=就绪；超时 exit 1（stderr 有原因）。
@@ -415,6 +497,129 @@ pub fn pg_create_database_cmd(db: &str, owner: Option<&str>) -> String {
         "psql -U \"$POSTGRES_USER\" -d postgres -v ON_ERROR_STOP=1 -c {}",
         pg_shell_quote(&sql)
     )
+}
+
+// ---------------------------------------------------------------------------
+// 库表结构导出 / 对齐执行（userapp_forward::db_schema）
+// ---------------------------------------------------------------------------
+
+/// `pg_dump` 导出库表结构的固定标志集。导出与执行后核对共用同一常量，保证调用方
+/// "看过的"与"核对用的"是同一形态。不用 `--no-comments`：注释属二期对象，先留在快照里。
+pub const PG_SCHEMA_DUMP_FLAGS: &str = "--schema-only --no-owner --no-privileges --no-security-labels --no-publications --no-subscriptions";
+
+/// 库表结构导出命令（容器内本地 socket trust）。`database` 缺省取容器内 `$POSTGRES_DB`；
+/// 提供时须先过 [`validate_pg_identifier`] 白名单（调用方保证）。
+pub fn pg_schema_dump_cmd(database: Option<&str>) -> String {
+    let db = database
+        .map(pg_quote_ident)
+        .unwrap_or_else(|| "\"$POSTGRES_DB\"".to_owned());
+    format!("pg_dump -U \"$POSTGRES_USER\" -d {db} {PG_SCHEMA_DUMP_FLAGS}")
+}
+
+/// apply 脚本写入事务组 SQL 的 heredoc 分隔符。SQL 文本里若出现独占一行的同名串，
+/// heredoc 会提前截断，因此生成前检查并拒绝。
+pub const PG_APPLY_HEREDOC_DELIMITER: &str = "RCODER_SCHEMA_APPLY_EOF";
+/// 脚本 stdout 中的结果标记行：事务组 psql 退出码。
+pub const PG_APPLY_TX_RC_PREFIX: &str = "RCODER_APPLY_TX_RC=";
+/// 脚本 stdout 中的结果标记行：concurrent 组已成功执行的语句数。
+pub const PG_APPLY_CC_OK_PREFIX: &str = "RCODER_APPLY_CC_OK=";
+/// 脚本 stdout 中的结果标记行：concurrent 组最后一条语句的退出码。
+pub const PG_APPLY_CC_RC_PREFIX: &str = "RCODER_APPLY_CC_RC=";
+/// 脚本自身环境错误（mktemp 失败）的退出码，与 psql 退出码区间区分。
+pub const PG_APPLY_EXIT_ENV_ERROR: i64 = 97;
+
+/// apply 脚本的执行结果（由 [`parse_pg_apply_markers`] 从 stdout 解析）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PgApplyScriptOutcome {
+    /// 事务组 psql 退出码；0 表示单事务已提交。
+    pub transactional_rc: i64,
+    /// concurrent 组已成功执行的语句数（逐条生效，不回滚）。
+    pub concurrent_ok: usize,
+    /// concurrent 组最后一条语句的退出码；0 表示全部成功。
+    pub concurrent_rc: i64,
+}
+
+/// 生成容器内对齐执行脚本（`sh -c`）：
+/// 1. 事务组写入 0600 临时文件，`psql -X -q -v ON_ERROR_STOP=1 -1 -f`（单事务）；
+/// 2. 事务组提交成功后，concurrent 组逐条 `psql -c`（`CREATE INDEX CONCURRENTLY`
+///    不能进事务），失败即停；
+/// 3. 无论如何都删除临时文件，并以 psql 退出码退出；stdout 打印结果标记行。
+///
+/// 事务组只含 emit 产物，不拼接调用方原文；heredoc 用带引号分隔符，内容不做 shell
+/// 展开。`database` 规则同 [`pg_schema_dump_cmd`]。
+pub fn pg_apply_schema_script(
+    database: Option<&str>,
+    transactional_sql: &str,
+    concurrent_statements: &[String],
+) -> Result<String, String> {
+    if transactional_sql
+        .lines()
+        .any(|line| line.trim_end() == PG_APPLY_HEREDOC_DELIMITER)
+    {
+        return Err(format!(
+            "transactional sql contains the heredoc delimiter {PG_APPLY_HEREDOC_DELIMITER}"
+        ));
+    }
+    if transactional_sql.contains('\0') || concurrent_statements.iter().any(|s| s.contains('\0')) {
+        return Err("sql must not contain NUL bytes".to_owned());
+    }
+    let db = database
+        .map(pg_quote_ident)
+        .unwrap_or_else(|| "\"$POSTGRES_DB\"".to_owned());
+    let mut script = String::from(
+        "umask 077\nf=\"\"\nfinish() { rc=\"$1\"; if [ -n \"$f\" ]; then rm -f \"$f\"; fi; exit \"$rc\"; }\n",
+    );
+    if transactional_sql.trim().is_empty() {
+        // 必须 echo：裸写 `RCODER_APPLY_TX_RC=0` 只是 shell 变量赋值，stdout 没有标记，
+        // 解析端会按"脚本未报告结果"误判为结果未知（宿主机真实链路回归抓到）。
+        script.push_str(&format!("echo \"{PG_APPLY_TX_RC_PREFIX}0\"\n"));
+    } else {
+        script.push_str("f=\"$(mktemp /tmp/rcoder-schema-apply.XXXXXX)\" || finish 97\n");
+        let body = transactional_sql.trim_end();
+        script.push_str(&format!(
+            "cat > \"$f\" <<'{PG_APPLY_HEREDOC_DELIMITER}'\n{body}\n{PG_APPLY_HEREDOC_DELIMITER}\n"
+        ));
+        script.push_str(&format!(
+            "psql -X -q -U \"$POSTGRES_USER\" -d {db} -v ON_ERROR_STOP=1 -1 -f \"$f\"; rc=$?\n"
+        ));
+        script.push_str(&format!(
+            "echo \"{PG_APPLY_TX_RC_PREFIX}$rc\"; if [ \"$rc\" -ne 0 ]; then finish \"$rc\"; fi\n"
+        ));
+    }
+    script.push_str("ok=0\n");
+    for statement in concurrent_statements {
+        script.push_str(&format!(
+            "psql -X -q -U \"$POSTGRES_USER\" -d {db} -v ON_ERROR_STOP=1 -c {} || {{ rc=$?; echo \"{PG_APPLY_CC_OK_PREFIX}$ok\"; echo \"{PG_APPLY_CC_RC_PREFIX}$rc\"; finish \"$rc\"; }}\n",
+            pg_shell_quote(statement)
+        ));
+        script.push_str("ok=$((ok+1))\n");
+    }
+    script.push_str(&format!(
+        "echo \"{PG_APPLY_CC_OK_PREFIX}$ok\"\necho \"{PG_APPLY_CC_RC_PREFIX}0\"\nfinish 0\n"
+    ));
+    Ok(script)
+}
+
+/// 从脚本 stdout 解析结果标记行。缺事务组标记（脚本未跑到标记输出，如被杀）返回 None。
+pub fn parse_pg_apply_markers(stdout: &str) -> Option<PgApplyScriptOutcome> {
+    let mut transactional_rc = None;
+    let mut concurrent_ok = 0usize;
+    let mut concurrent_rc = 0i64;
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix(PG_APPLY_TX_RC_PREFIX) {
+            transactional_rc = value.trim().parse().ok();
+        } else if let Some(value) = line.strip_prefix(PG_APPLY_CC_OK_PREFIX) {
+            concurrent_ok = value.trim().parse().unwrap_or(concurrent_ok);
+        } else if let Some(value) = line.strip_prefix(PG_APPLY_CC_RC_PREFIX) {
+            concurrent_rc = value.trim().parse().unwrap_or(concurrent_rc);
+        }
+    }
+    Some(PgApplyScriptOutcome {
+        transactional_rc: transactional_rc?,
+        concurrent_ok,
+        concurrent_rc,
+    })
 }
 
 #[cfg(test)]
@@ -787,5 +992,249 @@ mod kani_proofs {
         let actual = validate_pg_identifier_length(length).is_ok();
         let expected = length >= 1 && length <= 63;
         assert_eq!(actual, expected);
+    }
+}
+
+#[cfg(test)]
+mod pg_schema_tests {
+    use super::*;
+
+    #[test]
+    fn auto_quote_only_quotes_mixed_case_or_reserved_names() {
+        assert_eq!(pg_quote_ident_auto("public"), "public");
+        assert_eq!(pg_quote_ident_auto("int4"), "int4");
+        assert_eq!(pg_quote_ident_auto("t_id_seq"), "t_id_seq");
+        assert_eq!(pg_quote_ident_auto("char"), "\"char\"");
+        assert_eq!(pg_quote_ident_auto("order"), "\"order\"");
+        assert_eq!(pg_quote_ident_auto("Users"), "\"Users\"");
+        assert_eq!(pg_quote_ident_auto("a\"b"), "\"a\"\"b\"");
+        assert_eq!(pg_quote_ident_auto(""), "\"\"");
+    }
+
+    #[test]
+    fn schema_dump_cmd_pins_flags_and_quotes_database() {
+        let default = pg_schema_dump_cmd(None);
+        assert!(
+            default.starts_with("pg_dump -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" --schema-only")
+        );
+        assert!(default.contains("--no-owner --no-privileges"));
+        assert!(
+            !default.contains("--no-comments"),
+            "comments stay in the snapshot for phase 2"
+        );
+        assert_eq!(default.matches("--schema-only").count(), 1);
+        let named = pg_schema_dump_cmd(Some("appdb"));
+        assert!(named.contains("-d \"appdb\" "));
+        // 不含单引号/反引号/`$(`：标识符已过白名单并加引号，命令行无注入面
+        assert!(!named.contains('\'') && !named.contains("$("));
+    }
+
+    #[test]
+    fn apply_script_runs_transaction_then_concurrent_statements_and_cleans_up() {
+        let script = pg_apply_schema_script(
+            Some("appdb"),
+            "-- [1] table\nCREATE TABLE public.t (a int);\n",
+            &["CREATE INDEX CONCURRENTLY i ON public.t (a);".to_owned()],
+        )
+        .unwrap();
+        // 事务组：带引号 heredoc（内容不展开）、单事务、ON_ERROR_STOP
+        assert!(script.contains("<<'RCODER_SCHEMA_APPLY_EOF'\n-- [1] table\nCREATE TABLE public.t (a int);\nRCODER_SCHEMA_APPLY_EOF\n"));
+        assert!(script.contains(
+            "psql -X -q -U \"$POSTGRES_USER\" -d \"appdb\" -v ON_ERROR_STOP=1 -1 -f \"$f\""
+        ));
+        // concurrent 组：逐条 -c，不进事务
+        assert!(
+            script.contains(
+                "-v ON_ERROR_STOP=1 -c 'CREATE INDEX CONCURRENTLY i ON public.t (a);' || {"
+            )
+        );
+        // 清理与标记行
+        assert!(script.contains("rm -f \"$f\""));
+        assert!(script.contains("echo \"RCODER_APPLY_TX_RC=$rc\""));
+        assert!(script.trim_end().ends_with("finish 0"));
+    }
+
+    #[test]
+    fn apply_script_empty_transaction_skips_psql_file() {
+        let script = pg_apply_schema_script(None, "  \n", &[]).unwrap();
+        // 标记必须经 echo 输出：裸写 `RCODER_APPLY_TX_RC=0` 只是变量赋值
+        assert!(script.contains("echo \"RCODER_APPLY_TX_RC=0\"\n"));
+        assert!(!script.contains("mktemp"));
+        assert!(
+            !script.contains("psql"),
+            "nothing to run: no psql invocation"
+        );
+        assert!(script.contains("ok=0"));
+        assert!(script.trim_end().ends_with("finish 0"));
+    }
+
+    #[test]
+    fn apply_script_rejects_heredoc_delimiter_line_and_nul() {
+        let error = pg_apply_schema_script(
+            None,
+            "CREATE TABLE t (a text);\nRCODER_SCHEMA_APPLY_EOF  \n",
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.contains("heredoc delimiter"));
+        let error = pg_apply_schema_script(None, "CREATE TABLE t (a text);\0", &[]).unwrap_err();
+        assert!(error.contains("NUL"));
+        // 字面量内跨行出现分隔符（非独占一行）不会截断 heredoc，允许
+        assert!(
+            pg_apply_schema_script(None, "SELECT 'x\nRCODER_SCHEMA_APPLY_EOF; y';", &[]).is_ok()
+        );
+    }
+
+    #[test]
+    fn apply_markers_parse_success_partial_and_missing() {
+        let success = parse_pg_apply_markers(
+            "CREATE TABLE\nRCODER_APPLY_TX_RC=0\nRCODER_APPLY_CC_OK=2\nRCODER_APPLY_CC_RC=0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            success,
+            PgApplyScriptOutcome {
+                transactional_rc: 0,
+                concurrent_ok: 2,
+                concurrent_rc: 0
+            }
+        );
+        let tx_failed =
+            parse_pg_apply_markers("ERROR:  syntax error\nRCODER_APPLY_TX_RC=3\n").unwrap();
+        assert_eq!(tx_failed.transactional_rc, 3);
+        assert_eq!(tx_failed.concurrent_ok, 0);
+        let cc_failed = parse_pg_apply_markers(
+            "RCODER_APPLY_TX_RC=0\nRCODER_APPLY_CC_OK=1\nRCODER_APPLY_CC_RC=3\n",
+        )
+        .unwrap();
+        assert_eq!((cc_failed.concurrent_ok, cc_failed.concurrent_rc), (1, 3));
+        assert!(parse_pg_apply_markers("killed before markers").is_none());
+    }
+
+    /// 用真实 `/bin/sh` 跑生成的脚本，`psql` 用记录参数的桩替换：三个分支的结果标记
+    /// 必须出现在 stdout（宿主机真实链路曾因空事务组未 echo 而被误判为结果未知）。
+    #[cfg(unix)]
+    fn run_script_with_stub_psql(
+        transactional: &str,
+        concurrent: &[String],
+        fail_on_call: Option<usize>,
+    ) -> (i64, String, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("psql.log");
+        let stub = dir.path().join("psql");
+        let fail = fail_on_call.map(|n| n + 1).unwrap_or(usize::MAX);
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {log}\nn=$(wc -l < {log} | tr -d ' ')\nif [ \"$n\" = \"{fail}\" ]; then echo 'ERROR:  stub failure' >&2; exit 3; fi\nexit 0\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = pg_apply_schema_script(Some("appdb"), transactional, concurrent).unwrap();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.path().display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("POSTGRES_USER", "stubuser")
+            .output()
+            .unwrap();
+        let calls = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        (
+            output.status.code().unwrap_or(-1) as i64,
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            calls,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_script_reports_markers_for_concurrent_only_plan() {
+        let (code, stdout, calls) = run_script_with_stub_psql(
+            "",
+            &[
+                "CREATE INDEX CONCURRENTLY a ON t (x);".to_owned(),
+                "CREATE INDEX CONCURRENTLY b ON t (y);".to_owned(),
+            ],
+            None,
+        );
+        assert_eq!(code, 0);
+        let markers = parse_pg_apply_markers(&stdout).expect("markers must be reported");
+        assert_eq!(
+            (
+                markers.transactional_rc,
+                markers.concurrent_ok,
+                markers.concurrent_rc
+            ),
+            (0, 2, 0)
+        );
+        assert_eq!(calls.len(), 2, "two psql -c invocations: {calls:?}");
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.contains("-c ") && c.contains("CONCURRENTLY"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_script_runs_transaction_then_concurrent_and_stops_on_failure() {
+        let (code, stdout, calls) = run_script_with_stub_psql(
+            "-- [0] table\nCREATE TABLE t (a int);\n",
+            &[
+                "CREATE INDEX CONCURRENTLY a ON t (a);".to_owned(),
+                "CREATE INDEX CONCURRENTLY b ON t (a);".to_owned(),
+            ],
+            Some(2),
+        );
+        assert_eq!(code, 3, "third psql call fails: {stdout}");
+        let markers = parse_pg_apply_markers(&stdout).expect("markers must be reported");
+        assert_eq!(
+            (
+                markers.transactional_rc,
+                markers.concurrent_ok,
+                markers.concurrent_rc
+            ),
+            (0, 1, 3)
+        );
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(
+            calls[0].contains("-1 -f"),
+            "transaction group runs via -1 -f: {}",
+            calls[0]
+        );
+        assert!(calls[1].contains("CONCURRENTLY a"));
+        assert!(calls[2].contains("CONCURRENTLY b"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_script_transaction_failure_reports_nonzero_and_skips_concurrent() {
+        let (code, stdout, calls) = run_script_with_stub_psql(
+            "CREATE TABLE t (a int);\n",
+            &["CREATE INDEX CONCURRENTLY a ON t (a);".to_owned()],
+            Some(0),
+        );
+        assert_eq!(code, 3);
+        let markers = parse_pg_apply_markers(&stdout).expect("markers must be reported");
+        assert_eq!(markers.transactional_rc, 3);
+        assert_eq!(
+            calls.len(),
+            1,
+            "concurrent group must not run after rollback: {calls:?}"
+        );
     }
 }

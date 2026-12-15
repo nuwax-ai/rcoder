@@ -44,6 +44,12 @@ pub const ERR_CONTAINER_EXEC_FAILED: &str = "ERR_CONTAINER_EXEC_FAILED";
 pub const ERR_CONTAINER_ADDRESS_NOT_READY: &str = "ERR_CONTAINER_ADDRESS_NOT_READY";
 pub const ERR_DATABASE_NOT_READY: &str = "ERR_DATABASE_NOT_READY";
 pub const ERR_DATABASE_COMMAND_FAILED: &str = "ERR_DATABASE_COMMAND_FAILED";
+/// A schema snapshot could not be replayed as a complete snapshot
+/// (syntax error, DROP/RENAME statement, unresolved name, size limit).
+pub const ERR_PG_SCHEMA_SNAPSHOT_INVALID: &str = "ERR_PG_SCHEMA_SNAPSHOT_INVALID";
+/// Schema apply statements failed in psql: the transaction was rolled back,
+/// or the concurrent group stopped at the failing statement.
+pub const ERR_PG_SCHEMA_APPLY_FAILED: &str = "ERR_PG_SCHEMA_APPLY_FAILED";
 pub const ERR_USERAPP_WAKE_FAILED: &str = "ERR_USERAPP_WAKE_FAILED";
 /// Dispatched mutation completion was not proven; never blindly retry.
 pub const ERR_OPERATION_OUTCOME_UNKNOWN: &str = "ERR_OPERATION_OUTCOME_UNKNOWN";
@@ -314,6 +320,8 @@ fn get_error_i18n_key(code: &str) -> &'static str {
         ERR_CONTAINER_ADDRESS_NOT_READY => "error.container_address_not_ready",
         ERR_DATABASE_NOT_READY => "error.database_not_ready",
         ERR_DATABASE_COMMAND_FAILED => "error.database_command_failed",
+        ERR_PG_SCHEMA_SNAPSHOT_INVALID => "error.pg_schema_snapshot_invalid",
+        ERR_PG_SCHEMA_APPLY_FAILED => "error.pg_schema_apply_failed",
         ERR_USERAPP_WAKE_FAILED => "error.userapp_wake_failed",
         ERR_OPERATION_OUTCOME_UNKNOWN => "error.operation_outcome_unknown",
         ERR_WORKSPACE_ERROR => "error.workspace_error",
@@ -410,6 +418,8 @@ pub fn get_error_hint(reason_code: &str, locale: &str) -> String {
         ERR_RUNTIME_TIMEOUT => "hint.runtime_timeout",
         ERR_CONTAINER_ADDRESS_NOT_READY | ERR_DATABASE_NOT_READY => "hint.readiness",
         ERR_OPERATION_OUTCOME_UNKNOWN => "hint.operation_outcome_unknown",
+        ERR_PG_SCHEMA_SNAPSHOT_INVALID => "hint.pg_schema_snapshot_invalid",
+        ERR_PG_SCHEMA_APPLY_FAILED => "hint.pg_schema_apply_failed",
         ERR_OPERATION_IN_PROGRESS => "hint.operation_in_progress",
         ERR_COMPUTER_OWNER_CONFLICT => "hint.computer_owner_conflict",
         COMPUTER_OWNER_USER_MISMATCH => "hint.computer_owner_user_mismatch",
@@ -524,6 +534,8 @@ pub fn get_error_description(code: &str) -> &'static str {
         ERR_CONTAINER_ADDRESS_NOT_READY => "Container management address is not ready",
         ERR_DATABASE_NOT_READY => "Database is not ready",
         ERR_DATABASE_COMMAND_FAILED => "Database command failed",
+        ERR_PG_SCHEMA_SNAPSHOT_INVALID => "Schema snapshot is invalid",
+        ERR_PG_SCHEMA_APPLY_FAILED => "Schema apply failed",
         ERR_USERAPP_WAKE_FAILED => "Application wake failed",
         ERR_OPERATION_OUTCOME_UNKNOWN => "Operation completion was not confirmed",
         ERR_OPERATION_IN_PROGRESS => "Another application operation is in progress",
@@ -657,6 +669,8 @@ mod tests {
             ERR_CONTAINER_ADDRESS_NOT_READY,
             ERR_DATABASE_NOT_READY,
             ERR_DATABASE_COMMAND_FAILED,
+            ERR_PG_SCHEMA_SNAPSHOT_INVALID,
+            ERR_PG_SCHEMA_APPLY_FAILED,
             ERR_USERAPP_WAKE_FAILED,
             ERR_OPERATION_OUTCOME_UNKNOWN,
             ERR_OPERATION_IN_PROGRESS,

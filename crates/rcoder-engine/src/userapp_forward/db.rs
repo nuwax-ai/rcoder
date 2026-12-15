@@ -167,6 +167,18 @@ pub(super) async fn resolve_exec_target<'a>(
     app_stage: UserappStage,
     app_id: &str,
 ) -> Result<ExecChannel<'a>, AppError> {
+    resolve_exec_target_with_timeout(state, app_stage, app_id, std::time::Duration::from_secs(90))
+        .await
+}
+
+/// 同 [`resolve_exec_target`]，dev 通道的命令超时可配（库表结构对齐执行可能远超
+/// 默认 90s；prod 通道的预算由 runtime exec 决定，调用方另用 tokio 超时兜底）。
+pub(super) async fn resolve_exec_target_with_timeout<'a>(
+    state: &'a AppState,
+    app_stage: UserappStage,
+    app_id: &str,
+    command_timeout: std::time::Duration,
+) -> Result<ExecChannel<'a>, AppError> {
     match app_stage {
         UserappStage::Dev => {
             let (info, _recreated) = ensure_userapp_builder_probed(state, app_id)
@@ -180,11 +192,13 @@ pub(super) async fn resolve_exec_target<'a>(
                     state,
                     UserappStage::Dev,
                     app_id,
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(90),
+                    tokio::time::Instant::now()
+                        + command_timeout
+                        + std::time::Duration::from_secs(30),
                 )
                 .await
                 .map_err(shared_types::WakeFailure::into_app_error)?,
-                command_timeout: std::time::Duration::from_secs(90),
+                command_timeout,
             };
             // builder 内 PG 可能刚 initdb（新容器/重建后），等就绪再执行改密命令
             let wait = channel

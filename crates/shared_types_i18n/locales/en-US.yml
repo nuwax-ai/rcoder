@@ -38,6 +38,8 @@ error.container_exec_failed: "Container command execution failed"
 error.container_address_not_ready: "Container management address is not ready"
 error.database_not_ready: "Database is not ready"
 error.database_command_failed: "Database command failed"
+error.pg_schema_snapshot_invalid: "Schema snapshot is invalid"
+error.pg_schema_apply_failed: "Schema apply failed"
 error.userapp_wake_failed: "Application wake failed"
 error.operation_outcome_unknown: "Operation completion was not confirmed"
 error.operation_in_progress: "Another application operation is in progress"
@@ -50,6 +52,8 @@ hint.runtime_unavailable: "Check runtime connectivity and permissions; preserve 
 hint.runtime_timeout: "Inspect the original operation and its failing stage before retrying."
 hint.readiness: "Inspect the management or database logs; do not restart solely because readiness is false."
 hint.operation_outcome_unknown: "Inspect or recover the original operation; do not replay the write automatically."
+hint.pg_schema_snapshot_invalid: "The snapshot must be a complete schema snapshot: fix the reported statement or export it again with pg_dump --schema-only."
+hint.pg_schema_apply_failed: "The failed statement is reported and the transaction was rolled back; fix the data or handle the statement manually, then diff again."
 hint.runtime_failure: "Inspect the recorded cause, stage and original operation; correct the issue before retrying."
 
 # Workspace
