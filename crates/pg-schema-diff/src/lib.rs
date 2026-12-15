@@ -18,6 +18,7 @@ pub mod objects;
 pub mod plan;
 pub mod preprocess;
 pub mod replay;
+pub mod sync;
 
 pub use diff::DiffOptions;
 pub use error::{Error, Result, SnapshotInvalid, SnapshotResult};

@@ -50,6 +50,7 @@ impl DeployInput {
             && self.request.env.is_none()
             && self.request.idle_timeout_seconds.is_none()
             && self.request.deploy_mode.is_none()
+            && self.request.dev_schema_sql_url.is_none()
         {
             self.params.as_ref()
         } else {
@@ -909,6 +910,11 @@ impl AppService {
                     )
                 })?;
         }
+        // 库表结构对齐（dev 快照 → prod）：部署段完成后、包内 database SQL 之前。
+        // 缺省失败只进报告不阻断（见 lifecycle/deploy_schema_sync.rs）。
+        let schema_sync = self
+            .sync_schema_during_deploy(app_id, &request, operation, &guard)
+            .await?;
         let sql_report = if url.is_some() && !hot && request.auto_execute_sql.unwrap_or(true) {
             match self.execute_database_sql(app_id).await {
                 Ok(report) => Some(report),
@@ -939,6 +945,7 @@ impl AppService {
             pg_aligned,
             pg_error,
             sql_report,
+            schema_sync,
         };
         operation
             .checkpoint(

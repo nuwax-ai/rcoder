@@ -123,6 +123,7 @@ DELETE /api/v1/admin/userapp/error-page   # 幂等恢复内置页
 | `GET /{app_id}/{app_stage}/storage` 等存储族 | 存储查询/清空/销毁 |
 | `POST /{app_id}/{app_stage}/upload` 等文件族 | 文件上传/列表/删除 |
 | `POST /db/{app_stage}/schema/export`、`/db/schema/diff`、`/db/{app_stage}/schema/apply` | 库表结构导出 / 两份快照对比 / 对齐执行（见[库表结构对比与对齐](../userapp-schema-diff.md)） |
+| `POST /{app_id}/start`、`/{app_id}/restart` 的 `dev_schema_sql_url` | 部署时按 dev 快照自动对齐 prod 库表结构（缺省失败只报告不阻断，见[库表结构对比与对齐](../userapp-schema-diff.md#部署时自动对齐)） |
 | `/api/v1/userapp/proxy/app/{stage}/{user_id}/{app_id}/{*path}`（数据面） | 应用流量路径；直接访问 Pingora/Gateway 对外入口，端口关系见上文“访问方式” |
 
 ## 相关文档

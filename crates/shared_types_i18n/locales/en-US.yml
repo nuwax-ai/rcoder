@@ -40,6 +40,7 @@ error.database_not_ready: "Database is not ready"
 error.database_command_failed: "Database command failed"
 error.pg_schema_snapshot_invalid: "Schema snapshot is invalid"
 error.pg_schema_apply_failed: "Schema apply failed"
+error.pg_schema_download_failed: "Schema snapshot download failed"
 error.userapp_wake_failed: "Application wake failed"
 error.operation_outcome_unknown: "Operation completion was not confirmed"
 error.operation_in_progress: "Another application operation is in progress"
@@ -54,6 +55,7 @@ hint.readiness: "Inspect the management or database logs; do not restart solely 
 hint.operation_outcome_unknown: "Inspect or recover the original operation; do not replay the write automatically."
 hint.pg_schema_snapshot_invalid: "The snapshot must be a complete schema snapshot: fix the reported statement or export it again with pg_dump --schema-only."
 hint.pg_schema_apply_failed: "The failed statement is reported and the transaction was rolled back; fix the data or handle the statement manually, then diff again."
+hint.pg_schema_download_failed: "The prod container downloads dev_schema_sql_url with curl; check that the URL is reachable from the container, returns a complete pg_dump --schema-only snapshot and stays within RCODER_USERAPP_SCHEMA_MAX_BYTES."
 hint.runtime_failure: "Inspect the recorded cause, stage and original operation; correct the issue before retrying."
 
 # Workspace

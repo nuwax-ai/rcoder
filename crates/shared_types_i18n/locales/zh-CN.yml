@@ -40,6 +40,7 @@ error.database_not_ready: "数据库尚未就绪"
 error.database_command_failed: "数据库命令执行失败"
 error.pg_schema_snapshot_invalid: "库表结构快照无效"
 error.pg_schema_apply_failed: "库表结构对齐执行失败"
+error.pg_schema_download_failed: "库表结构快照下载失败"
 error.userapp_wake_failed: "应用唤醒失败"
 error.operation_outcome_unknown: "操作结果尚未确认"
 error.operation_in_progress: "另一应用操作正在执行"
@@ -54,6 +55,7 @@ hint.readiness: "检查管理服务或数据库日志，不因 readiness=false �
 hint.operation_outcome_unknown: "查询或恢复原操作，不自动重放写入。"
 hint.pg_schema_snapshot_invalid: "快照必须是完整的库表结构快照：修正报错的语句，或用 pg_dump --schema-only 重新导出。"
 hint.pg_schema_apply_failed: "失败语句已返回且事务已回滚；修正数据或人工处理该语句后重新对比。"
+hint.pg_schema_download_failed: "dev_schema_sql_url 由 prod 容器内 curl 下载；请确认该地址在容器内可达、返回完整的 pg_dump --schema-only 快照，且不超过 RCODER_USERAPP_SCHEMA_MAX_BYTES。"
 hint.runtime_failure: "检查具体原因、阶段和原操作，修正问题后再重试。"
 
 # 工作目录

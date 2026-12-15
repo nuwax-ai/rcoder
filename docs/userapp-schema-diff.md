@@ -38,6 +38,37 @@
 - `expected_plan_hash` 与本次重算的 `plan_hash` 不一致返回 `ERR_CONFLICT`，防止"看过的"与"执行的"不是同一份计划；提供 `lifecycle_id` 时拒绝已换代的应用。
 - 执行超时（`RCODER_USERAPP_SCHEMA_APPLY_TIMEOUT_SECONDS`，默认 600 秒）或通道断连按 `ERR_OPERATION_OUTCOME_UNKNOWN` 返回：psql 可能仍在容器内运行，不要直接重试，先重新导出再 diff 对账。
 
+## 部署时自动对齐
+
+`POST /api/v1/userapp/{app_id}/start`（`/restart` 同构）带上 dev 阶段快照的 URL（`dev_schema_sql_url`），部署链会在**部署段完成之后、包内 `database/` SQL 之前**自动对齐 prod 库表结构：
+
+```jsonc
+{
+  "url": "https://…/app.zip",                        // 可选：制品包；不带就是"普通启动 + 对齐"
+  "dev_schema_sql_url": "https://…/dev-schema.sql",  // dev 阶段 pg_dump --schema-only 产物
+  "schema_sync": { "strict": false, "allow_destructive": true, "index_concurrently": false, "database": "appdb" }
+}
+```
+
+流程：**prod 容器内** `curl` 下载该 URL 到临时文件（初始请求与重定向均仅 http/https、限 `RCODER_USERAPP_SCHEMA_MAX_BYTES`（已知长度超限中途终止）、限时 `RCODER_USERAPP_SCHEMA_DOWNLOAD_TIMEOUT_SECONDS`）→ rcoder 经 exec 读取 → 先校验 dev 快照可解析 → 等 PG 就绪 → 导出 prod 当前快照 → diff → 执行 → 重新导出核对。rcoder 服务端不访问该 URL。URL 可用 `POST /api/v1/userapp/dev/schema/export` 的 `data.sql` 落文件后托管到任意容器可达的 http(s) 地址得到。
+
+响应新增 `schema_sync` 报告（`None` = 未请求）：
+
+| 字段 | 含义 |
+|---|---|
+| `skipped` | `no_changes`（已一致）/ `destructive_refused`（含破坏性变更且 `allow_destructive=false`） |
+| `changes_total` / `destructive` / `manual_items` / `plan_hash` | 计划规模与指纹 |
+| `applied` / `converged` | 是否全部执行成功；执行后核对是否一致（`null` = 未执行或核对导出失败） |
+| `executed` / `failure` | 事务组已执行语句 / 回滚的失败语句（带 psql 行号与 PG 错误） |
+| `concurrent_executed` / `concurrent_failure` | `CONCURRENTLY` 组逐条执行的结果与停止位置 |
+| `stage` / `error_code` / `error` | 下载/解析/导出/计划/执行哪一步出错及原因 |
+
+- **缺省不阻断**（`strict=false`）：对齐失败只体现在报告里，部署照常成功——与包内 `database/` SQL 的"失败不阻断"同契约。`strict=true` 时按阶段映射错误码让部署失败：下载 `ERR_PG_SCHEMA_DOWNLOAD_FAILED`、快照无效 `ERR_PG_SCHEMA_SNAPSHOT_INVALID`、语句失败 `ERR_PG_SCHEMA_APPLY_FAILED`、结果未知 `ERR_OPERATION_OUTCOME_UNKNOWN`。
+- **破坏性 DDL 默认执行**（保证 prod 与 dev 一致）；自动链里想刹车就传 `allow_destructive=false`，计划含 `DROP` 时拒绝执行并在报告里列出。
+- 与 `dev_schema_sql_url` 一起传的整请求参与幂等指纹：同 `request_id` 重放返回原结果，不会重复执行；结果未知（超时/断连）时下次部署重新导出即自动对账。
+- 人工项（枚举标签删除等）只会让 `converged=false`，不算失败。
+- **hot 模式**（`deploy_mode=hot`）同样对齐：容器不换，原地换应用并等到业务就绪后执行同一步骤（PG 不重启）。
+
 ## 已知限制
 
 - 注释（`COMMENT ON ...`）、视图/物化视图/函数/触发器/RLS 策略/权限/属主属于二期范围：快照里能正常解析并进入 `ignored`，不参与对比、也不生成语句（改注释不会产生差异，apply 后也不会同步注释）。

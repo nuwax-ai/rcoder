@@ -150,6 +150,11 @@ use crate::handler;
             shared_types::UserappDbSchemaDiffResponse,
             shared_types::UserappDbSchemaApplyRequest,
             shared_types::UserappDbSchemaApplyResponse,
+            // 部署链库表结构对齐（StartAppRequest.schema_sync / StartAppResult.schema_sync）
+            shared_types::SchemaSyncOptions,
+            shared_types::SchemaSyncReport,
+            shared_types::SchemaSyncSkipped,
+            shared_types::SchemaSyncStage,
             // 日志域 wire DTO（与容器内 app-cli 同源；logs/sources/query + logs/query 响应面）
             shared_types::LogQueryRequest,
             shared_types::LogSelector,

@@ -14,9 +14,9 @@ use crate::service::AppService;
 use crate::utils::*;
 
 /// Userapp 运行容器 exec 通道（runtime exec → PgCommandRunner）。
-struct RuntimeExecRunner<'a> {
-    service: &'a AppService,
-    app_id: &'a str,
+pub(crate) struct RuntimeExecRunner<'a> {
+    pub(crate) service: &'a AppService,
+    pub(crate) app_id: &'a str,
 }
 
 #[async_trait]

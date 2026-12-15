@@ -5,6 +5,7 @@ mod create;
 mod delete;
 mod deletion_recovery;
 mod deploy_control;
+mod deploy_schema_sync;
 mod deploy_signals;
 mod deploy_wait;
 mod hot_deploy;
