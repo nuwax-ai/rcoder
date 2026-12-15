@@ -127,35 +127,41 @@ mod tests {
         assert_eq!(body["code"], "ERR_VALIDATION", "{body}");
         assert_eq!(body["success"], false, "{body}");
 
+        // 本域 nest 的 envelope_errors 会把"正式路径"的 404 也归一成 200 + ERR_VALIDATION；
+        // 判定"未提供"要看两种形态：原生 404/405，或没有任何 data 的校验信封。
+        fn assert_not_served(status: StatusCode, body: Value, router: &str, path: &str) {
+            let native = matches!(
+                status,
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            );
+            let enveloped = status == StatusCode::OK
+                && body["code"] == "ERR_VALIDATION"
+                && body["data"].is_null();
+            assert!(
+                native || enveloped,
+                "{router} must not serve {path}: {status} {body}"
+            );
+        }
         for path in [
             "/api/v1/userapp/pg-command",
             "/api/v1/userapp/execute-command",
         ] {
-            let status = full
-                .clone()
-                .oneshot(post(path, invalid))
-                .await
-                .unwrap()
-                .status();
-            assert!(
-                matches!(
-                    status,
-                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-                ),
-                "full router must not serve {path}: {status}"
-            );
+            let (status, body) =
+                envelope(full.clone().oneshot(post(path, invalid)).await.unwrap()).await;
+            assert_not_served(status, body, "full router", path);
         }
-        let status = container
-            .oneshot(post("/api/v1/userapp/execute-command", invalid))
-            .await
-            .unwrap()
-            .status();
-        assert!(
-            matches!(
-                status,
-                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-            ),
-            "execute-command must stay disabled: {status}"
+        let (status, body) = envelope(
+            container
+                .oneshot(post("/api/v1/userapp/execute-command", invalid))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_not_served(
+            status,
+            body,
+            "container router",
+            "/api/v1/userapp/execute-command",
         );
     }
 

@@ -91,6 +91,15 @@ pub async fn execute_pg_command(
 ) -> Result<PgCommandOutcome, String> {
     command.validate()?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    // 就绪轮询的上限取"命令自带的 timeout_secs"与请求预算的较小者，与 shell 版
+    // `for i in $(seq 1 N)` 的语义一致（请求预算只是整条命令的硬上限）。
+    let wait_deadline = match command {
+        PgCommand::WaitReady { timeout_secs } => {
+            Some(tokio::time::Instant::now() + Duration::from_secs((*timeout_secs as u64).max(1)))
+        }
+        _ => None,
+    };
+    let deadline = wait_deadline.map_or(deadline, |wait| deadline.min(wait));
     let database = |requested: Option<&str>| {
         requested
             .map(str::to_owned)
@@ -781,6 +790,29 @@ mod tests {
         assert_eq!(outcome.exit_code, -1);
         assert_eq!(outcome.stdout, "RCODER_APPLY_TX_RC=-1\n");
         assert!(outcome.stderr.contains("timed out after 1s"));
+    }
+
+    /// 就绪轮询上限取命令自带的 timeout_secs（与请求预算取较小者），不会因为请求预算更大
+    /// 而多等——与 shell 版 `seq 1 N` 语义一致。
+    #[tokio::test(start_paused = true)]
+    async fn wait_ready_honours_its_own_timeout_below_the_request_budget() {
+        let fake = Fake::new(vec![ProcessResult::failed(2, "connection refused"); 10]);
+        let started = tokio::time::Instant::now();
+        let outcome = execute_pg_command(
+            &PgCommand::WaitReady { timeout_secs: 3 },
+            &env(),
+            60,
+            fake.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.exit_code, 1);
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        assert_eq!(
+            fake.specs().len(),
+            3,
+            "one probe per second until its own deadline"
+        );
     }
 
     /// 容器 PG 身份缺失时 Fail Fast。

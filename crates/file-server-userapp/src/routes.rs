@@ -62,7 +62,12 @@ fn userapp_router() -> OpenApiRouter<UserAppState> {
 /// prod 容器的全量 router 不提供——prod 的 PG 命令走平台 runtime exec。rcoder 主服务的
 /// 透传白名单里也没有这条路径，外部无法经 rcoder 到达。
 pub(crate) fn pg_command_router() -> OpenApiRouter<UserAppState> {
-    OpenApiRouter::new().routes(routes!(userapp_pg::pg_command))
+    OpenApiRouter::new()
+        .routes(routes!(userapp_pg::pg_command))
+        // 与 userapp 子树同一错误信封约定（正式路径的 4xx/5xx 归一为 HttpResult）
+        .layer(axum::middleware::from_fn(
+            shared_types::userapp_http::envelope_errors,
+        ))
 }
 
 /// userApp 域顶层：nest `/api/v1/userapp` 前缀（路径注解为相对路径，文档收集时
