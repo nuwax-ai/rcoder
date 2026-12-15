@@ -39,10 +39,12 @@
    "commit": "695538b2745dcf9df812d2fa8f2e4ad8c7cbb1fb",
    "assets": {
     "amd64": {
+     "id": 656457218,
      "name": "pingap-linux-gnu-x86-full.tar.gz",
      "sha256": "835a18631a495db1617c43122dc549b3e94c08aa62409fca791c8ee4b62fa3ea"
     },
     "arm64": {
+     "id": 656451684,
      "name": "pingap-linux-gnu-aarch64-full.tar.gz",
      "sha256": "975a54d37303d5d009c15eb2b800d91099fc762c14e69fd5b6f08862ec870928"
     }
