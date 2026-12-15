@@ -116,6 +116,21 @@ REQUIRED['userapp_deploy_full_chain'] |= {
     )
 }
 
+# C5b 热部署 + 库表结构自动对齐（dev_schema_sql_url）：缺省不阻断契约与收敛证据
+REQUIRED['userapp_deploy_full_chain'] |= {
+    'C5b dev 库建表',
+    'C5b dev 快照导出含新表',
+    'C5b dev 快照 HTTP 托管就绪（rcoder 容器内）',
+    'C5b 热部署受理前相位 running',
+    'C5b hot 部署 + dev_schema_sql_url 受理',
+    'C5b 结构对齐报告 applied + converged',
+    'C5b 结构对齐报告变更数覆盖表与索引',
+    'C5b 对齐热部署容器未换（started_at 不变）',
+    'C5b prod 导出含 dev 新表',
+    'C5b prod 与 dev 快照零差异',
+    'C5b 下载失败缺省不阻断（部署成功 + 报告 stage=download）',
+}
+
 # Frozen acceptance steps from reviewed baseline runs; never inferred at runtime.
 for _scenario, _steps in json.loads(Path(__file__).with_name('acceptance_steps.json').read_text()).items():
     REQUIRED.setdefault(_scenario, set()).update(_steps)

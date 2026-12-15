@@ -6,7 +6,7 @@
 //! 验证（TCP scram）→ 不一致则重置（本地 trust ALTER USER）。
 //!
 //! 流程单头在 [`align_pg_credentials`]，执行通道（容器 exec / 容器内 file-server
-//! execute-command）由宿主以 [`PgCommandRunner`] 注入。
+//! 的类型化 PG 命令接口）由宿主以 [`PgCommandRunner`] 注入。
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -241,16 +241,29 @@ pub fn single_statement_write_evidence(exit_code: i64) -> PgCommandEvidence {
     }
 }
 
-/// 容器内 shell 命令执行通道（宿主注入）：
-/// - prod：app_manager 经 runtime exec（Userapp 运行容器）
-/// - dev：rcoder 经开发容器内 file-server `execute-command`（HTTP）
+/// 容器内 PostgreSQL 命令执行通道（宿主注入）：
+/// - prod：app_manager / rcoder 经 runtime exec（`sh -c`，平台受信通道）
+/// - dev：rcoder 经开发容器内 file-server 的类型化 PG 命令接口（HTTP，只收
+///   [`PgCommand`]，容器侧不经 shell）——该通道对 shell 字符串 Fail Fast
 #[async_trait]
 pub trait PgCommandRunner: Send + Sync {
+    /// 平台 exec 通道的 shell 命令（`sh -c`）。只有受信 exec 传输（docker/kube exec）
+    /// 的实现才真正执行；容器 HTTP 通道的实现必须拒绝（未派发）。
     async fn run(
         &self,
         command: &str,
         mode: PgCommandMode,
     ) -> Result<CommandOutcome, PgCommandError>;
+
+    /// 类型化 PostgreSQL 命令。默认实现渲染为 shell（[`crate::pg_command::PgCommand::shell`]，
+    /// 与历史字符串逐字节一致）后经 [`Self::run`] 派发——平台 exec 实现与测试替身零改动；
+    /// 容器 HTTP 通道覆写为类型化 JSON。读写模式取命令自带的 [`PgCommand::mode`]。
+    async fn run_pg(
+        &self,
+        command: &crate::pg_command::PgCommand,
+    ) -> Result<CommandOutcome, PgCommandError> {
+        self.run(&command.shell(), command.mode()).await
+    }
 }
 
 /// 凭据对齐流程错误（类型化——调用方按 variant 映射 HTTP 错误码，

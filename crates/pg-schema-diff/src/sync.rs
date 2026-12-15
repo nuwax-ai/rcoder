@@ -18,10 +18,10 @@ use shared_types::pg_schema::plan::{ObjectKind, SchemaChange, SchemaPlan};
 use shared_types::pg_schema::sync::{
     SchemaSyncOptions, SchemaSyncReport, SchemaSyncSkipped, SchemaSyncStage,
 };
-use shared_types::pg_utils::{parse_pg_apply_markers, pg_apply_schema_script, pg_schema_dump_cmd};
+use shared_types::pg_utils::parse_pg_apply_markers;
 use shared_types::{
     ERR_CONFLICT, ERR_DATABASE_COMMAND_FAILED, ERR_OPERATION_OUTCOME_UNKNOWN,
-    ERR_PG_SCHEMA_SNAPSHOT_INVALID, PgCommandError, PgCommandMode, PgCommandRunner,
+    ERR_PG_SCHEMA_SNAPSHOT_INVALID, PgCommand, PgCommandError, PgCommandRunner,
 };
 use tracing::{info, warn};
 
@@ -94,7 +94,9 @@ pub async fn export_snapshot(
     max_bytes: usize,
 ) -> Result<UserappDbSchemaExportResponse, SyncError> {
     let outcome = runner
-        .run(&pg_schema_dump_cmd(database), PgCommandMode::ReadOnly)
+        .run_pg(&PgCommand::DumpSchema {
+            database: database.map(str::to_owned),
+        })
         .await?;
     if outcome.exit_code != 0 {
         return Err(SyncError::CommandFailed(format!(
@@ -131,9 +133,7 @@ pub async fn export_snapshot(
 
 /// 导出源缺省库名时，问一次 `current_database()`（只读，与 pg_dump 同一通道）。
 async fn current_database(runner: &dyn PgCommandRunner) -> Result<String, SyncError> {
-    let command =
-        "psql -X -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -tAc 'select current_database()'";
-    let outcome = runner.run(command, PgCommandMode::ReadOnly).await?;
+    let outcome = runner.run_pg(&PgCommand::CurrentDatabase).await?;
     if outcome.exit_code != 0 {
         return Err(SyncError::CommandFailed(format!(
             "current_database() exited with {}: {}",
@@ -290,12 +290,10 @@ pub async fn apply_snapshot_detailed(
         .iter()
         .map(|(_, c)| c.sql.clone().unwrap_or_default())
         .collect();
-    let script = pg_apply_schema_script(database, &plan.transactional_sql, &concurrent_sql)
+    let command = PgCommand::apply_schema(database, &plan.transactional_sql, &concurrent_sql)
         .map_err(invalid)?;
     let started = Instant::now();
-    let outcome = match tokio::time::timeout(timeout, runner.run(&script, PgCommandMode::Write))
-        .await
-    {
+    let outcome = match tokio::time::timeout(timeout, runner.run_pg(&command)).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(error)) => return Err(error.into()),
         Err(_) => {
@@ -688,7 +686,7 @@ mod tests {
 
     use super::*;
     use shared_types::pg_schema::plan::{ChangeKind, Risk};
-    use shared_types::{CommandOutcome, PgCommandEvidence};
+    use shared_types::{CommandOutcome, PgCommandEvidence, PgCommandMode};
 
     /// 可编排的容器执行替身：按顺序弹出预设结果，并记录收到的命令。
     struct FakeRunner {

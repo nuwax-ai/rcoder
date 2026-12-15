@@ -202,12 +202,7 @@ pub fn pg_quote_ident_auto(name: &str) -> String {
 /// 失败）下 `pg_isready` 会误判就绪，随后业务查询 FATAL "database does not
 /// exist"。容器 ENV（POSTGRES_USER/POSTGRES_DB）经 sh -c 展开在。
 pub fn pg_wait_ready_cmd(timeout_secs: usize) -> String {
-    format!(
-        "for i in $(seq 1 {timeout_secs}); do \
-psql -h /var/run/postgresql -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -tAc 'select 1' >/dev/null 2>&1 && exit 0; \
-sleep 1; done; \
-echo \"postgres or business db $POSTGRES_DB not ready\" >&2; exit 1"
-    )
+    crate::pg_command::PgCommand::WaitReady { timeout_secs }.shell()
 }
 
 // ── 容器内 PG 凭据对齐命令构造（userApp dev/prod 双环境共用；经各自执行通道跑 sh -c） ──
@@ -476,27 +471,20 @@ pub fn pg_create_role_cmd(username: &str, password: &str) -> String {
 /// 比 CREATE 失败后解析 stderr 稳定，PG 不支持 CREATE DATABASE IF NOT EXISTS）。
 /// `db` 须先过 [`validate_pg_identifier`] 白名单；SQL 参数整体单引号包裹作纵深防御。
 pub fn pg_database_exists_cmd(db: &str) -> String {
-    let sql = format!(
-        "SELECT 1 FROM pg_database WHERE datname='{}'",
-        pg_escape_literal(db)
-    );
-    format!(
-        "psql -U \"$POSTGRES_USER\" -d postgres -tAc {}",
-        pg_shell_quote(&sql)
-    )
+    crate::pg_command::PgCommand::DatabaseExists {
+        database: db.to_owned(),
+    }
+    .shell()
 }
 
 /// 建库命令（本地 trust `CREATE DATABASE`，可选 OWNER）。
 /// `db`/`owner` 须先过 [`validate_pg_identifier`] 白名单（调用方保证）。
 pub fn pg_create_database_cmd(db: &str, owner: Option<&str>) -> String {
-    let owner_clause = owner
-        .map(|o| format!(" OWNER {}", pg_quote_ident(o)))
-        .unwrap_or_default();
-    let sql = format!("CREATE DATABASE {}{owner_clause}", pg_quote_ident(db));
-    format!(
-        "psql -U \"$POSTGRES_USER\" -d postgres -v ON_ERROR_STOP=1 -c {}",
-        pg_shell_quote(&sql)
-    )
+    crate::pg_command::PgCommand::CreateDatabase {
+        database: db.to_owned(),
+        owner: owner.map(str::to_owned),
+    }
+    .shell()
 }
 
 // ---------------------------------------------------------------------------
@@ -510,10 +498,10 @@ pub const PG_SCHEMA_DUMP_FLAGS: &str = "--schema-only --no-owner --no-privileges
 /// 库表结构导出命令（容器内本地 socket trust）。`database` 缺省取容器内 `$POSTGRES_DB`；
 /// 提供时须先过 [`validate_pg_identifier`] 白名单（调用方保证）。
 pub fn pg_schema_dump_cmd(database: Option<&str>) -> String {
-    let db = database
-        .map(pg_quote_ident)
-        .unwrap_or_else(|| "\"$POSTGRES_DB\"".to_owned());
-    format!("pg_dump -U \"$POSTGRES_USER\" -d {db} {PG_SCHEMA_DUMP_FLAGS}")
+    crate::pg_command::PgCommand::DumpSchema {
+        database: database.map(str::to_owned),
+    }
+    .shell()
 }
 
 /// apply 脚本写入事务组 SQL 的 heredoc 分隔符。SQL 文本里若出现独占一行的同名串，
@@ -552,52 +540,12 @@ pub fn pg_apply_schema_script(
     transactional_sql: &str,
     concurrent_statements: &[String],
 ) -> Result<String, String> {
-    if transactional_sql
-        .lines()
-        .any(|line| line.trim_end() == PG_APPLY_HEREDOC_DELIMITER)
-    {
-        return Err(format!(
-            "transactional sql contains the heredoc delimiter {PG_APPLY_HEREDOC_DELIMITER}"
-        ));
-    }
-    if transactional_sql.contains('\0') || concurrent_statements.iter().any(|s| s.contains('\0')) {
-        return Err("sql must not contain NUL bytes".to_owned());
-    }
-    let db = database
-        .map(pg_quote_ident)
-        .unwrap_or_else(|| "\"$POSTGRES_DB\"".to_owned());
-    let mut script = String::from(
-        "umask 077\nf=\"\"\nfinish() { rc=\"$1\"; if [ -n \"$f\" ]; then rm -f \"$f\"; fi; exit \"$rc\"; }\n",
-    );
-    if transactional_sql.trim().is_empty() {
-        // 必须 echo：裸写 `RCODER_APPLY_TX_RC=0` 只是 shell 变量赋值，stdout 没有标记，
-        // 解析端会按"脚本未报告结果"误判为结果未知（宿主机真实链路回归抓到）。
-        script.push_str(&format!("echo \"{PG_APPLY_TX_RC_PREFIX}0\"\n"));
-    } else {
-        script.push_str("f=\"$(mktemp /tmp/rcoder-schema-apply.XXXXXX)\" || finish 97\n");
-        let body = transactional_sql.trim_end();
-        script.push_str(&format!(
-            "cat > \"$f\" <<'{PG_APPLY_HEREDOC_DELIMITER}'\n{body}\n{PG_APPLY_HEREDOC_DELIMITER}\n"
-        ));
-        script.push_str(&format!(
-            "psql -X -q -U \"$POSTGRES_USER\" -d {db} -v ON_ERROR_STOP=1 -1 -f \"$f\"; rc=$?\n"
-        ));
-        script.push_str(&format!(
-            "echo \"{PG_APPLY_TX_RC_PREFIX}$rc\"; if [ \"$rc\" -ne 0 ]; then finish \"$rc\"; fi\n"
-        ));
-    }
-    script.push_str("ok=0\n");
-    for statement in concurrent_statements {
-        script.push_str(&format!(
-            "psql -X -q -U \"$POSTGRES_USER\" -d {db} -v ON_ERROR_STOP=1 -c {} || {{ rc=$?; echo \"{PG_APPLY_CC_OK_PREFIX}$ok\"; echo \"{PG_APPLY_CC_RC_PREFIX}$rc\"; finish \"$rc\"; }}\n",
-            pg_shell_quote(statement)
-        ));
-        script.push_str("ok=$((ok+1))\n");
-    }
-    script.push_str(&format!(
-        "echo \"{PG_APPLY_CC_OK_PREFIX}$ok\"\necho \"{PG_APPLY_CC_RC_PREFIX}0\"\nfinish 0\n"
-    ));
-    Ok(script)
+    Ok(crate::pg_command::PgCommand::apply_schema(
+        database,
+        transactional_sql,
+        concurrent_statements,
+    )?
+    .shell())
 }
 
 /// 从脚本 stdout 解析结果标记行。缺事务组标记（脚本未跑到标记输出，如被杀）返回 None。

@@ -168,6 +168,9 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/v1/userapp/get-logs", Verb::Get),
     Route::new("/api/v1/userapp/import-project", Verb::Post),
     Route::new("/api/v1/userapp/init-project-template", Verb::Post),
+    // rcoder dev 通道专用的类型化 PG 命令（取代已下线的 execute-command）：
+    // 容器入口放行，但 rcoder 主服务的透传白名单与路由表都没有它，外部经 rcoder 不可达。
+    Route::new("/api/v1/userapp/pg-command", Verb::Post),
     Route::new(
         "/api/v1/userapp/proxy/app/dev/{user_id}/{app_id}",
         Verb::Get,

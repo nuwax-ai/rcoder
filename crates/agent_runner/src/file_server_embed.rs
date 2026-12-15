@@ -27,8 +27,8 @@
 //! 60000 代理的两个超时上限可用 env 调大（`file_server_proxy::init` 统一读取，启动
 //! 日志会打出生效值）：`FILE_SERVER_UPSTREAM_TIMEOUT_SECS`（等上游响应头，含请求体
 //! 上传与上游处理，默认 300 秒）与 `FILE_SERVER_RESPONSE_IDLE_SECS`（响应体流空闲，
-//! 默认 120 秒，SSE 豁免）。`execute-command` / `install-project` 的 handler 自身允许
-//! 跑到 600 秒，不调大就会被代理在 300 秒处掐断。
+//! 默认 120 秒，SSE 豁免）。`pg-command`（库表 apply 预算可到 7200 秒）/ `install-project`
+//! 的 handler 自身允许跑到 600 秒以上，不调大就会被代理在 300 秒处掐断。
 //!
 //! 参照 `crates/rcoder/src/file_server_embed.rs`(rcoder 版多一层 SubvolumeWorkspaceResolver,
 //! 此处省略)。

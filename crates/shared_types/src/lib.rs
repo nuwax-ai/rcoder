@@ -36,6 +36,7 @@ pub mod userapp_agent;
 pub use userapp_agent::{UserAppAgentBinding, UserAppAgentSession};
 
 // Userapp 域（高内聚收拢于 userapp/ 模块）—— 活动追踪/唤醒 + 业务元数据 + build 进度事件 + 开发资源回收契约
+pub use pg_command::{PgCommand, create_database_sql, database_exists_sql};
 pub use userapp::activity::{
     ActivityPersistence, ActivityRow, AppAccessTracker, AppWakeControl, RemoteWakeState,
     WakeFailure, WakeOutcome,
@@ -144,6 +145,7 @@ pub mod api_key_validator;
 pub use api_key_validator::{ApiKeyAuthConfig, ApiKeyAuthError, ApiKeyValidator};
 
 pub mod permission_types;
+pub mod pg_command;
 pub mod pg_schema;
 pub mod pg_utils;
 pub mod shell;

@@ -82,6 +82,18 @@ pub struct UserappEnsureWorkspaceData {
     pub workspace: String,
 }
 
+/// pg-command 响应 data：命令已派发并结束，结果由退出码表达（与 runtime exec 对齐）。
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct UserappPgCommandData {
+    /// 进程退出码；`0` 成功。psql 单语句 `3` = SQL 被明确拒绝；`-1` = 预算耗尽被终止；
+    /// `127` = 容器内找不到 psql/pg_dump；`97` = apply 事务组临时文件创建失败
+    pub exit_code: i64,
+    /// 标准输出（apply 命令含 `RCODER_APPLY_*` 结果标记行）
+    pub stdout: String,
+    /// 标准错误（psql/pg_dump 的错误文本）
+    pub stderr: String,
+}
+
 /// 文件列表/搜索条目（userapp 域 snake wire；共享 `tree::FileEntry` 的
 /// camelCase serde 是 computer 域 TS 契约，经 [`From`] 转换，缺省字段的
 /// skip 语义保持一致）。

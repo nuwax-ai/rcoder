@@ -27,8 +27,9 @@ const INTERNAL_USERAPP_PATHS: [&str; 23] = [
     "/api/v1/userapp/get-file-list",
     "/api/v1/userapp/get-file-meta",
     "/api/v1/userapp/import-project",
-    "/api/v1/userapp/execute-command",
     "/api/v1/userapp/push-skills-to-workspace",
+    // rcoder dev 通道专用的容器内类型化 PG 命令：主服务路由表与透传白名单均无此路径
+    "/api/v1/userapp/pg-command",
     "/api/v1/userapp/resolve-file",
     "/api/v1/userapp/search-files",
     "/api/v1/userapp/upload-file",
