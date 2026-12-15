@@ -80,3 +80,6 @@
 - `CURRENT_DATE`、`SIMILAR TO` 等被分析器改写成其它形态的表达式会以差异形式报出（宁可多报不漏报）。
 - 不同小版本的 pg_dump 对分区子表有两种导出形态（`CREATE TABLE child PARTITION OF ...`，或 `CREATE TABLE child (...)` + `ALTER TABLE parent ATTACH PARTITION child ...`），两种形态都解析为同一结构。
 - prod 环境与 dev 环境的 PG 大版本应一致（导出用的 `pg_dump` 来自目标容器自身）。
+- dev 阶段的命令经开发容器的 file-server 入口代理转发，代理等上游响应头的上限默认 300 秒
+  （`FILE_SERVER_UPSTREAM_TIMEOUT_SECS` 可调）。库表 apply 超过该上限会被代理截断，rcoder 侧按
+  "结果未知"处理——容器内的 psql 仍会跑完，下次对齐重新导出即自动对账；大库建议先调大该环境变量。

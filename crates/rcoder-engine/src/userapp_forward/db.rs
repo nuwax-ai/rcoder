@@ -49,9 +49,6 @@ pub(super) enum ExecChannel<'a> {
     },
 }
 
-/// 容器侧 pg-command 接口的单命令预算上限（与 file-server-userapp 请求校验一致）。
-const PG_COMMAND_MAX_TIMEOUT_SECS: u64 = 7200;
-
 #[async_trait]
 impl shared_types::PgCommandRunner for ExecChannel<'_> {
     async fn run(
@@ -102,7 +99,9 @@ impl shared_types::PgCommandRunner for ExecChannel<'_> {
                     .post(format!("{base}/api/v1/userapp/pg-command"))
                     .json(&serde_json::json!({
                         "app_id": app_id,
-                        "timeout_secs": command_timeout.as_secs().clamp(1, PG_COMMAND_MAX_TIMEOUT_SECS),
+                        "timeout_secs": command_timeout
+                            .as_secs()
+                            .clamp(1, shared_types::PG_COMMAND_MAX_TIMEOUT_SECS),
                         "command": command,
                     }))
                     .timeout(*command_timeout + std::time::Duration::from_secs(10));

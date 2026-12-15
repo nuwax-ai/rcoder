@@ -19,6 +19,11 @@ use crate::pg_utils::{
     pg_quote_ident, pg_shell_quote, validate_pg_identifier,
 };
 
+/// 单条命令执行预算的上限（秒）。请求级预算与 [`PgCommand::WaitReady`] 自带的等待上限
+/// 都受它约束：预算会参与 `Instant + Duration` 运算，来自不可信输入的数值必须先夹住，
+/// 否则溢出会让容器进程 panic。
+pub const PG_COMMAND_MAX_TIMEOUT_SECS: u64 = 7200;
+
 /// 类型化 PostgreSQL 命令。`database` 为 `None` 时取容器 env `POSTGRES_DB`；
 /// 为 `Some` 时必须是已过 PG 标识符白名单的库名。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -92,8 +97,11 @@ impl PgCommand {
     pub fn validate(&self) -> Result<(), String> {
         let database = match self {
             Self::WaitReady { timeout_secs } => {
-                if *timeout_secs == 0 {
-                    return Err("wait_ready timeout must be positive".to_owned());
+                // 数值参与 Instant + Duration 运算：越界值在校验层拒绝，不让它走到运算。
+                if *timeout_secs == 0 || *timeout_secs as u64 > PG_COMMAND_MAX_TIMEOUT_SECS {
+                    return Err(format!(
+                        "wait_ready timeout must be 1..={PG_COMMAND_MAX_TIMEOUT_SECS} seconds"
+                    ));
                 }
                 None
             }
@@ -458,6 +466,21 @@ finish 0\n"
         assert!(PgCommand::apply_schema(None, "a\0b", &[]).is_err());
         assert!(PgCommand::apply_schema(None, "select 1", &["x\0".to_owned()]).is_err());
         assert!(PgCommand::WaitReady { timeout_secs: 0 }.validate().is_err());
+        // 来自不可信 JSON 的超大预算：校验层拒绝，不会走到 Instant + Duration 运算
+        assert!(
+            PgCommand::WaitReady {
+                timeout_secs: usize::MAX
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PgCommand::WaitReady {
+                timeout_secs: PG_COMMAND_MAX_TIMEOUT_SECS as usize
+            }
+            .validate()
+            .is_ok()
+        );
         assert!(
             PgCommand::apply_schema(Some("appdb"), "select 1", &[])
                 .unwrap()

@@ -90,14 +90,24 @@ pub async fn execute_pg_command(
     runner: &dyn PgProcessRunner,
 ) -> Result<PgCommandOutcome, String> {
     command.validate()?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    // 两个预算都夹在契约上限内再参与 Instant + Duration 运算：本函数是公共入口，
+    // 不假设调用方已经校验过数值范围（越界值会让 Instant 加法溢出 panic）。
+    let timeout_secs = timeout_secs.clamp(1, shared_types::PG_COMMAND_MAX_TIMEOUT_SECS);
+    let now = tokio::time::Instant::now();
+    let deadline = now + Duration::from_secs(timeout_secs);
     // 就绪轮询的上限取"命令自带的 timeout_secs"与请求预算的较小者，与 shell 版
     // `for i in $(seq 1 N)` 的语义一致（请求预算只是整条命令的硬上限）。
     let wait_deadline = match command {
-        PgCommand::WaitReady { timeout_secs } => {
-            Some(tokio::time::Instant::now() + Duration::from_secs((*timeout_secs as u64).max(1)))
-        }
-        _ => None,
+        PgCommand::WaitReady { timeout_secs } => Some(
+            now + Duration::from_secs(
+                (*timeout_secs as u64).clamp(1, shared_types::PG_COMMAND_MAX_TIMEOUT_SECS),
+            ),
+        ),
+        PgCommand::CurrentDatabase
+        | PgCommand::DumpSchema { .. }
+        | PgCommand::ApplySchema { .. }
+        | PgCommand::DatabaseExists { .. }
+        | PgCommand::CreateDatabase { .. } => None,
     };
     let deadline = wait_deadline.map_or(deadline, |wait| deadline.min(wait));
     let database = |requested: Option<&str>| {
@@ -744,6 +754,31 @@ mod tests {
             "RCODER_APPLY_TX_RC=0\nRCODER_APPLY_CC_OK=0\nRCODER_APPLY_CC_RC=0\n"
         );
         assert!(fake.specs().is_empty());
+    }
+
+    /// 预算数值在契约上限内夹住：越界的请求预算不会让 Instant 加法溢出，
+    /// 越界的命令级等待上限在校验层就被拒绝。
+    #[tokio::test]
+    async fn timeouts_are_clamped_before_date_arithmetic() {
+        let fake = Fake::new(vec![ProcessResult::with_stdout("appdb")]);
+        let outcome =
+            execute_pg_command(&PgCommand::CurrentDatabase, &env(), u64::MAX, fake.as_ref())
+                .await
+                .unwrap();
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(outcome.stdout, "appdb");
+        assert!(
+            execute_pg_command(
+                &PgCommand::WaitReady {
+                    timeout_secs: usize::MAX
+                },
+                &env(),
+                30,
+                fake.as_ref(),
+            )
+            .await
+            .is_err()
+        );
     }
 
     /// 派发失败（psql 不在 PATH）与 shell 的 127 一致；非法输入执行前被拒绝。

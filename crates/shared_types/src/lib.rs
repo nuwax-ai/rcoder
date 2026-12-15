@@ -36,7 +36,9 @@ pub mod userapp_agent;
 pub use userapp_agent::{UserAppAgentBinding, UserAppAgentSession};
 
 // Userapp 域（高内聚收拢于 userapp/ 模块）—— 活动追踪/唤醒 + 业务元数据 + build 进度事件 + 开发资源回收契约
-pub use pg_command::{PgCommand, create_database_sql, database_exists_sql};
+pub use pg_command::{
+    PG_COMMAND_MAX_TIMEOUT_SECS, PgCommand, create_database_sql, database_exists_sql,
+};
 pub use userapp::activity::{
     ActivityPersistence, ActivityRow, AppAccessTracker, AppWakeControl, RemoteWakeState,
     WakeFailure, WakeOutcome,

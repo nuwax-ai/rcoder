@@ -2,9 +2,9 @@
 //!
 //! 请求体只有命令类型与参数（[`shared_types::PgCommand`]），执行在
 //! [`file_server::ops::pg_command`]（显式 argv 起 `psql`/`pg_dump`，不经 shell）。
-//! 响应用 `HttpResult` 信封：命令已派发并结束即 200，结果由 `data.exit_code` 表达；
-//! 输入不合法（未知字段/op、非法标识符、预算越界）是 400 的明确拒绝——rcoder 侧据此
-//! 区分"未派发"与"结果未知"。
+//! 响应用 `HttpResult` 信封（本域约定：失败也是 HTTP 200，由 code 区分）：命令已派发并
+//! 结束即 `0000`，结果由 `data.exit_code` 表达；输入不合法（未知字段/op、非法标识符、
+//! 预算越界）是 `ERR_VALIDATION` 的明确拒绝——rcoder 侧据此区分"未派发"与"结果未知"。
 
 use axum::extract::State;
 use file_server::error::AppError;
@@ -55,6 +55,8 @@ pub(crate) async fn pg_command(
                 AppError::system(format!("PostgreSQL command worker interrupted: {error}"))
             })?
             .map_err(AppError::system)?
+            // 执行器的 Err 只会是执行前校验（命令未派发），因此按"明确拒绝"归类；
+            // 派发后的失败一律以退出码体现在 data 里。
             .map_err(AppError::validation)?;
         Ok(UserappPgCommandData {
             exit_code: outcome.exit_code,
@@ -210,10 +212,20 @@ mod tests {
             );
         }
 
-        let body: Result<UserappPgCommandBody, _> = serde_json::from_value(serde_json::json!({
-            "timeout_secs": 0,
-            "command": {"op": "current_database"}
-        }));
-        assert!(body.unwrap().validate().is_err(), "zero budget is invalid");
+        let parse = |timeout_secs: u64| -> UserappPgCommandBody {
+            serde_json::from_value(serde_json::json!({
+                "timeout_secs": timeout_secs,
+                "command": {"op": "current_database"}
+            }))
+            .expect("fixture body")
+        };
+        assert!(parse(0).validate().is_err(), "zero budget is invalid");
+        // 请求级预算的 garde 上限必须与契约常量一致（契约常量参与容器侧日期运算）
+        let max = shared_types::PG_COMMAND_MAX_TIMEOUT_SECS;
+        assert!(parse(max).validate().is_ok(), "max budget is valid");
+        assert!(
+            parse(max + 1).validate().is_err(),
+            "budget above the contract maximum is rejected before dispatch"
+        );
     }
 }

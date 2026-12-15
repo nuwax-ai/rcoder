@@ -125,8 +125,9 @@ pub struct UserappPgCommandBody {
     /// 发起方应用 ID（仅用于请求追踪与日志归属，不参与授权，也不定位 workspace）
     #[serde(default)]
     pub app_id: Option<String>,
-    /// 整条命令（含 apply 的多步）的执行预算，秒；超时按非零退出码汇报，调用方按
-    /// 结果未知处理
+    /// 整条命令（含 apply 的多步）的执行预算，秒，1..=7200（与
+    /// `shared_types::PG_COMMAND_MAX_TIMEOUT_SECS` 一致，单测钉住）；超时按非零退出码
+    /// 汇报，调用方按结果未知处理
     #[garde(range(min = 1, max = 7200))]
     pub timeout_secs: u64,
     /// 类型化 PostgreSQL 命令（`op` 取值：wait_ready / current_database / dump_schema /
