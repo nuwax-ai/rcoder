@@ -2,8 +2,8 @@
 //! Userapp PG 账号/库管理。
 //!
 //! 统一前缀 `/api/v1/userapp/db/*`（路径段区分环境，可滤镜、可扩展）：
-//! - `dev` → 该 app 的 UserappBuilder 开发容器（exec 直达 builder 容器，
-//!   含 PG 就绪等待）
+//! - `dev` → 该 app 的 UserappBuilder 开发容器（容器内 file-server 的类型化 PG 命令
+//!   接口 `pg-command`，不经 shell；含 PG 就绪等待）
 //! - `prod` → Userapp 运行容器（app_manager runtime exec 通道）；改密不自动唤醒。
 //!
 //! 流程单头 [`shared_types::upsert_pg_user`]/[`create_pg_database`]；密码不落日志。
