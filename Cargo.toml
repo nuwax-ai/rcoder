@@ -313,7 +313,14 @@ toasty-driver-postgresql = "=0.11"
 # Toasty 0.11 不再默认开启 Turso features；保留既有 FTS 能力，使用系统分配器。
 toasty-driver-turso = { version = "=0.11", features = ["fts"] }
 
+# UserApp PG 库表结构 diff：libpg_query（PG 自带 gram.y）的 Rust 绑定，按 PG 18 语法解析。
+# 构建期用 cc 编译 libpg_query 并经 bindgen 生成绑定（构建机需 libclang，见
+# docker/rcoder-master/Dockerfile 与 remote-k8s/Dockerfile）。仅 pg-schema-diff 依赖；
+# shared_types 被 app-cli（跨平台 npm 发布）等复用，不得引入。
+pg_query = "18.1"
+
 # Internal crates
+pg-schema-diff = { path = "crates/pg-schema-diff" }
 rcoder-telemetry = { path = "crates/rcoder-telemetry" }
 frontend-detector = { path = "crates/frontend-detector" }
 # dial9 spawner 门面（叶子 crate：tokio 必选 + dial9 optional；见 crates/rcoder-obs）

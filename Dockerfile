@@ -44,6 +44,8 @@ RUN apt-get update && apt-get install -y \
     # protobuf 编译器（gRPC 项目必需）
     protobuf-compiler \
     libprotobuf-dev \
+    # libclang：pg-schema-diff 依赖 pg_query（libpg_query），bindgen 生成绑定
+    libclang-dev \
     # 其他工具
     vim \
     htop \
