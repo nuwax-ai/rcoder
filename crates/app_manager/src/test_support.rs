@@ -105,6 +105,11 @@ pub(crate) struct MockRuntime {
     pub create_started: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     pub create_release: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     pub exec_commands: std::sync::Mutex<Vec<Vec<String>>>,
+    /// 预置的 `exec` 回复（按调用顺序弹出）；为空时 `exec` 返回 "not supported"。
+    /// 部署链库表结构对齐（下载 dev 快照 / pg_dump / psql）测试用。
+    pub exec_replies: std::sync::Mutex<
+        std::collections::VecDeque<ContainerRuntimeResult<container_runtime_api::ExecResult>>,
+    >,
     pub status_fails: AtomicUsize,
     /// Inject a read failure only after a captured Stop has acknowledged its write.
     pub post_stop_status_fails: AtomicUsize,
@@ -627,8 +632,8 @@ impl UserAppDeploymentRuntime for MockRuntime {
         command: Vec<String>,
     ) -> ContainerRuntimeResult<container_runtime_api::ExecResult> {
         self.exec_commands.lock().unwrap().push(command);
-        Err(ContainerRuntimeError::ConfigurationError(
-            "exec not supported by this runtime".into(),
+        self.exec_replies.lock().unwrap().pop_front().unwrap_or(Err(
+            ContainerRuntimeError::ConfigurationError("exec not supported by this runtime".into()),
         ))
     }
 

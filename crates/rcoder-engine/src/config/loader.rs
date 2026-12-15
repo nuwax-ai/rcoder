@@ -305,6 +305,15 @@ fn parse_config_with_deploy_budget(content: &str) -> anyhow::Result<AppConfig> {
             config.app_manager.restart_admission_wait_secs,
         )?;
     }
+    let explicit_schema_sync = document
+        .get("app_manager")
+        .and_then(|manager| manager.get("schema_sync"))
+        .is_some();
+    if config.app_manager.enabled && !explicit_schema_sync {
+        config.app_manager.schema_sync = app_manager::config::schema_sync_from_env()?;
+    } else if config.app_manager.enabled {
+        config.app_manager.schema_sync.validate()?;
+    }
     Ok(config)
 }
 

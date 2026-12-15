@@ -5607,6 +5607,9 @@ mod startup_wake_fence_tests;
 #[path = "tests/traffic_reconstruction_cancellation.rs"]
 mod traffic_reconstruction_cancellation;
 
+#[path = "tests/deploy_schema_sync.rs"]
+mod deploy_schema_sync;
+
 mod retained_traffic_runtime_tests {
     use super::*;
     use shared_types::{AppWakeControl, WakeOutcome};

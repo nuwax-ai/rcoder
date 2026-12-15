@@ -40,6 +40,7 @@ error.database_not_ready: "資料庫尚未就緒"
 error.database_command_failed: "資料庫命令執行失敗"
 error.pg_schema_snapshot_invalid: "庫表結構快照無效"
 error.pg_schema_apply_failed: "庫表結構對齊執行失敗"
+error.pg_schema_download_failed: "庫表結構快照下載失敗"
 error.userapp_wake_failed: "應用喚醒失敗"
 error.operation_outcome_unknown: "操作結果尚未確認"
 error.operation_in_progress: "另一應用操作正在執行"
@@ -54,6 +55,7 @@ hint.readiness: "檢查管理服務或資料庫日誌，不因 readiness=false �
 hint.operation_outcome_unknown: "查詢或恢復原操作，不自動重播寫入。"
 hint.pg_schema_snapshot_invalid: "快照必須是完整的庫表結構快照：修正報錯的語句，或用 pg_dump --schema-only 重新匯出。"
 hint.pg_schema_apply_failed: "失敗語句已回傳且事務已回滾；修正資料或人工處理該語句後重新比對。"
+hint.pg_schema_download_failed: "dev_schema_sql_url 由 prod 容器內 curl 下載；請確認該位址在容器內可達、回傳完整的 pg_dump --schema-only 快照，且不超過 RCODER_USERAPP_SCHEMA_MAX_BYTES。"
 hint.runtime_failure: "檢查具體原因、階段和原操作，修正問題後再重試。"
 
 # 工作目錄

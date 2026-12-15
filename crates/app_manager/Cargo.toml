@@ -23,6 +23,7 @@ garde = { workspace = true }
 container-runtime-api = { workspace = true }
 docker_manager = { workspace = true }
 rcoder-proxy = { workspace = true }
+pg-schema-diff = { workspace = true }
 shared_types = { workspace = true }
 workspace-manifest = { workspace = true }
 

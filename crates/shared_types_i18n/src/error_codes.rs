@@ -50,6 +50,9 @@ pub const ERR_PG_SCHEMA_SNAPSHOT_INVALID: &str = "ERR_PG_SCHEMA_SNAPSHOT_INVALID
 /// Schema apply statements failed in psql: the transaction was rolled back,
 /// or the concurrent group stopped at the failing statement.
 pub const ERR_PG_SCHEMA_APPLY_FAILED: &str = "ERR_PG_SCHEMA_APPLY_FAILED";
+/// The dev schema snapshot could not be fetched inside the prod container
+/// (curl failed, timed out, oversized, or the URL was rejected).
+pub const ERR_PG_SCHEMA_DOWNLOAD_FAILED: &str = "ERR_PG_SCHEMA_DOWNLOAD_FAILED";
 pub const ERR_USERAPP_WAKE_FAILED: &str = "ERR_USERAPP_WAKE_FAILED";
 /// Dispatched mutation completion was not proven; never blindly retry.
 pub const ERR_OPERATION_OUTCOME_UNKNOWN: &str = "ERR_OPERATION_OUTCOME_UNKNOWN";
@@ -322,6 +325,7 @@ fn get_error_i18n_key(code: &str) -> &'static str {
         ERR_DATABASE_COMMAND_FAILED => "error.database_command_failed",
         ERR_PG_SCHEMA_SNAPSHOT_INVALID => "error.pg_schema_snapshot_invalid",
         ERR_PG_SCHEMA_APPLY_FAILED => "error.pg_schema_apply_failed",
+        ERR_PG_SCHEMA_DOWNLOAD_FAILED => "error.pg_schema_download_failed",
         ERR_USERAPP_WAKE_FAILED => "error.userapp_wake_failed",
         ERR_OPERATION_OUTCOME_UNKNOWN => "error.operation_outcome_unknown",
         ERR_WORKSPACE_ERROR => "error.workspace_error",
@@ -420,6 +424,7 @@ pub fn get_error_hint(reason_code: &str, locale: &str) -> String {
         ERR_OPERATION_OUTCOME_UNKNOWN => "hint.operation_outcome_unknown",
         ERR_PG_SCHEMA_SNAPSHOT_INVALID => "hint.pg_schema_snapshot_invalid",
         ERR_PG_SCHEMA_APPLY_FAILED => "hint.pg_schema_apply_failed",
+        ERR_PG_SCHEMA_DOWNLOAD_FAILED => "hint.pg_schema_download_failed",
         ERR_OPERATION_IN_PROGRESS => "hint.operation_in_progress",
         ERR_COMPUTER_OWNER_CONFLICT => "hint.computer_owner_conflict",
         COMPUTER_OWNER_USER_MISMATCH => "hint.computer_owner_user_mismatch",
@@ -536,6 +541,7 @@ pub fn get_error_description(code: &str) -> &'static str {
         ERR_DATABASE_COMMAND_FAILED => "Database command failed",
         ERR_PG_SCHEMA_SNAPSHOT_INVALID => "Schema snapshot is invalid",
         ERR_PG_SCHEMA_APPLY_FAILED => "Schema apply failed",
+        ERR_PG_SCHEMA_DOWNLOAD_FAILED => "Schema snapshot download failed",
         ERR_USERAPP_WAKE_FAILED => "Application wake failed",
         ERR_OPERATION_OUTCOME_UNKNOWN => "Operation completion was not confirmed",
         ERR_OPERATION_IN_PROGRESS => "Another application operation is in progress",

@@ -1,4 +1,8 @@
-//! UserApp 库表结构：导出 / 对比 / 对齐执行（`/api/v1/userapp/db/.../schema/*`）。
+//! UserApp 库表结构 HTTP 接口：导出 / 对比 / 对齐执行（`/api/v1/userapp/db/.../schema/*`）。
+//!
+//! 执行 pipeline（导出 → diff → 执行 → 核对）在 `pg_schema_diff::sync`，与 app_manager 的
+//! 部署链（start/restart 自动对齐）共用；这里只做 HTTP 编排：环境解析、通道选择（dev/prod）、
+//! 快照源解析、错误信封映射。
 //!
 //! - export：容器内 `pg_dump --schema-only`（固定标志集见 `pg_utils::PG_SCHEMA_DUMP_FLAGS`），
 //!   dev/prod 同一形态。
@@ -14,425 +18,25 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Path, State};
-use shared_types::pg_utils::{parse_pg_apply_markers, pg_apply_schema_script, pg_schema_dump_cmd};
+use pg_schema_diff::sync::{self as pipeline, SyncError};
 use shared_types::*;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::app_state::AppState;
 use crate::userapp_forward::db::{resolve_exec_target, resolve_exec_target_with_timeout};
 use crate::userapp_forward::db_password::read_before;
 use crate::{AppError, HttpResult};
 
-const MAX_ERROR_BRIEF_CHARS: usize = 2000;
-
-fn invalid(detail: impl Into<String>) -> AppError {
-    AppError::with_message(ERR_PG_SCHEMA_SNAPSHOT_INVALID, detail)
-}
-
-fn brief(text: &str) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= MAX_ERROR_BRIEF_CHARS {
-        trimmed.to_owned()
-    } else {
-        trimmed.chars().take(MAX_ERROR_BRIEF_CHARS).collect()
+/// pipeline 错误 → HTTP 错误信封。通道层错误保留原始错误码与诊断（带 stage）；
+/// 其余按 [`SyncError::code`] 映射。
+fn map_sync_error(stage: &'static str, error: SyncError) -> AppError {
+    match error {
+        SyncError::Transport(transport) => transport.into_app_error(stage),
+        SyncError::Conflict(message) => AppError::conflict(&message),
+        other => AppError::with_message(other.code(), other.to_string()),
     }
 }
 
-/// 容器内导出：`pg_dump` 非零退出、空输出、超大小、导出内容不可解析都明确报错。
-pub(crate) async fn export_snapshot(
-    runner: &dyn PgCommandRunner,
-    database: Option<&str>,
-    max_bytes: usize,
-) -> Result<UserappDbSchemaExportResponse, AppError> {
-    let outcome = runner
-        .run(&pg_schema_dump_cmd(database), PgCommandMode::ReadOnly)
-        .await
-        .map_err(|error| error.into_app_error("schema_export"))?;
-    if outcome.exit_code != 0 {
-        return Err(AppError::with_message(
-            ERR_DATABASE_COMMAND_FAILED,
-            format!(
-                "pg_dump exited with {}: {}",
-                outcome.exit_code,
-                brief(&outcome.stderr)
-            ),
-        ));
-    }
-    let sql = outcome.stdout;
-    if sql.trim().is_empty() {
-        return Err(AppError::with_message(
-            ERR_DATABASE_COMMAND_FAILED,
-            "pg_dump produced no output",
-        ));
-    }
-    check_size(&sql, "exported snapshot", max_bytes)?;
-    let model = pg_schema_diff::parse_snapshot(&sql)
-        .map_err(|error| invalid(format!("exported snapshot cannot be parsed: {error}")))?;
-    let database_name = match database {
-        Some(name) => name.to_owned(),
-        None => current_database(runner).await?,
-    };
-    let server_version = sql
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("-- Dumped from database version "))
-        .map(str::to_owned);
-    Ok(UserappDbSchemaExportResponse {
-        statement_count: model.statement_count,
-        bytes: sql.len(),
-        database: database_name,
-        server_version,
-        sql,
-    })
-}
-
-/// 导出源缺省库名时，问一次 `current_database()`（只读，与 pg_dump 同一通道）。
-async fn current_database(runner: &dyn PgCommandRunner) -> Result<String, AppError> {
-    let command =
-        "psql -X -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -tAc 'select current_database()'";
-    let outcome = runner
-        .run(command, PgCommandMode::ReadOnly)
-        .await
-        .map_err(|error| error.into_app_error("schema_export"))?;
-    if outcome.exit_code != 0 {
-        return Err(AppError::with_message(
-            ERR_DATABASE_COMMAND_FAILED,
-            format!(
-                "current_database() exited with {}: {}",
-                outcome.exit_code,
-                brief(&outcome.stderr)
-            ),
-        ));
-    }
-    let name = outcome.stdout.trim();
-    if name.is_empty() || name.contains(['\n', '\r']) {
-        return Err(AppError::with_message(
-            ERR_DATABASE_COMMAND_FAILED,
-            "current_database() returned an unexpected value",
-        ));
-    }
-    Ok(name.to_owned())
-}
-
-fn check_size(sql: &str, field: &str, max_bytes: usize) -> Result<(), AppError> {
-    if sql.len() > max_bytes {
-        return Err(invalid(format!(
-            "{field} is {} bytes, exceeding the limit of {max_bytes} bytes",
-            sql.len()
-        )));
-    }
-    Ok(())
-}
-
-/// 纯计算：两份快照 → 计划响应。
-pub(crate) fn diff_snapshots(
-    current: &str,
-    target: &str,
-    options: SchemaDiffOptions,
-    max_bytes: usize,
-) -> Result<UserappDbSchemaDiffResponse, AppError> {
-    check_size(current, "current snapshot", max_bytes)?;
-    check_size(target, "target snapshot", max_bytes)?;
-    let comparison = pg_schema_diff::compare_snapshots(
-        current,
-        target,
-        pg_schema_diff::DiffOptions {
-            index_concurrently: options.index_concurrently,
-        },
-    )
-    .map_err(|error| invalid(error.to_string()))?;
-    let mut warnings = Vec::new();
-    for (side, model) in [
-        ("current", &comparison.current),
-        ("target", &comparison.target),
-    ] {
-        if !model.ignored.is_empty() {
-            warnings.push(format!(
-                "{side} snapshot contains {} statement(s) outside phase-1 scope (views, functions, triggers, comments, privileges...); consistency is not guaranteed for them",
-                model.ignored.len()
-            ));
-        }
-        warnings.extend(model.warnings.iter().cloned());
-    }
-    Ok(UserappDbSchemaDiffResponse::new(
-        &comparison.plan,
-        comparison.current.ignored.clone(),
-        comparison.target.ignored.clone(),
-        warnings,
-    ))
-}
-
-/// 对齐执行。先重算计划并校验 `expected_plan_hash`，再执行、再导出核对。
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn apply_snapshot(
-    runner: &dyn PgCommandRunner,
-    database: Option<&str>,
-    current: &str,
-    target: &str,
-    expected_plan_hash: Option<&str>,
-    options: SchemaDiffOptions,
-    max_bytes: usize,
-    timeout: Duration,
-) -> Result<UserappDbSchemaApplyResponse, AppError> {
-    check_size(current, "current snapshot", max_bytes)?;
-    check_size(target, "target snapshot", max_bytes)?;
-    let comparison = pg_schema_diff::compare_snapshots(
-        current,
-        target,
-        pg_schema_diff::DiffOptions {
-            index_concurrently: options.index_concurrently,
-        },
-    )
-    .map_err(|error| invalid(error.to_string()))?;
-    let plan = &comparison.plan;
-    if let Some(expected) = expected_plan_hash
-        && expected != plan.plan_hash
-    {
-        return Err(AppError::conflict(
-            "schema plan changed since the reviewed diff; run diff again",
-        ));
-    }
-    let transactional: Vec<(usize, &SchemaChange)> = plan
-        .changes
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.transactional && c.sql.is_some())
-        .collect();
-    let concurrent: Vec<(usize, &SchemaChange)> = plan
-        .changes
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| !c.transactional && c.sql.is_some())
-        .collect();
-    if transactional.is_empty() && concurrent.is_empty() {
-        let verification =
-            verify_after_apply(runner, database, &comparison.target, max_bytes).await;
-        return Ok(UserappDbSchemaApplyResponse {
-            applied: true,
-            plan_hash: plan.plan_hash.clone(),
-            executed: Vec::new(),
-            failure: None,
-            concurrent_executed: Vec::new(),
-            concurrent_failure: None,
-            verification,
-        });
-    }
-    let concurrent_sql: Vec<String> = concurrent
-        .iter()
-        .map(|(_, c)| c.sql.clone().unwrap_or_default())
-        .collect();
-    let script = pg_apply_schema_script(database, &plan.transactional_sql, &concurrent_sql)
-        .map_err(invalid)?;
-    let started = Instant::now();
-    let outcome = match tokio::time::timeout(timeout, runner.run(&script, PgCommandMode::Write))
-        .await
-    {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(error)) => return Err(error.into_app_error("schema_apply")),
-        Err(_) => {
-            warn!(
-                "schema apply did not return within {}s; treating outcome as unknown",
-                timeout.as_secs()
-            );
-            return Err(AppError::with_message(
-                ERR_OPERATION_OUTCOME_UNKNOWN,
-                format!(
-                    "schema apply did not return within {} seconds; psql may still be running in the container. Export the current schema and diff again to reconcile.",
-                    timeout.as_secs()
-                ),
-            ));
-        }
-    };
-    let Some(markers) = parse_pg_apply_markers(&outcome.stdout) else {
-        warn!(
-            exit_code = outcome.exit_code,
-            "schema apply script ended before reporting a result"
-        );
-        return Err(AppError::with_message(
-            ERR_OPERATION_OUTCOME_UNKNOWN,
-            format!(
-                "schema apply script exited with {} before reporting a result; export the current schema and diff again to reconcile. {}",
-                outcome.exit_code,
-                brief(&outcome.stderr)
-            ),
-        ));
-    };
-    info!(
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        transactional = transactional.len(),
-        concurrent_ok = markers.concurrent_ok,
-        transactional_rc = markers.transactional_rc,
-        concurrent_rc = markers.concurrent_rc,
-        "schema apply finished"
-    );
-    let executed = |changes: &[(usize, &SchemaChange)]| -> Vec<ExecutedStatement> {
-        changes
-            .iter()
-            .map(|(index, c)| ExecutedStatement {
-                index: *index,
-                sql: c.sql.clone().unwrap_or_default(),
-                object_kind: c.object_kind,
-                qualified_name: c.qualified_name.clone(),
-            })
-            .collect()
-    };
-    if markers.transactional_rc != 0 {
-        let failure = map_transactional_failure(&outcome.stderr, plan, &transactional);
-        return Ok(UserappDbSchemaApplyResponse {
-            applied: false,
-            plan_hash: plan.plan_hash.clone(),
-            executed: Vec::new(),
-            failure: Some(failure),
-            concurrent_executed: Vec::new(),
-            concurrent_failure: None,
-            verification: None,
-        });
-    }
-    let concurrent_failure = if markers.concurrent_rc != 0 {
-        concurrent
-            .get(markers.concurrent_ok)
-            .map(|(index, c)| StatementFailure {
-                index: *index,
-                sql: c.sql.clone().unwrap_or_default(),
-                object_kind: c.object_kind,
-                qualified_name: c.qualified_name.clone(),
-                error: psql_error_text(&outcome.stderr),
-                psql_line: None,
-            })
-            .or_else(|| {
-                Some(StatementFailure {
-                    index: 0,
-                    sql: String::new(),
-                    object_kind: ObjectKind::Index,
-                    qualified_name: String::new(),
-                    error: psql_error_text(&outcome.stderr),
-                    psql_line: None,
-                })
-            })
-    } else {
-        None
-    };
-    let verification = verify_after_apply(runner, database, &comparison.target, max_bytes).await;
-    Ok(UserappDbSchemaApplyResponse {
-        applied: concurrent_failure.is_none(),
-        plan_hash: plan.plan_hash.clone(),
-        executed: executed(&transactional),
-        failure: None,
-        concurrent_executed: executed(&concurrent[..markers.concurrent_ok.min(concurrent.len())]),
-        concurrent_failure,
-        verification,
-    })
-}
-
-/// 把 psql 的 `psql:<file>:<line>: ERROR: ...` 映射回计划里的语句。
-pub(crate) fn map_transactional_failure(
-    stderr: &str,
-    plan: &SchemaPlan,
-    transactional: &[(usize, &SchemaChange)],
-) -> StatementFailure {
-    let psql_line = stderr.lines().rev().find_map(|line| {
-        let rest = line.trim().strip_prefix("psql:")?;
-        let mut parts = rest.splitn(3, ':');
-        let file = parts.next()?;
-        let line = parts.next()?.trim().parse::<usize>().ok()?;
-        if file.is_empty() {
-            return None;
-        }
-        Some(line)
-    });
-    let position = match psql_line {
-        Some(line) => plan
-            .transactional_lines
-            .iter()
-            .rposition(|start| *start <= line)
-            .unwrap_or(0),
-        None => 0,
-    };
-    let (index, sql, object_kind, qualified_name) = transactional
-        .get(position)
-        .map(|(index, c)| {
-            (
-                *index,
-                c.sql.clone().unwrap_or_default(),
-                c.object_kind,
-                c.qualified_name.clone(),
-            )
-        })
-        .unwrap_or((0, String::new(), ObjectKind::Table, String::new()));
-    StatementFailure {
-        index,
-        sql,
-        object_kind,
-        qualified_name,
-        error: psql_error_text(stderr),
-        psql_line,
-    }
-}
-
-/// psql 错误文本：最后一条 `ERROR:`/`FATAL:` 及其后的 DETAIL/HINT/LINE 行。
-pub(crate) fn psql_error_text(stderr: &str) -> String {
-    let lines: Vec<&str> = stderr.lines().collect();
-    let Some(start) = lines
-        .iter()
-        .rposition(|line| line.contains("ERROR:") || line.contains("FATAL:"))
-    else {
-        return brief(stderr);
-    };
-    let mut collected: Vec<&str> = Vec::new();
-    for line in &lines[start..] {
-        let text = line.trim();
-        if !collected.is_empty()
-            && !(text.starts_with("DETAIL:")
-                || text.starts_with("HINT:")
-                || text.starts_with("LINE ")
-                || text.starts_with("CONTEXT:"))
-        {
-            break;
-        }
-        collected.push(text);
-    }
-    brief(&collected.join("\n"))
-}
-
-/// 执行后核对：重新导出当前库并与 target diff。此时变更已经提交，核对失败
-/// 不能把已生效的执行结果报成错误——记 warn 并返回 None，由调用方重新导出核对。
-async fn verify_after_apply(
-    runner: &dyn PgCommandRunner,
-    database: Option<&str>,
-    target: &SchemaModel,
-    max_bytes: usize,
-) -> Option<SchemaVerification> {
-    match verify(runner, database, target, max_bytes).await {
-        Ok(verification) => Some(verification),
-        Err(error) => {
-            warn!(
-                error = %error,
-                "schema apply committed but the verification export failed; re-export to reconcile"
-            );
-            None
-        }
-    }
-}
-
-/// 重新导出当前库并与 target diff。核对失败不伪造成功，返回错误。
-async fn verify(
-    runner: &dyn PgCommandRunner,
-    database: Option<&str>,
-    target: &SchemaModel,
-    max_bytes: usize,
-) -> Result<SchemaVerification, AppError> {
-    let exported = export_snapshot(runner, database, max_bytes).await?;
-    let model = pg_schema_diff::parse_snapshot(&exported.sql)
-        .map_err(|error| invalid(format!("verification snapshot cannot be parsed: {error}")))?;
-    let remaining =
-        pg_schema_diff::build_plan(&model, target, pg_schema_diff::DiffOptions::default());
-    Ok(SchemaVerification {
-        converged: remaining.is_empty(),
-        remaining_changes: remaining.changes,
-        exported_statement_count: model.statement_count,
-    })
-}
-
-/// 解析一个快照源：内联 SQL 直接返回；export 源经容器导出。
 async fn resolve_source(
     runner: Option<&dyn PgCommandRunner>,
     source: &SnapshotSource,
@@ -440,7 +44,8 @@ async fn resolve_source(
     max_bytes: usize,
 ) -> Result<String, AppError> {
     if let Some(sql) = &source.sql {
-        check_size(sql, "inline snapshot", max_bytes)?;
+        pipeline::check_size(sql, "inline snapshot", max_bytes)
+            .map_err(|error| map_sync_error("schema_diff", error))?;
         return Ok(sql.clone());
     }
     let Some(runner) = runner else {
@@ -452,7 +57,9 @@ async fn resolve_source(
         AppError::bad_request("one of sql or export is required for each snapshot source")
     })?;
     let response =
-        export_snapshot(runner, database.or(export.database.as_deref()), max_bytes).await?;
+        pipeline::export_snapshot(runner, database.or(export.database.as_deref()), max_bytes)
+            .await
+            .map_err(|error| map_sync_error("schema_export", error))?;
     Ok(response.sql)
 }
 
@@ -507,12 +114,13 @@ pub(crate) async fn export_schema(
         .ok_or_else(|| AppError::bad_request(&invalid_app_stage_error(&app_stage)))?;
     body.validate().map_err(|e| AppError::bad_request(&e))?;
     let channel = resolve_exec_target(&state, stage, &body.app_id).await?;
-    let response = export_snapshot(
+    let response = pipeline::export_snapshot(
         &channel,
         body.database.as_deref(),
         state.config.userapp_storage.schema_max_snapshot_bytes,
     )
-    .await?;
+    .await
+    .map_err(|error| map_sync_error("schema_export", error))?;
     info!(
         app_id = %body.app_id,
         app_stage = stage.as_str(),
@@ -557,12 +165,13 @@ pub(crate) async fn diff_schema(
                 "app_id is required when a snapshot source is an export",
             ));
         }
-        let response = diff_snapshots(
+        let response = pipeline::diff_snapshots(
             body.current.sql.as_deref().unwrap_or(""),
             body.target.sql.as_deref().unwrap_or(""),
             body.options,
             max,
-        )?;
+        )
+        .map_err(|error| map_sync_error("schema_diff", error))?;
         return Ok(HttpResult::success(response));
     };
     let stage = export_stage(&body.current, &body.target)?.ok_or_else(|| {
@@ -577,7 +186,8 @@ pub(crate) async fn diff_schema(
         .or_else(|| body.target.export.as_ref().and_then(|e| e.database.clone()));
     let current = resolve_source(Some(&channel), &body.current, database.as_deref(), max).await?;
     let target = resolve_source(Some(&channel), &body.target, database.as_deref(), max).await?;
-    let response = diff_snapshots(&current, &target, body.options, max)?;
+    let response = pipeline::diff_snapshots(&current, &target, body.options, max)
+        .map_err(|error| map_sync_error("schema_diff", error))?;
     info!(
         app_id,
         app_stage = stage.as_str(),
@@ -666,7 +276,7 @@ pub(crate) async fn apply_schema(
     )
     .await?;
     let started = Instant::now();
-    let response = apply_snapshot(
+    let response = pipeline::apply_snapshot(
         &channel,
         database,
         &current,
@@ -676,7 +286,8 @@ pub(crate) async fn apply_schema(
         storage.schema_max_snapshot_bytes,
         timeout,
     )
-    .await?;
+    .await
+    .map_err(|error| map_sync_error("schema_apply", error))?;
     info!(
         app_id = %body.app_id,
         app_stage = stage.as_str(),
@@ -693,394 +304,84 @@ pub(crate) async fn apply_schema(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-    use std::time::Duration;
-
-    use async_trait::async_trait;
-    use shared_types::pg_schema::plan::{ChangeKind, ObjectKind, Risk};
-
     use super::*;
+    use pg_schema_diff::sync::SyncError;
+    use shared_types::PgCommandError;
 
-    /// 可编排的容器执行替身：按顺序弹出预设结果，并记录收到的命令。
-    struct FakeRunner {
-        responses: std::sync::Mutex<VecDeque<Fake>>,
-        commands: Arc<std::sync::Mutex<Vec<String>>>,
-    }
-
-    enum Fake {
-        Outcome(i64, &'static str, &'static str),
-        Error(&'static str),
-        Hang,
-    }
-
-    impl FakeRunner {
-        fn scripted(responses: Vec<Fake>) -> (Self, Arc<std::sync::Mutex<Vec<String>>>) {
-            let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let runner = Self {
-                responses: std::sync::Mutex::new(responses.into()),
-                commands: commands.clone(),
-            };
-            (runner, commands)
+    fn inline(sql: &str) -> SnapshotSource {
+        SnapshotSource {
+            sql: Some(sql.to_owned()),
+            export: None,
         }
     }
 
-    #[async_trait]
-    impl PgCommandRunner for FakeRunner {
-        async fn run(
-            &self,
-            command: &str,
-            _mode: PgCommandMode,
-        ) -> Result<CommandOutcome, PgCommandError> {
-            self.commands.lock().unwrap().push(command.to_owned());
-            let next = self.responses.lock().unwrap().pop_front();
-            match next {
-                Some(Fake::Outcome(code, stdout, stderr)) => Ok(CommandOutcome {
-                    exit_code: code,
-                    stdout: stdout.to_owned(),
-                    stderr: stderr.to_owned(),
-                }),
-                Some(Fake::Error(code)) => Err(PgCommandError::new(
-                    code,
-                    "fake",
-                    PgCommandEvidence::OutcomeUnknown,
-                )),
-                Some(Fake::Hang) => {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    Ok(CommandOutcome {
-                        exit_code: 0,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                    })
-                }
-                None => panic!("no scripted response"),
-            }
+    fn export(stage: &str) -> SnapshotSource {
+        SnapshotSource {
+            sql: None,
+            export: Some(SnapshotExportSource {
+                app_stage: stage.to_owned(),
+                database: None,
+            }),
         }
-    }
-
-    fn code_of(error: &AppError) -> String {
-        match error {
-            AppError::Structured(detail) => detail.code.clone(),
-            other => other.to_string(),
-        }
-    }
-
-    const DUMP: &str = "-- PostgreSQL database dump\n\\restrict AbC\n-- Dumped from database version 16.10\nSET statement_timeout = 0;\nCREATE TABLE public.t (a integer NOT NULL);\nALTER TABLE ONLY public.t ADD CONSTRAINT t_pkey PRIMARY KEY (a);\n\\unrestrict AbC\n";
-
-    #[tokio::test]
-    async fn export_parses_header_counts_statements_and_resolves_default_database() {
-        let (runner, _commands) = FakeRunner::scripted(vec![
-            Fake::Outcome(0, DUMP, ""),
-            Fake::Outcome(0, "appdb\n", ""),
-        ]);
-        let response = export_snapshot(&runner, None, 1 << 20).await.unwrap();
-        assert_eq!(response.database, "appdb");
-        assert_eq!(response.server_version.as_deref(), Some("16.10"));
-        assert_eq!(response.statement_count, 3);
-        assert!(response.sql.starts_with("-- PostgreSQL database dump"));
-        let (runner, _commands) = FakeRunner::scripted(vec![Fake::Outcome(0, DUMP, "")]);
-        let response = export_snapshot(&runner, Some("named"), 1 << 20)
-            .await
-            .unwrap();
-        assert_eq!(response.database, "named");
-    }
-
-    #[tokio::test]
-    async fn export_fails_fast_on_pg_dump_error_and_size_limit() {
-        let (runner, _commands) =
-            FakeRunner::scripted(vec![Fake::Outcome(3, "", "pg_dump: error: connection")]);
-        let error = export_snapshot(&runner, None, 1 << 20).await.unwrap_err();
-        assert_eq!(code_of(&error), ERR_DATABASE_COMMAND_FAILED);
-        assert!(error.to_string().contains("connection"));
-        let (runner, _commands) = FakeRunner::scripted(vec![Fake::Outcome(0, DUMP, "")]);
-        let error = export_snapshot(&runner, Some("x"), 16).await.unwrap_err();
-        assert_eq!(code_of(&error), ERR_PG_SCHEMA_SNAPSHOT_INVALID);
-        assert!(error.to_string().contains("exceeding the limit"));
     }
 
     #[test]
-    fn diff_rejects_drop_statements_and_reports_destructive_plan() {
-        let error = diff_snapshots(
-            "DROP TABLE public.t;",
-            "CREATE TABLE public.t (a int);",
-            SchemaDiffOptions::default(),
-            1 << 20,
-        )
-        .unwrap_err();
-        assert_eq!(code_of(&error), ERR_PG_SCHEMA_SNAPSHOT_INVALID);
-        assert!(error.to_string().contains("statement #1"), "{}", error);
-
-        let response = diff_snapshots(
-            "CREATE TABLE public.t (a int); CREATE TABLE public.old (a int);",
-            "CREATE TABLE public.t (a int, b text);",
-            SchemaDiffOptions::default(),
-            1 << 20,
-        )
-        .unwrap();
-        assert_eq!(response.changes.len(), 2);
-        let drop = response
-            .changes
-            .iter()
-            .find(|c| c.change == ChangeKind::Drop)
-            .unwrap();
-        assert_eq!(drop.risk, Risk::Destructive);
-        assert!(drop.destructive);
-        assert_eq!(drop.qualified_name, "\"public\".\"old\"");
-        assert!(
-            response
-                .transactional_sql
-                .contains("DROP TABLE \"public\".\"old\"")
-        );
-        assert_eq!(response.plan_hash.len(), 64);
-    }
-
-    #[tokio::test]
-    async fn apply_rejects_plan_hash_mismatch_before_touching_the_container() {
-        let (runner, _commands) = FakeRunner::scripted(vec![]);
-        let error = apply_snapshot(
-            &runner,
-            Some("appdb"),
-            "CREATE TABLE public.t (a int);",
-            "CREATE TABLE public.t (a int, b text);",
-            Some("0000000000000000000000000000000000000000000000000000000000000000"),
-            SchemaDiffOptions::default(),
-            1 << 20,
-            Duration::from_secs(1),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(code_of(&error), ERR_CONFLICT);
-    }
-
-    #[tokio::test]
-    async fn apply_runs_single_transaction_then_verifies_convergence() {
-        let target = "CREATE TABLE public.t (a int, b text);";
-        let (runner, commands) = FakeRunner::scripted(vec![
-            Fake::Outcome(
-                0,
-                "RCODER_APPLY_TX_RC=0\nRCODER_APPLY_CC_OK=0\nRCODER_APPLY_CC_RC=0\n",
-                "",
-            ),
-            Fake::Outcome(0, target, ""),
-        ]);
-        let response = apply_snapshot(
-            &runner,
-            Some("appdb"),
-            "CREATE TABLE public.t (a int);",
-            target,
-            None,
-            SchemaDiffOptions::default(),
-            1 << 20,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        assert!(response.applied);
-        assert_eq!(response.executed.len(), 1);
-        assert_eq!(response.executed[0].object_kind, ObjectKind::Column);
-        assert!(response.executed[0].sql.contains("ADD COLUMN \"b\" text"));
-        let verification = response.verification.unwrap();
-        assert!(verification.converged);
-        let recorded = commands.lock().unwrap();
-        assert_eq!(recorded.len(), 2, "apply script + verification export");
-        assert!(
-            recorded[0]
-                .contains("psql -X -q -U \"$POSTGRES_USER\" -d \"appdb\" -v ON_ERROR_STOP=1 -1 -f")
-        );
-        assert!(recorded[0].contains("ADD COLUMN \"b\" text"));
-        assert!(recorded[1].starts_with("pg_dump"));
-    }
-
-    #[tokio::test]
-    async fn apply_transaction_failure_maps_psql_line_to_statement() {
-        let current = "CREATE TABLE public.t (a int);";
-        let target =
-            "CREATE TABLE public.t (a int, b text, c int); CREATE INDEX t_c_idx ON public.t (c);";
-        let (runner, _commands) = FakeRunner::scripted(vec![Fake::Outcome(
-            3,
-            "RCODER_APPLY_TX_RC=3",
-            "psql:/tmp/rcoder-schema-apply.abc:5: ERROR:  column \"c\" of relation \"t\" already exists\nLINE 1: ... c integer\n",
-        )]);
-        let response = apply_snapshot(
-            &runner,
-            None,
-            current,
-            target,
-            None,
-            SchemaDiffOptions::default(),
-            1 << 20,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        assert!(!response.applied);
-        let failure = response.failure.unwrap();
-        assert_eq!(failure.psql_line, Some(5));
-        assert!(failure.sql.contains("\"c\""), "{}", failure.sql);
-        assert!(failure.error.contains("already exists"));
-        assert!(response.executed.is_empty());
-        assert!(
-            response.verification.is_none(),
-            "rolled back: nothing to verify"
-        );
-    }
-
-    #[tokio::test]
-    async fn apply_timeout_and_transport_errors_are_outcome_unknown() {
-        let (runner, _commands) = FakeRunner::scripted(vec![Fake::Hang]);
-        let error = apply_snapshot(
-            &runner,
-            None,
-            "CREATE TABLE public.t (a int);",
-            "CREATE TABLE public.t (a int, b text);",
-            None,
-            SchemaDiffOptions::default(),
-            1 << 20,
-            Duration::from_millis(20),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(code_of(&error), ERR_OPERATION_OUTCOME_UNKNOWN);
-        assert!(error.to_string().contains("diff again"));
-
-        let (runner, _commands) =
-            FakeRunner::scripted(vec![Fake::Error(ERR_OPERATION_OUTCOME_UNKNOWN)]);
-        let error = apply_snapshot(
-            &runner,
-            None,
-            "CREATE TABLE public.t (a int);",
-            "CREATE TABLE public.t (a int, b text);",
-            None,
-            SchemaDiffOptions::default(),
-            1 << 20,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(code_of(&error), ERR_OPERATION_OUTCOME_UNKNOWN);
-
-        // 脚本没有打出结果标记（如被杀）：同样按未知处理
-        let (runner, _commands) = FakeRunner::scripted(vec![Fake::Outcome(137, "", "Killed")]);
-        let error = apply_snapshot(
-            &runner,
-            None,
-            "CREATE TABLE public.t (a int);",
-            "CREATE TABLE public.t (a int, b text);",
-            None,
-            SchemaDiffOptions::default(),
-            1 << 20,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(code_of(&error), ERR_OPERATION_OUTCOME_UNKNOWN);
-    }
-
-    /// 变更已提交后核对导出失败：不能把已生效的执行报成错误，applied=true 且
-    /// verification 为空（调用方按提示重新导出核对）。
-    #[tokio::test]
-    async fn apply_committed_but_verification_export_failed_is_not_an_error() {
-        let target = "CREATE TABLE public.t (a int, b text);";
-        let (runner, _commands) = FakeRunner::scripted(vec![
-            Fake::Outcome(
-                0,
-                "RCODER_APPLY_TX_RC=0\nRCODER_APPLY_CC_OK=0\nRCODER_APPLY_CC_RC=0\n",
-                "",
-            ),
-            Fake::Outcome(3, "", "pg_dump: error: connection to server lost"),
-        ]);
-        let response = apply_snapshot(
-            &runner,
-            Some("appdb"),
-            "CREATE TABLE public.t (a int);",
-            target,
-            None,
-            SchemaDiffOptions::default(),
-            1 << 20,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        assert!(response.applied);
-        assert_eq!(response.executed.len(), 1);
-        assert!(response.verification.is_none());
-    }
-
-    #[tokio::test]
-    async fn apply_with_nothing_to_execute_only_verifies() {
-        let same = "CREATE TABLE public.t (a int);";
-        // 核对导出未指定库名：pg_dump 之后还会问一次 current_database()
-        let (runner, _commands) = FakeRunner::scripted(vec![
-            Fake::Outcome(0, same, ""),
-            Fake::Outcome(0, "appdb\n", ""),
-        ]);
-        let response = apply_snapshot(
-            &runner,
-            None,
-            same,
-            same,
-            None,
-            SchemaDiffOptions::default(),
-            1 << 20,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        assert!(response.applied);
-        assert!(response.executed.is_empty());
-        assert!(response.verification.unwrap().converged);
-    }
-
-    #[test]
-    fn psql_error_text_collects_detail_and_hint_lines() {
-        let stderr = "CREATE TABLE\npsql:/tmp/x:3: ERROR:  relation \"nope\" does not exist\nLINE 1: ALTER TABLE public.nope\nHINT:  check the name\ncontext stuff\n";
-        let text = psql_error_text(stderr);
-        assert!(text.starts_with("psql:/tmp/x:3: ERROR:  relation \"nope\" does not exist"));
-        assert!(text.contains("LINE 1: ALTER TABLE public.nope"));
-        assert!(text.contains("HINT:  check the name"));
-        assert!(!text.contains("context stuff"));
+    fn export_stage_requires_both_sides_to_agree() {
+        assert_eq!(export_stage(&inline(""), &inline(""),).unwrap(), None);
         assert_eq!(
-            psql_error_text("psql: error: connection refused"),
-            "psql: error: connection refused"
+            export_stage(&export("dev"), &inline("")).unwrap(),
+            Some(UserappStage::Dev)
         );
+        assert_eq!(
+            export_stage(&inline(""), &export("prod")).unwrap(),
+            Some(UserappStage::Prod)
+        );
+        let error = export_stage(&export("dev"), &export("prod")).unwrap_err();
+        assert!(error.to_string().contains("same app_stage"), "{error}");
     }
 
     #[tokio::test]
-    async fn apply_with_concurrent_indexes_runs_them_outside_the_transaction() {
-        let current = "CREATE TABLE public.t (a int);";
-        let target = "CREATE TABLE public.t (a int); CREATE INDEX t_a_idx ON public.t (a);";
-        let (runner, commands) = FakeRunner::scripted(vec![
-            Fake::Outcome(
-                0,
-                "RCODER_APPLY_TX_RC=0\nRCODER_APPLY_CC_OK=1\nRCODER_APPLY_CC_RC=0\n",
-                "",
-            ),
-            Fake::Outcome(0, target, ""),
-            Fake::Outcome(0, "appdb\n", ""),
-        ]);
-        let response = apply_snapshot(
-            &runner,
+    async fn inline_sources_resolve_without_a_runner() {
+        let sql = resolve_source(
             None,
-            current,
-            target,
+            &inline("CREATE TABLE public.t (a int);"),
             None,
-            SchemaDiffOptions {
-                index_concurrently: true,
-            },
             1 << 20,
-            Duration::from_secs(5),
         )
         .await
         .unwrap();
-        assert!(response.applied);
-        assert!(response.executed.is_empty());
-        assert_eq!(response.concurrent_executed.len(), 1);
-        assert!(
-            response.concurrent_executed[0]
-                .sql
-                .contains("CREATE INDEX CONCURRENTLY")
+        assert_eq!(sql, "CREATE TABLE public.t (a int);");
+        let error = resolve_source(None, &export("dev"), None, 1 << 20)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("app_id is required"), "{error}");
+        let error = resolve_source(None, &inline("xx"), None, 1)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exceeding the limit"), "{error}");
+    }
+
+    #[test]
+    fn sync_errors_map_to_http_codes_and_keep_transport_diagnostics() {
+        let error = map_sync_error("schema_export", SyncError::SnapshotInvalid("bad".into()));
+        assert!(error.to_string().contains("bad"));
+        let conflict = map_sync_error("schema_apply", SyncError::Conflict("changed".into()));
+        assert!(conflict.to_string().contains("changed"));
+        let transport = map_sync_error(
+            "schema_apply",
+            SyncError::Transport(PgCommandError::new(
+                ERR_OPERATION_OUTCOME_UNKNOWN,
+                "channel closed",
+                PgCommandEvidence::OutcomeUnknown,
+            )),
         );
-        let script = commands.lock().unwrap()[0].clone();
-        assert!(script.contains("-c 'CREATE INDEX CONCURRENTLY \"t_a_idx\""));
-        assert!(response.verification.unwrap().converged);
+        assert!(
+            transport.to_string().contains("channel closed"),
+            "{transport}"
+        );
+        assert_eq!(
+            pipeline::SyncError::OutcomeUnknown("x".into()).code(),
+            ERR_OPERATION_OUTCOME_UNKNOWN
+        );
     }
 }
