@@ -1363,12 +1363,13 @@ async fn verify_cold_deploy_filters_package_sql(
         }
         "rcoder-rcoder-1".to_owned()
     }
-    let Some(dev_uid) = docker_inspect_id(&format!("rcoder-app-builder-{app}")) else {
-        report.assert_hard(
-            "C5c 包内 SQL 过滤前置：dev 容器存在",
-            false,
-            format!("dev builder rcoder-app-builder-{app} missing"),
-        );
+    let dev_uid = docker_inspect_id(&format!("rcoder-app-builder-{app}"));
+    report.assert_hard(
+        "C5c 包内 SQL 过滤前置：dev 容器存在",
+        dev_uid.is_some(),
+        format!("dev builder rcoder-app-builder-{app} missing"),
+    );
+    let Some(dev_uid) = dev_uid else {
         return;
     };
     // 1) 包内 SQL：根 database（建表 + 种子 + 索引）、子项目 database（另一张表 + 种子）
