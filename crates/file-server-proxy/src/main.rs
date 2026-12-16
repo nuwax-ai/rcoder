@@ -449,6 +449,7 @@ async fn run() {
                 "0.0.0.0".to_string()
             }
         });
+    // 可选入口令牌：该机制不启用（所有部署都不设置此 env）；仅为存量语义保留读取。
     let auth_token = FileServerProxyConfig::resolve_auth_token(
         None,
         std::env::var_os("FILE_SERVER_PROXY_TOKEN"),

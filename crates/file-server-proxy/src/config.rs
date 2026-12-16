@@ -38,6 +38,10 @@ pub struct FileServerProxyConfig {
     /// N07：独立入口令牌（env `FILE_SERVER_PROXY_TOKEN`）。Some = 所有请求
     /// 须带 `X-Proxy-Token` 头（缺失/不符 401）；None 且监听非 loopback →
     /// 启动拒绝（fail-fast，不裸奔对外）。凭据不进日志。
+    ///
+    /// **该机制不会启用**（2026-12 决策）：rcoder 与容器之间的调用都是容器间交互，
+    /// 所有部署都不配置 `FILE_SERVER_PROXY_TOKEN`，入口的信任边界是容器间网络。
+    /// 代码仅保留存量语义（有配置才校验），新能力不得以它作为鉴权前提。
     #[serde(default)]
     pub auth_token: Option<String>,
     /// N07（修订）：受管形态声明，**默认 true**。本服务的部署形态以受管
@@ -329,6 +333,7 @@ impl FileServerProxyConfig {
     }
 
     /// 非空环境令牌优先；空值或未设置保留配置，不创建新凭据。
+    /// 该机制不启用（见 [`Self::auth_token`]），这里只保持存量语义。
     pub fn resolve_auth_token(
         configured: Option<String>,
         environment: Option<std::ffi::OsString>,
