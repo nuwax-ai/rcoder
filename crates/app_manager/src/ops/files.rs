@@ -49,6 +49,11 @@ static FILE_FORWARD_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 use shared_types::{
     UserappAppFilesListResult as ListResp, UserappAppFilesUploadResult as UploadResp,
 };
+/// 容器间 HTTP 转发共享客户端（文件转发与 PG 命令通道共用同一连接池）。
+pub(crate) fn forward_client() -> &'static reqwest::Client {
+    &FILE_FORWARD_CLIENT
+}
+
 impl AppService {
     /// 唤醒/定位 + 解析目标容器 file-server 基址（`http://{host}:60000`）。
     ///

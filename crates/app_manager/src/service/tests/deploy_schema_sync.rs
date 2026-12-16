@@ -1,21 +1,17 @@
 //! 部署链库表结构对齐：dev 快照 URL → 容器内下载 → 导出 prod → 执行 → 核对。
+//! PG 操作全部经类型化 `pg-command`（容器间 HTTP），用替身按命令类型脚本化响应。
 //! 缺省 `strict=false`：失败只进 `StartAppResult.schema_sync`，部署照常成功。
 use super::*;
 use crate::error::AppOperationError;
+use crate::test_support::{PgCommandFixture, pg_envelope_error, pg_ok};
 use shared_types::{
     ERR_PG_SCHEMA_DOWNLOAD_FAILED, SchemaSyncOptions, SchemaSyncSkipped, SchemaSyncStage,
 };
 use std::sync::{Arc, atomic::Ordering};
 
 const APPLIED: &str = "RCODER_APPLY_TX_RC=0\nRCODER_APPLY_CC_OK=0\nRCODER_APPLY_CC_RC=0\n";
-
-fn reply(exit_code: i64, stdout: &str, stderr: &str) -> container_runtime_api::ExecResult {
-    container_runtime_api::ExecResult {
-        exit_code,
-        stdout: stdout.to_owned(),
-        stderr: stderr.to_owned(),
-    }
-}
+const READY: fn() -> serde_json::Value = || pg_ok(0, "", "");
+const CURRENT_DB: fn() -> serde_json::Value = || pg_ok(0, "appdb\n", "");
 
 fn sync_request(url: &str, options: Option<SchemaSyncOptions>) -> StartAppRequest {
     StartAppRequest {
@@ -30,18 +26,20 @@ async fn deploy_schema_sync_downloads_exports_applies_and_verifies() {
     restart_image_env();
     let directory = tempfile::tempdir().expect("directory");
     let (service, runtime) = created_app_service(directory.path(), "schemasync").await;
+    let fixture = PgCommandFixture::start().await;
     let current = "CREATE TABLE public.t (a int);";
     let target = "CREATE TABLE public.t (a int, b text);";
-    for r in [
-        reply(0, target, ""),    // 容器内下载 dev 快照
-        reply(0, "", ""),        // pg 就绪
-        reply(0, current, ""),   // 导出 prod
-        reply(0, "appdb\n", ""), // current_database()
-        reply(0, APPLIED, ""),   // 执行
-        reply(0, target, ""),    // 核对导出
-        reply(0, "appdb\n", ""),
+    for response in [
+        READY(),               // 通道解析：等就绪
+        pg_ok(0, target, ""),  // 容器内下载 dev 快照
+        READY(),               // 部署段完成后的再次等待
+        pg_ok(0, current, ""), // 导出 prod
+        CURRENT_DB(),          // current_database()
+        pg_ok(0, APPLIED, ""), // 执行
+        pg_ok(0, target, ""),  // 核对导出
+        CURRENT_DB(),
     ] {
-        runtime.exec_replies.lock().unwrap().push_back(Ok(r));
+        fixture.push(response);
     }
     let result = service
         .start_app_enhanced(
@@ -59,18 +57,37 @@ async fn deploy_schema_sync_downloads_exports_applies_and_verifies() {
     assert!(!report.failed());
     assert_eq!(report.target_bytes, target.len());
 
-    let commands = runtime.exec_commands.lock().unwrap().clone();
     assert_eq!(
-        commands.len(),
-        7,
-        "download + ready + export(+db) + apply + verify(+db)"
+        fixture.ops(),
+        [
+            "wait_ready",
+            "download_snapshot",
+            "wait_ready",
+            "dump_schema",
+            "current_database",
+            "apply_schema",
+            "dump_schema",
+            "current_database"
+        ],
+        "resolve + download + ready + export(+db) + apply + verify(+db)"
     );
-    assert!(commands[0][2].contains("-- 'https://files.example/dev-schema.sql'"));
-    assert!(commands[0][2].contains("curl -fsSL"));
-    assert!(commands[1][2].contains("psql -h /var/run/postgresql"));
-    assert!(commands[2][2].starts_with("pg_dump"));
-    assert!(commands[4][2].contains("psql -X -q -U \"$POSTGRES_USER\""));
-    assert!(commands[4][2].contains("ADD COLUMN \"b\" text"));
+    let bodies = fixture.bodies();
+    assert_eq!(
+        bodies[1]["command"]["url"],
+        "https://files.example/dev-schema.sql"
+    );
+    assert!(bodies[1]["command"]["max_bytes"].as_u64().unwrap() > 0);
+    assert!(bodies[1]["command"]["timeout_secs"].as_u64().unwrap() > 0);
+    assert!(bodies[1]["timeout_secs"].as_u64().unwrap() > 0);
+    assert_eq!(bodies[1]["app_id"], "schemasync");
+    let apply_sql = bodies[5]["command"]["transactional_sql"].as_str().unwrap();
+    assert!(apply_sql.contains("ADD COLUMN \"b\" text"), "{apply_sql}");
+    // PG 操作不再经 exec：没有任何 shell 命令被下发
+    assert!(
+        runtime.exec_commands.lock().unwrap().is_empty(),
+        "{:?}",
+        runtime.exec_commands.lock().unwrap()
+    );
 
     let operation = service
         .metadata
@@ -101,9 +118,14 @@ async fn deploy_schema_sync_downloads_exports_applies_and_verifies() {
 async fn deploy_schema_sync_download_failure_is_reported_not_fatal_by_default() {
     restart_image_env();
     let directory = tempfile::tempdir().expect("directory");
-    let (service, runtime) = created_app_service(directory.path(), "schemafail").await;
-    runtime.exec_replies.lock().unwrap().push_back(Err(
-        container_runtime_api::ContainerRuntimeError::ContainerExecError("transport closed".into()),
+    let (service, _runtime) = created_app_service(directory.path(), "schemafail").await;
+    let fixture = PgCommandFixture::start().await;
+    fixture.push(READY());
+    // 容器侧下载器连接失败：退出码 7 经 data.exit_code 表达，不是 HTTP 错误
+    fixture.push(pg_ok(
+        7,
+        "",
+        "snapshot request failed: error sending request",
     ));
     // 通道错误：只进报告，部署照常成功
     let first = service
@@ -116,8 +138,15 @@ async fn deploy_schema_sync_download_failure_is_reported_not_fatal_by_default() 
     let report = first.schema_sync.expect("report");
     assert!(report.failed());
     assert_eq!(report.stage, Some(SchemaSyncStage::Download));
+    assert_eq!(
+        report.error_code.as_deref(),
+        Some(ERR_PG_SCHEMA_DOWNLOAD_FAILED)
+    );
     assert!(
-        report.error_code.is_some() && report.error.is_some(),
+        report
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("exited with 7") && e.contains("error sending request")),
         "{report:?}"
     );
     assert!(!report.applied);
@@ -135,13 +164,14 @@ async fn deploy_schema_sync_download_failure_is_reported_not_fatal_by_default() 
     );
 
     // strict=true：同样的下载失败让部署失败，错误码按阶段映射
-    let (strict_service, strict_runtime) =
+    let (strict_service, _strict_runtime) =
         created_app_service(directory.path(), "schemastrict").await;
-    strict_runtime
-        .exec_replies
-        .lock()
-        .unwrap()
-        .push_back(Ok(reply(7, "", "curl: (7) Failed to connect")));
+    fixture.push(READY());
+    fixture.push(pg_ok(
+        7,
+        "",
+        "snapshot request failed: error sending request",
+    ));
     let error = strict_service
         .start_app_enhanced(
             "schemastrict",
@@ -156,7 +186,7 @@ async fn deploy_schema_sync_download_failure_is_reported_not_fatal_by_default() 
         .await
         .expect_err("strict must fail the deploy");
     let message = error.to_string();
-    assert!(message.contains("curl exited with 7"), "{message}");
+    assert!(message.contains("exited with 7"), "{message}");
     match &error {
         AppOperationError::Operation { source, .. } => match source.as_ref() {
             AppOperationError::Diagnostic(failure) => {
@@ -169,22 +199,56 @@ async fn deploy_schema_sync_download_failure_is_reported_not_fatal_by_default() 
     }
 }
 
+/// 老镜像的 prod 容器没有 pg-command：入口返回 404（或被归一成无 data 的校验信封），
+/// rcoder 识别为"未派发"的明确拒绝并给出原因，不静默回退到 exec。
+#[tokio::test]
+async fn deploy_schema_sync_reports_containers_without_pg_command_support() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "schemaold").await;
+    let fixture = PgCommandFixture::start().await;
+    fixture.push(pg_envelope_error("ERR_VALIDATION", "Path not found"));
+    let result = service
+        .start_app_enhanced(
+            "schemaold",
+            sync_request("https://files.example/x.sql", None),
+        )
+        .await
+        .expect("non-strict failure must not fail the deploy");
+    let report = result.schema_sync.expect("report");
+    assert!(report.failed());
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("code=ERR_VALIDATION")),
+        "{report:?}"
+    );
+    assert!(
+        runtime.exec_commands.lock().unwrap().is_empty(),
+        "no exec fallback"
+    );
+    assert_eq!(fixture.ops(), ["wait_ready"]);
+}
+
 #[tokio::test]
 async fn deploy_schema_sync_refuses_destructive_plan_when_disallowed() {
     restart_image_env();
     let directory = tempfile::tempdir().expect("directory");
-    let (service, runtime) = created_app_service(directory.path(), "schemarefuse").await;
-    for r in [
-        reply(0, "CREATE TABLE public.t (a int);", ""), // 下载 dev 快照（没有 old 表）
-        reply(0, "", ""),                               // pg 就绪
-        reply(
+    let (service, _runtime) = created_app_service(directory.path(), "schemarefuse").await;
+    let fixture = PgCommandFixture::start().await;
+    for response in [
+        READY(),
+        pg_ok(0, "CREATE TABLE public.t (a int);", ""), // 下载 dev 快照（没有 old 表）
+        READY(),
+        pg_ok(
             0,
             "CREATE TABLE public.t (a int); CREATE TABLE public.old (a int);",
             "",
         ), // 导出 prod（多一张 old 表 → 计划含 DROP）
-        reply(0, "appdb\n", ""),
+        CURRENT_DB(),
     ] {
-        runtime.exec_replies.lock().unwrap().push_back(Ok(r));
+        fixture.push(response);
     }
     let result = service
         .start_app_enhanced(
@@ -204,24 +268,26 @@ async fn deploy_schema_sync_refuses_destructive_plan_when_disallowed() {
     assert_eq!(report.destructive, 1);
     assert!(!report.applied);
     assert!(!report.failed());
-    assert_eq!(
-        runtime.exec_commands.lock().unwrap().len(),
-        4,
-        "no write command may be issued"
+    assert!(
+        !fixture.ops().iter().any(|op| op == "apply_schema"),
+        "no write command may be issued: {:?}",
+        fixture.ops()
     );
 }
 
 #[tokio::test]
-async fn deploy_without_schema_url_does_not_touch_the_exec_channel() {
+async fn deploy_without_schema_url_does_not_touch_the_pg_channel() {
     restart_image_env();
     let directory = tempfile::tempdir().expect("directory");
     let (service, runtime) = created_app_service(directory.path(), "nosync").await;
+    let fixture = PgCommandFixture::start().await;
     let result = service
         .start_app_enhanced("nosync", StartAppRequest::default())
         .await
         .expect("deploy");
     assert!(result.schema_sync.is_none());
     assert!(runtime.exec_commands.lock().unwrap().is_empty());
+    assert!(fixture.ops().is_empty());
     assert_eq!(runtime.create_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -315,18 +381,20 @@ async fn deploy_schema_sync_runs_in_hot_mode_without_replacing_the_container() {
         axum::serve(listener, router).await.expect("serve");
     });
 
+    let fixture = PgCommandFixture::start().await;
     let current = "CREATE TABLE public.t (a int);";
     let target = "CREATE TABLE public.t (a int, b text);";
-    for r in [
-        reply(0, target, ""),
-        reply(0, "", ""),
-        reply(0, current, ""),
-        reply(0, "appdb\n", ""),
-        reply(0, APPLIED, ""),
-        reply(0, target, ""),
-        reply(0, "appdb\n", ""),
+    for response in [
+        READY(),
+        pg_ok(0, target, ""),
+        READY(),
+        pg_ok(0, current, ""),
+        CURRENT_DB(),
+        pg_ok(0, APPLIED, ""),
+        pg_ok(0, target, ""),
+        CURRENT_DB(),
     ] {
-        runtime.exec_replies.lock().unwrap().push_back(Ok(r));
+        fixture.push(response);
     }
     let result = service
         .start_app_enhanced(
@@ -353,17 +421,23 @@ async fn deploy_schema_sync_runs_in_hot_mode_without_replacing_the_container() {
         "hot mode must not replace the container"
     );
     assert_eq!(runtime.restart_calls.load(Ordering::SeqCst), restart_calls);
-    let commands = runtime.exec_commands.lock().unwrap().clone();
-    assert!(
-        commands[0][2].contains("curl -fsSL") && commands[0][2].contains("dev.sql"),
-        "{commands:?}"
+    assert_eq!(
+        fixture.ops(),
+        [
+            "wait_ready",
+            "download_snapshot",
+            "wait_ready",
+            "dump_schema",
+            "current_database",
+            "apply_schema",
+            "dump_schema",
+            "current_database"
+        ]
     );
-    assert!(
-        commands
-            .iter()
-            .any(|c| c[2].contains("ADD COLUMN \"b\" text")),
-        "apply must run: {commands:?}"
-    );
+    let bodies = fixture.bodies();
+    assert_eq!(bodies[1]["command"]["url"], "https://files.example/dev.sql");
+    let apply_sql = bodies[5]["command"]["transactional_sql"].as_str().unwrap();
+    assert!(apply_sql.contains("ADD COLUMN \"b\" text"), "{apply_sql}");
     let operation = service
         .metadata
         .store
@@ -376,4 +450,80 @@ async fn deploy_schema_sync_runs_in_hot_mode_without_replacing_the_container() {
         shared_types::UserAppOperationState::Succeeded
     );
     assert_eq!(operation.checkpoint["schema_sync"]["applied"], true);
+    assert!(
+        runtime.exec_commands.lock().unwrap().is_empty(),
+        "PG operations never go through exec: {:?}",
+        runtime.exec_commands.lock().unwrap()
+    );
+}
+
+/// 包内 database SQL：目录枚举仍经容器 exec `find`（文件系统操作），每个文件经类型化
+/// `run_sql_file` 执行；单文件失败收集进报告继续下一个；通道不可用时按"失败不阻断"返回。
+#[tokio::test]
+async fn execute_database_sql_runs_package_files_through_typed_commands() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "pkgsql").await;
+    let fixture = PgCommandFixture::start().await;
+    runtime
+        .exec_replies
+        .lock()
+        .unwrap()
+        .push_back(Ok(container_runtime_api::ExecResult {
+            exit_code: 0,
+            stdout: format!(
+                "{}/database/001_init.sql\n{}/backend-go/database/002_seed.sql\n",
+                shared_types::paths::app_code_root("pkgsql"),
+                shared_types::paths::app_code_root("pkgsql")
+            ),
+            stderr: String::new(),
+        }));
+    for response in [
+        READY(),
+        pg_ok(0, "CREATE TABLE\n", ""),
+        pg_ok(3, "", "ERROR: relation \"t\" already exists\n"),
+    ] {
+        fixture.push(response);
+    }
+    let report = service
+        .execute_database_sql("pkgsql")
+        .await
+        .expect("failure is collected, not fatal");
+    assert_eq!(report.executed, vec!["database/001_init.sql"]);
+    assert_eq!(report.failed.len(), 1);
+    assert!(
+        report.failed[0].starts_with("backend-go/database/002_seed.sql: exit 3:"),
+        "{:?}",
+        report.failed
+    );
+    assert_eq!(
+        fixture.ops(),
+        ["wait_ready", "run_sql_file", "run_sql_file"]
+    );
+    let bodies = fixture.bodies();
+    assert_eq!(bodies[1]["command"]["app_id"], "pkgsql");
+    assert_eq!(bodies[1]["command"]["path"], "database/001_init.sql");
+    assert_eq!(
+        bodies[2]["command"]["path"],
+        "backend-go/database/002_seed.sql"
+    );
+    // 目录枚举只有一条 find（文件系统操作），没有任何 psql/curl shell 命令
+    let commands = runtime.exec_commands.lock().unwrap().clone();
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert!(commands[0][2].starts_with("find "), "{commands:?}");
+
+    // 通道不可用（未就绪）：报告带原因，不阻断
+    let (other_service, other_runtime) = created_app_service(directory.path(), "pkgsqlold").await;
+    fixture.push(pg_ok(1, "", "postgres or business db appdb not ready"));
+    let report = other_service
+        .execute_database_sql("pkgsqlold")
+        .await
+        .expect("not fatal");
+    assert!(report.executed.is_empty());
+    assert!(
+        report.failed[0].starts_with("postgres not ready:"),
+        "{:?}",
+        report.failed
+    );
+    assert!(other_runtime.exec_commands.lock().unwrap().is_empty());
 }

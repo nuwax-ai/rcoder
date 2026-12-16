@@ -1,4 +1,4 @@
-//! 容器内类型化 PostgreSQL 命令（rcoder dev 通道专用，取代已下线的 `execute-command`）。
+//! 容器内类型化 PostgreSQL 命令（rcoder 的 dev/prod 通道共用，取代已下线的 `execute-command`）。
 //!
 //! 请求体只有命令类型与参数（[`shared_types::PgCommand`]），执行在
 //! [`file_server::ops::pg_command`]（显式 argv 起 `psql`/`pg_dump`，不经 shell）。
@@ -23,7 +23,7 @@ use crate::models::{UserappPgCommandBody, UserappPgCommandData};
 
 /// 执行类型化 PostgreSQL 命令
 ///
-/// 容器网络内由 rcoder 调用；不经 shell，请求无法携带任意命令文本。
+/// 容器网络内由 rcoder 调用（dev 构建容器与 prod 运行容器都提供）；不经 shell，请求无法携带任意命令文本。
 #[utoipa::path(
     post,
     path = "/api/v1/userapp/pg-command",
@@ -115,52 +115,32 @@ mod tests {
         )
     }
 
-    /// 路由装配边界：pg-command 只在 container_router（dev 构建容器形态）提供，prod 的
-    /// 全量 router 不提供；已下线的 execute-command 在两种形态下都不复存在。
+    /// 路由装配边界：container_router（dev 构建容器）与 full router（prod 运行容器）都提供
+    /// pg-command（同一容器间网络信任边界）；已下线的 execute-command 在两种形态下都不复存在。
     #[tokio::test]
-    async fn pg_command_is_only_served_by_the_container_router() {
+    async fn pg_command_is_served_by_both_router_forms_and_execute_command_stays_gone() {
         let directory = tempfile::tempdir().unwrap();
         let server = server(directory.path());
         let container = crate::container_router(&server).unwrap();
         let full = crate::full_router(&server).unwrap();
         let invalid = r#"{"timeout_secs":5,"command":{"op":"shell","command":"id"}}"#;
 
-        let (status, body) = envelope(
-            container
-                .clone()
-                .oneshot(post("/api/v1/userapp/pg-command", invalid))
-                .await
-                .unwrap(),
-        )
-        .await;
         // 本域约定：失败也是 HTTP 200 + HttpResult（success=false/code），由 code 区分
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["code"], "ERR_VALIDATION", "{body}");
-        assert_eq!(body["success"], false, "{body}");
-
-        // 本域 nest 的 envelope_errors 会把"正式路径"的 404 也归一成 200 + ERR_VALIDATION；
-        // 判定"未提供"要看两种形态：原生 404/405，或没有任何 data 的校验信封。
-        fn assert_not_served(status: StatusCode, body: Value, router: &str, path: &str) {
-            let native = matches!(
-                status,
-                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-            );
-            let enveloped = status == StatusCode::OK
-                && body["code"] == "ERR_VALIDATION"
-                && body["data"].is_null();
-            assert!(
-                native || enveloped,
-                "{router} must not serve {path}: {status} {body}"
-            );
+        for (router, name) in [(container.clone(), "container"), (full.clone(), "full")] {
+            let (status, body) = envelope(
+                router
+                    .oneshot(post("/api/v1/userapp/pg-command", invalid))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{name}: {body}");
+            assert_eq!(body["code"], "ERR_VALIDATION", "{name}: {body}");
+            assert_eq!(body["success"], false, "{name}: {body}");
+            assert_eq!(body["data"], Value::Null, "{name}: {body}");
         }
-        for path in [
-            "/api/v1/userapp/pg-command",
-            "/api/v1/userapp/execute-command",
-        ] {
-            let (status, body) =
-                envelope(full.clone().oneshot(post(path, invalid)).await.unwrap()).await;
-            assert_not_served(status, body, "full router", path);
-        }
+        // execute-command：原生 404/405，或没有任何 data 的校验信封（本域 nest 的 envelope_errors
+        // 会把"正式路径"的 404 归一成 200 + ERR_VALIDATION）
         let (status, body) = envelope(
             container
                 .oneshot(post("/api/v1/userapp/execute-command", invalid))
@@ -168,11 +148,14 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert_not_served(
-            status,
-            body,
-            "container router",
-            "/api/v1/userapp/execute-command",
+        assert!(
+            matches!(
+                status,
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ) || (status == StatusCode::OK
+                && body["code"] == "ERR_VALIDATION"
+                && body["data"].is_null()),
+            "execute-command must stay disabled: {status} {body}"
         );
     }
 

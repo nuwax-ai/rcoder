@@ -26,225 +26,86 @@ use crate::app_state::AppState;
 use crate::userapp_builder::ensure_userapp_builder_probed;
 use crate::{AppError, HttpResult};
 
-/// rcoder 侧 PG 命令执行通道（对齐 shared_types::db_align 模块契约注释）：
-/// - dev：开发容器内 file-server 的类型化 PG 命令接口
-///   `POST /api/v1/userapp/pg-command`（HTTP，只收 [`shared_types::PgCommand`]，
-///   容器侧不经 shell）——`ContainerRuntime::exec` 是 **Userapp 运行容器**的 app_id
-///   语义（目标拼 `rcoder-app-{id}`），传 builder 完整容器名会被再拼一层前缀
-///   致 404，不能用于 dev。该通道对 shell 字符串 Fail Fast（已下线的
-///   `execute-command` 不再有等价入口）。
-/// - prod：`ContainerRuntime::exec`（app_id → Userapp 运行容器，与 app_manager 的
-///   RuntimeExecRunner 同款；类型化命令渲染为 shell 脚本）
-pub(super) enum ExecChannel<'a> {
-    DevHttp {
-        /// dev 容器 file-server 基址（`dev_file_server_addr` 产出）
-        base: String,
-        app_id: String,
-        credentials: shared_types::FileServerRequestCredentials,
-        command_timeout: std::time::Duration,
-    },
-    ProdRuntime {
-        runtime: &'a Arc<dyn container_runtime_api::ContainerRuntime>,
-        app_id: String,
-    },
+/// rcoder 侧 PG 命令执行通道：dev / prod 都走目标容器内常驻 file-server 的类型化
+/// `pg-command` 接口（HTTP，容器间网络；载荷走请求体，容器侧不经 shell）。
+///
+/// - dev：开发容器（UserappBuilder）——`ContainerRuntime::exec` 是 **Userapp 运行容器**的
+///   app_id 语义，不能用于 dev；
+/// - prod：运行容器（唤醒后按容器 IP 直连其 file-server 入口）。
+///
+/// 请求/证据逻辑在 [`shared_types::PgHttpChannel`]（与 app_manager 的 prod 部署链共用）。
+pub(super) struct ExecChannel {
+    client: &'static reqwest::Client,
+    base: String,
+    app_id: String,
+    credentials: shared_types::FileServerRequestCredentials,
+    command_timeout: std::time::Duration,
+}
+
+impl ExecChannel {
+    fn http(&self) -> shared_types::PgHttpChannel<'_> {
+        shared_types::PgHttpChannel {
+            client: self.client,
+            base: &self.base,
+            app_id: &self.app_id,
+            credentials: &self.credentials,
+            command_timeout: self.command_timeout,
+        }
+    }
 }
 
 #[async_trait]
-impl shared_types::PgCommandRunner for ExecChannel<'_> {
+impl shared_types::PgCommandRunner for ExecChannel {
     async fn run(
         &self,
-        command: &str,
-        mode: shared_types::PgCommandMode,
+        _command: &str,
+        _mode: shared_types::PgCommandMode,
     ) -> Result<shared_types::CommandOutcome, shared_types::PgCommandError> {
-        match self {
-            // 容器 HTTP 通道不接受 shell 文本：任意字符串命令都在派发前拒绝（Fail Fast），
-            // 不让"任意命令过网络"的入口以任何形式回来。
-            Self::DevHttp { .. } => Err(shared_types::PgCommandError::new(
-                shared_types::ERR_RUNTIME_CONFIGURATION,
-                "Shell commands cannot be dispatched over the dev container HTTP channel; use a typed PgCommand",
-                shared_types::PgCommandEvidence::NotDispatched,
-            )),
-            Self::ProdRuntime { runtime, app_id } => {
-                let result = runtime
-                    .exec(app_id, vec!["sh".into(), "-c".into(), command.into()])
-                    .await
-                    .map_err(|error| {
-                        container_runtime_api::runtime_pg_command_error(&error, mode)
-                    })?;
-                Ok(shared_types::CommandOutcome {
-                    exit_code: result.exit_code,
-                    stdout: result.stdout,
-                    stderr: result.stderr,
-                })
-            }
-        }
+        // 通道不接受 shell 文本：任意字符串命令都在派发前拒绝（Fail Fast），
+        // 不让"任意命令过网络"的入口以任何形式回来。
+        Err(shared_types::PgCommandError::new(
+            shared_types::ERR_RUNTIME_CONFIGURATION,
+            "Shell commands cannot be dispatched over the container HTTP channel; use a typed PgCommand",
+            shared_types::PgCommandEvidence::NotDispatched,
+        ))
     }
 
     async fn run_pg(
         &self,
         command: &shared_types::PgCommand,
     ) -> Result<shared_types::CommandOutcome, shared_types::PgCommandError> {
-        let mode = command.mode();
-        match self {
-            Self::DevHttp {
-                base,
-                app_id,
-                credentials,
-                command_timeout,
-            } => {
-                use shared_types::{PgCommandError, PgCommandEvidence};
-                // 容器侧预算与本地等待同源；本地多留 10s，让容器侧的超时结果能传回，
-                // 而不是本地先超时把已派发的写入变成"结果未知"。
-                let request = crate::http_client::shared_client()
-                    .post(format!("{base}/api/v1/userapp/pg-command"))
-                    .json(&serde_json::json!({
-                        "app_id": app_id,
-                        "timeout_secs": command_timeout
-                            .as_secs()
-                            .clamp(1, shared_types::PG_COMMAND_MAX_TIMEOUT_SECS),
-                        "command": command,
-                    }))
-                    .timeout(*command_timeout + std::time::Duration::from_secs(10));
-                let request = credentials.apply(request);
-                let resp = request.send().await.map_err(|error| {
-                    let code = if error.is_builder() {
-                        shared_types::ERR_RUNTIME_CONFIGURATION
-                    } else if error.is_timeout() {
-                        shared_types::ERR_RUNTIME_TIMEOUT
-                    } else {
-                        shared_types::ERR_RUNTIME_UNAVAILABLE
-                    };
-                    if error.is_connect() || error.is_builder() {
-                        PgCommandError::new(
-                            code,
-                            "PostgreSQL command was not dispatched",
-                            PgCommandEvidence::NotDispatched,
-                        )
-                    } else {
-                        PgCommandError::transport(mode, code, "PostgreSQL command transport failed")
-                    }
-                })?;
-                let status = resp.status();
-                let body: serde_json::Value = resp.json().await.map_err(|error| {
-                    PgCommandError::transport(
-                        mode,
-                        if error.is_timeout() {
-                            shared_types::ERR_RUNTIME_TIMEOUT
-                        } else {
-                            shared_types::ERR_CONTAINER_EXEC_FAILED
-                        },
-                        if error.is_timeout() {
-                            "PostgreSQL command response body exceeded the request deadline"
-                        } else {
-                            "PostgreSQL command response was incomplete"
-                        },
-                    )
-                })?;
-                let code = body["code"].as_str().unwrap_or_default();
-                let succeeded = status.is_success()
-                    && body["success"].as_bool() == Some(true)
-                    && code == shared_types::error_codes::SUCCESS;
-                if !succeeded {
-                    // 明确拒绝只有两种证据：4xx（408/499 除外），或 HTTP 200 + ERR_VALIDATION
-                    // 信封——容器域失败也是 200 + success=false，其中只有输入校验失败
-                    // 能证明命令未派发；其余（执行器故障等）一律按结果未知处理。
-                    let definitive = (status.is_client_error()
-                        && !matches!(status.as_u16(), 408 | 499))
-                        || (status.is_success() && code == shared_types::ERR_VALIDATION);
-                    let diagnostic = command_response_diagnostic(&body, None);
-                    let error = PgCommandError::new(
-                        if mode == shared_types::PgCommandMode::Write && !definitive {
-                            shared_types::ERR_OPERATION_OUTCOME_UNKNOWN
-                        } else {
-                            shared_types::ERR_CONTAINER_EXEC_FAILED
-                        },
-                        format!("PostgreSQL command rejected: HTTP {status}, code={code}"),
-                        if definitive {
-                            PgCommandEvidence::DefinitivelyRejected
-                        } else {
-                            PgCommandEvidence::OutcomeUnknown
-                        },
-                    );
-                    return Err(match diagnostic {
-                        Some(diagnostic) => error.with_diagnostic(diagnostic),
-                        None => error,
-                    });
-                }
-                let data = &body["data"];
-                let exit_code = data["exit_code"].as_i64().ok_or_else(|| {
-                    PgCommandError::transport(
-                        mode,
-                        shared_types::ERR_CONTAINER_EXEC_FAILED,
-                        "PostgreSQL command response has no exit status",
-                    )
-                })?;
-                Ok(shared_types::CommandOutcome {
-                    exit_code,
-                    stdout: data["stdout"].as_str().unwrap_or_default().into(),
-                    stderr: data["stderr"].as_str().unwrap_or_default().into(),
-                })
-            }
-            Self::ProdRuntime { .. } => self.run(&command.shell(), mode).await,
-        }
+        self.http().dispatch(command).await
     }
 }
 
-/// 解析 exec 目标并做存在性/就绪校验（"有请求即唤醒"平台语义）：
+/// 解析 PG 命令通道目标并做存在性/就绪校验（"有请求即唤醒"平台语义）：
 /// - dev：`ensure_userapp_builder_probed`（幂等 + 探活自愈——注册缓存指向
 ///   stopped/exited 的 Docker builder 时自动重建；pod ensure dev 同款）
 /// - prod：`get_app` 前置（防 ensure_running 对不存在 app 的 AlreadyRunning
 ///   幻报）→ `activity.ensure_running` 自动唤醒（single-flight scale-up，
 ///   hold-and-wait ≤ wake_timeout 默认 60s；与文件透传/pod ensure prod 同款）
-pub(super) async fn resolve_exec_target<'a>(
-    state: &'a AppState,
+pub(super) async fn resolve_exec_target(
+    state: &AppState,
     app_stage: UserappStage,
     app_id: &str,
-) -> Result<ExecChannel<'a>, AppError> {
+) -> Result<ExecChannel, AppError> {
     resolve_exec_target_with_timeout(state, app_stage, app_id, std::time::Duration::from_secs(90))
         .await
 }
 
-/// 同 [`resolve_exec_target`]，dev 通道的命令超时可配（库表结构对齐执行可能远超
-/// 默认 90s；prod 通道的预算由 runtime exec 决定，调用方另用 tokio 超时兜底）。
-pub(super) async fn resolve_exec_target_with_timeout<'a>(
-    state: &'a AppState,
+/// 同 [`resolve_exec_target`]，命令超时可配（库表结构对齐执行可能远超默认 90s）。
+pub(super) async fn resolve_exec_target_with_timeout(
+    state: &AppState,
     app_stage: UserappStage,
     app_id: &str,
     command_timeout: std::time::Duration,
-) -> Result<ExecChannel<'a>, AppError> {
-    match app_stage {
+) -> Result<ExecChannel, AppError> {
+    let base = match app_stage {
         UserappStage::Dev => {
             let (info, _recreated) = ensure_userapp_builder_probed(state, app_id)
                 .await
                 .map_err(|error| crate::userapp_builder::control_error(&error))?;
-            // dev 通道：dev 容器 file-server 的类型化 pg-command 接口（契约见 ExecChannel）
-            let channel = ExecChannel::DevHttp {
-                base: crate::userapp_builder::dev_file_server_addr(state, &info)?,
-                app_id: app_id.to_string(),
-                credentials: super::file_credentials::credentials(
-                    state,
-                    UserappStage::Dev,
-                    app_id,
-                    tokio::time::Instant::now()
-                        + command_timeout
-                        + std::time::Duration::from_secs(30),
-                )
-                .await
-                .map_err(shared_types::WakeFailure::into_app_error)?,
-                command_timeout,
-            };
-            // builder 内 PG 可能刚 initdb（新容器/重建后），等就绪再执行改密命令
-            let wait = channel
-                .run_pg(&shared_types::PgCommand::WaitReady { timeout_secs: 60 })
-                .await
-                .map_err(|error| error.into_app_error("database_readiness"))?;
-            if wait.exit_code != 0 {
-                return Err(AppError::with_message(
-                    shared_types::ERR_DATABASE_NOT_READY,
-                    "Development PostgreSQL is not ready after container preparation",
-                ));
-            }
-            Ok(channel)
+            crate::userapp_builder::dev_file_server_addr(state, &info)?
         }
         UserappStage::Prod => {
             state
@@ -263,27 +124,56 @@ pub(super) async fn resolve_exec_target_with_timeout<'a>(
                     return Err(failure.into_app_error());
                 }
             }
-            // 唤醒后容器内 PG 启动窗口：等就绪再交还 exec 通道
-            let channel = ExecChannel::ProdRuntime {
-                runtime: state.runtime(),
-                app_id: app_id.to_string(),
-            };
-            let wait = channel
-                .run_pg(&shared_types::PgCommand::WaitReady { timeout_secs: 60 })
+            // 唤醒后运行容器的 file-server 入口（与 app_manager 文件转发同一寻址）
+            let runtime = state
+                .app_service
+                .get_app(app_id)
                 .await
-                .map_err(|error| error.into_app_error("database_readiness"))?;
-            if wait.exit_code != 0 {
-                return Err(AppError::with_message(
-                    shared_types::ERR_DATABASE_NOT_READY,
-                    "Production PostgreSQL is not ready after wake",
-                ));
-            }
-            Ok(ExecChannel::ProdRuntime {
-                runtime: state.runtime(),
-                app_id: app_id.to_string(),
-            })
+                .map_err(AppError::from)?;
+            let ip = runtime
+                .health
+                .instance
+                .map(|instance| instance.ip)
+                .filter(|ip| !ip.is_empty())
+                .ok_or_else(|| {
+                    AppError::with_message(
+                        shared_types::ERR_RUNTIME_UNAVAILABLE,
+                        format!("app {app_id} has no ready runtime IP for PostgreSQL commands"),
+                    )
+                })?;
+            format!("http://{ip}:{}", shared_types::AGENT_FILE_SERVER_PORT)
         }
+    };
+    let channel = ExecChannel {
+        client: crate::http_client::forward_client(),
+        base,
+        app_id: app_id.to_string(),
+        credentials: super::file_credentials::credentials(
+            state,
+            app_stage,
+            app_id,
+            tokio::time::Instant::now() + command_timeout + std::time::Duration::from_secs(30),
+        )
+        .await
+        .map_err(shared_types::WakeFailure::into_app_error)?,
+        command_timeout,
+    };
+    // 容器内 PG 可能刚启动（builder 刚 initdb / 运行容器唤醒后的启动窗口）：等就绪再交还通道
+    let wait = channel
+        .run_pg(&shared_types::PgCommand::WaitReady { timeout_secs: 60 })
+        .await
+        .map_err(|error| error.into_app_error("database_readiness"))?;
+    if wait.exit_code != 0 {
+        let message = match app_stage {
+            UserappStage::Dev => "Development PostgreSQL is not ready after container preparation",
+            UserappStage::Prod => "Production PostgreSQL is not ready after wake",
+        };
+        return Err(AppError::with_message(
+            shared_types::ERR_DATABASE_NOT_READY,
+            message,
+        ));
     }
+    Ok(channel)
 }
 
 /// 账号/库管理流程错误的错误码映射（类型化 variant 匹配，与 db_align 的
@@ -322,48 +212,6 @@ fn db_admin_app_error(error: shared_types::DbAdminError) -> AppError {
         );
     }
     AppError::with_message(code, message)
-}
-
-/// `secret`：需要在对端诊断文本里脱敏的请求片段；类型化请求不携带 shell 命令，
-/// 常规调用传 `None`（保留钩子以防将来有需要脱敏的请求内容）。
-fn command_response_diagnostic(
-    body: &serde_json::Value,
-    secret: Option<&str>,
-) -> Option<shared_types::PgCommandDiagnostic> {
-    let code = body
-        .get("code")
-        .and_then(serde_json::Value::as_str)
-        .filter(|code| !code.is_empty() && *code != "UNKNOWN_ERROR")
-        .unwrap_or_default()
-        .to_owned();
-    let operation_id = body
-        .get("operation_id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let blocker = body
-        .get("blocker")
-        .cloned()
-        .and_then(|value| serde_json::from_value(value).ok());
-    let mut error_detail: Option<shared_types::ErrorDetail> = body
-        .get("error_detail")
-        .cloned()
-        .and_then(|value| serde_json::from_value(value).ok());
-    if let Some(detail) = &mut error_detail {
-        if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
-            detail.detail = detail.detail.replace(secret, "[REDACTED COMMAND]");
-            detail.hint = detail.hint.replace(secret, "[REDACTED COMMAND]");
-        }
-        *detail = detail.localized(shared_types::current_request_locale());
-    }
-    if code.is_empty() && operation_id.is_none() && blocker.is_none() && error_detail.is_none() {
-        return None;
-    }
-    Some(shared_types::PgCommandDiagnostic {
-        code,
-        operation_id,
-        blocker,
-        error_detail,
-    })
 }
 
 /// `POST /api/v1/userapp/db/{app_stage}/reset-password`
@@ -514,12 +362,9 @@ mod execution_key_tests {
     use shared_types::PgCommand;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn dev_channel(
-        base: String,
-        token: Option<&str>,
-        timeout: std::time::Duration,
-    ) -> ExecChannel<'static> {
-        ExecChannel::DevHttp {
+    fn dev_channel(base: String, token: Option<&str>, timeout: std::time::Duration) -> ExecChannel {
+        ExecChannel {
+            client: crate::http_client::forward_client(),
             base,
             app_id: "business".into(),
             credentials: shared_types::FileServerRequestCredentials {
@@ -720,8 +565,9 @@ mod command_diagnostic_tests {
         (base, task)
     }
 
-    fn dev_channel(base: String) -> ExecChannel<'static> {
-        ExecChannel::DevHttp {
+    fn dev_channel(base: String) -> ExecChannel {
+        ExecChannel {
+            client: crate::http_client::forward_client(),
             base,
             app_id: "fixtureapp".into(),
             credentials: shared_types::FileServerRequestCredentials::default(),

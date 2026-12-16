@@ -1,10 +1,15 @@
 //! Userapp 容器内 PostgreSQL 管理（从 service.rs 拆出，extension-impl）。
 //!
 //! 职责：`align_db_credentials`（凭据对齐，流程单头
-//! `shared_types::align_pg_credentials`）与 exec 前置 `ensure_app_running`。
+//! `shared_types::align_pg_credentials`）、`execute_database_sql`（包内 SQL）。
 //! 改密/建库 HTTP 面已按拍板下线，统一走 rcoder 转发层
 //! `/api/v1/userapp/db/{app_stage}/*`——userapp_forward::db 的 app_stage 双环境 +
 //! （dbx 预置连接已改为容器内 socket 免密,与改密链解耦）。
+//!
+//! PG 命令全部经运行容器内常驻 file-server 的类型化 `pg-command` 接口（容器间网络，
+//! 载荷走请求体、容器侧不经 shell），不再经容器 exec 跑 shell 字符串。
+
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tracing::info;
@@ -13,33 +18,131 @@ use crate::models::*;
 use crate::service::AppService;
 use crate::utils::*;
 
-/// Userapp 运行容器 exec 通道（runtime exec → PgCommandRunner）。
-pub(crate) struct RuntimeExecRunner<'a> {
-    pub(crate) service: &'a AppService,
-    pub(crate) app_id: &'a str,
+/// Userapp 运行容器的类型化 PG 命令通道：唤醒/定位（与文件转发同一寻址）→ 运行容器
+/// file-server 的 `POST /api/v1/userapp/pg-command`。请求与证据逻辑在
+/// [`shared_types::PgHttpChannel`]。
+pub(crate) struct ContainerHttpPgRunner {
+    client: &'static reqwest::Client,
+    base: String,
+    app_id: String,
+    credentials: shared_types::FileServerRequestCredentials,
+    command_timeout: Duration,
+}
+
+impl ContainerHttpPgRunner {
+    /// 解析通道：唤醒（有请求即唤醒）→ 运行容器 IP → 等容器内 PG 就绪。
+    pub(crate) async fn resolve(
+        service: &AppService,
+        app_id: &str,
+        command_timeout: Duration,
+    ) -> AppResult<Self> {
+        let base = match test_base_override() {
+            Some(base) => base,
+            None => {
+                service
+                    .app_files_base(shared_types::UserappStage::Prod, app_id)
+                    .await?
+            }
+        };
+        let credentials = service
+            .file_request_credentials(
+                shared_types::UserappStage::Prod,
+                app_id,
+                tokio::time::Instant::now() + command_timeout + Duration::from_secs(30),
+            )
+            .await?;
+        let runner = Self {
+            client: crate::ops::forward_client(),
+            base,
+            app_id: app_id.to_string(),
+            credentials,
+            command_timeout,
+        };
+        runner.wait_ready().await?;
+        Ok(runner)
+    }
+
+    fn http(&self) -> shared_types::PgHttpChannel<'_> {
+        shared_types::PgHttpChannel {
+            client: self.client,
+            base: &self.base,
+            app_id: &self.app_id,
+            credentials: &self.credentials,
+            command_timeout: self.command_timeout,
+        }
+    }
+
+    /// 容器内 PG 就绪等待（唤醒后 initdb/PG 启动窗口内 psql 会撞竞态）；
+    /// AlreadyRunning 时首轮即过，开销一次探测。
+    pub(crate) async fn wait_ready(&self) -> AppResult<()> {
+        use shared_types::PgCommandRunner as _;
+        let wait = self
+            .run_pg(&shared_types::PgCommand::WaitReady { timeout_secs: 60 })
+            .await
+            .map_err(|error| {
+                AppOperationError::Diagnostic(shared_types::WakeFailure::new(
+                    error.code,
+                    "database_readiness",
+                    error.detail,
+                ))
+            })?;
+        if wait.exit_code != 0 {
+            return Err(AppOperationError::Diagnostic(
+                shared_types::WakeFailure::new(
+                    shared_types::ERR_DATABASE_NOT_READY,
+                    "database_readiness",
+                    format!(
+                        "app {} PostgreSQL is not ready: {}",
+                        self.app_id,
+                        wait.stderr.trim()
+                    ),
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 测试注入：把通道基址指向 pg-command 替身（nextest 每个用例独立进程，进程级覆盖安全）。
+#[cfg(test)]
+static TEST_BASE_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn test_base_override() -> Option<String> {
+    TEST_BASE_OVERRIDE.lock().unwrap().clone()
+}
+
+#[cfg(not(test))]
+fn test_base_override() -> Option<String> {
+    None
+}
+
+/// 测试用：覆盖 pg-command 通道基址（`None` 恢复为真实寻址）。
+#[cfg(test)]
+pub(crate) fn set_pg_command_base_override(base: Option<String>) {
+    *TEST_BASE_OVERRIDE.lock().unwrap() = base;
 }
 
 #[async_trait]
-impl shared_types::PgCommandRunner for RuntimeExecRunner<'_> {
+impl shared_types::PgCommandRunner for ContainerHttpPgRunner {
     async fn run(
         &self,
-        command: &str,
-        mode: shared_types::PgCommandMode,
+        _command: &str,
+        _mode: shared_types::PgCommandMode,
     ) -> Result<shared_types::CommandOutcome, shared_types::PgCommandError> {
-        let r = self
-            .service
-            .runtime
-            .exec(
-                self.app_id,
-                vec!["sh".to_string(), "-c".to_string(), command.to_string()],
-            )
-            .await
-            .map_err(|error| container_runtime_api::runtime_pg_command_error(&error, mode))?;
-        Ok(shared_types::CommandOutcome {
-            exit_code: r.exit_code,
-            stdout: r.stdout,
-            stderr: r.stderr,
-        })
+        // 部署链的 PG 操作不再经 exec 跑 shell：字符串命令在派发前拒绝（Fail Fast）
+        Err(shared_types::PgCommandError::new(
+            shared_types::ERR_RUNTIME_CONFIGURATION,
+            "Shell commands cannot be dispatched over the container HTTP channel; use a typed PgCommand",
+            shared_types::PgCommandEvidence::NotDispatched,
+        ))
+    }
+
+    async fn run_pg(
+        &self,
+        command: &shared_types::PgCommand,
+    ) -> Result<shared_types::CommandOutcome, shared_types::PgCommandError> {
+        self.http().dispatch(command).await
     }
 }
 
@@ -60,11 +163,7 @@ impl AppService {
                 req.app_id
             )));
         }
-        self.ensure_app_running(app_id).await?;
-        let runner = RuntimeExecRunner {
-            service: self,
-            app_id,
-        };
+        let runner = ContainerHttpPgRunner::resolve(self, app_id, Duration::from_secs(90)).await?;
         let outcome = shared_types::align_pg_credentials(&runner, &req.username, &req.password)
             .await
             .map_err(|error| AppOperationError::credential_failure(error, &req.password))?;
@@ -75,67 +174,6 @@ impl AppService {
         Ok(outcome)
     }
 
-    /// 确保 app 处于运行状态（exec 类容器内操作的前置）。
-    ///
-    /// Stopped/ScaledDown 时**自动唤醒**（activity registry 的 single-flight
-    /// scale-up，hold-and-wait ≤ wake_timeout 默认 60s；与文件接口
-    /// `ops::files` 同款模式）——"有请求即唤醒"平台语义。Timeout（app 仍在
-    /// 后台启动，stopped 态保留下次可重试）/Failed(e) → InvalidState；随后
-    /// `get_app` 兜 404（ensure_running 对不存在的 app 恒 AlreadyRunning 幻报，
-    /// stopped 集合未命中不 scale）。
-    ///
-    /// 仅 `align_db_credentials` 消费（改密/建库 HTTP 面已统一走转发层，见模块注释）。
-    /// validate_app_id 由调用方先做（Fail Fast：参数校验在 runtime 调用前）。
-    async fn ensure_app_running(&self, app_id: &str) -> AppResult<()> {
-        use shared_types::AppWakeControl;
-        use shared_types::PgCommandRunner as _;
-        match self.activity.ensure_running(app_id).await {
-            shared_types::WakeOutcome::Ready | shared_types::WakeOutcome::AlreadyRunning => {}
-            shared_types::WakeOutcome::Timeout(detail) => {
-                return Err(AppOperationError::Diagnostic(detail));
-            }
-            shared_types::WakeOutcome::Blocked { message, blocker } => {
-                return Err(AppOperationError::ConflictBlocked { message, blocker });
-            }
-            shared_types::WakeOutcome::Failed(detail) => {
-                return Err(AppOperationError::Diagnostic(detail));
-            }
-        }
-        self.get_app(app_id).await?;
-        // 容器内 PG 就绪等待（唤醒后 initdb/PG 启动窗口内 exec psql 会撞竞态）；
-        // AlreadyRunning 时 pg_isready 首轮即过，开销一次探测。
-        let runner = RuntimeExecRunner {
-            service: self,
-            app_id,
-        };
-        let wait = runner
-            .run(
-                &shared_types::pg_utils::pg_wait_ready_cmd(60),
-                shared_types::PgCommandMode::ReadOnly,
-            )
-            .await
-            .map_err(|error| {
-                AppOperationError::Diagnostic(shared_types::WakeFailure::new(
-                    error.code,
-                    "database_readiness",
-                    error.detail,
-                ))
-            })?;
-        if wait.exit_code != 0 {
-            return Err(AppOperationError::Diagnostic(
-                shared_types::WakeFailure::new(
-                    shared_types::ERR_DATABASE_NOT_READY,
-                    "database_readiness",
-                    format!(
-                        "app {app_id} PostgreSQL is not ready: {}",
-                        wait.stderr.trim()
-                    ),
-                ),
-            ));
-        }
-        Ok(())
-    }
-
     /// database 目录 SQL 自动执行（部署就绪后调用；失败仅收集不阻断）。
     ///
     /// 目录列举经容器内 `find`（RBD 卷 rcoder 不可挂载；SQL 内容执行本就在
@@ -143,39 +181,30 @@ impl AppService {
     /// 1. code 根 `database/`（建库/扩展类，先执行）
     /// 2. 各一级子项目 `{dir}/database/`（目录名排序）
     ///
-    /// 目录内按文件名升序。逐文件 exec 容器内 `psql -f`（容器内路径
+    /// 目录内按文件名升序。逐文件经类型化 `pg-command`（`RunSqlFile`，容器内路径
     /// `{app_code_root(app_id)}/{rel}`，`ON_ERROR_STOP=on` 单文件原子性），单文件失败
     /// 收集进 report 继续下一文件。find 输出逐段过
-    /// `is_shell_safe_path_component` 白名单（防恶意文件名注入 `sh -c` 命令行）。
+    /// `is_shell_safe_path_component` 白名单（与 `RunSqlFile` 契约的路径校验同一规则）。
     pub async fn execute_database_sql(&self, app_id: &str) -> AppResult<DatabaseSqlReport> {
         validate_app_id(app_id)?;
         // PG 就绪前置：部署链的同步等待点已前移到部署段完成（编排刚启动），
         // 此时容器内 PG 可能仍在启动窗口——显式等待（与容器内编排并行，多数
-        // 首轮即过）。超时按"失败不阻断"契约收集进 report 提前返回（PG 不可连
-        // 时 psql 必然全失败，继续只会产出噪音）。
-        let runner = RuntimeExecRunner {
-            service: self,
-            app_id,
-        };
-        use shared_types::PgCommandRunner as _;
-        let pg_wait = runner
-            .run(
-                &shared_types::pg_utils::pg_wait_ready_cmd(60),
-                shared_types::PgCommandMode::ReadOnly,
-            )
-            .await;
-        let not_ready = match &pg_wait {
-            Err(e) => Some(format!("exec failed: {e}")),
-            Ok(outcome) if outcome.exit_code != 0 => Some(outcome.stderr.trim().to_string()),
-            Ok(_) => None,
-        };
-        if let Some(reason) = not_ready {
-            tracing::warn!("[APP] database sql skipped, postgres not ready: {reason}");
-            return Ok(DatabaseSqlReport {
-                executed: Vec::new(),
-                failed: vec![format!("postgres not ready: {reason}")],
-            });
-        }
+        // 首轮即过）。通道解析失败/未就绪按"失败不阻断"契约收集进 report 提前返回
+        // （PG 不可连时 psql 必然全失败，继续只会产出噪音）。
+        let runner =
+            match ContainerHttpPgRunner::resolve(self, app_id, Duration::from_secs(120)).await {
+                Ok(runner) => runner,
+                Err(error) => {
+                    let reason = error.to_string();
+                    tracing::warn!(
+                        "[APP] database sql skipped, postgres channel unavailable: {reason}"
+                    );
+                    return Ok(DatabaseSqlReport {
+                        executed: Vec::new(),
+                        failed: vec![format!("postgres not ready: {reason}")],
+                    });
+                }
+            };
         // 容器内代码根（workspace 压平挂载 /home/user/{app_id} 之下）
         let code_root = shared_types::paths::app_code_root(app_id);
         // 根 database 先、子项目后（-mindepth 3 排除根目录自身）
@@ -220,16 +249,15 @@ impl AppService {
             executed: Vec::new(),
             failed: scan_errors,
         };
+        use shared_types::PgCommandRunner as _;
         for rel in files {
             // rel 已过 is_shell_safe_path_component 白名单（收集时过滤），
-            // 单引号包裹下 shell 不可注入
-            let cmd = format!(
-                "psql -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" --set ON_ERROR_STOP=on -f '{code_root}/{}'",
-                rel
-            );
-            let r = self
-                .runtime
-                .exec(app_id, vec!["sh".to_string(), "-c".to_string(), cmd])
+            // 与 RunSqlFile 契约的路径校验同一规则（容器侧再校验一次）
+            let r = runner
+                .run_pg(&shared_types::PgCommand::RunSqlFile {
+                    app_id: app_id.to_owned(),
+                    path: rel.clone(),
+                })
                 .await;
             match r {
                 Ok(r) if r.exit_code == 0 => report.executed.push(rel),
@@ -238,7 +266,7 @@ impl AppService {
                         .failed
                         .push(format!("{rel}: exit {}: {}", r.exit_code, r.stderr.trim()))
                 }
-                Err(e) => report.failed.push(format!("{rel}: exec failed: {e}")),
+                Err(e) => report.failed.push(format!("{rel}: dispatch failed: {e}")),
             }
         }
         Ok(report)
@@ -259,6 +287,33 @@ fn is_shell_safe_path_component(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 源码守卫：部署链（凭据对齐 / 包内 SQL / 库表对齐）不再出现 PG 相关的 exec shell 字符串。
+    /// 仍走 exec 的只有身份绑定的恢复/回执流程（database_preparation / runtime_configuration /
+    /// recovery/hot / wake）与目录枚举 `find`。
+    #[test]
+    fn deploy_chain_pg_operations_never_render_shell_commands() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for relative in ["src/runtime/db.rs", "src/lifecycle/deploy_schema_sync.rs"] {
+            let source = std::fs::read_to_string(manifest.join(relative)).unwrap();
+            // 只守卫生产代码（测试模块里的字面量是守卫自己的样本）
+            let source = match source.find("#[cfg(test)]") {
+                Some(index) => &source[..index],
+                None => &source,
+            };
+            for (name, needle) in [
+                ("wait-ready shell command", "pg_wait_ready_cmd("),
+                ("curl download script", "curl -fsSL"),
+                ("psql shell invocation", "\"psql -U"),
+                ("exec shell dispatch", "\"sh\".to_string()"),
+            ] {
+                assert!(
+                    !source.contains(needle),
+                    "{relative}: deploy-chain PG operation still renders a shell command ({name})"
+                );
+            }
+        }
+    }
 
     #[test]
     fn shell_safe_path_component_whitelist() {

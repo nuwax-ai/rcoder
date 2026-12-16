@@ -39,6 +39,7 @@ pub use userapp_agent::{UserAppAgentBinding, UserAppAgentSession};
 pub use pg_command::{
     PG_COMMAND_MAX_TIMEOUT_SECS, PgCommand, create_database_sql, database_exists_sql,
 };
+pub use pg_command_http::{PgHttpChannel, pg_command_diagnostic};
 pub use userapp::activity::{
     ActivityPersistence, ActivityRow, AppAccessTracker, AppWakeControl, RemoteWakeState,
     WakeFailure, WakeOutcome,
@@ -148,6 +149,7 @@ pub use api_key_validator::{ApiKeyAuthConfig, ApiKeyAuthError, ApiKeyValidator};
 
 pub mod permission_types;
 pub mod pg_command;
+pub mod pg_command_http;
 pub mod pg_schema;
 pub mod pg_utils;
 pub mod shell;

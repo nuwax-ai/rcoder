@@ -15,31 +15,18 @@ use shared_types::pg_command::{
     EXIT_DOWNLOAD_LOCAL, EXIT_DOWNLOAD_OVERSIZED, EXIT_DOWNLOAD_STOPPED, PgCommand,
 };
 use shared_types::pg_schema::sync::{SchemaSyncReport, SchemaSyncStage};
-use shared_types::pg_utils::pg_wait_ready_cmd;
 use shared_types::{
     ERR_DATABASE_COMMAND_FAILED, ERR_INTERNAL_SERVER_ERROR, ERR_PG_SCHEMA_APPLY_FAILED,
-    ERR_PG_SCHEMA_DOWNLOAD_FAILED, ERR_PG_SCHEMA_SNAPSHOT_INVALID, PgCommandMode,
-    PgCommandRunner as _, WakeFailure,
+    ERR_PG_SCHEMA_DOWNLOAD_FAILED, ERR_PG_SCHEMA_SNAPSHOT_INVALID, PgCommandRunner as _,
 };
 use tracing::{info, warn};
 
 use crate::config::SchemaSyncConfig;
 use crate::error::{AppOperationError, AppResult};
 use crate::models::{SchemaSyncOptions, StartAppRequest};
-use crate::runtime::db::RuntimeExecRunner;
+use crate::runtime::db::ContainerHttpPgRunner;
 use crate::service::{AppOperationGuard, AppService, OwnedOperation};
 use pg_schema_diff::sync::MAX_ERROR_BRIEF_CHARS;
-
-/// 容器内下载命令的 shell 形态（prod 仍走 exec 期间使用；契约与退出码见
-/// [`PgCommand::DownloadSnapshot`]，与 HTTP 执行器同一份定义）。
-pub(super) fn download_command(url: &str, max_bytes: usize, timeout_secs: u64) -> String {
-    PgCommand::DownloadSnapshot {
-        url: url.to_owned(),
-        max_bytes,
-        timeout_secs: usize::try_from(timeout_secs).unwrap_or(usize::MAX),
-    }
-    .shell()
-}
 
 fn brief(text: &str) -> String {
     let trimmed = text.trim();
@@ -91,7 +78,7 @@ pub(super) fn strict_failure(report: &SchemaSyncReport) -> AppOperationError {
         Some(stage) => format!("{stage:?}"),
         None => "apply".to_owned(),
     };
-    AppOperationError::Diagnostic(WakeFailure::new(
+    AppOperationError::Diagnostic(shared_types::WakeFailure::new(
         code,
         "schema_sync",
         format!("schema sync failed at {stage}: {detail}"),
@@ -118,16 +105,19 @@ impl AppService {
         };
         let options = request.schema_sync.clone().unwrap_or_default();
         let config = self.config.schema_sync.clone();
-        let runner = RuntimeExecRunner {
-            service: self,
-            app_id,
-        };
         let started = Instant::now();
-        let report = run_schema_sync(
-            self, app_id, &runner, url, &options, &config, operation, guard,
-        )
-        .await;
-        let mut report = report;
+        // 通道解析失败（唤醒/定位/容器内 PG 未就绪/老镜像无 pg-command）也只进报告，
+        // 由 strict 决定是否阻断——与后续下载/执行失败同一契约。
+        let mut report =
+            match ContainerHttpPgRunner::resolve(self, app_id, Duration::from_secs(1800)).await {
+                Ok(runner) => {
+                    run_schema_sync(
+                        self, app_id, &runner, url, &options, &config, operation, guard,
+                    )
+                    .await
+                }
+                Err(error) => channel_failure(&error),
+            };
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         info!(
             app_id,
@@ -166,24 +156,45 @@ impl AppService {
     }
 }
 
+/// 通道解析失败 → 报告（阶段 Export：命令尚未派发，PG 未就绪或容器不支持）。
+/// 诊断里带 cause_code 的按原码，其余按运行时不可用。
+fn channel_failure(error: &AppOperationError) -> SchemaSyncReport {
+    let (code, detail) = match error {
+        AppOperationError::Diagnostic(failure) => {
+            (failure.cause_code.to_string(), failure.message.clone())
+        }
+        other => (
+            shared_types::ERR_RUNTIME_UNAVAILABLE.to_owned(),
+            other.to_string(),
+        ),
+    };
+    SchemaSyncReport {
+        stage: Some(SchemaSyncStage::Export),
+        error_code: Some(code),
+        error: Some(detail),
+        ..Default::default()
+    }
+}
+
 /// 主流程：下载 → PG 就绪 → 预备（导出 + 计划）→ checkpoint → 授权 → 执行 → 报告。
 #[allow(clippy::too_many_arguments)]
 async fn run_schema_sync(
     service: &AppService,
     app_id: &str,
-    runner: &RuntimeExecRunner<'_>,
+    runner: &ContainerHttpPgRunner,
     url: &str,
     options: &SchemaSyncOptions,
     config: &SchemaSyncConfig,
     operation: &mut OwnedOperation,
     guard: &AppOperationGuard,
 ) -> SchemaSyncReport {
-    // 1) 容器内下载 dev 快照（只读）
+    // 1) 容器内下载 dev 快照（只读；类型化下载，退出码契约见 PgCommand::DownloadSnapshot）
     let target_sql = match runner
-        .run(
-            &download_command(url, config.max_snapshot_bytes, config.download_timeout_secs),
-            PgCommandMode::ReadOnly,
-        )
+        .run_pg(&PgCommand::DownloadSnapshot {
+            url: url.to_owned(),
+            max_bytes: config.max_snapshot_bytes,
+            timeout_secs: usize::try_from(config.download_timeout_secs).unwrap_or(usize::MAX),
+        })
         .await
     {
         Ok(outcome) if outcome.exit_code == 0 && !outcome.stdout.trim().is_empty() => {
@@ -196,7 +207,7 @@ async fn run_schema_sync(
             return download_failure(
                 ERR_PG_SCHEMA_SNAPSHOT_INVALID,
                 format!(
-                    "dev schema snapshot exceeds the limit of {} bytes (curl stopped early): {}",
+                    "dev schema snapshot exceeds the limit of {} bytes (stopped early): {}",
                     config.max_snapshot_bytes,
                     brief(&outcome.stderr)
                 ),
@@ -207,7 +218,7 @@ async fn run_schema_sync(
                 format!("download helper failed: {}", brief(&outcome.stderr))
             } else {
                 format!(
-                    "curl exited with {}: {}",
+                    "snapshot download exited with {}: {}",
                     outcome.exit_code,
                     brief(&outcome.stderr)
                 )
@@ -221,7 +232,7 @@ async fn run_schema_sync(
 
     // 2) PG 就绪（部署段完成时容器内 PG 可能仍在启动窗口）
     match runner
-        .run(&pg_wait_ready_cmd(60), PgCommandMode::ReadOnly)
+        .run_pg(&PgCommand::WaitReady { timeout_secs: 60 })
         .await
     {
         Ok(outcome) if outcome.exit_code == 0 => {}
@@ -355,29 +366,6 @@ async fn remaining_or_configured(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn download_command_quotes_the_url_and_bounds_size_and_time() {
-        let command = download_command("https://files.example/a'b(v2).sql", 4096, 30);
-        assert!(command.contains("--max-time 30"), "{command}");
-        assert!(command.contains("-gt 4096"), "{command}");
-        assert!(
-            command.contains("-- 'https://files.example/a'\\''b(v2).sql'"),
-            "{command}"
-        );
-        assert!(
-            command.starts_with("f=$(mktemp /tmp/rcoder-dev-schema.XXXXXX) || exit 97"),
-            "{command}"
-        );
-        assert!(command.contains("trap 'rm -f \"$f\"' EXIT"), "{command}");
-        assert!(command.contains("--proto '=http,https'"), "{command}");
-        assert!(
-            command.contains("--proto-redir '=http,https'")
-                && command.contains("--max-filesize 4096"),
-            "{command}"
-        );
-        assert!(command.trim_end().ends_with("cat -- \"$f\""), "{command}");
-    }
 
     #[test]
     fn strict_failure_maps_stage_to_error_code() {

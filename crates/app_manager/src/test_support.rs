@@ -1530,3 +1530,99 @@ pub(crate) fn clear_runtime_image_env() {
         std::env::remove_var("RCODER_RUNTIME_IMAGE_DIGEST");
     }
 }
+
+/// pg-command 成功信封（容器侧 HttpResult 形态）。
+pub(crate) fn pg_ok(exit_code: i64, stdout: &str, stderr: &str) -> serde_json::Value {
+    serde_json::json!({
+        "success": true,
+        "code": "0000",
+        "message": "Operation successful",
+        "data": {"exit_code": exit_code, "stdout": stdout, "stderr": stderr},
+    })
+}
+
+/// pg-command 失败信封（容器域约定：HTTP 200 + success=false）。
+pub(crate) fn pg_envelope_error(code: &str, message: &str) -> serde_json::Value {
+    serde_json::json!({"success": false, "code": code, "message": message, "data": null})
+}
+
+/// 容器内 `POST /api/v1/userapp/pg-command` 的替身：按调用顺序弹出脚本化响应，
+/// 记录每个请求体（断言命令类型与载荷）。基址经
+/// [`crate::runtime::db::set_pg_command_base_override`] 注入通道。
+pub(crate) struct PgCommandFixture {
+    scripted: Arc<std::sync::Mutex<std::collections::VecDeque<serde_json::Value>>>,
+    pub requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl PgCommandFixture {
+    pub(crate) async fn start() -> Self {
+        use axum::{Json, Router, routing::post};
+        let scripted = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind pg-command fixture");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let scripted_for_route = scripted.clone();
+        let requests_for_route = requests.clone();
+        let router = Router::new().route(
+            "/api/v1/userapp/pg-command",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let scripted = scripted_for_route.clone();
+                let requests = requests_for_route.clone();
+                async move {
+                    requests.lock().unwrap().push(body);
+                    match scripted.lock().unwrap().pop_front() {
+                        Some(response) => Json(response),
+                        None => Json(pg_envelope_error(
+                            "ERR_INTERNAL_SERVER_ERROR",
+                            "pg-command fixture has no scripted response",
+                        )),
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("serve pg-command fixture");
+        });
+        crate::runtime::db::set_pg_command_base_override(Some(base.clone()));
+        Self {
+            scripted,
+            requests,
+            server,
+        }
+    }
+
+    pub(crate) fn push(&self, response: serde_json::Value) {
+        self.scripted.lock().unwrap().push_back(response);
+    }
+
+    /// 已收到的命令类型（`command.op`），按调用顺序。
+    pub(crate) fn ops(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| {
+                body["command"]["op"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    pub(crate) fn bodies(&self) -> Vec<serde_json::Value> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for PgCommandFixture {
+    fn drop(&mut self) {
+        crate::runtime::db::set_pg_command_base_override(None);
+        self.server.abort();
+    }
+}

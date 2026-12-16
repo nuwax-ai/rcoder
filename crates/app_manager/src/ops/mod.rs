@@ -3,4 +3,5 @@
 mod files;
 mod storage;
 
+pub(crate) use files::forward_client;
 pub(crate) use storage::StorageClearLeases;

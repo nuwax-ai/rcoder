@@ -56,11 +56,11 @@ fn userapp_router() -> OpenApiRouter<UserAppState> {
         .route("/static/{app_id}", options(static_files::serve_userapp))
 }
 
-/// rcoder dev 通道专用的类型化 PostgreSQL 命令接口（取代已下线的 `execute-command`）。
+/// rcoder 通道专用的类型化 PostgreSQL 命令接口（取代已下线的 `execute-command`）。
 ///
-/// 只随 [`crate::container_router`]（agent_runner embed，dev 构建容器形态）装配；
-/// prod 容器的全量 router 不提供——prod 的 PG 命令走平台 runtime exec。rcoder 主服务的
-/// 透传白名单里也没有这条路径，外部无法经 rcoder 到达。
+/// dev 构建容器（[`crate::container_router`]）与 prod 运行容器（全量 router）都装配：
+/// 两条通道都是容器间网络，信任边界与既有文件接口相同。rcoder 主服务的路由表与透传
+/// 白名单里都没有这条路径，外部无法经 rcoder 到达。
 pub(crate) fn pg_command_router() -> OpenApiRouter<UserAppState> {
     OpenApiRouter::new()
         .routes(routes!(userapp_pg::pg_command))
