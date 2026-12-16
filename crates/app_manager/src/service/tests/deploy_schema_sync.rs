@@ -731,3 +731,58 @@ async fn execute_database_sql_keeps_files_with_unparsable_statements() {
     assert_eq!(report.filtered[0].unknown.len(), 1);
     assert_eq!(report.filtered[0].dropped.len(), 1);
 }
+
+/// 入口返回 4xx 且响应体非 JSON（网关/旧镜像的文本 404）：仍是"未派发"的明确拒绝——
+/// 立即失败进报告（不在 60s 入口重试窗口里空耗），写命令类别也不按"结果未知"报。
+#[tokio::test]
+async fn deploy_schema_sync_non_json_404_is_a_definitive_rejection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    restart_image_env();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind raw stub");
+    let base = format!("http://{}", listener.local_addr().expect("stub address"));
+    let stub = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ignored = socket.read(&mut buf).await;
+            let _ignored = socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 9\r\nconnection: close\r\n\r\nnot found",
+                )
+                .await;
+        }
+    });
+    crate::runtime::db::set_pg_command_base_override(Some(base));
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "schemanonjson").await;
+    let started = std::time::Instant::now();
+    let result = service
+        .start_app_enhanced(
+            "schemanonjson",
+            sync_request("https://files.example/x.sql", None),
+        )
+        .await
+        .expect("non-strict failure must not fail the deploy");
+    let elapsed = started.elapsed();
+    crate::runtime::db::set_pg_command_base_override(None);
+    stub.abort();
+    let report = result.schema_sync.expect("report");
+    assert!(report.failed(), "{report:?}");
+    assert_eq!(report.stage, Some(SchemaSyncStage::Export), "{report:?}");
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("HTTP 404 Not Found") && e.contains("non-JSON")),
+        "{report:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "definitive rejection must fail fast, took {elapsed:?}"
+    );
+    assert!(
+        runtime.exec_commands.lock().unwrap().is_empty(),
+        "no exec fallback"
+    );
+}

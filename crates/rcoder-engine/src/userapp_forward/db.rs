@@ -4,7 +4,8 @@
 //! 统一前缀 `/api/v1/userapp/db/*`（路径段区分环境，可滤镜、可扩展）：
 //! - `dev` → 该 app 的 UserappBuilder 开发容器（容器内 file-server 的类型化 PG 命令
 //!   接口 `pg-command`，不经 shell；含 PG 就绪等待）
-//! - `prod` → Userapp 运行容器（app_manager runtime exec 通道）；改密不自动唤醒。
+//! - `prod` → Userapp 运行容器（同一类型化 `pg-command` 接口；有请求即唤醒，按形态寻址：
+//!   deploy-host 经 published 注册表，容器/K8s 直拨容器 IP）
 //!
 //! 流程单头 [`shared_types::upsert_pg_user`]/[`create_pg_database`]；密码不落日志。
 //! （PG 凭据对齐不在此面——start 部署链内嵌（请求 `pg.username`/`pg.password`
@@ -31,7 +32,8 @@ use crate::{AppError, HttpResult};
 ///
 /// - dev：开发容器（UserappBuilder）——`ContainerRuntime::exec` 是 **Userapp 运行容器**的
 ///   app_id 语义，不能用于 dev；
-/// - prod：运行容器（唤醒后按容器 IP 直连其 file-server 入口）。
+/// - prod：运行容器（唤醒后经 `runtime_file_server_base` 定位其 file-server 入口：
+///   deploy-host 走 published 注册表，容器/K8s 直拨容器 IP）。
 ///
 /// 请求/证据逻辑在 [`shared_types::PgHttpChannel`]（与 app_manager 的 prod 部署链共用）。
 pub(super) struct ExecChannel {

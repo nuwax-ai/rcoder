@@ -61,8 +61,10 @@ pub fn plan_sql_filter(sql: &str) -> SqlFilterPlan {
         let head = crate::error::head_line(&statement.sql);
         match classify(&statement.sql) {
             Ok(classified) => match classified.class {
-                // 切分片段不带语句终结符：保留语句补回 `;`
-                Class::Keep => kept.push(format!("{};", statement.sql.trim())),
+                // 切分片段不带终结符、但保留片段内尾部空白/换行（trim_start 不 trim_end）：
+                // 补回的 `;` 落在语句真实末尾——若片段以行注释结尾（`SELECT 1 -- c\n`），
+                // `;` 在换行之后，不会被注释吞掉
+                Class::Keep => kept.push(format!("{};", statement.sql.trim_start())),
                 Class::Drop => dropped.push(DroppedStatement {
                     kind: classified.kind.to_owned(),
                     name: classified.name,
@@ -138,7 +140,15 @@ fn classify(sql: &str) -> Result<Classified, String> {
         NodeEnum::CreateTrigStmt(t) => drop("CreateTrigStmt", Some(t.trigname.clone())),
         NodeEnum::CreatePolicyStmt(p) => drop("CreatePolicyStmt", Some(p.policy_name.clone())),
         NodeEnum::AlterPolicyStmt(p) => drop("AlterPolicyStmt", Some(p.policy_name.clone())),
-        NodeEnum::CommentStmt(_) => drop("CommentStmt", None),
+        NodeEnum::CommentStmt(c) => {
+            // 与 DROP/RENAME 同口径：只过滤对齐已覆盖对象上的注释；角色/库/物化视图/
+            // 操作符等未覆盖对象上的 COMMENT 照常执行
+            if ObjectType::try_from(c.objtype).is_ok_and(covered_object_type) {
+                drop("CommentStmt", None)
+            } else {
+                keep("CommentStmt")
+            }
+        }
 
         // DROP / RENAME / SET SCHEMA：只过滤对齐覆盖的对象类型，
         // 其余（规则、发布订阅、操作符类…对齐不接手的对象）保留
@@ -414,6 +424,62 @@ COMMIT;
         let plan = plan_sql_filter(sql);
         assert_eq!(plan.dropped[0].line, 3);
         assert_eq!(plan.dropped[1].line, 6, "repeated text must not collide");
+    }
+
+    #[test]
+    fn trailing_line_comment_before_terminator_still_terminates() {
+        // 分号独占一行、前一行是行注释：补回的 `;` 必须在换行之后
+        let plan = plan_sql_filter("SELECT 1 -- note\n;\nINSERT INTO t VALUES (1) -- tail\n;\n");
+        assert!(plan.is_executable());
+        assert_eq!(
+            plan.kept_sql, "SELECT 1 -- note\n;\nINSERT INTO t VALUES (1) -- tail\n;\n",
+            "{:?}",
+            plan.kept_sql
+        );
+        // 再喂回分类器：保留文本自身语句数不变（`;` 没有被注释吞掉）
+        let again = plan_sql_filter(&plan.kept_sql);
+        assert!(again.is_executable());
+        assert_eq!(again.statement_count, 2, "{again:?}");
+    }
+
+    #[test]
+    fn comments_follow_the_covered_object_scope() {
+        let sql = "\
+COMMENT ON TABLE public.t IS 'covered table';
+COMMENT ON COLUMN public.t.c IS 'covered column';
+COMMENT ON POLICY p ON public.t IS 'covered policy';
+COMMENT ON MATERIALIZED VIEW public.mv IS 'not covered';
+COMMENT ON ROLE app_reader IS 'not covered';
+COMMENT ON DATABASE dev IS 'not covered';
+COMMENT ON OPERATOR public.+ (int, int) IS 'not covered';
+";
+        let plan = plan_sql_filter(sql);
+        assert!(plan.is_executable(), "{plan:#?}");
+        let dropped: Vec<&str> = plan.dropped.iter().map(|d| d.kind.as_str()).collect();
+        assert_eq!(
+            dropped,
+            ["CommentStmt", "CommentStmt", "CommentStmt"],
+            "{plan:#?}"
+        );
+        for needle in [
+            "MATERIALIZED VIEW",
+            "ROLE app_reader",
+            "DATABASE dev",
+            "OPERATOR",
+        ] {
+            assert!(
+                plan.kept_sql.contains(needle),
+                "{needle} missing in {}",
+                plan.kept_sql
+            );
+        }
+        for needle in ["covered table", "covered column", "covered policy"] {
+            assert!(
+                !plan.kept_sql.contains(needle),
+                "{needle} in {}",
+                plan.kept_sql
+            );
+        }
     }
 
     #[test]

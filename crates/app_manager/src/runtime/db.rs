@@ -328,7 +328,8 @@ impl AppService {
             // 一律过滤（缺省）：对齐没收敛时 prod 不会从包内 SQL 得到结构——日志显式标注
             tracing::warn!(
                 app_id,
-                "database sql runs with structural DDL filtered while schema sync did not converge;                  set schema_sync.strict=true or database_sql_fallback=true to avoid missing schema"
+                "database sql runs with structural DDL filtered while schema sync did not converge; \
+                 set schema_sync.strict=true or database_sql_fallback=true to avoid missing schema"
             );
         }
         let mut report = DatabaseSqlReport {

@@ -241,9 +241,10 @@ pub fn single_statement_write_evidence(exit_code: i64) -> PgCommandEvidence {
 }
 
 /// 容器内 PostgreSQL 命令执行通道（宿主注入）：
-/// - prod：app_manager / rcoder 经 runtime exec（`sh -c`，平台受信通道）
-/// - dev：rcoder 经开发容器内 file-server 的类型化 PG 命令接口（HTTP，只收
-///   [`PgCommand`]，容器侧不经 shell）——该通道对 shell 字符串 Fail Fast
+/// - dev（开发容器）与 prod（运行容器）默认都经容器内 file-server 的类型化 PG 命令接口
+///   （HTTP，只收 [`PgCommand`]，容器侧不经 shell；见 [`crate::PgHttpChannel`]）——该通道
+///   对 shell 字符串 Fail Fast；
+/// - 仍走平台 exec（`sh -c`）的只有身份绑定的恢复/回执流程等例外（不是本轮部署链 PG 操作）。
 #[async_trait]
 pub trait PgCommandRunner: Send + Sync {
     /// 平台 exec 通道的 shell 命令（`sh -c`）。只有受信 exec 传输（docker/kube exec）

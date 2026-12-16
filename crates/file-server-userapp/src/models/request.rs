@@ -131,7 +131,9 @@ pub struct UserappPgCommandBody {
     #[garde(range(min = 1, max = 7200))]
     pub timeout_secs: u64,
     /// 类型化 PostgreSQL 命令（`op` 取值：wait_ready / current_database / dump_schema /
-    /// apply_schema / database_exists / create_database；未知字段与未知 op 一律拒绝）
+    /// apply_schema / database_exists / create_database / download_snapshot / run_sql_file /
+    /// apply_sql_script / verify_credentials / role_exists / alter_password / create_role；
+    /// 未知字段与未知 op 一律拒绝）
     pub command: PgCommand,
 }
 

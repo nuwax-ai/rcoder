@@ -68,21 +68,33 @@ impl PgHttpChannel<'_> {
             }
         })?;
         let status = resp.status();
-        let body: Value = resp.json().await.map_err(|error| {
-            PgCommandError::transport(
-                mode,
-                if error.is_timeout() {
-                    ERR_RUNTIME_TIMEOUT
-                } else {
-                    ERR_CONTAINER_EXEC_FAILED
-                },
-                if error.is_timeout() {
-                    "PostgreSQL command response body exceeded the request deadline"
-                } else {
-                    "PostgreSQL command response was incomplete"
-                },
-            )
-        })?;
+        let body: Value = match resp.json().await {
+            Ok(body) => body,
+            Err(error) => {
+                // 4xx（408/499 除外）的响应体不是 JSON 时也属明确拒绝：请求被拒、未执行
+                //（如网关/旧镜像对未知路由返回文本 404）——写命令不得按"结果未知"处理
+                if status.is_client_error() && !matches!(status.as_u16(), 408 | 499) {
+                    return Err(PgCommandError::new(
+                        ERR_CONTAINER_EXEC_FAILED,
+                        format!("PostgreSQL command rejected: HTTP {status}, non-JSON response"),
+                        PgCommandEvidence::DefinitivelyRejected,
+                    ));
+                }
+                return Err(PgCommandError::transport(
+                    mode,
+                    if error.is_timeout() {
+                        ERR_RUNTIME_TIMEOUT
+                    } else {
+                        ERR_CONTAINER_EXEC_FAILED
+                    },
+                    if error.is_timeout() {
+                        "PostgreSQL command response body exceeded the request deadline"
+                    } else {
+                        "PostgreSQL command response was incomplete"
+                    },
+                ));
+            }
+        };
         let code = body["code"].as_str().unwrap_or_default();
         let succeeded =
             status.is_success() && body["success"].as_bool() == Some(true) && code == SUCCESS;

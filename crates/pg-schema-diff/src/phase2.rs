@@ -346,7 +346,11 @@ pub(crate) fn comment(span: &str, text: &str, order: usize) -> SnapshotResult<Pg
         target: collapse_whitespace(slice(target_start, is_start)),
         text: text.to_owned(),
         order,
-        prefix: span[..is_start].trim_end().to_owned(),
+        prefix: span
+            .get(..is_start)
+            .unwrap_or_default()
+            .trim_end()
+            .to_owned(),
     })
 }
 
