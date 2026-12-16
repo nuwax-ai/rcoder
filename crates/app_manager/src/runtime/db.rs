@@ -30,7 +30,7 @@ pub(crate) struct ContainerHttpPgRunner {
 }
 
 impl ContainerHttpPgRunner {
-    /// 解析通道：唤醒（有请求即唤醒）→ 运行容器 IP → 等容器内 PG 就绪。
+    /// 解析通道（独立请求入口）：唤醒（有请求即唤醒）→ 运行容器 IP → 等容器内 PG 就绪。
     pub(crate) async fn resolve(
         service: &AppService,
         app_id: &str,
@@ -44,6 +44,42 @@ impl ContainerHttpPgRunner {
                     .await?
             }
         };
+        Self::with_base(service, app_id, base, command_timeout).await
+    }
+
+    /// 解析通道（部署链内）：调用方已持有操作租约、容器已在运行，只定位不再唤醒——
+    /// `ensure_running` 会把当前部署操作自己判成"进行中"而拒绝。
+    pub(crate) async fn resolve_running(
+        service: &AppService,
+        app_id: &str,
+        command_timeout: Duration,
+    ) -> AppResult<Self> {
+        let base = match test_base_override() {
+            Some(base) => base,
+            None => {
+                let runtime = service.get_app(app_id).await?;
+                let ip = runtime
+                    .health
+                    .instance
+                    .map(|instance| instance.ip)
+                    .filter(|ip| !ip.is_empty())
+                    .ok_or_else(|| {
+                        AppOperationError::InvalidState(format!(
+                            "app {app_id} has no ready runtime IP for PostgreSQL commands"
+                        ))
+                    })?;
+                format!("http://{ip}:{}", shared_types::AGENT_FILE_SERVER_PORT)
+            }
+        };
+        Self::with_base(service, app_id, base, command_timeout).await
+    }
+
+    async fn with_base(
+        service: &AppService,
+        app_id: &str,
+        base: String,
+        command_timeout: Duration,
+    ) -> AppResult<Self> {
         let credentials = service
             .file_request_credentials(
                 shared_types::UserappStage::Prod,
@@ -74,18 +110,36 @@ impl ContainerHttpPgRunner {
 
     /// 容器内 PG 就绪等待（唤醒后 initdb/PG 启动窗口内 psql 会撞竞态）；
     /// AlreadyRunning 时首轮即过，开销一次探测。
+    ///
+    /// 入口本身也可能还没就绪：轻量部署（无 url）刚重建容器时 file-server-proxy 的 60000
+    /// 晚于容器 Running 几秒才开始监听（带 url 的部署经部署段等待天然就绪）。连接被拒
+    /// （未派发）时在预算内重试，不把"入口尚未监听"误报成失败。
     pub(crate) async fn wait_ready(&self) -> AppResult<()> {
         use shared_types::PgCommandRunner as _;
-        let wait = self
-            .run_pg(&shared_types::PgCommand::WaitReady { timeout_secs: 60 })
-            .await
-            .map_err(|error| {
-                AppOperationError::Diagnostic(shared_types::WakeFailure::new(
-                    error.code,
-                    "database_readiness",
-                    error.detail,
-                ))
-            })?;
+        let entry_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let wait = loop {
+            match self
+                .run_pg(&shared_types::PgCommand::WaitReady { timeout_secs: 60 })
+                .await
+            {
+                Ok(wait) => break wait,
+                Err(error)
+                    if error.evidence == shared_types::PgCommandEvidence::NotDispatched
+                        && tokio::time::Instant::now() < entry_deadline =>
+                {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(error) => {
+                    return Err(AppOperationError::Diagnostic(
+                        shared_types::WakeFailure::new(
+                            error.code,
+                            "database_readiness",
+                            error.detail,
+                        ),
+                    ));
+                }
+            }
+        };
         if wait.exit_code != 0 {
             return Err(AppOperationError::Diagnostic(
                 shared_types::WakeFailure::new(
@@ -201,7 +255,9 @@ impl AppService {
         // 首轮即过）。通道解析失败/未就绪按"失败不阻断"契约收集进 report 提前返回
         // （PG 不可连时 psql 必然全失败，继续只会产出噪音）。
         let runner =
-            match ContainerHttpPgRunner::resolve(self, app_id, Duration::from_secs(120)).await {
+            match ContainerHttpPgRunner::resolve_running(self, app_id, Duration::from_secs(120))
+                .await
+            {
                 Ok(runner) => runner,
                 Err(error) => {
                     let reason = error.to_string();

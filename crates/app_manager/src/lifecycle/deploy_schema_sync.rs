@@ -109,7 +109,9 @@ impl AppService {
         // 通道解析失败（唤醒/定位/容器内 PG 未就绪/老镜像无 pg-command）也只进报告，
         // 由 strict 决定是否阻断——与后续下载/执行失败同一契约。
         let mut report =
-            match ContainerHttpPgRunner::resolve(self, app_id, Duration::from_secs(1800)).await {
+            match ContainerHttpPgRunner::resolve_running(self, app_id, Duration::from_secs(1800))
+                .await
+            {
                 Ok(runner) => {
                     run_schema_sync(
                         self, app_id, &runner, url, &options, &config, operation, guard,
