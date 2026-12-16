@@ -123,7 +123,9 @@ impl ContainerHttpPgRunner {
     ///
     /// 入口本身也可能还没就绪：轻量部署（无 url）刚重建容器时 file-server-proxy 的 60000
     /// 晚于容器 Running 几秒才开始监听（带 url 的部署经部署段等待天然就绪）。连接被拒
-    /// （未派发）时在预算内重试，不把"入口尚未监听"误报成失败。
+    /// （未派发）或传输失败（host 形态 docker-proxy 先接受连接、容器进程尚未监听时的
+    /// 重置/非 JSON 响应）都在预算内重试——WaitReady 只读，重试无副作用；只有明确拒绝
+    /// （`DefinitivelyRejected`，输入/镜像问题）不重试。不把"入口尚未就绪"误报成失败。
     pub(crate) async fn wait_ready(&self) -> AppResult<()> {
         use shared_types::PgCommandRunner as _;
         let entry_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -134,7 +136,7 @@ impl ContainerHttpPgRunner {
             {
                 Ok(wait) => break wait,
                 Err(error)
-                    if error.evidence == shared_types::PgCommandEvidence::NotDispatched
+                    if error.evidence != shared_types::PgCommandEvidence::DefinitivelyRejected
                         && tokio::time::Instant::now() < entry_deadline =>
                 {
                     tokio::time::sleep(Duration::from_secs(1)).await;
