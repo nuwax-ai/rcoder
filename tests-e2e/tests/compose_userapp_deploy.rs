@@ -1328,9 +1328,10 @@ async fn verify_hot_redeploy_syncs_schema(
 }
 
 /// C5c 冷部署 + 包内 `database/` SQL 结构语句过滤：dev 工作区写入两个包内 SQL
-/// （建表 + 种子数据 + 索引 / 另一张表），重新构建后带 `dev_schema_sql_url` 冷部署 →
-/// 对齐只从 dev 快照建 `e2e_pkg`；包内结构 DDL 被过滤（`e2e_pkg2` 不会出现），
-/// 种子数据照常执行，`sql_report.filtered` 逐文件列出被过滤语句。
+/// （根：建表 + 种子 + 索引；子项目：另一张表的结构 DDL + 对同步表的种子数据），
+/// 重新构建后带 `dev_schema_sql_url` 冷部署 → 对齐只从 dev 快照建 `e2e_pkg`；
+/// 包内结构 DDL 被过滤（`e2e_pkg2` 不会出现），种子数据照常执行（计数 2），
+/// `sql_report.filtered` 逐文件列出被过滤语句。
 async fn verify_cold_deploy_filters_package_sql(
     env: &Env,
     report: &JsonlReporter,
@@ -1374,8 +1375,9 @@ async fn verify_cold_deploy_filters_package_sql(
     let root_sql = "CREATE TABLE public.e2e_pkg (id integer PRIMARY KEY, note text);\n\
                     INSERT INTO public.e2e_pkg (id, note) VALUES (1, 'seed');\n\
                     CREATE INDEX e2e_pkg_note_idx ON public.e2e_pkg (note);\n";
+    // 子文件：结构 DDL 被过滤（e2e_pkg2 不在 dev → 不建），数据 INSERT 落到 dev 同步表（保留执行）
     let sub_sql = "CREATE TABLE public.e2e_pkg2 (id integer PRIMARY KEY);\n\
-                   INSERT INTO public.e2e_pkg2 VALUES (2);\n";
+                   INSERT INTO public.e2e_pkg (id, note) VALUES (2, 'from-sub');\n";
     let write = |path: &str, content: &str| {
         std::process::Command::new("docker")
             .args([
@@ -1617,7 +1619,7 @@ async fn verify_cold_deploy_filters_package_sql(
     report.assert_hard(
         "C5c 包内种子数据照常执行",
         seed.as_ref()
-            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1"),
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "2"),
         format!(
             "{:?}",
             seed.map(|o| String::from_utf8_lossy(&o.stdout).to_string())
