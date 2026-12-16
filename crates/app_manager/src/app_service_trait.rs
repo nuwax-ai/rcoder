@@ -214,7 +214,11 @@ pub trait AppServiceTrait: Send + Sync {
     ) -> AppResult<shared_types::AlignCredentialsOutcome>;
 
     /// database 目录 SQL 自动执行（发布 activate 后；失败收集进 report 不阻断）
-    async fn execute_database_sql(&self, app_id: &str) -> AppResult<DatabaseSqlReport>;
+    async fn execute_database_sql(
+        &self,
+        app_id: &str,
+        policy: DatabaseSqlPolicy,
+    ) -> AppResult<DatabaseSqlReport>;
 
     /// 查 app 的 owner user_id（userapp_metadata；create-workspace/publish 注册）。
     /// 未注册返回 None（调用方自行兜底）。

@@ -165,6 +165,7 @@ pub use pg_schema::http::{
 };
 pub use pg_schema::model::{IgnoredStatement, QualifiedName, SchemaModel};
 pub use pg_schema::plan::{ChangeKind, DiffSummary, ObjectKind, Risk, SchemaChange, SchemaPlan};
+pub use pg_schema::sql_filter::{DroppedStatement, SqlFilterPlan, UnknownStatement};
 pub use pg_schema::sync::{
     SchemaSyncOptions, SchemaSyncReport, SchemaSyncSkipped, SchemaSyncStage,
 };

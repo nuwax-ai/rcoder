@@ -463,8 +463,12 @@ impl super::AppServiceTrait for AppService {
         self.align_db_credentials(app_id, request).await
     }
 
-    async fn execute_database_sql(&self, app_id: &str) -> AppResult<DatabaseSqlReport> {
-        self.execute_database_sql(app_id).await
+    async fn execute_database_sql(
+        &self,
+        app_id: &str,
+        policy: DatabaseSqlPolicy,
+    ) -> AppResult<DatabaseSqlReport> {
+        self.execute_database_sql(app_id, policy).await
     }
 
     async fn get_app_owner(&self, app_id: &str) -> AppResult<Option<String>> {

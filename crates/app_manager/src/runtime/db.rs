@@ -176,16 +176,25 @@ impl AppService {
 
     /// database 目录 SQL 自动执行（部署就绪后调用；失败仅收集不阻断）。
     ///
-    /// 目录列举经容器内 `find`（RBD 卷 rcoder 不可挂载；SQL 内容执行本就在
-    /// 容器内 psql，列举同侧天然一致）：
+    /// 目录列举经容器内 `find`、过滤时读文件经 `cat`（都是文件系统操作，RBD 卷 rcoder
+    /// 不可挂载；SQL 执行本就在容器内，同侧天然一致）：
     /// 1. code 根 `database/`（建库/扩展类，先执行）
     /// 2. 各一级子项目 `{dir}/database/`（目录名排序）
     ///
-    /// 目录内按文件名升序。逐文件经类型化 `pg-command`（`RunSqlFile`，容器内路径
-    /// `{app_code_root(app_id)}/{rel}`，`ON_ERROR_STOP=on` 单文件原子性），单文件失败
-    /// 收集进 report 继续下一文件。find 输出逐段过
-    /// `is_shell_safe_path_component` 白名单（与 `RunSqlFile` 契约的路径校验同一规则）。
-    pub async fn execute_database_sql(&self, app_id: &str) -> AppResult<DatabaseSqlReport> {
+    /// 目录内按文件名升序。逐文件经类型化 `pg-command` 执行，单文件失败收集进 report
+    /// 继续下一文件。执行方式由 [`DatabaseSqlPolicy`] 决定：
+    /// - 未启用过滤：`RunSqlFile`（容器内路径 `{app_code_root(app_id)}/{rel}`，原文）；
+    /// - 过滤开启且回退条件成立（对齐未收敛 + 允许回退）：原文执行，报告标 `fallback`；
+    /// - 过滤开启：读原文 → 按对齐范围过滤结构语句 → `ApplySqlScript` 执行保留部分；
+    ///   含无法解析的语句时整文件按原文执行并报告（不猜）。
+    ///
+    /// find 输出逐段过 `is_shell_safe_path_component` 白名单（与 `RunSqlFile` 契约的
+    /// 路径校验同一规则）。
+    pub async fn execute_database_sql(
+        &self,
+        app_id: &str,
+        policy: DatabaseSqlPolicy,
+    ) -> AppResult<DatabaseSqlReport> {
         validate_app_id(app_id)?;
         // PG 就绪前置：部署链的同步等待点已前移到部署段完成（编排刚启动），
         // 此时容器内 PG 可能仍在启动窗口——显式等待（与容器内编排并行，多数
@@ -202,6 +211,7 @@ impl AppService {
                     return Ok(DatabaseSqlReport {
                         executed: Vec::new(),
                         failed: vec![format!("postgres not ready: {reason}")],
+                        filtered: Vec::new(),
                     });
                 }
             };
@@ -245,20 +255,39 @@ impl AppService {
             }
         }
 
+        let filter_enabled = policy.filter_schema_ddl;
+        if filter_enabled && !policy.sync_converged && !policy.fallback_on_sync_failure {
+            // 一律过滤（缺省）：对齐没收敛时 prod 不会从包内 SQL 得到结构——日志显式标注
+            tracing::warn!(
+                app_id,
+                "database sql runs with structural DDL filtered while schema sync did not converge;                  set schema_sync.strict=true or database_sql_fallback=true to avoid missing schema"
+            );
+        }
         let mut report = DatabaseSqlReport {
             executed: Vec::new(),
             failed: scan_errors,
+            filtered: Vec::new(),
         };
         use shared_types::PgCommandRunner as _;
         for rel in files {
             // rel 已过 is_shell_safe_path_component 白名单（收集时过滤），
             // 与 RunSqlFile 契约的路径校验同一规则（容器侧再校验一次）
-            let r = runner
-                .run_pg(&shared_types::PgCommand::RunSqlFile {
-                    app_id: app_id.to_owned(),
-                    path: rel.clone(),
-                })
-                .await;
+            let (command, record): (shared_types::PgCommand, Option<DatabaseSqlFilter>) = match self
+                .decide_database_sql(app_id, &rel, policy, filter_enabled)
+                .await
+            {
+                Ok(decision) => decision,
+                Err(error) => {
+                    report
+                        .failed
+                        .push(format!("{rel}: dispatch failed: {error}"));
+                    continue;
+                }
+            };
+            if let Some(record) = record {
+                report.filtered.push(record);
+            }
+            let r = runner.run_pg(&command).await;
             match r {
                 Ok(r) if r.exit_code == 0 => report.executed.push(rel),
                 Ok(r) => {
@@ -270,6 +299,85 @@ impl AppService {
             }
         }
         Ok(report)
+    }
+
+    /// 单个文件的执行方式：原文（`RunSqlFile`）还是过滤后（`ApplySqlScript`）。
+    /// 过滤开启时经容器内 `cat` 读原文再按对齐范围分类；错误传播给调用方记入报告。
+    async fn decide_database_sql(
+        &self,
+        app_id: &str,
+        rel: &str,
+        policy: DatabaseSqlPolicy,
+        filter_enabled: bool,
+    ) -> AppResult<(shared_types::PgCommand, Option<DatabaseSqlFilter>)> {
+        let original = |reason: Option<String>,
+                        dropped: Vec<shared_types::DroppedStatement>,
+                        unknown: Vec<shared_types::UnknownStatement>,
+                        statement_count: usize| {
+            (
+                shared_types::PgCommand::RunSqlFile {
+                    app_id: app_id.to_owned(),
+                    path: rel.to_owned(),
+                },
+                filter_enabled.then(|| DatabaseSqlFilter {
+                    file: rel.to_owned(),
+                    mode: DatabaseSqlMode::Original,
+                    reason,
+                    dropped,
+                    unknown,
+                    statement_count,
+                }),
+            )
+        };
+        if !filter_enabled {
+            return Ok(original(None, Vec::new(), Vec::new(), 0));
+        }
+        if policy.fallback_on_sync_failure && !policy.sync_converged {
+            return Ok(original(
+                Some("schema sync did not converge; fallback to the original file".to_owned()),
+                Vec::new(),
+                Vec::new(),
+                0,
+            ));
+        }
+        let full_path = format!("{}/{}", shared_types::paths::app_code_root(app_id), rel);
+        let read = self
+            .runtime
+            .exec(app_id, vec!["cat".to_string(), "--".to_string(), full_path])
+            .await
+            .map_err(|e| map_runtime_error("[APP] database sql read exec failed", e))?;
+        if read.exit_code != 0 {
+            return Err(AppOperationError::Backend(format!(
+                "read {rel} failed: exit {}: {}",
+                read.exit_code,
+                read.stderr.trim()
+            )));
+        }
+        let plan = pg_schema_diff::plan_sql_filter(&read.stdout);
+        if !plan.is_executable() {
+            let reason = format!(
+                "unparsable statement at line {}: {}",
+                plan.unknown[0].line, plan.unknown[0].reason
+            );
+            return Ok(original(
+                Some(reason),
+                plan.dropped,
+                plan.unknown,
+                plan.statement_count,
+            ));
+        }
+        let record = DatabaseSqlFilter {
+            file: rel.to_owned(),
+            mode: DatabaseSqlMode::Filtered,
+            reason: None,
+            dropped: plan.dropped,
+            unknown: plan.unknown,
+            statement_count: plan.statement_count,
+        };
+        Ok((
+            shared_types::PgCommand::ApplySqlScript { sql: plan.kept_sql },
+            Some(record),
+        ))
     }
 }
 

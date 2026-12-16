@@ -8,8 +8,10 @@
 pub mod http;
 pub mod model;
 pub mod plan;
+pub mod sql_filter;
 pub mod sync;
 
 pub use model::{IgnoredStatement, QualifiedName, SchemaModel};
 pub use plan::{ChangeKind, DiffSummary, ObjectKind, Risk, SchemaChange, SchemaPlan};
+pub use sql_filter::{DroppedStatement, SqlFilterPlan, UnknownStatement};
 pub use sync::{SchemaSyncOptions, SchemaSyncReport, SchemaSyncSkipped, SchemaSyncStage};

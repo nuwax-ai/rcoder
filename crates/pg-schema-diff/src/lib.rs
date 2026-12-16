@@ -19,6 +19,7 @@ pub mod phase2;
 pub mod plan;
 pub mod preprocess;
 pub mod replay;
+pub mod sql_filter;
 pub mod sync;
 
 pub use diff::DiffOptions;
@@ -27,6 +28,7 @@ pub use plan::build_plan;
 pub use replay::parse_snapshot;
 use shared_types::pg_schema::model::SchemaModel;
 use shared_types::pg_schema::plan::SchemaPlan;
+pub use sql_filter::plan_sql_filter;
 
 /// 两份快照解析 + diff 的结果：计划与两份模型（执行后核对要复用 target 模型）。
 #[derive(Debug, Clone)]

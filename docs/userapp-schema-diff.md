@@ -84,6 +84,28 @@
 - 人工项（枚举标签删除等）只会让 `converged=false`，不算失败。
 - **hot 模式**（`deploy_mode=hot`）同样对齐：容器不换，原地换应用并等到业务就绪后执行同一步骤（PG 不重启）。
 
+### 包内 `database/` SQL 的结构语句默认不再执行
+
+结构由对齐负责后，包内 `database/` 里的建表/建索引/改列/建视图/建函数/建触发器/RLS/注释等结构 DDL 就成了重复劳动（每次发布都重跑、依赖幂等写法、与 dev 的现状可能漂移）。新机制启用（带 `dev_schema_sql_url`）时，部署链会**过滤掉包内 SQL 里对齐已覆盖对象的结构语句**，只执行其余语句：
+
+| 语句 | 处理 |
+|---|---|
+| 表/列/索引/约束/序列/枚举/域/扩展/schema/视图/函数/触发器/RLS/注释的 CREATE/ALTER，及其 DROP/RENAME | 过滤（结构由对齐从 dev 快照同步） |
+| 数据语句（`INSERT`/`UPDATE`/`DELETE`/`COPY`/`TRUNCATE`）、会话/事务（`SET`/`BEGIN`/`COMMIT`）、`DO` 块 | 照常执行 |
+| 集群级（`CREATE DATABASE`/`CREATE ROLE`…）、权限/属主、未纳入对齐的对象（物化视图、规则、组合类型、操作符、FDW、发布订阅…） | 照常执行 |
+| 无法解析的语句 | **整文件按原文执行**并在报告里标注（不猜） |
+
+`schema_sync` 选项：
+
+| 字段 | 默认 | 含义 |
+|---|---|---|
+| `filter_database_sql` | `true` | 过滤对齐已覆盖对象的结构语句；`false` 恢复原机制 |
+| `database_sql_fallback` | `false` | 对齐未收敛（失败或核对不一致）时回退为按原文执行；缺省**一律过滤**——此时 prod 不会从包内 SQL 得到结构，`sql_report` 与日志会显式标注 |
+
+逐文件记录在 `StartAppResult.sql_report.filtered`：`file`、`mode`（`filtered` / `original`）、`reason`（回退或无法解析的原因）、`dropped`（被过滤语句的类型/对象名/行号/首行）、`unknown`。不带 `dev_schema_sql_url` 时两个字段无意义，包内 SQL 按原机制整体执行。
+
+`ALTER TABLE` 多子命令混合了结构与非结构（如 `ADD COLUMN …, SET (fillfactor=70)`）时整条过滤，非结构部分随之丢失——报告按语句列出，执行前可核对。
+
 ## 已知限制
 
 - 物化视图（schema-only 导出为 `WITH NO DATA`，重建会清空数据）、权限/属主/安全标签（角色是集群级对象，dev/prod 不同）、规则、组合/范围类型、操作符/转换/操作符类、文本搜索对象、FDW、发布/订阅、事件触发器不参与对比：快照里能正常解析并进入 `ignored`，不生成语句。函数 `COST`/`ROWS`、视图属主与权限同样不比较。

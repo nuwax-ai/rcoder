@@ -153,6 +153,9 @@ use crate::handler;
             // 部署链库表结构对齐（StartAppRequest.schema_sync / StartAppResult.schema_sync）
             shared_types::SchemaSyncOptions,
             shared_types::SchemaSyncReport,
+            // 包内 database SQL 的结构语句过滤记录（StartAppResult.sql_report.filtered）
+            app_manager::models::DatabaseSqlFilter,
+            app_manager::models::DatabaseSqlMode,
             shared_types::SchemaSyncSkipped,
             shared_types::SchemaSyncStage,
             // 日志域 wire DTO（与容器内 app-cli 同源；logs/sources/query + logs/query 响应面）

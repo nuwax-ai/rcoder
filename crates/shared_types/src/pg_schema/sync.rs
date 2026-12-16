@@ -24,6 +24,15 @@ pub struct SchemaSyncOptions {
     /// 对齐的库名；缺省容器内 `$POSTGRES_DB`。须过 PG 标识符白名单。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<String>,
+    /// 新机制启用（带 `dev_schema_sql_url`）时，过滤包内 `database/` SQL 里**对齐已覆盖对象**
+    /// 的结构语句（表/列/索引/约束/序列/枚举/域/扩展/schema/视图/函数/触发器/RLS/注释及其
+    /// DROP/RENAME），其余语句（数据、会话、集群级、未覆盖对象）照常执行。
+    /// 缺省 true：结构由对齐负责，包内 SQL 不再重复建/改。不带 URL 时无意义（不过滤）。
+    pub filter_database_sql: bool,
+    /// 对齐未收敛（失败或核对不一致）时是否回退为按原文执行包内 SQL。
+    /// 缺省 false：一律过滤——对齐失败时 prod 不会从包内 SQL 得到结构，`sql_report` 与
+    /// 日志会显式标注；关键应用建议开 `strict=true` 或本项。
+    pub database_sql_fallback: bool,
 }
 
 impl Default for SchemaSyncOptions {
@@ -33,6 +42,8 @@ impl Default for SchemaSyncOptions {
             allow_destructive: true,
             index_concurrently: false,
             database: None,
+            filter_database_sql: true,
+            database_sql_fallback: false,
         }
     }
 }

@@ -486,7 +486,7 @@ async fn execute_database_sql_runs_package_files_through_typed_commands() {
         fixture.push(response);
     }
     let report = service
-        .execute_database_sql("pkgsql")
+        .execute_database_sql("pkgsql", DatabaseSqlPolicy::original())
         .await
         .expect("failure is collected, not fatal");
     assert_eq!(report.executed, vec!["database/001_init.sql"]);
@@ -516,7 +516,7 @@ async fn execute_database_sql_runs_package_files_through_typed_commands() {
     let (other_service, other_runtime) = created_app_service(directory.path(), "pkgsqlold").await;
     fixture.push(pg_ok(1, "", "postgres or business db appdb not ready"));
     let report = other_service
-        .execute_database_sql("pkgsqlold")
+        .execute_database_sql("pkgsqlold", DatabaseSqlPolicy::original())
         .await
         .expect("not fatal");
     assert!(report.executed.is_empty());
@@ -526,4 +526,208 @@ async fn execute_database_sql_runs_package_files_through_typed_commands() {
         report.failed
     );
     assert!(other_runtime.exec_commands.lock().unwrap().is_empty());
+}
+
+/// 过滤开启（缺省）：读原文 → 过滤对齐范围的结构语句 → 只执行保留部分；报告逐条列出被过滤语句。
+#[tokio::test]
+async fn execute_database_sql_filters_structural_ddl_by_default() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "pkgfilter").await;
+    let fixture = PgCommandFixture::start().await;
+    runtime
+        .exec_replies
+        .lock()
+        .unwrap()
+        .push_back(Ok(container_runtime_api::ExecResult {
+            exit_code: 0,
+            stdout: format!(
+                "{}/database/001_init.sql\n",
+                shared_types::paths::app_code_root("pkgfilter")
+            ),
+            stderr: String::new(),
+        }));
+    runtime.exec_replies.lock().unwrap().push_back(Ok(container_runtime_api::ExecResult {
+        exit_code: 0,
+        stdout: "CREATE TABLE public.orders (id int);\nINSERT INTO public.orders VALUES (1);\nCREATE INDEX orders_id_idx ON public.orders (id);\n".to_owned(),
+        stderr: String::new(),
+    }));
+    for response in [READY(), pg_ok(0, "INSERT 0 1\n", "")] {
+        fixture.push(response);
+    }
+    let report = service
+        .execute_database_sql(
+            "pkgfilter",
+            DatabaseSqlPolicy {
+                filter_schema_ddl: true,
+                fallback_on_sync_failure: false,
+                sync_converged: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.executed, vec!["database/001_init.sql"]);
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(fixture.ops(), ["wait_ready", "apply_sql_script"]);
+    let bodies = fixture.bodies();
+    assert_eq!(
+        bodies[1]["command"]["sql"],
+        "INSERT INTO public.orders VALUES (1);\n"
+    );
+    let record = &report.filtered[0];
+    assert_eq!(record.file, "database/001_init.sql");
+    assert_eq!(record.mode, DatabaseSqlMode::Filtered);
+    assert!(record.reason.is_none());
+    let kinds: Vec<&str> = record.dropped.iter().map(|d| d.kind.as_str()).collect();
+    assert_eq!(kinds, ["CreateStmt", "IndexStmt"]);
+    assert_eq!(record.dropped[0].line, 1);
+    assert_eq!(record.dropped[1].line, 3);
+    assert_eq!(record.statement_count, 3);
+    // 文件系统操作（find + cat）经 exec；SQL 执行不经 exec
+    let commands = runtime.exec_commands.lock().unwrap().clone();
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert!(commands[0][2].starts_with("find ") && commands[1][0] == "cat");
+}
+
+/// 回退：对齐未收敛且 `database_sql_fallback=true` → 原文执行并标注原因；
+/// 缺省（false）即使未收敛也照常过滤。
+#[tokio::test]
+async fn execute_database_sql_fallback_only_when_requested() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "pkgfallback").await;
+    let fixture = PgCommandFixture::start().await;
+    runtime
+        .exec_replies
+        .lock()
+        .unwrap()
+        .push_back(Ok(container_runtime_api::ExecResult {
+            exit_code: 0,
+            stdout: format!(
+                "{}/database/001.sql\n",
+                shared_types::paths::app_code_root("pkgfallback")
+            ),
+            stderr: String::new(),
+        }));
+    for response in [READY(), pg_ok(0, "", ""), READY(), pg_ok(0, "", "")] {
+        fixture.push(response);
+    }
+    let report = service
+        .execute_database_sql(
+            "pkgfallback",
+            DatabaseSqlPolicy {
+                filter_schema_ddl: true,
+                fallback_on_sync_failure: true,
+                sync_converged: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(fixture.ops(), ["wait_ready", "run_sql_file"]);
+    assert_eq!(report.filtered[0].mode, DatabaseSqlMode::Original);
+    assert!(
+        report.filtered[0]
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("schema sync did not converge")),
+        "{:?}",
+        report.filtered
+    );
+    // 缺省：未收敛也过滤（第二轮：find + cat 读原文）
+    for stdout in [
+        format!(
+            "{}/database/001.sql\n",
+            shared_types::paths::app_code_root("pkgfallback")
+        ),
+        "CREATE TABLE t (a int);\n".to_owned(),
+    ] {
+        runtime
+            .exec_replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(container_runtime_api::ExecResult {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            }));
+    }
+    let report = service
+        .execute_database_sql(
+            "pkgfallback",
+            DatabaseSqlPolicy {
+                filter_schema_ddl: true,
+                fallback_on_sync_failure: false,
+                sync_converged: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.ops(),
+        [
+            "wait_ready",
+            "run_sql_file",
+            "wait_ready",
+            "apply_sql_script"
+        ]
+    );
+    assert_eq!(report.filtered[0].mode, DatabaseSqlMode::Filtered);
+    assert_eq!(report.filtered[0].dropped.len(), 1);
+    assert_eq!(report.filtered[0].dropped[0].kind, "CreateStmt");
+}
+
+/// 含无法解析的语句：整文件按原文执行，报告列出未知与已识别的结构语句。
+#[tokio::test]
+async fn execute_database_sql_keeps_files_with_unparsable_statements() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "pkgunknown").await;
+    let fixture = PgCommandFixture::start().await;
+    runtime
+        .exec_replies
+        .lock()
+        .unwrap()
+        .push_back(Ok(container_runtime_api::ExecResult {
+            exit_code: 0,
+            stdout: format!(
+                "{}/database/001.sql\n",
+                shared_types::paths::app_code_root("pkgunknown")
+            ),
+            stderr: String::new(),
+        }));
+    runtime
+        .exec_replies
+        .lock()
+        .unwrap()
+        .push_back(Ok(container_runtime_api::ExecResult {
+            exit_code: 0,
+            stdout: "CREATE TABLE t (a int);\nthis is not sql;\n".to_owned(),
+            stderr: String::new(),
+        }));
+    for response in [READY(), pg_ok(0, "", "")] {
+        fixture.push(response);
+    }
+    let report = service
+        .execute_database_sql(
+            "pkgunknown",
+            DatabaseSqlPolicy {
+                filter_schema_ddl: true,
+                fallback_on_sync_failure: false,
+                sync_converged: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(fixture.ops(), ["wait_ready", "run_sql_file"]);
+    assert_eq!(report.filtered[0].mode, DatabaseSqlMode::Original);
+    assert!(
+        report.filtered[0]
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unparsable statement at line 2")),
+        "{:?}",
+        report.filtered
+    );
+    assert_eq!(report.filtered[0].unknown.len(), 1);
+    assert_eq!(report.filtered[0].dropped.len(), 1);
 }
