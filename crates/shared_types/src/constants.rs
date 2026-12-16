@@ -487,6 +487,26 @@ pub fn build_container_port_addr(
     Ok(format!("{}:{}", backend_addr, port))
 }
 
+/// 运行容器 file-server 基址（`http://{host}:60000`）：
+/// - deploy-host 宿主机形态：经 published-port 注册表拨 `127.0.0.1:{host_port}`（容器
+///   网段在 macOS 宿主机不可路由，发布端口是唯一可达路径）；
+/// - 容器 / K8s 形态：容器 IP 直拨（pod 网络内直达）。
+///
+/// 与 dev 侧 `dev_file_server_addr`（`build_container_port_addr`）同一收敛语义，供 prod
+/// 容器 HTTP（文件转发、PG 命令通道）在各形态共用。
+pub fn runtime_file_server_base(
+    container_name: &str,
+    container_ip: &str,
+) -> Result<String, ReachNotReady> {
+    #[cfg(feature = "deploy-host")]
+    if is_deploy_host() {
+        return crate::published::resolve_published_addr(container_name, AGENT_FILE_SERVER_PORT)
+            .map(|addr| format!("http://{addr}"));
+    }
+    let _ = container_name;
+    Ok(format!("http://{container_ip}:{AGENT_FILE_SERVER_PORT}"))
+}
+
 /// 服务 bind 地址单一事实源：env `RCODER_BIND_HOST` 永远优先；deploy-host
 /// 默认 127.0.0.1（宿主机安全边界），其余形态 0.0.0.0。listener（http-server
 /// server.rs）与本机自拨（rcoder-proxy dispatch HealthCheck）共用，保证
@@ -660,6 +680,19 @@ mod migration_state_tests {
         assert_eq!(
             WorkspaceMigrationState::from_annotation(Some("garbage")),
             WorkspaceMigrationState::NotMigrated
+        );
+    }
+}
+
+#[cfg(all(test, not(feature = "deploy-host")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_file_server_base_uses_container_ip_without_deploy_host() {
+        assert_eq!(
+            runtime_file_server_base("rcoder-app-x", "10.1.2.3").expect("base"),
+            format!("http://10.1.2.3:{}", AGENT_FILE_SERVER_PORT)
         );
     }
 }

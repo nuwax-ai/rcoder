@@ -370,6 +370,21 @@ mod tests {
     }
 
     #[test]
+    fn runtime_file_server_base_resolves_by_reach() {
+        let container = unique_container("fileserver");
+        register_port(&container, crate::AGENT_FILE_SERVER_PORT, 32210);
+        let base = crate::runtime_file_server_base(&container, "10.9.8.7").expect("base");
+        #[cfg(feature = "deploy-host")]
+        assert_eq!(base, "http://127.0.0.1:32210");
+        #[cfg(not(feature = "deploy-host"))]
+        assert_eq!(
+            base,
+            format!("http://10.9.8.7:{}", crate::AGENT_FILE_SERVER_PORT)
+        );
+        unregister(&container);
+    }
+
+    #[test]
     fn resolve_unregistered_reports_not_ready() {
         let container = unique_container("fallback");
         assert!(resolve_published_addr(&container, 50051).is_err());

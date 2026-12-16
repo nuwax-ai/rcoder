@@ -197,6 +197,24 @@ impl DockerRuntime {
             }
         }
 
+        // deploy-host：平台内部端口（file-server 60000 等）同样发布——prod 容器的
+        // HTTP 转交（文件转发、PG 命令通道）在宿主机形态只能经 published 注册表拨
+        // loopback（容器网段在 macOS 宿主机不可路由）；与 agent/builder 容器同款
+        // 端口清单（Direct 形态仍零发布）
+        #[cfg(feature = "deploy-host")]
+        if shared_types::is_deploy_host() && !crate::deploy_host_ports::suppress_port_publishing() {
+            for port in crate::deploy_host_ports::published_ports_for(&ServiceType::Userapp) {
+                port_bindings
+                    .entry(format!("{port}/tcp"))
+                    .or_insert_with(|| {
+                        Some(vec![PortBinding {
+                            host_ip: Some("0.0.0.0".to_string()),
+                            host_port: None,
+                        }])
+                    });
+            }
+        }
+
         // 挂载组装（prod 四目录压平，与 dev builder 同构）在 docker_app_mounts.rs——
         // 锚点反解 fail fast + 预创建 + 四 bind（恒四个，非空）；数据目录落在可回收的
         // 日志根里（日志根配得和 prod 目录树重叠）时在那里拒绝。

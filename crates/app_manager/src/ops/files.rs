@@ -19,9 +19,6 @@ use crate::models::*;
 use crate::service::AppService;
 use crate::utils::*;
 
-/// 运行容器 file-server-proxy 端口（与 ttyd 7681 / dbx 4224 同为固定端口）。
-const APP_FILE_SERVER_PORT: u16 = shared_types::AGENT_FILE_SERVER_PORT;
-
 /// 共享客户端连接建立超时（秒）——目标为集群内/本机容器，短连接超时足够。
 const FILE_FORWARD_CONNECT_TIMEOUT_SECS: u64 = 5;
 
@@ -109,17 +106,25 @@ impl AppService {
             }
         }
         let runtime = self.get_app(app_id).await?;
-        let ip = runtime
-            .health
-            .instance
-            .map(|instance| instance.ip)
-            .filter(|ip| !ip.is_empty())
-            .ok_or_else(|| {
-                AppOperationError::InvalidState(format!(
-                    "app {app_id} has no ready runtime IP for file access"
-                ))
-            })?;
-        Ok(format!("http://{ip}:{APP_FILE_SERVER_PORT}"))
+        let instance = runtime.health.instance.ok_or_else(|| {
+            AppOperationError::InvalidState(format!(
+                "app {app_id} has no ready runtime IP for file access"
+            ))
+        })?;
+        if instance.ip.is_empty() {
+            return Err(AppOperationError::InvalidState(format!(
+                "app {app_id} has no ready runtime IP for file access"
+            )));
+        }
+        // deploy-host 形态经 published 注册表拨 127.0.0.1:{host_port}；
+        // 容器 / K8s 形态容器 IP 直拨（`APP_FILE_SERVER_PORT` = 60000）
+        shared_types::runtime_file_server_base(&instance.name, &instance.ip).map_err(|error| {
+            AppOperationError::Diagnostic(shared_types::WakeFailure::new(
+                shared_types::ERR_RUNTIME_UNAVAILABLE,
+                "file_access",
+                error.to_string(),
+            ))
+        })
     }
 
     /// 上传文件 / 压缩包（转发目标容器 file-server，解压/flatten 语义同旧直读写实现）。

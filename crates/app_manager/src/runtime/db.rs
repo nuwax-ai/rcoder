@@ -58,17 +58,27 @@ impl ContainerHttpPgRunner {
             Some(base) => base,
             None => {
                 let runtime = service.get_app(app_id).await?;
-                let ip = runtime
-                    .health
-                    .instance
-                    .map(|instance| instance.ip)
-                    .filter(|ip| !ip.is_empty())
-                    .ok_or_else(|| {
-                        AppOperationError::InvalidState(format!(
-                            "app {app_id} has no ready runtime IP for PostgreSQL commands"
+                let instance = runtime.health.instance.ok_or_else(|| {
+                    AppOperationError::InvalidState(format!(
+                        "app {app_id} has no ready runtime IP for PostgreSQL commands"
+                    ))
+                })?;
+                if instance.ip.is_empty() {
+                    return Err(AppOperationError::InvalidState(format!(
+                        "app {app_id} has no ready runtime IP for PostgreSQL commands"
+                    )));
+                }
+                // deploy-host 形态经 published 注册表拨 127.0.0.1:{host_port}；
+                // 容器 / K8s 形态容器 IP 直拨
+                shared_types::runtime_file_server_base(&instance.name, &instance.ip).map_err(
+                    |error| {
+                        AppOperationError::Diagnostic(shared_types::WakeFailure::new(
+                            shared_types::ERR_RUNTIME_UNAVAILABLE,
+                            "pg_command",
+                            error.to_string(),
                         ))
-                    })?;
-                format!("http://{ip}:{}", shared_types::AGENT_FILE_SERVER_PORT)
+                    },
+                )?
             }
         };
         Self::with_base(service, app_id, base, command_timeout).await
