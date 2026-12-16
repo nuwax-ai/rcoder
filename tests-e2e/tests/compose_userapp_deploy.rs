@@ -1400,7 +1400,7 @@ async fn verify_cold_deploy_filters_package_sql(
                     .take()
                     .expect("stdin")
                     .write_all(content.as_bytes());
-                let _ = child.wait();
+                let _ignored = child.wait();
                 written
             })
     };
@@ -1471,7 +1471,7 @@ async fn verify_cold_deploy_filters_package_sql(
         stdin.write_all(dev_sql.as_bytes())
     };
     let reaped = write.wait();
-    let _ = std::process::Command::new("docker")
+    let _ignored = std::process::Command::new("docker")
         .args([
             "exec",
             &rcoder_container,
