@@ -515,59 +515,117 @@ fn kitchen_sink_snapshot_parses_every_phase1_object() {
     );
     assert!(weird_seq.owned_by.is_none());
 
-    // ---- 注释与二期对象：全部进入 ignored，且原文首行保留特殊字符 ----
-    let comment_heads: Vec<&str> = model
-        .ignored
-        .iter()
-        .filter(|i| i.kind == "CommentStmt")
-        .map(|i| i.head.as_str())
-        .collect();
-    assert_eq!(comment_heads.len(), 9, "{comment_heads:#?}");
+    // ---- 二期对象（已纳入 diff）：注释 / 视图 / 函数 / 触发器 / RLS / 策略 ----
+    assert_eq!(model.comments.len(), 9, "{:#?}", model.comments);
+    let comment_texts: Vec<&str> = model.comments.iter().map(|c| c.text.as_str()).collect();
     for needle in [
         "(with parens)",
-        "''quoted''",
-        // head_line 截断到 120 字符，这里断言截断前能看到的特殊字符部分
-        "(with parens) ''quoted'' ; -- not a comment /* block */ $$dollar$$",
-        "'订单表 (orders)'",
-        "备注：可空 (nullable) — ''quoted'' ; -- dash",
+        // 解析树里的注释文本已按 SQL 字面量规则反转义（'' → '）
+        "'quoted'",
+        "(with parens) 'quoted' ; -- not a comment /* block */ $$dollar$$",
+        "订单表 (orders)",
+        "备注：可空 (nullable) — 'quoted' ; -- dash",
         "金额 >= 0 (元)",
-        "COMMENT ON CONSTRAINT \"金额检查 (>=0)\" ON public.\"订单 (orders)\"",
-        "COMMENT ON INDEX public.orders_active_idx IS 'partial (active) index'",
-        "COMMENT ON SEQUENCE public.custom_seq",
+        "partial (active) index",
+        "自定义序列 (seq)",
+        "状态枚举 (status enum)",
+        "邮箱域 (email)",
     ] {
         assert!(
-            comment_heads.iter().any(|h| h.contains(needle)),
-            "missing comment containing {needle:?}: {comment_heads:#?}"
+            comment_texts.iter().any(|t| t.contains(needle)),
+            "missing comment containing {needle:?}: {comment_texts:#?}"
         );
     }
     // 多行注释里以 \ 开头的行不能被当成 psql 元命令删掉
+    let multi = model
+        .comments
+        .iter()
+        .find(|c| c.target.contains("public.cache_entries"))
+        .expect("multi-line table comment");
     assert!(
-        comment_heads
-            .iter()
-            .any(|h| h.contains("line one (1)")
-                && h.contains("COMMENT ON TABLE public.cache_entries")),
-        "{comment_heads:#?}"
+        multi.text.contains("line one (1)")
+            && multi.text.contains("\\restrict not-a-meta-command")
+            && multi.text.contains("line three;"),
+        "{multi:#?}"
     );
-    // 二期对象都在 ignored 里
-    for kind in [
-        "ViewStmt",
-        "CreateTableAsStmt",
-        "CreateFunctionStmt",
-        "CreateTrigStmt",
-        "CreatePolicyStmt",
-        "GrantStmt",
-    ] {
-        assert!(
-            model.ignored.iter().any(|i| i.kind == kind),
-            "missing ignored kind {kind}: {:?}",
-            model
-                .ignored
-                .iter()
-                .map(|i| i.kind.as_str())
-                .collect::<Vec<_>>()
-        );
-    }
-    assert_eq!(model.ignored.len(), 15);
+    // 注释身份 = 对象关键字 + 规范化对象路径（特殊字符名原样保留）
+    assert_eq!(model.comments[0].object_type, "SCHEMA");
+    let constraint_comment = model
+        .comments
+        .iter()
+        .find(|c| c.object_type == "CONSTRAINT")
+        .expect("constraint comment");
+    assert_eq!(
+        constraint_comment.target,
+        "CONSTRAINT \"金额检查 (>=0)\" ON public.\"订单 (orders)\""
+    );
+    assert!(
+        constraint_comment
+            .prefix
+            .ends_with("ON public.\"订单 (orders)\"")
+    );
+    assert!(constraint_comment.prefix.starts_with("COMMENT ON"));
+
+    // 视图：语句原文保留，比较用解析树指纹
+    assert_eq!(model.views.len(), 1);
+    assert_eq!(model.views[0].name, "v_orders");
+    assert!(
+        model.views[0]
+            .ddl
+            .starts_with("CREATE VIEW public.v_orders AS SELECT id")
+    );
+    assert_eq!(model.views[0].query_fingerprint.len(), 64);
+
+    // 函数：字符串体原样、返回类型 trigger；排在建表之后
+    assert_eq!(model.functions.len(), 1);
+    let function = &model.functions[0];
+    assert_eq!(
+        (function.schema.as_str(), function.name.as_str()),
+        ("public", "fn_touch")
+    );
+    assert!(function.args.is_empty());
+    assert_eq!(function.language.as_deref(), Some("plpgsql"));
+    assert_eq!(function.body.trim(), "BEGIN RETURN NEW; END;");
+    assert!(function.sql_body_fingerprint.is_none() && !function.is_procedure);
+    assert_eq!(function.volatility, "volatile");
+    assert_eq!(
+        function.return_type.as_ref().map(|t| t.display()),
+        Some("trigger".to_owned())
+    );
+    assert!(!function.before_first_table);
+
+    // 触发器：所属表、函数引用、位标志（BEFORE INSERT FOR EACH ROW）
+    assert_eq!(model.triggers.len(), 1);
+    let trigger = &model.triggers[0];
+    assert_eq!(trigger.name, "t_orders");
+    assert_eq!(trigger.table.display(), "\"public\".\"订单 (orders)\"");
+    assert_eq!(trigger.function.display(), "\"public\".\"fn_touch\"");
+    assert_eq!(
+        trigger.kind_bits,
+        pg_query::TriggerType::Before as i32
+            | pg_query::TriggerType::Insert as i32
+            | pg_query::TriggerType::Row as i32
+    );
+    assert!(trigger.when_clause.is_none());
+    assert_eq!(
+        trigger.enabled,
+        shared_types::pg_schema::model::TriggerEnabled::Origin
+    );
+
+    // 行级安全：表开关 + 策略
+    let orders = model.table("public", "订单 (orders)").expect("orders");
+    assert!(orders.rls_enabled && !orders.rls_forced);
+    assert_eq!(model.policies.len(), 1);
+    assert_eq!(model.policies[0].name, "p_orders");
+    assert_eq!(model.policies[0].command, "all");
+    assert!(model.policies[0].permissive);
+    // 省略 TO 时 PG 的解析树带 PUBLIC
+    assert_eq!(model.policies[0].roles, vec!["public"]);
+    assert!(model.policies[0].using.is_some() && model.policies[0].check.is_none());
+
+    // 仍未纳入 diff 的对象：物化视图（重建会清空数据）、权限（角色是集群级）
+    let kinds: Vec<&str> = model.ignored.iter().map(|i| i.kind.as_str()).collect();
+    assert_eq!(kinds, vec!["CreateTableAsStmt", "GrantStmt"]);
 }
 
 #[test]
@@ -584,13 +642,14 @@ fn kitchen_sink_self_diff_is_empty() {
 }
 
 #[test]
-fn comment_and_phase2_edits_do_not_produce_plan_changes() {
+fn phase2_edits_produce_matching_plan_changes() {
+    use shared_types::pg_schema::plan::{ChangeKind, ObjectKind, Risk};
     let current = parse_snapshot(KITCHEN_SINK).unwrap();
-    // 只改：注释文本（含特殊字符）、视图定义、函数体、权限
+    // 只改：注释文本（含特殊字符）、视图定义、函数体、权限（权限仍不纳入 diff）
     let edited = KITCHEN_SINK
         .replace(
-            "'订单表 (orders)'",
-            "'改过的表注释 (new) ; -- x /* y */ $$z$$'",
+            "订单表 (orders)",
+            "改过的表注释 (new) ; -- x /* y */ $$z$$",
         )
         .replace(
             "'schema comment (with parens) ''quoted'' ; -- not a comment /* block */ $$dollar$$ 100% \\ backslash 中文'",
@@ -609,11 +668,67 @@ fn comment_and_phase2_edits_do_not_produce_plan_changes() {
     let target = parse_snapshot(&edited).unwrap();
     let plan = build_plan(&current, &target, DiffOptions::default());
     assert!(
-        plan.is_empty(),
-        "comment/phase-2 edits must not change phase-1 plan: {:#?}\n{}",
-        plan.changes,
-        plan.transactional_sql
+        plan.changes.iter().all(|c| c.sql.is_some()),
+        "unexpected manual items: {:#?}",
+        plan.changes
     );
+    assert!(
+        !plan.changes.iter().any(|c| c.destructive),
+        "definition-only edits must not be destructive: {:#?}",
+        plan.changes
+    );
+    let find = |kind: ObjectKind, needle: &str| -> Option<String> {
+        plan.changes
+            .iter()
+            .find(|c| {
+                c.object_kind == kind && c.sql.as_deref().is_some_and(|sql| sql.contains(needle))
+            })
+            .and_then(|c| c.sql.clone())
+    };
+    // 注释：改文本 = `COMMENT ON … IS '新文本'`（特殊字符按字面量转义）
+    let comment = find(ObjectKind::Comment, "改过的表注释").expect("comment change");
+    assert!(
+        comment.starts_with(
+            "COMMENT ON TABLE public.\"订单 (orders)\" IS '改过的表注释 (new) ; -- x /* y */ $$z$$'"
+        ),
+        "{comment}"
+    );
+    let comment = find(ObjectKind::Comment, "IS 'short'").expect("schema comment change");
+    assert!(
+        comment.starts_with("COMMENT ON SCHEMA \"报告 (v2)\" IS 'short'"),
+        "{comment}"
+    );
+    // 视图：`CREATE OR REPLACE VIEW`（risky，非破坏性）
+    let view = find(ObjectKind::View, "CREATE OR REPLACE VIEW").expect("view change");
+    assert_eq!(
+        view,
+        "CREATE OR REPLACE VIEW public.v_orders AS SELECT id FROM public.\"订单 (orders)\""
+    );
+    assert_eq!(
+        plan.changes
+            .iter()
+            .find(|c| c.object_kind == ObjectKind::View)
+            .map(|c| (c.change, c.risk)),
+        Some((ChangeKind::Alter, Risk::Risky))
+    );
+    // 函数：`CREATE OR REPLACE FUNCTION`，函数体是改后的原文
+    let function =
+        find(ObjectKind::Function, "CREATE OR REPLACE FUNCTION").expect("function change");
+    assert!(function.contains("BEGIN RETURN NULL; END;"), "{function}");
+    assert!(!function.contains("RETURN NEW;"), "{function}");
+    // 权限不在 diff 范围；触发器/策略/RLS 未改
+    for kind in [
+        ObjectKind::Trigger,
+        ObjectKind::Policy,
+        ObjectKind::RowSecurity,
+    ] {
+        assert!(
+            !plan.changes.iter().any(|c| c.object_kind == kind),
+            "unexpected {kind:?} change: {:#?}",
+            plan.changes
+        );
+    }
+    assert_eq!(plan.changes.len(), 4, "{:#?}", plan.changes);
 }
 
 #[test]

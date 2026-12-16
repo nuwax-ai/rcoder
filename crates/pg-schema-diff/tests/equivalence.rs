@@ -20,6 +20,38 @@ fn canonical(mut model: SchemaModel) -> SchemaModel {
     model.ignored.clear();
     model.warnings.clear();
     model.statement_count = 0;
+    // 二期对象的语句序号随 pg_dump 的噪声语句（SET/SELECT）漂移，不参与等价比较；
+    // 排序键改为身份，避免数组顺序差异。
+    for view in &mut model.views {
+        view.order = 0;
+    }
+    for function in &mut model.functions {
+        function.order = 0;
+    }
+    for trigger in &mut model.triggers {
+        trigger.order = 0;
+    }
+    for policy in &mut model.policies {
+        policy.order = 0;
+    }
+    for comment in &mut model.comments {
+        comment.order = 0;
+    }
+    model
+        .views
+        .sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+    model
+        .functions
+        .sort_by(|a, b| (&a.schema, &a.name, &a.args).cmp(&(&b.schema, &b.name, &b.args)));
+    model
+        .triggers
+        .sort_by(|a, b| (&a.table, &a.name).cmp(&(&b.table, &b.name)));
+    model
+        .policies
+        .sort_by(|a, b| (&a.table, &a.name).cmp(&(&b.table, &b.name)));
+    model
+        .comments
+        .sort_by(|a, b| (&a.object_type, &a.target).cmp(&(&b.object_type, &b.target)));
     model
 }
 
@@ -215,6 +247,7 @@ CREATE TABLE public.t (a int PRIMARY KEY);
 CREATE INDEX t_a_idx ON t (a);
 CREATE TYPE public.kind AS ENUM ('a', 'b');
 CREATE SEQUENCE public.s;
+COMMENT ON TABLE public.t IS 'demo';
 "#;
     let noisy = r#"
 --

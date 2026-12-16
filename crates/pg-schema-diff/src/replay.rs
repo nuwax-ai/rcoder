@@ -13,9 +13,10 @@ use pg_query::protobuf::{
 use shared_types::pg_schema::model::*;
 
 use crate::error::{Result, SnapshotInvalid, SnapshotResult};
-use crate::expr;
+use crate::expr::{self, ExprContext};
 use crate::names::{self, NameContext};
 use crate::objects::{self, SequenceOptions};
+use crate::phase2;
 use crate::preprocess;
 
 /// 解析一份完整快照 SQL。
@@ -42,6 +43,8 @@ struct SchemaBuilder {
     search_path_seen: bool,
     /// 每张表已登记的约束名（含 PG 默认名），用于默认名的冲突编号。
     constraint_names: BTreeMap<QualifiedName, Vec<String>>,
+    /// 快照里第一条 `CREATE TABLE` 的语句序号（其之前的函数须先于建表创建）。
+    first_table_order: Option<usize>,
 }
 
 impl SchemaBuilder {
@@ -118,6 +121,173 @@ impl SchemaBuilder {
         })
     }
 
+    /// 表列上下文（表达式里的隐式 cast 剥离用）；视图上的触发器没有列上下文。
+    fn expr_context_for(&self, table: &QualifiedName) -> ExprContext {
+        let columns = self
+            .model
+            .table(&table.schema, &table.name)
+            .map(|t| t.columns.clone())
+            .unwrap_or_default();
+        objects::cast_context(&columns, &self.model.domains)
+    }
+
+    fn create_view(
+        &mut self,
+        v: &pg_query::protobuf::ViewStmt,
+        ddl: &str,
+        index: usize,
+        ctx: &NameContext<'_>,
+    ) -> SnapshotResult<()> {
+        let view = phase2::view(v, ddl, index, ctx)?;
+        if self.model.view(&view.schema, &view.name).is_some() {
+            return Err(SnapshotInvalid::new(format!(
+                "view {} is declared twice in the snapshot",
+                QualifiedName::new(&view.schema, &view.name).display()
+            )));
+        }
+        self.model.views.push(view);
+        Ok(())
+    }
+
+    fn create_function(
+        &mut self,
+        f: &pg_query::protobuf::CreateFunctionStmt,
+        ddl: &str,
+        index: usize,
+        ctx: &NameContext<'_>,
+    ) -> SnapshotResult<()> {
+        let function = phase2::function(f, ddl, index, ctx)?;
+        let identity = |f: &PgFunction| {
+            (
+                f.schema.clone(),
+                f.name.clone(),
+                f.args
+                    .iter()
+                    .map(|a| (a.mode.clone(), a.data_type.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let key = identity(&function);
+        if self.model.functions.iter().any(|f| identity(f) == key) {
+            return Err(SnapshotInvalid::new(format!(
+                "function {}({}) is declared twice in the snapshot",
+                QualifiedName::new(&function.schema, &function.name).display(),
+                function
+                    .args
+                    .iter()
+                    .map(|a| a.data_type.display())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        self.model.functions.push(function);
+        Ok(())
+    }
+
+    fn create_trigger(
+        &mut self,
+        t: &pg_query::protobuf::CreateTrigStmt,
+        ddl: &str,
+        index: usize,
+        ctx: &NameContext<'_>,
+    ) -> SnapshotResult<()> {
+        let rv = t
+            .relation
+            .as_ref()
+            .ok_or_else(|| SnapshotInvalid::new("CREATE TRIGGER without target table"))?;
+        let table = names::qualified_name(rv, ctx)?;
+        let on_table = self.model.table(&table.schema, &table.name).is_some();
+        let on_view = self.model.view(&table.schema, &table.name).is_some();
+        if !on_table && !on_view {
+            return Err(SnapshotInvalid::new(format!(
+                "CREATE TRIGGER on unknown relation {}",
+                table.display()
+            )));
+        }
+        let expr_ctx = if on_table {
+            self.expr_context_for(&table)
+        } else {
+            ExprContext::new(Vec::new())
+        };
+        let trigger = phase2::trigger(t, ddl, index, table, &expr_ctx, ctx)?;
+        if self
+            .model
+            .triggers
+            .iter()
+            .any(|x| x.table == trigger.table && x.name.eq_ignore_ascii_case(&trigger.name))
+        {
+            return Err(SnapshotInvalid::new(format!(
+                "trigger {} on {} is declared twice in the snapshot",
+                trigger.name,
+                trigger.table.display()
+            )));
+        }
+        self.model.triggers.push(trigger);
+        Ok(())
+    }
+
+    fn create_policy(
+        &mut self,
+        p: &pg_query::protobuf::CreatePolicyStmt,
+        ddl: &str,
+        index: usize,
+        ctx: &NameContext<'_>,
+    ) -> SnapshotResult<()> {
+        let rv = p
+            .table
+            .as_ref()
+            .ok_or_else(|| SnapshotInvalid::new("CREATE POLICY without target table"))?;
+        let table = names::qualified_name(rv, ctx)?;
+        if self.model.table(&table.schema, &table.name).is_none() {
+            return Err(SnapshotInvalid::new(format!(
+                "CREATE POLICY on unknown table {}",
+                table.display()
+            )));
+        }
+        let expr_ctx = self.expr_context_for(&table);
+        let policy = phase2::policy(p, ddl, index, table, &expr_ctx)?;
+        if self
+            .model
+            .policies
+            .iter()
+            .any(|x| x.table == policy.table && x.name.eq_ignore_ascii_case(&policy.name))
+        {
+            return Err(SnapshotInvalid::new(format!(
+                "policy {} on {} is declared twice in the snapshot",
+                policy.name,
+                policy.table.display()
+            )));
+        }
+        self.model.policies.push(policy);
+        Ok(())
+    }
+
+    fn add_comment(
+        &mut self,
+        c: &pg_query::protobuf::CommentStmt,
+        ddl: &str,
+        index: usize,
+    ) -> SnapshotResult<()> {
+        // `IS NULL` 表示没有注释：与不出现等价
+        if c.comment.is_empty() {
+            return Ok(());
+        }
+        let comment = phase2::comment(ddl, &c.comment, index)?;
+        if self
+            .model
+            .comments
+            .iter()
+            .any(|x| x.object_type == comment.object_type && x.target == comment.target)
+        {
+            return Err(SnapshotInvalid::new(format!(
+                "comment on {} is declared twice in the snapshot",
+                comment.target
+            )));
+        }
+        self.model.comments.push(comment);
+        Ok(())
+    }
+
     fn ignore(
         &mut self,
         index: usize,
@@ -141,7 +311,8 @@ impl SchemaBuilder {
         if raws.len() != 1 {
             return Err(SnapshotInvalid::new("expected exactly one statement"));
         }
-        let node = raws[0]
+        let raw = &raws[0];
+        let node = raw
             .stmt
             .as_deref()
             .ok_or_else(|| SnapshotInvalid::new("empty statement"))?;
@@ -149,6 +320,14 @@ impl SchemaBuilder {
             .node
             .as_ref()
             .ok_or_else(|| SnapshotInvalid::new("empty statement"))?;
+        if matches!(node_enum, NodeEnum::CreateStmt(_)) {
+            self.first_table_order = Some(
+                self.first_table_order
+                    .map_or(statement.index, |m| m.min(statement.index)),
+            );
+        }
+        // 二期对象保留语句原文（去掉前导注释），生成的 DDL 以它为依据
+        let ddl = phase2::statement_text(&statement.sql, raw.stmt_location, raw.stmt_len);
         let default_schema = if !self.search_path_seen && self.default_schema.is_empty() {
             "public".to_owned()
         } else {
@@ -207,30 +386,19 @@ impl SchemaBuilder {
             NodeEnum::VariableSetStmt(v) => self.variable_set(v, &ctx),
             NodeEnum::SelectStmt(s) => self.select_statement(s, index, &ctx),
 
-            // 二期对象：记入 ignored，diff 不保证一致
-            NodeEnum::ViewStmt(v) => {
-                let name = v.view.as_ref().map(|r| r.relname.clone());
-                self.ignore(index, src, "ViewStmt", name)
-            }
+            // 二期对象（已纳入 diff）：视图 / 函数 / 触发器 / 行级安全策略 / 注释
+            NodeEnum::ViewStmt(v) => self.create_view(v, &ddl, index, &ctx),
+            NodeEnum::CreateFunctionStmt(f) => self.create_function(f, &ddl, index, &ctx),
+            NodeEnum::CreateTrigStmt(t) => self.create_trigger(t, &ddl, index, &ctx),
+            NodeEnum::CreatePolicyStmt(p) => self.create_policy(p, &ddl, index, &ctx),
+            NodeEnum::CommentStmt(c) => self.add_comment(c, &ddl, index),
+
+            // 物化视图等：schema-only 导出为 WITH NO DATA，重建会清空数据，仍不纳入 diff
             NodeEnum::CreateTableAsStmt(_) => self.ignore(index, src, "CreateTableAsStmt", None),
             NodeEnum::RefreshMatViewStmt(_) => self.ignore(index, src, "RefreshMatViewStmt", None),
-            NodeEnum::CreateFunctionStmt(f) => {
-                let name = f
-                    .funcname
-                    .last()
-                    .and_then(names::string_of)
-                    .map(str::to_owned);
-                self.ignore(index, src, "CreateFunctionStmt", name)
-            }
             NodeEnum::AlterFunctionStmt(_) => self.ignore(index, src, "AlterFunctionStmt", None),
-            NodeEnum::CreateTrigStmt(t) => {
-                self.ignore(index, src, "CreateTrigStmt", Some(t.trigname.clone()))
-            }
             NodeEnum::CreateEventTrigStmt(_) | NodeEnum::AlterEventTrigStmt(_) => {
                 self.ignore(index, src, "EventTriggerStmt", None)
-            }
-            NodeEnum::CreatePolicyStmt(p) => {
-                self.ignore(index, src, "CreatePolicyStmt", Some(p.policy_name.clone()))
             }
             NodeEnum::AlterPolicyStmt(_) => self.ignore(index, src, "AlterPolicyStmt", None),
             NodeEnum::DefineStmt(_)
@@ -268,15 +436,14 @@ impl SchemaBuilder {
                 self.ignore(index, src, kind_of(node_enum).as_str(), None)
             }
 
-            // 权限/属主/注释/安全标签：不参与结构比较
+            // 权限/属主/安全标签：不参与结构比较（角色是集群级对象，dev/prod 不同）
             NodeEnum::AlterOwnerStmt(_)
             | NodeEnum::GrantStmt(_)
             | NodeEnum::GrantRoleStmt(_)
             | NodeEnum::AlterDefaultPrivilegesStmt(_)
             | NodeEnum::DropOwnedStmt(_)
             | NodeEnum::ReassignOwnedStmt(_)
-            | NodeEnum::SecLabelStmt(_)
-            | NodeEnum::CommentStmt(_) => {
+            | NodeEnum::SecLabelStmt(_) => {
                 self.ignore(index, src, kind_of(node_enum).as_str(), None)
             }
 
@@ -690,6 +857,18 @@ impl SchemaBuilder {
         self.model
             .indexes
             .sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+        // 二期对象保持快照语句序（pg_dump 已按依赖排序；"早期函数"判定也依赖它）
+        self.model.views.sort_by_key(|v| v.order);
+        self.model.functions.sort_by_key(|f| f.order);
+        self.model.triggers.sort_by_key(|t| t.order);
+        self.model.policies.sort_by_key(|p| p.order);
+        self.model.comments.sort_by_key(|c| c.order);
+        // 排在第一条 CREATE TABLE 之前的函数：pg_dump 只把被表引用的函数放在建表前
+        for function in &mut self.model.functions {
+            function.before_first_table = self
+                .first_table_order
+                .is_some_and(|first| function.order < first);
+        }
         self.model
     }
 
@@ -745,6 +924,8 @@ impl SchemaBuilder {
             partition_parent: None,
             partition_bound: None,
             inherits: Vec::new(),
+            rls_enabled: false,
+            rls_forced: false,
         };
         let mut pending_sequences = Vec::new();
         let mut pending_constraints = Vec::new();
@@ -1453,8 +1634,10 @@ impl SchemaBuilder {
                 } else {
                     IdentityKind::ByDefault
                 });
-                column.identity_sequence =
-                    Some(objects::effective_identity_sequence(&column.data_type, &options));
+                column.identity_sequence = Some(objects::effective_identity_sequence(
+                    &column.data_type,
+                    &options,
+                ));
                 Ok(())
             }
             At::AtSetIdentity => {
@@ -1513,27 +1696,72 @@ impl SchemaBuilder {
                 column.identity_sequence = None;
                 Ok(())
             }
-            At::AtChangeOwner
-            | At::AtEnableTrig
+            At::AtEnableRowSecurity | At::AtDisableRowSecurity => {
+                let table = self.table_mut(table_qualified)?;
+                table.rls_enabled = cmd.subtype() == At::AtEnableRowSecurity;
+                Ok(())
+            }
+            At::AtForceRowSecurity | At::AtNoForceRowSecurity => {
+                let table = self.table_mut(table_qualified)?;
+                table.rls_forced = cmd.subtype() == At::AtForceRowSecurity;
+                Ok(())
+            }
+            At::AtEnableTrig
             | At::AtEnableAlwaysTrig
             | At::AtEnableReplicaTrig
-            | At::AtDisableTrig
-            | At::AtEnableTrigAll
-            | At::AtDisableTrigAll
+            | At::AtDisableTrig => {
+                let enabled = if cmd.subtype() == At::AtEnableAlwaysTrig {
+                    TriggerEnabled::Always
+                } else if cmd.subtype() == At::AtEnableReplicaTrig {
+                    TriggerEnabled::Replica
+                } else if cmd.subtype() == At::AtDisableTrig {
+                    TriggerEnabled::Disabled
+                } else {
+                    TriggerEnabled::Origin
+                };
+                let name = cmd.name.clone();
+                let trigger = self
+                    .model
+                    .triggers
+                    .iter_mut()
+                    .find(|t| t.table == *table_qualified && t.name.eq_ignore_ascii_case(&name))
+                    .ok_or_else(|| {
+                        SnapshotInvalid::new(format!(
+                            "ALTER TABLE on unknown trigger {name} on {}",
+                            table_qualified.display()
+                        ))
+                    })?;
+                trigger.enabled = enabled;
+                Ok(())
+            }
+            At::AtEnableTrigAll
             | At::AtEnableTrigUser
-            | At::AtDisableTrigUser
+            | At::AtDisableTrigAll
+            | At::AtDisableTrigUser => {
+                let enabled =
+                    if matches!(cmd.subtype(), At::AtDisableTrigAll | At::AtDisableTrigUser) {
+                        TriggerEnabled::Disabled
+                    } else {
+                        TriggerEnabled::Origin
+                    };
+                for trigger in self
+                    .model
+                    .triggers
+                    .iter_mut()
+                    .filter(|t| t.table == *table_qualified)
+                {
+                    trigger.enabled = enabled;
+                }
+                Ok(())
+            }
+            At::AtChangeOwner
             | At::AtEnableRule
             | At::AtEnableAlwaysRule
             | At::AtEnableReplicaRule
             | At::AtDisableRule
             | At::AtClusterOn
             | At::AtDropCluster
-            | At::AtReplicaIdentity
-            // RLS 开关属于二期（策略本身也在 ignored 里）
-            | At::AtEnableRowSecurity
-            | At::AtDisableRowSecurity
-            | At::AtForceRowSecurity
-            | At::AtNoForceRowSecurity => Ok(()),
+            | At::AtReplicaIdentity => Ok(()),
             At::AtSetStatistics
             | At::AtSetStorage
             | At::AtSetOptions

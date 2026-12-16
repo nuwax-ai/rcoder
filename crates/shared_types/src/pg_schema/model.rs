@@ -466,6 +466,12 @@ pub struct PgTable {
     pub partition_parent: Option<QualifiedName>,
     pub partition_bound: Option<PartitionBound>,
     pub inherits: Vec<QualifiedName>,
+    /// `ALTER TABLE … ENABLE ROW LEVEL SECURITY` 已执行。
+    #[serde(default)]
+    pub rls_enabled: bool,
+    /// `ALTER TABLE … FORCE ROW LEVEL SECURITY` 已执行。
+    #[serde(default)]
+    pub rls_forced: bool,
 }
 
 /// 序列（含 serial 展开出的归属序列）。
@@ -525,6 +531,172 @@ pub struct PgExtension {
     pub schema: Option<String>,
 }
 
+/// 触发器启用状态（pg_dump 以 `ALTER TABLE … ENABLE/DISABLE TRIGGER` 表达）。
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerEnabled {
+    /// 正常启用（缺省，不需要额外语句）
+    Origin,
+    /// `ALTER TABLE … DISABLE TRIGGER`
+    Disabled,
+    /// `ALTER TABLE … ENABLE ALWAYS TRIGGER`
+    Always,
+    /// `ALTER TABLE … ENABLE REPLICA TRIGGER`
+    Replica,
+}
+
+/// 视图。`ddl` 是快照里该语句的原文（去掉前导注释），是生成的依据；比较只看规范化后的
+/// `definition`（去掉 `OR REPLACE`、空白折叠）。
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, utoipa::ToSchema,
+)]
+pub struct PgView {
+    pub schema: String,
+    pub name: String,
+    /// 视图体的结构指纹（`AS` 后查询的解析树归一化后的 sha256）：与 pg_dump 的文本
+    /// 形态、空白、写法无关，只有查询结构相同才相等。
+    pub query_fingerprint: String,
+    /// 显式列名列表（`CREATE VIEW v (a, b) AS …`）。
+    pub columns: Vec<String>,
+    /// `WITH (check_option = …)`。
+    pub check_option: Option<String>,
+    /// `WITH (security_barrier = …)`。
+    pub security_barrier: Option<bool>,
+    /// 快照里的语句序号（pg_dump 已按依赖排序，用于创建/删除顺序）。
+    pub order: usize,
+    /// 语句原文（不含前导注释与结尾分号）。
+    pub ddl: String,
+}
+
+/// 函数/存储过程的一个参数。
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, utoipa::ToSchema,
+)]
+pub struct PgFunctionArg {
+    pub name: String,
+    pub data_type: PgType,
+    /// `in` / `out` / `inout` / `variadic` / `table`。
+    pub mode: String,
+    pub default: Option<PgExpr>,
+}
+
+/// 函数或存储过程。身份 = (schema, name, 参数模式与类型列表)，支持重载。
+///
+/// 函数体是原文（`prosrc`）：体本身不解析；`sql_body`（SQL 标准体 `BEGIN ATOMIC`）时
+/// 比较整体语句原文 `ddl`。
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, utoipa::ToSchema,
+)]
+pub struct PgFunction {
+    pub schema: String,
+    pub name: String,
+    pub args: Vec<PgFunctionArg>,
+    /// 存储过程为 None。
+    pub return_type: Option<PgType>,
+    pub language: Option<String>,
+    /// 字符串体（`AS $$…$$`，PG 原样保存的 `prosrc`）；SQL 标准体时为空。
+    pub body: String,
+    /// SQL 标准体（`BEGIN ATOMIC … END`）的解析树结构指纹；字符串体为 None。
+    pub sql_body_fingerprint: Option<String>,
+    pub is_procedure: bool,
+    /// `immutable` / `stable` / `volatile`（缺省）。
+    pub volatility: String,
+    /// `STRICT` / `RETURNS NULL ON NULL INPUT`。
+    pub strict: bool,
+    pub security_definer: bool,
+    /// `safe` / `unsafe` / `restricted`。
+    pub parallel: String,
+    pub leakproof: bool,
+    pub window: bool,
+    /// `SET key = value`（规范化为文本）。
+    pub config: BTreeMap<String, String>,
+    /// 未单独建模的选项原文（`COST`/`ROWS`/`SUPPORT`/`TRANSFORM`…），键为选项名。
+    pub extra_options: BTreeMap<String, String>,
+    /// 快照里的语句序号。
+    pub order: usize,
+    /// 快照里排在第一条 `CREATE TABLE` 之前：pg_dump 只把被表（默认值/生成列/约束）引用的
+    /// 函数放在建表之前，这类函数创建时必须先于建表发出。
+    #[serde(default)]
+    pub before_first_table: bool,
+    /// 语句原文（不含前导注释与结尾分号）。
+    pub ddl: String,
+}
+
+/// 触发器。
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, utoipa::ToSchema,
+)]
+pub struct PgTrigger {
+    pub table: QualifiedName,
+    pub name: String,
+    /// PG `TRIGGER_TYPE_*` 位标志：row=1 / before=2 / insert=4 / delete=8 / update=16 /
+    /// truncate=32 / instead=64。
+    pub kind_bits: i32,
+    /// `UPDATE OF col…` 的列名。
+    pub columns: Vec<String>,
+    pub function: QualifiedName,
+    /// 触发器函数的字符串参数。
+    pub args: Vec<String>,
+    pub when_clause: Option<PgExpr>,
+    pub enabled: TriggerEnabled,
+    pub is_constraint: bool,
+    pub deferrable: bool,
+    pub initially_deferred: bool,
+    /// 快照里的语句序号。
+    pub order: usize,
+    /// 语句原文（不含前导注释与结尾分号）。
+    pub ddl: String,
+}
+
+/// 行级安全策略。
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, utoipa::ToSchema,
+)]
+pub struct PgPolicy {
+    pub table: QualifiedName,
+    pub name: String,
+    /// true = `PERMISSIVE`，false = `RESTRICTIVE`。
+    pub permissive: bool,
+    /// `all` / `select` / `insert` / `update` / `delete`（小写）。
+    pub command: String,
+    /// `TO` 的角色（`public` 原样）。
+    pub roles: Vec<String>,
+    pub using: Option<PgExpr>,
+    pub check: Option<PgExpr>,
+    /// 快照里的语句序号。
+    pub order: usize,
+    /// 语句原文（不含前导注释与结尾分号）。
+    pub ddl: String,
+}
+
+/// 注释（`COMMENT ON …`）。`object_type` 是 `COMMENT ON` 后的对象关键字（大写，如
+/// `TABLE`/`COLUMN`/`VIEW`/`FUNCTION`），`target` 是规范化后的对象路径文本（pg_dump 已限定
+/// schema），二者合起来是身份。
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, utoipa::ToSchema,
+)]
+pub struct PgComment {
+    pub object_type: String,
+    pub target: String,
+    pub text: String,
+    /// 快照里的语句序号。
+    pub order: usize,
+    /// `IS` 之前的部分（`COMMENT ON … `，生成 `IS NULL` 时复用）。
+    pub prefix: String,
+}
+
 /// 快照中被识别但未纳入 diff 的语句（二期对象、非结构语句）。
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, utoipa::ToSchema,
@@ -552,6 +724,21 @@ pub struct SchemaModel {
     pub tables: Vec<PgTable>,
     /// 独立索引（`CREATE INDEX`），按 (schema, name) 排序。
     pub indexes: Vec<PgIndex>,
+    /// 视图，按快照语句序。
+    #[serde(default)]
+    pub views: Vec<PgView>,
+    /// 函数/存储过程，按快照语句序。
+    #[serde(default)]
+    pub functions: Vec<PgFunction>,
+    /// 触发器，按快照语句序。
+    #[serde(default)]
+    pub triggers: Vec<PgTrigger>,
+    /// 行级安全策略，按快照语句序。
+    #[serde(default)]
+    pub policies: Vec<PgPolicy>,
+    /// 注释，按快照语句序。
+    #[serde(default)]
+    pub comments: Vec<PgComment>,
     pub ignored: Vec<IgnoredStatement>,
     pub warnings: Vec<String>,
     pub statement_count: usize,
@@ -568,5 +755,11 @@ impl SchemaModel {
         self.sequences
             .iter()
             .find(|s| s.schema == schema && s.name == name)
+    }
+
+    pub fn view(&self, schema: &str, name: &str) -> Option<&PgView> {
+        self.views
+            .iter()
+            .find(|v| v.schema == schema && v.name == name)
     }
 }

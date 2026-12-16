@@ -220,7 +220,8 @@ pub struct ExecutedStatement {
     pub index: usize,
     pub sql: String,
     /// 对象类型：`schema` / `extension` / `enum` / `domain` / `sequence` / `table` /
-    /// `column` / `constraint` / `index`。
+    /// `column` / `constraint` / `index` / `view` / `function` / `trigger` / `policy` /
+    /// `row_security` / `comment`。
     pub object_kind: ObjectKind,
     pub qualified_name: String,
 }
@@ -232,7 +233,8 @@ pub struct StatementFailure {
     pub index: usize,
     pub sql: String,
     /// 对象类型：`schema` / `extension` / `enum` / `domain` / `sequence` / `table` /
-    /// `column` / `constraint` / `index`。
+    /// `column` / `constraint` / `index` / `view` / `function` / `trigger` / `policy` /
+    /// `row_security` / `comment`。
     pub object_kind: ObjectKind,
     pub qualified_name: String,
     /// psql/PG 错误文本（已去掉命令行回显）。

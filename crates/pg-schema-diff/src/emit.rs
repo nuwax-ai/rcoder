@@ -1,5 +1,7 @@
 //! DDL 文本生成。标识符恒加双引号；表达式用模型里的规范化文本；语句不带结尾分号
-//!（由计划拼装时统一追加）。只生成 emit 自己的产物，从不拼接调用方原文。
+//!（由计划拼装时统一追加）。一期对象只生成 emit 自己的产物；二期对象（视图/函数/触发器/
+//! 策略/注释）的 CREATE 取快照语句原文（函数体、视图定义本来就是原文，解析已校验语法与
+//! 归属），只归一 `CREATE [OR REPLACE]` 前缀，DROP/ALTER 仍由模型生成。
 
 use std::collections::BTreeMap;
 
@@ -807,6 +809,155 @@ pub(crate) fn create_schema(name: &str) -> String {
 
 pub(crate) fn drop_schema(name: &str) -> String {
     format!("DROP SCHEMA {}", pg_quote_ident(name))
+}
+
+// ---------------------------------------------------------------------------
+// 二期对象：视图 / 函数 / 触发器 / 行级安全策略 / 注释
+//
+// CREATE/REPLACE 的 DDL 取快照语句原文（解析已校验语法与归属；函数体、视图定义本来就
+// 是原文），只做 `CREATE [OR REPLACE]` 前缀归一；DROP/ALTER 由模型生成。
+// ---------------------------------------------------------------------------
+
+/// 函数签名文本：`"schema"."name"(in int4, out text)`（身份：参数模式与类型）。
+pub(crate) fn function_signature(function: &PgFunction) -> String {
+    let args = function
+        .args
+        .iter()
+        .map(|arg| {
+            let mode = match arg.mode.as_str() {
+                "out" => "OUT ",
+                "inout" => "INOUT ",
+                "variadic" => "VARIADIC ",
+                // in / table：RETURNS TABLE 的列在解析树里是 table 模式，签名按 OUT 书写
+                "table" => "OUT ",
+                _ => "",
+            };
+            format!("{mode}{}", arg.data_type.display())
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "{}({})",
+        qualified(&function.schema, &function.name),
+        comma_list(args)
+    )
+}
+
+pub(crate) fn view_name(view: &PgView) -> String {
+    qualified(&view.schema, &view.name)
+}
+
+pub(crate) fn create_view(view: &PgView) -> String {
+    view.ddl.clone()
+}
+
+pub(crate) fn replace_view(view: &PgView) -> String {
+    crate::phase2::with_replace(&view.ddl, "VIEW")
+}
+
+pub(crate) fn drop_view(view: &PgView) -> String {
+    format!("DROP VIEW {}", view_name(view))
+}
+
+fn function_kind(function: &PgFunction) -> &'static str {
+    if function.is_procedure {
+        "PROCEDURE"
+    } else {
+        "FUNCTION"
+    }
+}
+
+pub(crate) fn create_function(function: &PgFunction) -> String {
+    function.ddl.clone()
+}
+
+pub(crate) fn replace_function(function: &PgFunction) -> String {
+    crate::phase2::with_replace(&function.ddl, function_kind(function))
+}
+
+pub(crate) fn drop_function(function: &PgFunction) -> String {
+    let kind = if function.is_procedure {
+        "PROCEDURE"
+    } else {
+        "FUNCTION"
+    };
+    format!("DROP {kind} {}", function_signature(function))
+}
+
+pub(crate) fn trigger_name(trigger: &PgTrigger) -> String {
+    format!(
+        "{} on {}",
+        pg_quote_ident(&trigger.name),
+        trigger.table.display()
+    )
+}
+
+pub(crate) fn create_trigger(trigger: &PgTrigger) -> String {
+    trigger.ddl.clone()
+}
+
+pub(crate) fn drop_trigger(trigger: &PgTrigger) -> String {
+    format!(
+        "DROP TRIGGER {} ON {}",
+        pg_quote_ident(&trigger.name),
+        qualified(&trigger.table.schema, &trigger.table.name)
+    )
+}
+
+/// 触发器启用状态（`Origin` 不需要语句）。
+pub(crate) fn set_trigger_enabled(trigger: &PgTrigger) -> Option<String> {
+    let table = qualified(&trigger.table.schema, &trigger.table.name);
+    let name = pg_quote_ident(&trigger.name);
+    let sql = match trigger.enabled {
+        TriggerEnabled::Origin => format!("ALTER TABLE {table} ENABLE TRIGGER {name}"),
+        TriggerEnabled::Always => format!("ALTER TABLE {table} ENABLE ALWAYS TRIGGER {name}"),
+        TriggerEnabled::Replica => format!("ALTER TABLE {table} ENABLE REPLICA TRIGGER {name}"),
+        TriggerEnabled::Disabled => format!("ALTER TABLE {table} DISABLE TRIGGER {name}"),
+    };
+    Some(sql)
+}
+
+pub(crate) fn policy_name(policy: &PgPolicy) -> String {
+    format!(
+        "{} on {}",
+        pg_quote_ident(&policy.name),
+        policy.table.display()
+    )
+}
+
+pub(crate) fn create_policy(policy: &PgPolicy) -> String {
+    policy.ddl.clone()
+}
+
+pub(crate) fn drop_policy(policy: &PgPolicy) -> String {
+    format!(
+        "DROP POLICY {} ON {}",
+        pg_quote_ident(&policy.name),
+        qualified(&policy.table.schema, &policy.table.name)
+    )
+}
+
+pub(crate) fn set_row_security(table: &QualifiedName, enabled: bool) -> String {
+    format!(
+        "ALTER TABLE {} {} ROW LEVEL SECURITY",
+        table.display(),
+        if enabled { "ENABLE" } else { "DISABLE" }
+    )
+}
+
+pub(crate) fn force_row_security(table: &QualifiedName, forced: bool) -> String {
+    format!(
+        "ALTER TABLE {} {} ROW LEVEL SECURITY",
+        table.display(),
+        if forced { "FORCE" } else { "NO FORCE" }
+    )
+}
+
+pub(crate) fn comment(comment: &PgComment) -> String {
+    format!("{} IS {}", comment.prefix, lit(&comment.text))
+}
+
+pub(crate) fn drop_comment(comment: &PgComment) -> String {
+    format!("{} IS NULL", comment.prefix)
 }
 
 #[cfg(test)]

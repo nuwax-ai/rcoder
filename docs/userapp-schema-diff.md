@@ -24,11 +24,24 @@
 
 ## 执行计划
 
-`changes` 按执行顺序排列，每条带 `object_kind`、`qualified_name`、`change`（create/alter/drop）、`risk`（safe/risky/destructive）、`transactional`、`sql`。顺序遵循依赖：扩展 → schema → 枚举追加 → 域 → 删外键 → 删索引 → 删其它约束 → 删表 → 删列 → 建序列 → 建表（分区父表先于子表）→ 列变更 → 加约束 → 建索引 → 加外键 → 序列归属/选项 → 删序列 → 删域/枚举/扩展 → 删 schema。
+`changes` 按执行顺序排列，每条带 `object_kind`、`qualified_name`、`change`（create/alter/drop）、`risk`（safe/risky/destructive）、`transactional`、`sql`。顺序遵循依赖：扩展 → schema → 枚举追加 → 域 → 删注释 → 删触发器 → 删策略 → 关 RLS → 删视图（反依赖序）→ 删函数（反依赖序）→ 删外键 → 删索引 → 删其它约束 → 删表 → 删列 → 建序列 → 早期函数（快照里排在建表之前、被表默认值/生成列引用）→ 建表（分区父表先于子表）→ 列变更 → 加约束 → 建索引 → 加外键 → 建视图 → 建函数 → 建触发器 → 开 RLS → 建策略 → 注释 → 序列归属/选项 → 删序列 → 删域/枚举/扩展 → 删 schema。
 
 - **破坏性语句（DROP 表/列/索引/约束/类型）照常生成并执行**，以 `risk=destructive` 标出；调用方应先审阅 diff 结果。
 - PG 无法原地完成的差异（枚举标签删除/重排、分区键变更、给已有列加生成表达式）列为 `manual_reason`，不生成 SQL，核对结果 `converged=false`。
 - `options.index_concurrently=true` 时 `CREATE/DROP INDEX` 加 `CONCURRENTLY`，放到 `concurrent_sql` 单独逐条执行。
+
+### 视图 / 函数 / 触发器 / 行级安全 / 注释
+
+| 对象 | 身份 | 变化 → 语句 | 风险 |
+|---|---|---|---|
+| 视图 | schema + name | 定义（按查询结构指纹比较，与 pg_dump 文本形态/空白无关）变化 → `CREATE OR REPLACE VIEW`；缺失/多余 → 建/删 | 变更 risky，删除 destructive |
+| 函数 / 存储过程 | schema + name + 参数（模式, 类型）序列，支持重载 | 体或属性变化 → `CREATE OR REPLACE`；返回类型变化 → DROP 后重建；`COST`/`ROWS` 不参与比较 | 变更 risky，返回类型变化的 DROP 与删除为 destructive |
+| 触发器 | 表 + name | 定义变化 → DROP + CREATE；仅启用状态变化 → `ALTER TABLE … ENABLE/DISABLE/ENABLE ALWAYS|REPLICA TRIGGER` | 定义重建 risky |
+| 行级安全 | 表 | `ALTER TABLE … ENABLE/DISABLE/FORCE/NO FORCE ROW LEVEL SECURITY` | 开启/关闭 risky，FORCE 开启 risky |
+| 策略 | 表 + name | 定义变化 → DROP + CREATE；缺失/多余 → 建/删 | 删除/重建 risky |
+| 注释 | 对象关键字 + 限定名 | 文本变化或缺失 → `COMMENT ON … IS '…'`；多余 → `COMMENT ON … IS NULL` | safe |
+
+视图、函数、触发器、策略的 `CREATE` 取快照里的语句原文（函数体、视图定义本来就是原文，解析已校验语法与归属）。视图体用查询结构指纹比较，手写快照与 pg_dump 形态的差异不会误报。`CONCURRENTLY` 索引上的注释排到索引建好之后执行。
 
 ## apply 的结果语义
 
@@ -73,7 +86,8 @@
 
 ## 已知限制
 
-- 注释（`COMMENT ON ...`）、视图/物化视图/函数/触发器/RLS 策略/权限/属主属于二期范围：快照里能正常解析并进入 `ignored`，不参与对比、也不生成语句（改注释不会产生差异，apply 后也不会同步注释）。
+- 物化视图（schema-only 导出为 `WITH NO DATA`，重建会清空数据）、权限/属主/安全标签（角色是集群级对象，dev/prod 不同）、规则、组合/范围类型、操作符/转换/操作符类、文本搜索对象、FDW、发布/订阅、事件触发器不参与对比：快照里能正常解析并进入 `ignored`，不生成语句。函数 `COST`/`ROWS`、视图属主与权限同样不比较。
+- 视图定义变化只能 `CREATE OR REPLACE`（列名/类型/顺序不变，可在末尾加列）；不满足时 PG 拒绝并整组回滚，需要先 DROP（从 dev 删除再重建后重新对齐）。函数返回类型变化是 DROP + CREATE：依赖它的视图/触发器要先处理，PG 报错即整组回滚。
 - identity 列隐式序列的选项（`START WITH/INCREMENT BY/MINVALUE/MAXVALUE/CACHE/CYCLE`）参与对比与对齐；但序列**名字**不追踪（PG 默认命名 `<表>_<列>_seq`，显式改名不会被还原）。
 - `ALTER TABLE ... ALTER COLUMN TYPE` 不生成 `USING`，加 `NOT NULL` 不走 `NOT VALID` 分步：大表可能锁久或因存量数据失败，失败即回滚并如实返回。
 - 同一事务内既 `ALTER TYPE ... ADD VALUE` 又使用新标签（如新 CHECK 里引用）会被 PG 拒绝（"unsafe use of new value"），整份计划回滚；需要分两次对齐。

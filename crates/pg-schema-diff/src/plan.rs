@@ -64,6 +64,107 @@ pub fn build_plan(current: &SchemaModel, target: &SchemaModel, options: DiffOpti
         }
     }
 
+    // 3b. 二期对象的删除（它们依赖表/视图/函数，先于被依赖对象删除）：
+    //     注释 → 触发器 → 策略 → 关 RLS → 视图（current 反序）→ 函数（current 反序）
+    for comment in &buckets.comments_drop {
+        transactional.push(step(
+            ObjectKind::Comment,
+            &comment.target,
+            ChangeKind::Drop,
+            "drop comment",
+            Risk::Safe,
+            emit::drop_comment(comment),
+            true,
+        ));
+    }
+    for trigger in buckets.triggers_drop.iter().rev() {
+        transactional.push(step(
+            ObjectKind::Trigger,
+            &emit::trigger_name(trigger),
+            ChangeKind::Drop,
+            "drop trigger",
+            Risk::Risky,
+            emit::drop_trigger(trigger),
+            true,
+        ));
+    }
+    for policy in buckets.policies_drop.iter().rev() {
+        transactional.push(step(
+            ObjectKind::Policy,
+            &emit::policy_name(policy),
+            ChangeKind::Drop,
+            "drop policy",
+            Risk::Risky,
+            emit::drop_policy(policy),
+            true,
+        ));
+    }
+    for (table, enabled, forced) in &buckets.rls_changes {
+        // 先关后开：关闭放在删除阶段，开启放在创建阶段（策略建好之后）；新建的表没有
+        // 当前状态，只有开启
+        let (was_enabled, was_forced) = current
+            .table(&table.schema, &table.name)
+            .map(|existing| (existing.rls_enabled, existing.rls_forced))
+            .unwrap_or((false, false));
+        {
+            if was_forced && !forced {
+                transactional.push(step(
+                    ObjectKind::RowSecurity,
+                    &table.display(),
+                    ChangeKind::Alter,
+                    "no force row level security",
+                    Risk::Safe,
+                    emit::force_row_security(table, false),
+                    true,
+                ));
+            }
+            if was_enabled && !enabled {
+                transactional.push(step(
+                    ObjectKind::RowSecurity,
+                    &table.display(),
+                    ChangeKind::Alter,
+                    "disable row level security",
+                    Risk::Risky,
+                    emit::set_row_security(table, false),
+                    true,
+                ));
+            }
+        }
+    }
+    for view in buckets.views_drop.iter().rev() {
+        transactional.push(step(
+            ObjectKind::View,
+            &emit::view_name(view),
+            ChangeKind::Drop,
+            "drop view",
+            Risk::Destructive,
+            emit::drop_view(view),
+            true,
+        ));
+    }
+    for (existing, _) in buckets.functions_replace.iter().rev() {
+        transactional.push(step(
+            ObjectKind::Function,
+            &emit::function_signature(existing),
+            ChangeKind::Drop,
+            "drop function (return type changed)",
+            Risk::Destructive,
+            emit::drop_function(existing),
+            true,
+        ));
+    }
+    for function in buckets.functions_drop.iter().rev() {
+        transactional.push(step(
+            ObjectKind::Function,
+            &emit::function_signature(function),
+            ChangeKind::Drop,
+            "drop function",
+            Risk::Destructive,
+            emit::drop_function(function),
+            true,
+        ));
+    }
+
     // 4. 删 FK → 5. 删索引 → 6. 删其它约束 → 7. 删表 → 8. 删列
     for (table, constraint) in &buckets.fk_drops {
         transactional.push(drop_constraint_step(table, constraint, "drop foreign key"));
@@ -136,6 +237,22 @@ pub fn build_plan(current: &SchemaModel, target: &SchemaModel, options: DiffOpti
             "create sequence",
             Risk::Safe,
             emit::create_sequence(seq),
+            true,
+        ));
+    }
+    // 10a. 早期函数：快照里排在第一条 CREATE TABLE 之前（表默认值/生成列会引用它们）
+    for function in buckets
+        .functions_create
+        .iter()
+        .filter(|f| f.before_first_table)
+    {
+        transactional.push(step(
+            ObjectKind::Function,
+            &emit::function_signature(function),
+            ChangeKind::Create,
+            "create function",
+            Risk::Safe,
+            emit::create_function(function),
             true,
         ));
     }
@@ -213,6 +330,190 @@ pub fn build_plan(current: &SchemaModel, target: &SchemaModel, options: DiffOpti
     }
     for (table, constraint) in &buckets.fk_adds {
         transactional.push(add_constraint_step(table, constraint));
+    }
+
+    // 15b. 二期对象的创建：视图（target 快照序）→ 函数（非早期，target 序）→ 触发器 →
+    //      开 RLS → 策略 → 注释。视图/函数的 target 序即 pg_dump 的依赖序。
+    let mut views: Vec<(usize, bool, &PgView)> = buckets
+        .views_create
+        .iter()
+        .map(|v| (v.order, false, v))
+        .chain(buckets.views_alter.iter().map(|v| (v.order, true, v)))
+        .collect();
+    views.sort_by_key(|(order, _, _)| *order);
+    for (_, alter, view) in views {
+        transactional.push(step(
+            ObjectKind::View,
+            &emit::view_name(view),
+            if alter {
+                ChangeKind::Alter
+            } else {
+                ChangeKind::Create
+            },
+            if alter { "replace view" } else { "create view" },
+            if alter { Risk::Risky } else { Risk::Safe },
+            if alter {
+                emit::replace_view(view)
+            } else {
+                emit::create_view(view)
+            },
+            true,
+        ));
+    }
+    let mut functions: Vec<(usize, &PgFunction, bool)> = buckets
+        .functions_create
+        .iter()
+        .filter(|f| !f.before_first_table)
+        .map(|f| (f.order, f, false))
+        .chain(buckets.functions_alter.iter().map(|f| (f.order, f, true)))
+        .chain(
+            buckets
+                .functions_replace
+                .iter()
+                .map(|(_, target)| (target.order, target, false)),
+        )
+        .collect();
+    functions.sort_by_key(|(order, _, _)| *order);
+    for (_, function, alter) in functions {
+        transactional.push(step(
+            ObjectKind::Function,
+            &emit::function_signature(function),
+            if alter {
+                ChangeKind::Alter
+            } else {
+                ChangeKind::Create
+            },
+            if alter {
+                "replace function"
+            } else {
+                "create function"
+            },
+            if alter { Risk::Risky } else { Risk::Safe },
+            if alter {
+                emit::replace_function(function)
+            } else {
+                emit::create_function(function)
+            },
+            true,
+        ));
+    }
+    let mut triggers: Vec<(usize, bool, &PgTrigger)> = buckets
+        .triggers_create
+        .iter()
+        .map(|t| (t.order, false, t))
+        .chain(buckets.triggers_enable.iter().map(|t| (t.order, true, t)))
+        .collect();
+    triggers.sort_by_key(|(order, _, _)| *order);
+    for (_, enable_only, trigger) in triggers {
+        if !enable_only {
+            transactional.push(step(
+                ObjectKind::Trigger,
+                &emit::trigger_name(trigger),
+                ChangeKind::Create,
+                "create trigger",
+                Risk::Safe,
+                emit::create_trigger(trigger),
+                true,
+            ));
+        }
+        // Origin 是缺省：刚建好的触发器不需要再 ENABLE；仅启用状态变化的（含重新启用）必须发
+        if (enable_only || trigger.enabled != TriggerEnabled::Origin)
+            && let Some(sql) = emit::set_trigger_enabled(trigger)
+        {
+            transactional.push(step(
+                ObjectKind::Trigger,
+                &emit::trigger_name(trigger),
+                ChangeKind::Alter,
+                &format!("set trigger enabled = {:?}", trigger.enabled),
+                Risk::Risky,
+                sql,
+                true,
+            ));
+        }
+    }
+    for (table, enabled, forced) in &buckets.rls_changes {
+        let (was_enabled, was_forced) = current
+            .table(&table.schema, &table.name)
+            .map(|existing| (existing.rls_enabled, existing.rls_forced))
+            .unwrap_or((false, false));
+        {
+            if !was_enabled && *enabled {
+                transactional.push(step(
+                    ObjectKind::RowSecurity,
+                    &table.display(),
+                    ChangeKind::Alter,
+                    "enable row level security",
+                    Risk::Risky,
+                    emit::set_row_security(table, true),
+                    true,
+                ));
+            }
+            if !was_forced && *forced {
+                transactional.push(step(
+                    ObjectKind::RowSecurity,
+                    &table.display(),
+                    ChangeKind::Alter,
+                    "force row level security",
+                    Risk::Risky,
+                    emit::force_row_security(table, true),
+                    true,
+                ));
+            }
+        }
+    }
+    for policy in &buckets.policies_create {
+        transactional.push(step(
+            ObjectKind::Policy,
+            &emit::policy_name(policy),
+            ChangeKind::Create,
+            "create policy",
+            Risk::Safe,
+            emit::create_policy(policy),
+            true,
+        ));
+    }
+    // 索引可能走 CONCURRENTLY（事务外、晚于事务组执行）：这类索引的注释要排到它建好之后，
+    // 否则事务组里 `COMMENT ON INDEX` 会因索引尚不存在而整组回滚。
+    // 比较对象名的最后一段（手写快照可能不限定 schema，pg_dump 总是限定）
+    // target 形如 `INDEX public.t_a_idx`：去掉对象关键字后取最后一段
+    let index_name_of = |text: &str| -> String {
+        text.split_once(' ')
+            .map(|(_, rest)| rest)
+            .unwrap_or(text)
+            .replace('"', "")
+            .to_lowercase()
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    let concurrent_index_names: Vec<String> = if options.index_concurrently {
+        buckets
+            .index_creates
+            .iter()
+            .map(|index| index.name.to_lowercase())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for comment in &buckets.comments_create {
+        let after_concurrent_index = comment.object_type == "INDEX"
+            && concurrent_index_names.contains(&index_name_of(&comment.target));
+        let change = step(
+            ObjectKind::Comment,
+            &comment.target,
+            ChangeKind::Alter,
+            "set comment",
+            Risk::Safe,
+            emit::comment(comment),
+            !after_concurrent_index,
+        );
+        if after_concurrent_index {
+            concurrent.push(change);
+        } else {
+            transactional.push(change);
+        }
     }
 
     // 16. 序列归属与选项 → 18. 删序列（域已在建表前创建）

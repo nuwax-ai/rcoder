@@ -29,6 +29,18 @@ pub enum ObjectKind {
     Column,
     Constraint,
     Index,
+    /// 视图
+    View,
+    /// 函数 / 存储过程
+    Function,
+    /// 触发器
+    Trigger,
+    /// 行级安全策略
+    Policy,
+    /// 行级安全开关（`ENABLE/DISABLE/FORCE ROW LEVEL SECURITY`）
+    RowSecurity,
+    /// 注释（`COMMENT ON`）
+    Comment,
 }
 
 #[derive(
@@ -77,7 +89,8 @@ pub enum Risk {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SchemaChange {
     /// 对象类型：`schema` / `extension` / `enum` / `domain` / `sequence` / `table` /
-    /// `column` / `constraint` / `index`。
+    /// `column` / `constraint` / `index` / `view` / `function` / `trigger` / `policy` /
+    /// `row_security` / `comment`
     pub object_kind: ObjectKind,
     /// 恒加引号的展示名 `"public"."orders"`。
     pub qualified_name: String,

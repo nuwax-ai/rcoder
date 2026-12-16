@@ -240,7 +240,12 @@ fn random_schema() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    format!("schema_diff_{nanos:x}")
+    // nextest 每个用例独立进程：macOS 的系统时钟只有微秒精度，并行用例可能拿到同一纳秒值，
+    // 带上进程号与用例内序号保证唯一
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("schema_diff_{nanos:x}_{}_{}", std::process::id(), sequence)
 }
 
 #[test]
@@ -462,4 +467,185 @@ fn kitchen_sink_pg_dump_parses_and_converges_to_target() {
         remaining_b.transactional_sql
     );
     drop(guard);
+}
+
+/// 二期对象的 current：只有表（函数/视图/触发器/RLS/策略/注释都还没有）。
+const PHASE2_CURRENT: &str = r#"
+CREATE FUNCTION public.default_price() RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT 100 $$;
+CREATE TABLE public.orders (
+    id integer PRIMARY KEY,
+    price integer DEFAULT public.default_price(),
+    note text,
+    user_id integer
+);
+CREATE FUNCTION public.fn_touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+"#;
+
+/// 二期对象的 target：在 current 之上增加函数重载、视图链、触发器（含禁用）、RLS、策略、注释。
+const PHASE2_TARGET: &str = r#"
+CREATE FUNCTION public.default_price() RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT 100 $$;
+CREATE TABLE public.orders (
+    id integer PRIMARY KEY,
+    price integer DEFAULT public.default_price(),
+    note text,
+    user_id integer
+);
+CREATE FUNCTION public.fn_touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE FUNCTION public.total(order_id integer) RETURNS integer LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN 0; END $$;
+CREATE FUNCTION public.total(order_id integer, tax numeric) RETURNS numeric LANGUAGE sql AS $$ SELECT 0::numeric $$;
+CREATE VIEW public.v_prices AS SELECT id, price FROM public.orders;
+CREATE VIEW public.v_summary AS SELECT count(*) AS n FROM public.v_prices;
+CREATE TRIGGER tr_orders_audit AFTER INSERT ON public.orders FOR EACH ROW WHEN (NEW.price > 0) EXECUTE FUNCTION public.fn_touch();
+CREATE TRIGGER tr_orders_disabled BEFORE UPDATE ON public.orders FOR EACH ROW EXECUTE FUNCTION public.fn_touch();
+ALTER TABLE public.orders DISABLE TRIGGER tr_orders_disabled;
+ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_orders_select ON public.orders FOR SELECT USING (user_id > 0);
+COMMENT ON TABLE public.orders IS '订单 (orders) -- note';
+COMMENT ON COLUMN public.orders.price IS 'price ''quoted''';
+COMMENT ON VIEW public.v_prices IS 'prices';
+COMMENT ON FUNCTION public.total(integer) IS 'total';
+COMMENT ON INDEX public.orders_pkey IS 'pk (index)';
+"#;
+
+/// 二期对象在真实 PG 上收敛：target 取"按 target 真实建出来的另一个 schema 的 pg_dump"
+/// （两侧都是 pg_dump 形态，与线上 dev/prod 快照一致），应用计划后重新导出必须零差异；
+/// 再反向对齐回初始结构（含 DROP），同样收敛。
+#[test]
+#[ignore = "requires isolated RCODER_PG_TEST_DSN plus psql/pg_dump clients"]
+fn phase2_objects_converge_against_pg_dumped_target_and_reverse() {
+    use shared_types::pg_schema::plan::ObjectKind;
+    let Some(clients) = Clients::from_env() else {
+        eprintln!("RCODER_PG_TEST_DSN not set; skipping");
+        return;
+    };
+    let schema_a = random_schema();
+    let schema_b = random_schema();
+    let guard = SchemasGuard {
+        clients: &clients,
+        schemas: vec![schema_a.clone(), schema_b.clone()],
+    };
+    let rewrite = |sql: &str, schema: &str| {
+        format!(
+            "CREATE SCHEMA {schema};\n{}",
+            sql.replace("public.", &format!("{schema}."))
+        )
+    };
+    clients
+        .psql(
+            &["-v", "ON_ERROR_STOP=1", "-1", "-f", "-"],
+            &rewrite(PHASE2_CURRENT, &schema_a),
+        )
+        .unwrap();
+    clients
+        .psql(
+            &["-v", "ON_ERROR_STOP=1", "-1", "-f", "-"],
+            &rewrite(PHASE2_TARGET, &schema_b),
+        )
+        .unwrap();
+    // 把 schema B 的导出改写到 schema A 的名字空间：计划的 DDL 文本要落在 A 上
+    let dump_a = clients.pg_dump_schema(&schema_a).unwrap();
+    let dump_b = clients
+        .pg_dump_schema(&schema_b)
+        .unwrap()
+        .replace(
+            &format!("CREATE SCHEMA {schema_b};"),
+            &format!("CREATE SCHEMA {schema_a};"),
+        )
+        .replace(&format!("{schema_b}."), &format!("{schema_a}."));
+    let current_model = parse_snapshot(&dump_a).unwrap();
+    let target_model = parse_snapshot(&dump_b).unwrap();
+    let plan = build_plan(&current_model, &target_model, DiffOptions::default());
+    assert!(
+        plan.changes.iter().all(|c| c.manual_reason.is_none()),
+        "unexpected manual items: {:#?}",
+        plan.changes
+    );
+    for kind in [
+        ObjectKind::View,
+        ObjectKind::Function,
+        ObjectKind::Trigger,
+        ObjectKind::Policy,
+        ObjectKind::RowSecurity,
+        ObjectKind::Comment,
+    ] {
+        assert!(
+            plan.changes.iter().any(|c| c.object_kind == kind),
+            "missing {kind:?}: {:#?}",
+            plan.changes
+        );
+    }
+    assert!(
+        !plan.changes.iter().any(|c| c.destructive),
+        "additive plan must not be destructive: {:#?}",
+        plan.changes
+    );
+    eprintln!("forward plan:\n{}", plan.transactional_sql);
+    apply_plan(&clients, &plan);
+
+    let after_sql = clients.pg_dump_schema(&schema_a).unwrap();
+    eprintln!("after:\n{after_sql}");
+    let after_model = parse_snapshot(&after_sql).unwrap();
+    let remaining = build_plan(&after_model, &target_model, DiffOptions::default());
+    assert!(
+        remaining.is_empty(),
+        "database did not converge to target: {:#?}\n--- remaining sql ---\n{}",
+        remaining.changes,
+        remaining.transactional_sql
+    );
+
+    // 反向：回到初始结构（删视图链/函数/触发器/策略/RLS/注释）
+    let reverse = build_plan(&after_model, &current_model, DiffOptions::default());
+    assert!(
+        reverse.changes.iter().all(|c| c.manual_reason.is_none()),
+        "unexpected manual items: {:#?}",
+        reverse.changes
+    );
+    // 两条视图链 + 两个 total 函数是破坏性删除；触发器/策略重建为 risky，注释删除为 safe
+    assert_eq!(
+        (
+            reverse.summary.destructive,
+            reverse.summary.drop.get("View"),
+            reverse.summary.drop.get("Function"),
+            reverse.summary.drop.get("Trigger"),
+            reverse.summary.drop.get("Policy"),
+            reverse.summary.drop.get("Comment"),
+        ),
+        (4, Some(&2), Some(&2), Some(&2), Some(&1), Some(&5)),
+        "{:#?}",
+        reverse.summary
+    );
+    eprintln!("reverse plan:\n{}", reverse.transactional_sql);
+    apply_plan(&clients, &reverse);
+    let restored_sql = clients.pg_dump_schema(&schema_a).unwrap();
+    let restored = parse_snapshot(&restored_sql).unwrap();
+    let remaining = build_plan(&restored, &current_model, DiffOptions::default());
+    assert!(
+        remaining.is_empty(),
+        "database did not converge back: {:#?}\n--- remaining sql ---\n{}",
+        remaining.changes,
+        remaining.transactional_sql
+    );
+    drop(guard);
+}
+
+fn apply_plan(clients: &Clients, plan: &shared_types::pg_schema::plan::SchemaPlan) {
+    clients
+        .psql(
+            &["-v", "ON_ERROR_STOP=1", "-1", "-f", "-"],
+            &plan.transactional_sql,
+        )
+        .unwrap();
+    for statement in plan.changes.iter().filter(|c| !c.transactional) {
+        clients
+            .psql(
+                &[
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-c",
+                    statement.sql.as_deref().unwrap_or(""),
+                ],
+                "",
+            )
+            .unwrap();
+    }
 }

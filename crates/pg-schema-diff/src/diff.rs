@@ -99,6 +99,26 @@ pub(crate) struct DiffBuckets {
     pub column_drops: Vec<(QualifiedName, String)>,
     pub column_changes: Vec<(QualifiedName, Vec<ColumnChange>)>,
     pub manual: Vec<ManualItem>,
+    // ---- 二期对象 ----
+    pub views_create: Vec<PgView>,
+    pub views_alter: Vec<PgView>,
+    pub views_drop: Vec<PgView>,
+    pub functions_create: Vec<PgFunction>,
+    /// 同签名、仅体/属性变化：`CREATE OR REPLACE`。
+    pub functions_alter: Vec<PgFunction>,
+    /// 同签名但返回类型变化：必须 DROP + CREATE（按 current, target）。
+    pub functions_replace: Vec<(PgFunction, PgFunction)>,
+    pub functions_drop: Vec<PgFunction>,
+    /// 触发器定义变化 = DROP + CREATE；仅启用状态变化走 `triggers_enable`。
+    pub triggers_drop: Vec<PgTrigger>,
+    pub triggers_create: Vec<PgTrigger>,
+    pub triggers_enable: Vec<PgTrigger>,
+    pub policies_drop: Vec<PgPolicy>,
+    pub policies_create: Vec<PgPolicy>,
+    /// (table, 目标 enabled, 目标 forced)——两库都存在且 RLS 开关不同的表。
+    pub rls_changes: Vec<(QualifiedName, bool, bool)>,
+    pub comments_drop: Vec<PgComment>,
+    pub comments_create: Vec<PgComment>,
 }
 
 fn table_qualified(table: &PgTable) -> QualifiedName {
@@ -119,7 +139,228 @@ pub(crate) fn diff(
     diff_domains(current, target, &mut out);
     diff_sequences(current, target, &mut out);
     diff_tables(current, target, &mut out);
+    diff_views(current, target, &mut out);
+    diff_functions(current, target, &mut out);
+    diff_triggers(current, target, &mut out);
+    diff_rls(current, target, &mut out);
+    diff_policies(current, target, &mut out);
+    diff_comments(current, target, &mut out);
     out
+}
+
+// ---------------------------------------------------------------------------
+// 二期对象：视图 / 函数 / 触发器 / 行级安全 / 策略 / 注释
+// ---------------------------------------------------------------------------
+
+fn diff_views(current: &SchemaModel, target: &SchemaModel, out: &mut DiffBuckets) {
+    for view in &target.views {
+        match current.view(&view.schema, &view.name) {
+            None => out.views_create.push(view.clone()),
+            Some(existing)
+                if existing.query_fingerprint != view.query_fingerprint
+                    || existing.columns != view.columns
+                    || existing.check_option != view.check_option
+                    || existing.security_barrier != view.security_barrier =>
+            {
+                out.views_alter.push(view.clone())
+            }
+            Some(_) => {}
+        }
+    }
+    for view in &current.views {
+        if target.view(&view.schema, &view.name).is_none() {
+            out.views_drop.push(view.clone());
+        }
+    }
+}
+
+/// 函数身份：schema + name + 参数（模式, 类型）序列；参数名不属于身份（`CREATE OR REPLACE`
+/// 可改参数名），返回类型也不属于身份但改它必须 DROP + CREATE。
+type FunctionIdentity = (String, String, Vec<(String, PgType)>);
+
+fn function_identity(function: &PgFunction) -> FunctionIdentity {
+    (
+        function.schema.clone(),
+        function.name.clone(),
+        function
+            .args
+            .iter()
+            .map(|a| (a.mode.clone(), a.data_type.clone()))
+            .collect(),
+    )
+}
+
+/// 同身份的两个函数是否定义一致。SQL 标准体比较解析树指纹；字符串体比较原文与属性。
+/// `COST`/`ROWS` 不参与比较（pg_dump 总是显式输出，手写常省略，且不影响语义）。
+fn same_function(current: &PgFunction, target: &PgFunction) -> bool {
+    if current.is_procedure != target.is_procedure
+        || current.sql_body_fingerprint != target.sql_body_fingerprint
+        || current.return_type != target.return_type
+        || current.language != target.language
+        || current.volatility != target.volatility
+        || current.strict != target.strict
+        || current.security_definer != target.security_definer
+        || current.parallel != target.parallel
+        || current.leakproof != target.leakproof
+        || current.window != target.window
+        || current.config != target.config
+        || strip_cost(&current.extra_options) != strip_cost(&target.extra_options)
+        || current.args.len() != target.args.len()
+    {
+        return false;
+    }
+    current.body == target.body
+        && current
+            .args
+            .iter()
+            .zip(&target.args)
+            .all(|(a, b)| a.name == b.name && a.default == b.default)
+}
+
+fn strip_cost(options: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    options
+        .iter()
+        .filter(|(key, _)| key.as_str() != "cost" && key.as_str() != "rows")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn diff_functions(current: &SchemaModel, target: &SchemaModel, out: &mut DiffBuckets) {
+    for function in &target.functions {
+        let existing = current
+            .functions
+            .iter()
+            .find(|f| function_identity(f) == function_identity(function));
+        match existing {
+            None => out.functions_create.push(function.clone()),
+            Some(existing) if same_function(existing, function) => {}
+            Some(existing) if existing.return_type != function.return_type => {
+                // 返回类型不能 CREATE OR REPLACE：DROP 后按目标重建
+                out.functions_replace
+                    .push((existing.clone(), function.clone()));
+            }
+            Some(_) => out.functions_alter.push(function.clone()),
+        }
+    }
+    for function in &current.functions {
+        let still_exists = target
+            .functions
+            .iter()
+            .any(|f| function_identity(f) == function_identity(function));
+        if !still_exists {
+            out.functions_drop.push(function.clone());
+        }
+    }
+}
+
+fn same_trigger(current: &PgTrigger, target: &PgTrigger) -> bool {
+    current.kind_bits == target.kind_bits
+        && current.columns == target.columns
+        && current.function == target.function
+        && current.args == target.args
+        && current.when_clause == target.when_clause
+        && current.is_constraint == target.is_constraint
+        && current.deferrable == target.deferrable
+        && current.initially_deferred == target.initially_deferred
+}
+
+fn diff_triggers(current: &SchemaModel, target: &SchemaModel, out: &mut DiffBuckets) {
+    for trigger in &target.triggers {
+        let existing = current
+            .triggers
+            .iter()
+            .find(|t| t.table == trigger.table && t.name.eq_ignore_ascii_case(&trigger.name));
+        match existing {
+            None => out.triggers_create.push(trigger.clone()),
+            Some(existing) if same_trigger(existing, trigger) => {
+                if existing.enabled != trigger.enabled {
+                    out.triggers_enable.push(trigger.clone());
+                }
+            }
+            Some(existing) => {
+                out.triggers_drop.push(existing.clone());
+                out.triggers_create.push(trigger.clone());
+            }
+        }
+    }
+    for trigger in &current.triggers {
+        let still_exists = target
+            .triggers
+            .iter()
+            .any(|t| t.table == trigger.table && t.name.eq_ignore_ascii_case(&trigger.name));
+        if !still_exists {
+            out.triggers_drop.push(trigger.clone());
+        }
+    }
+}
+
+fn diff_rls(current: &SchemaModel, target: &SchemaModel, out: &mut DiffBuckets) {
+    for table in &target.tables {
+        // 新建的表没有"当前状态"：开关按目标补发（CREATE TABLE 不带 RLS 子句）
+        let (was_enabled, was_forced) = current
+            .table(&table.schema, &table.name)
+            .map(|existing| (existing.rls_enabled, existing.rls_forced))
+            .unwrap_or((false, false));
+        if was_enabled != table.rls_enabled || was_forced != table.rls_forced {
+            out.rls_changes.push((
+                QualifiedName::new(&table.schema, &table.name),
+                table.rls_enabled,
+                table.rls_forced,
+            ));
+        }
+    }
+}
+
+fn same_policy(current: &PgPolicy, target: &PgPolicy) -> bool {
+    current.permissive == target.permissive
+        && current.command == target.command
+        && current.roles == target.roles
+        && current.using == target.using
+        && current.check == target.check
+}
+
+fn diff_policies(current: &SchemaModel, target: &SchemaModel, out: &mut DiffBuckets) {
+    for policy in &target.policies {
+        let existing = current
+            .policies
+            .iter()
+            .find(|p| p.table == policy.table && p.name.eq_ignore_ascii_case(&policy.name));
+        match existing {
+            None => out.policies_create.push(policy.clone()),
+            Some(existing) if same_policy(existing, policy) => {}
+            Some(existing) => {
+                out.policies_drop.push(existing.clone());
+                out.policies_create.push(policy.clone());
+            }
+        }
+    }
+    for policy in &current.policies {
+        let still_exists = target
+            .policies
+            .iter()
+            .any(|p| p.table == policy.table && p.name.eq_ignore_ascii_case(&policy.name));
+        if !still_exists {
+            out.policies_drop.push(policy.clone());
+        }
+    }
+}
+
+fn diff_comments(current: &SchemaModel, target: &SchemaModel, out: &mut DiffBuckets) {
+    let key = |c: &PgComment| (c.object_type.clone(), c.target.clone());
+    for comment in &target.comments {
+        match current.comments.iter().find(|c| key(c) == key(comment)) {
+            None => out.comments_create.push(comment.clone()),
+            Some(existing) if existing.text != comment.text => {
+                out.comments_create.push(comment.clone())
+            }
+            Some(_) => {}
+        }
+    }
+    for comment in &current.comments {
+        if !target.comments.iter().any(|c| key(c) == key(comment)) {
+            out.comments_drop.push(comment.clone());
+        }
+    }
 }
 
 fn diff_schemas(current: &SchemaModel, target: &SchemaModel, out: &mut DiffBuckets) {

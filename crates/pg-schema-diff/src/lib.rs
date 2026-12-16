@@ -15,6 +15,7 @@ pub mod emit;
 pub mod expr;
 pub mod names;
 pub mod objects;
+pub mod phase2;
 pub mod plan;
 pub mod preprocess;
 pub mod replay;

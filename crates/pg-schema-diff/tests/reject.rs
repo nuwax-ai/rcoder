@@ -78,18 +78,18 @@ fn unknown_statement_types_are_rejected_not_ignored() {
 }
 
 #[test]
-fn unsupported_objects_are_listed_as_ignored() {
+fn views_functions_comments_are_modeled_and_matviews_grants_stay_ignored() {
     let model = parse_snapshot(
-        "CREATE TABLE public.t (a int);\nCREATE VIEW public.v AS SELECT a FROM public.t;\nCREATE FUNCTION public.f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;\nCOMMENT ON TABLE public.t IS 'x';\n",
+        "CREATE TABLE public.t (a int);\nCREATE VIEW public.v AS SELECT a FROM public.t;\nCREATE FUNCTION public.f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;\nCOMMENT ON TABLE public.t IS 'x';\nCREATE MATERIALIZED VIEW public.mv AS SELECT a FROM public.t WITH NO DATA;\nGRANT SELECT ON public.t TO PUBLIC;\n",
     )
     .unwrap();
     let kinds: Vec<&str> = model.ignored.iter().map(|i| i.kind.as_str()).collect();
-    assert_eq!(kinds, vec!["ViewStmt", "CreateFunctionStmt", "CommentStmt"]);
-    assert_eq!(model.ignored[0].name.as_deref(), Some("v"));
-    assert_eq!(model.ignored[1].name.as_deref(), Some("f"));
-    assert_eq!(model.ignored[0].index, 1);
-    assert!(model.ignored[0].head.starts_with("CREATE VIEW"));
-    assert_eq!(model.statement_count, 4);
+    assert_eq!(kinds, vec!["CreateTableAsStmt", "GrantStmt"]);
+    assert_eq!(model.views[0].name, "v");
+    assert_eq!(model.functions[0].name, "f");
+    assert_eq!(model.comments[0].target, "TABLE public.t");
+    assert_eq!(model.comments[0].text, "x");
+    assert_eq!(model.statement_count, 6);
     assert_eq!(model.tables.len(), 1);
 }
 
