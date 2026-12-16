@@ -1327,6 +1327,305 @@ async fn verify_hot_redeploy_syncs_schema(
     drop(guard);
 }
 
+/// C5c 冷部署 + 包内 `database/` SQL 结构语句过滤：dev 工作区写入两个包内 SQL
+/// （建表 + 种子数据 + 索引 / 另一张表），重新构建后带 `dev_schema_sql_url` 冷部署 →
+/// 对齐只从 dev 快照建 `e2e_pkg`；包内结构 DDL 被过滤（`e2e_pkg2` 不会出现），
+/// 种子数据照常执行，`sql_report.filtered` 逐文件列出被过滤语句。
+async fn verify_cold_deploy_filters_package_sql(
+    env: &Env,
+    report: &JsonlReporter,
+    app: &str,
+    user: &str,
+) {
+    fn rcoder_compose_container() -> String {
+        if let Ok(name) = std::env::var("E2E_RCODER_CONTAINER")
+            && !name.trim().is_empty()
+        {
+            return name.trim().to_owned();
+        }
+        if let Ok(out) = std::process::Command::new("docker")
+            .args([
+                "ps",
+                "--filter",
+                "label=com.docker.compose.service=rcoder",
+                "--format",
+                "{{.Names}}",
+            ])
+            .output()
+            && out.status.success()
+            && let Some(name) = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+        {
+            return name.to_owned();
+        }
+        "rcoder-rcoder-1".to_owned()
+    }
+    let Some(dev_uid) = docker_inspect_id(&format!("rcoder-app-builder-{app}")) else {
+        report.assert_hard(
+            "C5c 包内 SQL 过滤前置：dev 容器存在",
+            false,
+            format!("dev builder rcoder-app-builder-{app} missing"),
+        );
+        return;
+    };
+    // 1) 包内 SQL：根 database（建表 + 种子 + 索引）、子项目 database（另一张表 + 种子）
+    let root_sql = "CREATE TABLE public.e2e_pkg (id integer PRIMARY KEY, note text);\n\
+                    INSERT INTO public.e2e_pkg (id, note) VALUES (1, 'seed');\n\
+                    CREATE INDEX e2e_pkg_note_idx ON public.e2e_pkg (note);\n";
+    let sub_sql = "CREATE TABLE public.e2e_pkg2 (id integer PRIMARY KEY);\n\
+                   INSERT INTO public.e2e_pkg2 VALUES (2);\n";
+    let write = |path: &str, content: &str| {
+        std::process::Command::new("docker")
+            .args([
+                "exec",
+                "-i",
+                dev_uid.as_str(),
+                "sh",
+                "-c",
+                &format!("mkdir -p $(dirname {path}) && cat > {path}"),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|mut child| {
+                use std::io::Write as _;
+                let written = child
+                    .stdin
+                    .take()
+                    .expect("stdin")
+                    .write_all(content.as_bytes());
+                let _ = child.wait();
+                written
+            })
+    };
+    let ws = "$USERAPP_WORKSPACE_DIR";
+    let written = [
+        write(&format!("{ws}/{app}/database/001_e2e_pkg.sql"), root_sql),
+        write(
+            &format!("{ws}/{app}/backend-go/database/002_e2e_pkg.sql"),
+            sub_sql,
+        ),
+    ];
+    let written_ok = written.iter().all(|r| r.as_ref().is_ok_and(|_| true));
+    report.assert_hard(
+        "C5c 包内 SQL 写入 dev 工作区",
+        written_ok,
+        format!("{written:?}"),
+    );
+    if !written_ok {
+        return;
+    }
+    // 2) 重新构建（制品带上两个 database SQL）
+    let Some((release_id, sha256)) = build_to_completion(env, report, app, user).await else {
+        return;
+    };
+    // 3) dev 快照：只有 e2e_pkg（对齐从 dev 建；e2e_pkg2 只存在于包内 SQL → 必须被过滤）
+    let dev_sql = "CREATE TABLE public.e2e_pkg (id integer NOT NULL, note text);\n\
+                   ALTER TABLE ONLY public.e2e_pkg ADD CONSTRAINT e2e_pkg_pkey PRIMARY KEY (id);\n\
+                   CREATE INDEX e2e_pkg_note_idx ON public.e2e_pkg (note);\n";
+    let rcoder_container = rcoder_compose_container();
+    let port = 18500u16 + (std::process::id() % 400) as u16;
+    struct HttpGuard {
+        container: String,
+    }
+    impl Drop for HttpGuard {
+        fn drop(&mut self) {
+            let _cleanup = std::process::Command::new("docker")
+                .args([
+                    "exec",
+                    &self.container,
+                    "sh",
+                    "-c",
+                    "[ -f /tmp/e2e-schema-c5c/http.pid ] && kill \"$(cat /tmp/e2e-schema-c5c/http.pid)\" 2>/dev/null; rm -rf /tmp/e2e-schema-c5c",
+                ])
+                .output();
+        }
+    }
+    let guard = HttpGuard {
+        container: rcoder_container.clone(),
+    };
+    let mut write = std::process::Command::new("docker")
+        .args([
+            "exec",
+            "-i",
+            &rcoder_container,
+            "sh",
+            "-c",
+            "mkdir -p /tmp/e2e-schema-c5c && cat > /tmp/e2e-schema-c5c/dev.sql",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn docker exec");
+    let written = {
+        use std::io::Write as _;
+        // 句柄在块内释放：`cat` 见到 EOF 才会退出，否则 wait() 死锁
+        let mut stdin = write.stdin.take().expect("stdin");
+        stdin.write_all(dev_sql.as_bytes())
+    };
+    let reaped = write.wait();
+    let _ = std::process::Command::new("docker")
+        .args([
+            "exec",
+            &rcoder_container,
+            "sh",
+            "-c",
+            &format!(
+                "cd /tmp/e2e-schema-c5c && (nohup python3 -m http.server {port} --bind 0.0.0.0 >/tmp/e2e-schema-c5c/http.log 2>&1 & echo $! > /tmp/e2e-schema-c5c/http.pid)"
+            ),
+        ])
+        .output();
+    let mut served = false;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(20) {
+        let probe = std::process::Command::new("docker")
+            .args([
+                "exec",
+                &rcoder_container,
+                "sh",
+                "-c",
+                &format!("wget -qO- http://127.0.0.1:{port}/dev.sql 2>/dev/null | grep -c e2e_pkg"),
+            ])
+            .output();
+        if probe
+            .as_ref()
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() != "0")
+        {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    report.assert_hard(
+        "C5c dev 快照 HTTP 托管就绪（rcoder 容器内）",
+        served && written.is_ok() && reaped.is_ok(),
+        format!("container={rcoder_container} port={port}"),
+    );
+    if !served {
+        return;
+    }
+    let artifact_url = format!(
+        "{}/api/v1/userapp/static/{app}?release_id={release_id}&user_id={user}",
+        rcoder_internal()
+    );
+    // 4) 冷部署（带 dev_schema_sql_url）：结构由对齐负责，包内结构 DDL 被过滤
+    let (s, b) = post_start_when_running(
+        env,
+        app,
+        json!({
+            "user_id": user,
+            "url": artifact_url,
+            "release_id": release_id,
+            "sha256": sha256,
+            "request_id": format!("cold-pkg-{app}"),
+            "dev_schema_sql_url": format!("http://rcoder:{port}/dev.sql"),
+        }),
+        Duration::from_secs(240),
+    )
+    .await;
+    report.assert_hard(
+        "C5c 冷部署 + 包内 SQL 过滤受理",
+        s.is_success() && http_ok(&b),
+        format!("HTTP {s}, body 截断: {}", trunc(&b, 300)),
+    );
+    let sync = b["data"]["schema_sync"].clone();
+    report.assert_hard(
+        "C5c 结构对齐报告 applied + converged",
+        sync["applied"] == json!(true) && sync["converged"] == json!(true),
+        format!("{sync}"),
+    );
+    let sql_report = b["data"]["sql_report"].clone();
+    let executed = sql_report["executed"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let executed_ok = executed
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        == vec![
+            "database/001_e2e_pkg.sql",
+            "backend-go/database/002_e2e_pkg.sql",
+        ];
+    report.assert_hard(
+        "C5c 包内两个 SQL 文件按序执行（保留部分）",
+        executed_ok && sql_report["failed"].as_array().is_none_or(|f| f.is_empty()),
+        format!("{sql_report}"),
+    );
+    let filtered = sql_report["filtered"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let record = |file: &str| {
+        filtered
+            .iter()
+            .find(|f| f["file"] == json!(file))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let root = record("database/001_e2e_pkg.sql");
+    let sub = record("backend-go/database/002_e2e_pkg.sql");
+    let kinds = |value: &Value| -> Vec<String> {
+        value["dropped"]
+            .as_array()
+            .map(|d| {
+                d.iter()
+                    .filter_map(|x| x["kind"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    report.assert_hard(
+        "C5c sql_report.filtered 逐文件记录被过滤的结构语句",
+        root["mode"] == json!("filtered")
+            && sub["mode"] == json!("filtered")
+            && kinds(&root) == ["CreateStmt", "IndexStmt"]
+            && kinds(&sub) == ["CreateStmt"]
+            && root["dropped"][0]["line"] == json!(1),
+        format!("root={root} sub={sub}"),
+    );
+    // 5) prod：e2e_pkg 由对齐建出、种子行在；e2e_pkg2（只在包内 SQL）不存在
+    let (ps, pb) = post_json(
+        env,
+        "/api/v1/userapp/db/prod/schema/export",
+        json!({"app_id": app}),
+    )
+    .await;
+    let prod_sql = pb["data"]["sql"].as_str().unwrap_or("").to_owned();
+    report.assert_hard(
+        "C5c prod 只有 dev 快照里的表（包内结构 DDL 未执行）",
+        ps.is_success()
+            && http_ok(&pb)
+            && prod_sql.contains("e2e_pkg")
+            && !prod_sql.contains("e2e_pkg2"),
+        format!("HTTP {ps}, {} bytes", prod_sql.len()),
+    );
+    let cname = format!("rcoder-app-{app}");
+    let seed = std::process::Command::new("docker")
+        .args([
+            "exec",
+            &cname,
+            "sh",
+            "-c",
+            "PGPASSWORD=\"$POSTGRES_PASSWORD\" psql -X -w -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -Atc \"select count(*) from public.e2e_pkg\"",
+        ])
+        .output();
+    report.assert_hard(
+        "C5c 包内种子数据照常执行",
+        seed.as_ref()
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1"),
+        format!(
+            "{:?}",
+            seed.map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        ),
+    );
+    drop(guard);
+}
+
 /// 轻量部署不传请求 release_id；请求身份与 manifest 身份不同源也必须完成。
 /// 正确性与性能分别断言，禁止用耗时或生成 ID 前缀代替操作完成证明。
 async fn verify_url_lightweight_deploy_without_release_id(
@@ -2747,6 +3046,7 @@ async fn userapp_deploy_full_chain() {
         verify_failed_image_update_preserves_runtime(&env, &report, &app, user).await;
         verify_hot_redeploy(&env, &report, &app, user, &release_id, &sha256).await;
         verify_hot_redeploy_syncs_schema(&env, &report, &app, user, &release_id, &sha256).await;
+        verify_cold_deploy_filters_package_sql(&env, &report, &app, user).await;
         // 轻量部署（无 release_id，独立操作身份确认），同样在独立账号改密后验证。
         let lightweight_ready = verify_url_lightweight_deploy_without_release_id(
             &env,
