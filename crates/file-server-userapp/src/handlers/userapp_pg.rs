@@ -8,7 +8,9 @@
 
 use axum::extract::State;
 use file_server::error::AppError;
-use file_server::ops::pg_command::{CapturingProcessRunner, PgContainerEnv, execute_pg_command};
+use file_server::ops::pg_command::{
+    CapturingProcessRunner, PgContainerEnv, ReqwestSnapshotFetcher, execute_pg_command,
+};
 use garde::Validate;
 use process_utils::command_context::WorkIdentity;
 use shared_types::HttpResult;
@@ -47,7 +49,14 @@ pub(crate) async fn pg_command(
         };
         let outcome = workers
             .spawn_identified(identity, async move {
-                execute_pg_command(&command, &env, timeout_secs, &CapturingProcessRunner).await
+                execute_pg_command(
+                    &command,
+                    &env,
+                    timeout_secs,
+                    &CapturingProcessRunner,
+                    &ReqwestSnapshotFetcher,
+                )
+                .await
             })
             .map_err(AppError::system)?
             .await

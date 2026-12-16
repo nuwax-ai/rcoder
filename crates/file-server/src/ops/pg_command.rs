@@ -14,7 +14,13 @@
 
 use std::time::Duration;
 
-use shared_types::pg_command::{PgCommand, create_database_sql, database_exists_sql};
+use shared_types::PG_COMMAND_MAX_TIMEOUT_SECS;
+use shared_types::pg_command::{
+    EXIT_DOWNLOAD_HTTP_STATUS, EXIT_DOWNLOAD_LOCAL, EXIT_DOWNLOAD_OVERSIZED, EXIT_DOWNLOAD_STOPPED,
+    EXIT_DOWNLOAD_TIMEOUT, EXIT_DOWNLOAD_TRANSPORT, PgCommand, alter_password_sql,
+    create_database_sql, create_role_sql, database_exists_sql, role_exists_sql,
+    verify_credentials_process,
+};
 use shared_types::pg_utils::{
     PG_APPLY_CC_OK_PREFIX, PG_APPLY_CC_RC_PREFIX, PG_APPLY_EXIT_ENV_ERROR, PG_APPLY_TX_RC_PREFIX,
     PG_SCHEMA_DUMP_FLAGS,
@@ -29,11 +35,43 @@ pub struct PgCommandOutcome {
 }
 
 /// 单次进程调用规格：由命令变体 + 容器 PG 身份决定，测试可直接断言。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 凭据只经 `env`（`PGPASSWORD`）传入，不进 argv。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ProcessSpec {
     pub label: &'static str,
     pub program: &'static str,
     pub args: Vec<String>,
+    /// 追加的环境变量（如 `PGPASSWORD`、`PGCONNECT_TIMEOUT`）。
+    pub env: Vec<(String, String)>,
+    /// 显式移除的环境变量（如 `PGHOSTADDR`、`PGSERVICE`，避免环境里的连接参数干扰）。
+    pub env_remove: Vec<String>,
+}
+
+/// 快照下载器抽象：生产实现走 HTTP 客户端（仅 http/https、重定向同限、限大小/超时）；
+/// 测试用替身。退出码契约与 shell 形态（curl 脚本）一致，见 `shared_types::pg_command::EXIT_DOWNLOAD_*`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadFailure {
+    pub exit_code: i64,
+    pub message: String,
+}
+
+#[async_trait::async_trait]
+pub trait SnapshotFetcher: Send + Sync {
+    async fn fetch(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<String, DownloadFailure>;
+}
+
+/// 快照下载失败 → 命令结果（退出码即契约，stdout 为空）。
+fn download_outcome(failure: DownloadFailure) -> PgCommandOutcome {
+    PgCommandOutcome {
+        exit_code: failure.exit_code,
+        stdout: String::new(),
+        stderr: failure.message,
+    }
 }
 
 /// 单次进程的结果（退出码 + 输出）。
@@ -88,26 +126,32 @@ pub async fn execute_pg_command(
     env: &PgContainerEnv,
     timeout_secs: u64,
     runner: &dyn PgProcessRunner,
+    fetcher: &dyn SnapshotFetcher,
 ) -> Result<PgCommandOutcome, String> {
     command.validate()?;
     // 两个预算都夹在契约上限内再参与 Instant + Duration 运算：本函数是公共入口，
     // 不假设调用方已经校验过数值范围（越界值会让 Instant 加法溢出 panic）。
-    let timeout_secs = timeout_secs.clamp(1, shared_types::PG_COMMAND_MAX_TIMEOUT_SECS);
+    let timeout_secs = timeout_secs.clamp(1, PG_COMMAND_MAX_TIMEOUT_SECS);
     let now = tokio::time::Instant::now();
     let deadline = now + Duration::from_secs(timeout_secs);
     // 就绪轮询的上限取"命令自带的 timeout_secs"与请求预算的较小者，与 shell 版
     // `for i in $(seq 1 N)` 的语义一致（请求预算只是整条命令的硬上限）。
     let wait_deadline = match command {
         PgCommand::WaitReady { timeout_secs } => Some(
-            now + Duration::from_secs(
-                (*timeout_secs as u64).clamp(1, shared_types::PG_COMMAND_MAX_TIMEOUT_SECS),
-            ),
+            now + Duration::from_secs((*timeout_secs as u64).clamp(1, PG_COMMAND_MAX_TIMEOUT_SECS)),
         ),
         PgCommand::CurrentDatabase
         | PgCommand::DumpSchema { .. }
         | PgCommand::ApplySchema { .. }
         | PgCommand::DatabaseExists { .. }
-        | PgCommand::CreateDatabase { .. } => None,
+        | PgCommand::CreateDatabase { .. }
+        | PgCommand::DownloadSnapshot { .. }
+        | PgCommand::RunSqlFile { .. }
+        | PgCommand::ApplySqlScript { .. }
+        | PgCommand::VerifyCredentials { .. }
+        | PgCommand::RoleExists { .. }
+        | PgCommand::AlterPassword { .. }
+        | PgCommand::CreateRole { .. } => None,
     };
     let deadline = wait_deadline.map_or(deadline, |wait| deadline.min(wait));
     let database = |requested: Option<&str>| {
@@ -146,6 +190,7 @@ pub async fn execute_pg_command(
                         "-tAc".into(),
                         "select 1".into(),
                     ],
+                    ..Default::default()
                 };
                 let probe = runner
                     .run(spec, budget().min(Duration::from_secs(30)))
@@ -175,6 +220,7 @@ pub async fn execute_pg_command(
                         "-tAc".into(),
                         "select current_database()".into(),
                     ],
+                    ..Default::default()
                 },
                 budget(),
             )
@@ -196,6 +242,7 @@ pub async fn execute_pg_command(
                     label: "pg-dump-schema",
                     program: "pg_dump",
                     args,
+                    ..Default::default()
                 },
                 budget(),
             )
@@ -215,6 +262,7 @@ pub async fn execute_pg_command(
                         "-tAc".into(),
                         database_exists_sql(name),
                     ],
+                    ..Default::default()
                 },
                 budget(),
             )
@@ -239,6 +287,182 @@ pub async fn execute_pg_command(
                         "-c".into(),
                         create_database_sql(name, owner.as_deref()),
                     ],
+                    ..Default::default()
+                },
+                budget(),
+            )
+            .await
+        }
+        PgCommand::DownloadSnapshot {
+            url,
+            max_bytes,
+            timeout_secs,
+        } => {
+            let budget = deadline.min(
+                now + Duration::from_secs(
+                    (*timeout_secs as u64).clamp(1, PG_COMMAND_MAX_TIMEOUT_SECS),
+                ),
+            );
+            let remaining = budget
+                .checked_duration_since(tokio::time::Instant::now())
+                .unwrap_or_default()
+                .max(Duration::from_secs(1));
+            Ok(match fetcher.fetch(url, *max_bytes, remaining).await {
+                Ok(body) => PgCommandOutcome {
+                    exit_code: 0,
+                    stdout: body,
+                    stderr: String::new(),
+                },
+                Err(failure) => download_outcome(failure),
+            })
+        }
+        PgCommand::RunSqlFile { app_id, path } => {
+            // 容器内按 app_id 解析代码根；路径已在契约层按段白名单校验（无 `..`）
+            let full = format!("{}/{}", shared_types::paths::app_code_root(app_id), path);
+            run_single(
+                runner,
+                ProcessSpec {
+                    label: "pg-run-sql-file",
+                    program: "psql",
+                    args: vec![
+                        "-U".into(),
+                        user,
+                        "-d".into(),
+                        database(None),
+                        "--set".into(),
+                        "ON_ERROR_STOP=on".into(),
+                        "-f".into(),
+                        full,
+                    ],
+                    ..Default::default()
+                },
+                budget(),
+            )
+            .await
+        }
+        PgCommand::ApplySqlScript { sql } => {
+            // 过滤后的包内 SQL：0600 临时文件 → psql -f → 随句柄销毁删除
+            let mut file = match tempfile::Builder::new()
+                .prefix("rcoder-sql-script.")
+                .tempfile()
+            {
+                Ok(file) => file,
+                Err(error) => {
+                    return Ok(PgCommandOutcome {
+                        exit_code: PG_APPLY_EXIT_ENV_ERROR,
+                        stdout: String::new(),
+                        stderr: format!("create sql script file: {error}\n"),
+                    });
+                }
+            };
+            if let Err(error) = write_apply_file(&mut file, sql) {
+                return Ok(PgCommandOutcome {
+                    exit_code: PG_APPLY_EXIT_ENV_ERROR,
+                    stdout: String::new(),
+                    stderr: format!("write sql script file: {error}\n"),
+                });
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(timed_out(timeout_secs, String::new(), String::new()));
+            }
+            let path = file.path().to_string_lossy().to_string();
+            let outcome = dispatch(
+                runner,
+                ProcessSpec {
+                    label: "pg-apply-sql-script",
+                    program: "psql",
+                    args: vec![
+                        "-X".into(),
+                        "-q".into(),
+                        "-U".into(),
+                        user.clone(),
+                        "-d".into(),
+                        database(None),
+                        "-v".into(),
+                        "ON_ERROR_STOP=on".into(),
+                        "-f".into(),
+                        path,
+                    ],
+                    ..Default::default()
+                },
+                budget(),
+            )
+            .await;
+            Ok(outcome.into())
+        }
+        PgCommand::VerifyCredentials { username, password } => {
+            let (args, env) = verify_credentials_process(username, password);
+            let spec = ProcessSpec {
+                label: "pg-verify-credentials",
+                program: "psql",
+                args,
+                env: env
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value))
+                    .collect(),
+                env_remove: vec!["PGHOSTADDR".into(), "PGSERVICE".into()],
+            };
+            run_single(runner, spec, budget()).await
+        }
+        PgCommand::RoleExists { username } => {
+            run_single(
+                runner,
+                ProcessSpec {
+                    label: "pg-role-exists",
+                    program: "psql",
+                    args: vec![
+                        "-U".into(),
+                        user,
+                        "-d".into(),
+                        "postgres".into(),
+                        "-tAc".into(),
+                        role_exists_sql(username),
+                    ],
+                    ..Default::default()
+                },
+                budget(),
+            )
+            .await
+        }
+        PgCommand::AlterPassword { username, password } => {
+            run_single(
+                runner,
+                ProcessSpec {
+                    label: "pg-alter-password",
+                    program: "psql",
+                    args: vec![
+                        "-U".into(),
+                        user,
+                        "-d".into(),
+                        "postgres".into(),
+                        "-v".into(),
+                        "ON_ERROR_STOP=1".into(),
+                        "-c".into(),
+                        alter_password_sql(username, password),
+                    ],
+                    ..Default::default()
+                },
+                budget(),
+            )
+            .await
+        }
+        PgCommand::CreateRole { username, password } => {
+            run_single(
+                runner,
+                ProcessSpec {
+                    label: "pg-create-role",
+                    program: "psql",
+                    args: vec![
+                        "-U".into(),
+                        user,
+                        "-d".into(),
+                        "postgres".into(),
+                        "-v".into(),
+                        "ON_ERROR_STOP=1".into(),
+                        "-c".into(),
+                        create_role_sql(username, password),
+                    ],
+                    ..Default::default()
                 },
                 budget(),
             )
@@ -300,6 +524,7 @@ pub async fn execute_pg_command(
                             "-f".into(),
                             path,
                         ],
+                        ..Default::default()
                     },
                     budget(),
                 )
@@ -339,6 +564,7 @@ pub async fn execute_pg_command(
                             "-c".into(),
                             statement.clone(),
                         ],
+                        ..Default::default()
                     },
                     budget(),
                 )
@@ -425,6 +651,12 @@ impl PgProcessRunner for CapturingProcessRunner {
         use std::process::Stdio;
         let mut command = tokio::process::Command::new(spec.program);
         command.args(&spec.args).stdin(Stdio::null());
+        for (key, value) in &spec.env {
+            command.env(key, value);
+        }
+        for key in &spec.env_remove {
+            command.env_remove(key);
+        }
         let result =
             super::process_capture::capture_command(command, spec.label, timeout.as_secs().max(1))
                 .await
@@ -434,6 +666,84 @@ impl PgProcessRunner for CapturingProcessRunner {
             stdout: result.stdout,
             stderr: result.stderr,
         })
+    }
+}
+
+/// 生产实现：HTTP 客户端下载快照。仅 http/https（初始请求与重定向同限，最多 5 跳）、整体超时、
+/// 按字节数限大小（已知 Content-Length 超限立即停止；分块传输边读边计数）。退出码契约与
+/// curl 脚本一致：HTTP 状态错误 22、超时 28、连接/传输失败 7、超限中途停止 63、读完后超限 98。
+pub struct ReqwestSnapshotFetcher;
+
+#[async_trait::async_trait]
+impl SnapshotFetcher for ReqwestSnapshotFetcher {
+    async fn fetch(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<String, DownloadFailure> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("too many redirects");
+                }
+                let scheme = attempt.url().scheme().to_owned();
+                match scheme.as_str() {
+                    "http" | "https" => attempt.follow(),
+                    other => attempt.error(format!("redirect to {other} refused")),
+                }
+            }))
+            .timeout(timeout)
+            .build()
+            .map_err(|error| DownloadFailure {
+                exit_code: EXIT_DOWNLOAD_LOCAL,
+                message: format!("build http client: {error}"),
+            })?;
+        let mut response = client.get(url).send().await.map_err(classify_transport)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(DownloadFailure {
+                exit_code: EXIT_DOWNLOAD_HTTP_STATUS,
+                message: format!("HTTP {status} fetching {url}"),
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length as usize > max_bytes)
+        {
+            return Err(DownloadFailure {
+                exit_code: EXIT_DOWNLOAD_STOPPED,
+                message: format!(
+                    "dev schema snapshot exceeds the limit of {max_bytes} bytes (stopped early)"
+                ),
+            });
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(classify_transport)? {
+            body.extend_from_slice(&chunk);
+            if body.len() > max_bytes {
+                return Err(DownloadFailure {
+                    exit_code: EXIT_DOWNLOAD_OVERSIZED,
+                    message: format!(
+                        "dev schema snapshot is {} bytes, exceeding the limit of {max_bytes} bytes",
+                        body.len()
+                    ),
+                });
+            }
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+}
+
+fn classify_transport(error: reqwest::Error) -> DownloadFailure {
+    let exit_code = if error.is_timeout() {
+        EXIT_DOWNLOAD_TIMEOUT
+    } else {
+        EXIT_DOWNLOAD_TRANSPORT
+    };
+    DownloadFailure {
+        exit_code,
+        message: format!("snapshot request failed: {error}"),
     }
 }
 
@@ -497,6 +807,24 @@ mod tests {
                 stderr: stderr.into(),
                 ..Self::ok()
             }
+        }
+    }
+
+    /// 不触网的下载器替身：任何 URL 都按 HTTP 404 失败（退出码 22）。
+    struct NoFetch;
+
+    #[async_trait::async_trait]
+    impl SnapshotFetcher for NoFetch {
+        async fn fetch(
+            &self,
+            url: &str,
+            _max_bytes: usize,
+            _timeout: Duration,
+        ) -> Result<String, DownloadFailure> {
+            Err(DownloadFailure {
+                exit_code: EXIT_DOWNLOAD_HTTP_STATUS,
+                message: format!("HTTP 404 Not Found fetching {url}"),
+            })
         }
     }
 
@@ -597,7 +925,7 @@ mod tests {
         ];
         for (command, program, args) in cases {
             let fake = Fake::new(vec![ProcessResult::with_stdout("out")]);
-            let outcome = execute_pg_command(&command, &env(), 30, fake.as_ref())
+            let outcome = execute_pg_command(&command, &env(), 30, fake.as_ref(), &NoFetch)
                 .await
                 .unwrap();
             assert_eq!(outcome.exit_code, 0, "{command:?}");
@@ -623,6 +951,7 @@ mod tests {
             &env(),
             30,
             fake.as_ref(),
+            &NoFetch,
         )
         .await
         .unwrap();
@@ -645,6 +974,7 @@ mod tests {
             &env(),
             2,
             fake.as_ref(),
+            &NoFetch,
         )
         .await
         .unwrap();
@@ -667,7 +997,7 @@ mod tests {
             ProcessResult::with_stdout("CREATE INDEX\n"),
             ProcessResult::with_stdout("CREATE INDEX\n"),
         ]);
-        let outcome = execute_pg_command(&command, &env(), 60, fake.as_ref())
+        let outcome = execute_pg_command(&command, &env(), 60, fake.as_ref(), &NoFetch)
             .await
             .unwrap();
         assert_eq!(outcome.exit_code, 0);
@@ -718,7 +1048,7 @@ mod tests {
 
         // 事务组失败：带 TX 标记、不执行 concurrent、退出码 = psql 退出码
         let fake = Fake::new(vec![ProcessResult::failed(3, "ERROR: syntax error\n")]);
-        let outcome = execute_pg_command(&command, &env(), 60, fake.as_ref())
+        let outcome = execute_pg_command(&command, &env(), 60, fake.as_ref(), &NoFetch)
             .await
             .unwrap();
         assert_eq!(outcome.exit_code, 3);
@@ -732,7 +1062,7 @@ mod tests {
             ProcessResult::ok(),
             ProcessResult::failed(1, "canceling statement due to lock timeout\n"),
         ]);
-        let outcome = execute_pg_command(&command, &env(), 60, fake.as_ref())
+        let outcome = execute_pg_command(&command, &env(), 60, fake.as_ref(), &NoFetch)
             .await
             .unwrap();
         assert_eq!(outcome.exit_code, 1);
@@ -745,7 +1075,7 @@ mod tests {
         // 空事务组：直接输出 TX_RC=0，不派发任何进程
         let command = PgCommand::apply_schema(None, "  \n", &[]).unwrap();
         let fake = Fake::new(vec![]);
-        let outcome = execute_pg_command(&command, &env(), 60, fake.as_ref())
+        let outcome = execute_pg_command(&command, &env(), 60, fake.as_ref(), &NoFetch)
             .await
             .unwrap();
         assert_eq!(outcome.exit_code, 0);
@@ -761,10 +1091,15 @@ mod tests {
     #[tokio::test]
     async fn timeouts_are_clamped_before_date_arithmetic() {
         let fake = Fake::new(vec![ProcessResult::with_stdout("appdb")]);
-        let outcome =
-            execute_pg_command(&PgCommand::CurrentDatabase, &env(), u64::MAX, fake.as_ref())
-                .await
-                .unwrap();
+        let outcome = execute_pg_command(
+            &PgCommand::CurrentDatabase,
+            &env(),
+            u64::MAX,
+            fake.as_ref(),
+            &NoFetch,
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome.exit_code, 0);
         assert_eq!(outcome.stdout, "appdb");
         assert!(
@@ -775,6 +1110,7 @@ mod tests {
                 &env(),
                 30,
                 fake.as_ref(),
+                &NoFetch,
             )
             .await
             .is_err()
@@ -795,9 +1131,10 @@ mod tests {
                 Err("spawn psql failed: No such file or directory".into())
             }
         }
-        let outcome = execute_pg_command(&PgCommand::CurrentDatabase, &env(), 30, &NotFound)
-            .await
-            .unwrap();
+        let outcome =
+            execute_pg_command(&PgCommand::CurrentDatabase, &env(), 30, &NotFound, &NoFetch)
+                .await
+                .unwrap();
         assert_eq!(outcome.exit_code, 127);
         assert_eq!(
             outcome.stderr,
@@ -808,7 +1145,7 @@ mod tests {
             database: "x'; DROP TABLE t;--".into(),
         };
         assert!(
-            execute_pg_command(&injection, &env(), 30, &NotFound)
+            execute_pg_command(&injection, &env(), 30, &NotFound, &NoFetch)
                 .await
                 .is_err()
         );
@@ -819,7 +1156,7 @@ mod tests {
     async fn apply_reports_timeout_when_the_budget_is_exhausted() {
         let fake = Fake::new(vec![ProcessResult::failed(-1, "timed out after 1s")]);
         let command = PgCommand::apply_schema(None, "select 1", &[]).unwrap();
-        let outcome = execute_pg_command(&command, &env(), 1, fake.as_ref())
+        let outcome = execute_pg_command(&command, &env(), 1, fake.as_ref(), &NoFetch)
             .await
             .unwrap();
         assert_eq!(outcome.exit_code, -1);
@@ -838,6 +1175,7 @@ mod tests {
             &env(),
             60,
             fake.as_ref(),
+            &NoFetch,
         )
         .await
         .unwrap();
@@ -847,6 +1185,376 @@ mod tests {
             fake.specs().len(),
             3,
             "one probe per second until its own deadline"
+        );
+    }
+
+    /// 部署链新变体 → 显式 argv：路径按 app_id 解析代码根；凭据验证的密码只经 PGPASSWORD；
+    /// 建号/改密的 SQL 由容器侧按白名单标识符重拼；连接干扰变量显式移除。
+    #[tokio::test]
+    async fn deploy_chain_variants_map_to_explicit_argv_without_shell() {
+        let cases: Vec<(PgCommand, &'static str, Vec<String>)> = vec![
+            (
+                PgCommand::RunSqlFile {
+                    app_id: "app-1".into(),
+                    path: "database/001_init.sql".into(),
+                },
+                "psql",
+                owned(&[
+                    "-U",
+                    "postgres",
+                    "-d",
+                    "appdb",
+                    "--set",
+                    "ON_ERROR_STOP=on",
+                    "-f",
+                    "/home/user/app-1/code/database/001_init.sql",
+                ]),
+            ),
+            (
+                PgCommand::RoleExists {
+                    username: "biz".into(),
+                },
+                "psql",
+                owned(&[
+                    "-U",
+                    "postgres",
+                    "-d",
+                    "postgres",
+                    "-tAc",
+                    "SELECT 1 FROM pg_roles WHERE rolname='biz'",
+                ]),
+            ),
+            (
+                PgCommand::AlterPassword {
+                    username: "biz".into(),
+                    password: "p'w".into(),
+                },
+                "psql",
+                owned(&[
+                    "-U",
+                    "postgres",
+                    "-d",
+                    "postgres",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-c",
+                    "ALTER USER \"biz\" WITH PASSWORD 'p''w'",
+                ]),
+            ),
+            (
+                PgCommand::CreateRole {
+                    username: "newbie".into(),
+                    password: "p".into(),
+                },
+                "psql",
+                owned(&[
+                    "-U",
+                    "postgres",
+                    "-d",
+                    "postgres",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-c",
+                    "CREATE ROLE \"newbie\" LOGIN PASSWORD 'p'",
+                ]),
+            ),
+        ];
+        for (command, program, args) in cases {
+            let fake = Fake::new(vec![ProcessResult::ok()]);
+            let outcome = execute_pg_command(&command, &env(), 30, fake.as_ref(), &NoFetch)
+                .await
+                .unwrap();
+            assert_eq!(outcome.exit_code, 0, "{command:?}");
+            let specs = fake.specs();
+            assert_eq!(specs.len(), 1, "{command:?}");
+            assert_eq!(specs[0].program, program, "{command:?}");
+            assert_eq!(specs[0].args, args, "{command:?}");
+            assert!(specs[0].env.is_empty(), "{command:?}");
+            assert!(specs[0].env_remove.is_empty(), "{command:?}");
+        }
+        // 凭据验证：TCP + scram，密码在环境变量里，不在 argv
+        let fake = Fake::new(vec![ProcessResult::with_stdout("1\n")]);
+        let outcome = execute_pg_command(
+            &PgCommand::VerifyCredentials {
+                username: "biz".into(),
+                password: "peer-secret".into(),
+            },
+            &env(),
+            30,
+            fake.as_ref(),
+            &NoFetch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.stdout, "1\n");
+        let specs = fake.specs();
+        assert_eq!(
+            specs[0].args,
+            owned(&[
+                "-X",
+                "-w",
+                "-h",
+                "127.0.0.1",
+                "-U",
+                "\"biz\"",
+                "-d",
+                "postgres",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-tAc",
+                "SELECT 1",
+            ])
+        );
+        assert_eq!(
+            specs[0].env,
+            vec![
+                ("PGPASSWORD".to_owned(), "peer-secret".to_owned()),
+                ("PGCONNECT_TIMEOUT".to_owned(), "5".to_owned()),
+                (
+                    "PGOPTIONS".to_owned(),
+                    "-c statement_timeout=5000".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            specs[0].env_remove,
+            vec!["PGHOSTADDR".to_owned(), "PGSERVICE".to_owned()]
+        );
+        assert!(
+            !specs[0].args.iter().any(|a| a.contains("peer-secret")),
+            "password must not appear in argv"
+        );
+        // 非法路径/注入在建进程前被拒
+        assert!(
+            execute_pg_command(
+                &PgCommand::RunSqlFile {
+                    app_id: "a".into(),
+                    path: "../x.sql".into()
+                },
+                &env(),
+                30,
+                fake.as_ref(),
+                &NoFetch,
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    /// 下载：成功 → 内容进 stdout；失败 → 退出码即契约、stdout 为空；预算取请求与命令的较小者。
+    #[tokio::test]
+    async fn download_snapshot_maps_fetch_results_to_the_exit_code_contract() {
+        struct Fixed(Vec<Result<String, DownloadFailure>>);
+        #[async_trait::async_trait]
+        impl SnapshotFetcher for Fixed {
+            async fn fetch(
+                &self,
+                _url: &str,
+                _max_bytes: usize,
+                _timeout: Duration,
+            ) -> Result<String, DownloadFailure> {
+                self.0.first().cloned().unwrap_or(Ok(String::new()))
+            }
+        }
+        let command = PgCommand::DownloadSnapshot {
+            url: "http://files.example/dev.sql".into(),
+            max_bytes: 1024,
+            timeout_secs: 5,
+        };
+        let fake = Fake::new(vec![]);
+        let outcome = execute_pg_command(
+            &command,
+            &env(),
+            30,
+            fake.as_ref(),
+            &Fixed(vec![Ok("CREATE TABLE t (i int);\n".into())]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            PgCommandOutcome {
+                exit_code: 0,
+                stdout: "CREATE TABLE t (i int);\n".into(),
+                stderr: String::new(),
+            }
+        );
+        for code in [
+            EXIT_DOWNLOAD_HTTP_STATUS,
+            EXIT_DOWNLOAD_OVERSIZED,
+            EXIT_DOWNLOAD_STOPPED,
+            EXIT_DOWNLOAD_TIMEOUT,
+            EXIT_DOWNLOAD_TRANSPORT,
+            EXIT_DOWNLOAD_LOCAL,
+        ] {
+            let outcome = execute_pg_command(
+                &command,
+                &env(),
+                30,
+                fake.as_ref(),
+                &Fixed(vec![Err(DownloadFailure {
+                    exit_code: code,
+                    message: format!("failure {code}"),
+                })]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.exit_code, code);
+            assert!(outcome.stdout.is_empty());
+            assert_eq!(outcome.stderr, format!("failure {code}"));
+        }
+        // 下载不派发任何进程
+        assert!(fake.specs().is_empty());
+    }
+
+    /// ApplySqlScript：临时文件 + psql -f；退出码透传；临时文件随执行删除。
+    #[tokio::test]
+    async fn apply_sql_script_runs_through_a_private_temporary_file() {
+        let fake = Fake::new(vec![ProcessResult::with_stdout("INSERT 0 1\n")]);
+        let outcome = execute_pg_command(
+            &PgCommand::ApplySqlScript {
+                sql: "INSERT INTO t VALUES (1);\n".into(),
+            },
+            &env(),
+            30,
+            fake.as_ref(),
+            &NoFetch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(outcome.stdout, "INSERT 0 1\n");
+        let specs = fake.specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].label, "pg-apply-sql-script");
+        assert_eq!(
+            &specs[0].args[..8],
+            &owned(&[
+                "-X",
+                "-q",
+                "-U",
+                "postgres",
+                "-d",
+                "appdb",
+                "-v",
+                "ON_ERROR_STOP=on"
+            ])[..]
+        );
+        assert_eq!(specs[0].args[8], "-f");
+        assert!(
+            specs[0].args[9].contains("rcoder-sql-script."),
+            "{}",
+            specs[0].args[9]
+        );
+        assert!(!std::path::Path::new(&specs[0].args[9]).exists());
+        // psql 失败：退出码透传，报告失败语句所在文件已清理
+        let fake = Fake::new(vec![ProcessResult::failed(3, "ERROR: syntax error\n")]);
+        let outcome = execute_pg_command(
+            &PgCommand::ApplySqlScript {
+                sql: "select (;".into(),
+            },
+            &env(),
+            30,
+            fake.as_ref(),
+            &NoFetch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.exit_code, 3);
+        assert_eq!(outcome.stderr, "ERROR: syntax error\n");
+    }
+
+    /// 真实 HTTP 下载器：本地起原始 HTTP/1.1 服务，验证 200 / 404 / 已知长度超限 / 实际正文超限
+    /// 各自落到契约退出码（不访问外网）。
+    #[tokio::test]
+    async fn http_snapshot_fetcher_maps_real_responses_to_exit_codes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn serve(response: String) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let _ignored = socket.read(&mut request).await;
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            format!("http://{address}/dev.sql")
+        }
+        let fetcher = ReqwestSnapshotFetcher;
+        let url = serve(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nCREATE TABLE t (i int);\n"
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(
+            fetcher
+                .fetch(&url, 1024, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            "CREATE TABLE t (i int);\n"
+        );
+        let url = serve("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\nnope".to_owned()).await;
+        let failure = fetcher
+            .fetch(&url, 1024, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(failure.exit_code, EXIT_DOWNLOAD_HTTP_STATUS);
+        assert!(failure.message.contains("404"), "{}", failure.message);
+        // Content-Length 已知且超限：不读正文直接停止（63）
+        let url = serve(
+            "HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n".to_owned(),
+        )
+        .await;
+        let failure = fetcher
+            .fetch(&url, 1024, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(failure.exit_code, EXIT_DOWNLOAD_STOPPED);
+        // 无 Content-Length、正文超过上限：边读边计数（98）
+        let url = serve(format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+            "x".repeat(2048)
+        ))
+        .await;
+        let failure = fetcher
+            .fetch(&url, 1024, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(failure.exit_code, EXIT_DOWNLOAD_OVERSIZED);
+        // 重定向到非 http(s)：拒绝（传输失败 7）
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(_) => break,
+                };
+                let mut request = [0u8; 4096];
+                let _ignored = socket.read(&mut request).await;
+                let response = "HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ignored = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let url = format!("http://{address}/redirect.sql");
+        let failure = fetcher
+            .fetch(&url, 1024, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        // 非 http(s) 的重定向目标不会被跟随：最终不是 2xx（302 → HTTP 状态错误）或
+        // 重定向策略报错（传输失败），两种都算失败，绝不会读到 file://
+        assert!(
+            matches!(
+                failure.exit_code,
+                EXIT_DOWNLOAD_HTTP_STATUS | EXIT_DOWNLOAD_TRANSPORT
+            ),
+            "{}",
+            failure.exit_code
+        );
+        assert!(
+            !failure.message.contains("/etc/passwd\n"),
+            "{}",
+            failure.message
         );
     }
 

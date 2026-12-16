@@ -15,14 +15,80 @@ use serde::{Deserialize, Serialize};
 use crate::PgCommandMode;
 use crate::pg_utils::{
     PG_APPLY_CC_OK_PREFIX, PG_APPLY_CC_RC_PREFIX, PG_APPLY_EXIT_ENV_ERROR,
-    PG_APPLY_HEREDOC_DELIMITER, PG_APPLY_TX_RC_PREFIX, PG_SCHEMA_DUMP_FLAGS, pg_escape_literal,
-    pg_quote_ident, pg_shell_quote, validate_pg_identifier,
+    PG_APPLY_HEREDOC_DELIMITER, PG_APPLY_TX_RC_PREFIX, PG_SCHEMA_DUMP_FLAGS, pg_alter_password_cmd,
+    pg_create_role_cmd, pg_escape_literal, pg_quote_ident, pg_role_exists_cmd, pg_shell_quote,
+    pg_verify_credentials_cmd, validate_pg_identifier,
 };
 
 /// 单条命令执行预算的上限（秒）。请求级预算与 [`PgCommand::WaitReady`] 自带的等待上限
 /// 都受它约束：预算会参与 `Instant + Duration` 运算，来自不可信输入的数值必须先夹住，
 /// 否则溢出会让容器进程 panic。
 pub const PG_COMMAND_MAX_TIMEOUT_SECS: u64 = 7200;
+
+/// 快照下载的退出码契约（HTTP 执行器与 shell 形态共用，rcoder 按码归类）。
+/// 97 = 容器内下载器自身故障（临时文件/请求构造）；98 = 下载完成后发现超过大小上限；
+/// 63 = 已知长度超限、传输中途停止；22 = HTTP 状态错误（404 等）；28 = 超时；7 = 连接/传输失败。
+/// 与原 curl 脚本的退出码保持一致（curl：22 HTTP 错误、28 超时、63 超过 max-filesize、7 连接失败）。
+pub const EXIT_DOWNLOAD_LOCAL: i64 = 97;
+pub const EXIT_DOWNLOAD_OVERSIZED: i64 = 98;
+pub const EXIT_DOWNLOAD_STOPPED: i64 = 63;
+pub const EXIT_DOWNLOAD_HTTP_STATUS: i64 = 22;
+pub const EXIT_DOWNLOAD_TIMEOUT: i64 = 28;
+pub const EXIT_DOWNLOAD_TRANSPORT: i64 = 7;
+
+/// 包内 SQL 文件路径（相对代码根）每段允许的字符：与平台既有的文件名白名单一致。
+fn is_safe_sql_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 255
+        && segment != "."
+        && segment != ".."
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// 包内 SQL 文件路径校验：相对代码根、`/` 分隔、每段白名单（防 `..`/注入/特殊字符）。
+pub fn validate_sql_file_path(path: &str) -> Result<(), String> {
+    let invalid = |reason: &str| format!("sql file path {reason}");
+    if path.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if path.len() > 512 {
+        return Err(invalid("must not exceed 512 bytes"));
+    }
+    if path.starts_with('/') {
+        return Err(invalid("must be relative to the code root"));
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.iter().any(|s| !is_safe_sql_path_segment(s)) {
+        return Err(invalid(
+            "segments must be non-empty, not `.`/`..`, and use only [A-Za-z0-9._-]",
+        ));
+    }
+    if !path.ends_with(".sql") {
+        return Err(invalid("must be a .sql file"));
+    }
+    Ok(())
+}
+
+/// dev 快照 URL 校验：仅 http/https、长度上限、无空白/控制字符（HTTP 与 shell 两种形态共用）。
+pub fn validate_snapshot_url(url: &str) -> Result<(), String> {
+    let invalid = |reason: &str| format!("snapshot url {reason}");
+    if url.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if url.len() > 4096 {
+        return Err(invalid("must not exceed 4096 bytes"));
+    }
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(invalid("must start with http:// or https://"));
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid("must not contain whitespace or control characters"));
+    }
+    Ok(())
+}
 
 /// 类型化 PostgreSQL 命令。`database` 为 `None` 时取容器 env `POSTGRES_DB`；
 /// 为 `Some` 时必须是已过 PG 标识符白名单的库名。
@@ -63,6 +129,56 @@ pub enum PgCommand {
         /// 属主角色名（须已存在）；`None` = 执行者（superuser）
         owner: Option<String>,
     },
+    /// 下载快照文件（dev 快照 URL）：仅 http/https（重定向同限）、限大小/超时，内容作为 stdout。
+    /// 退出码契约见 [`EXIT_DOWNLOAD_LOCAL`] 等常量。
+    DownloadSnapshot {
+        /// 快照 URL
+        url: String,
+        /// 大小上限（字节）；超过即失败，不把超大文件读进内存
+        max_bytes: usize,
+        /// 整次下载（含重定向）的超时（秒）
+        timeout_secs: usize,
+    },
+    /// 执行代码根（`/home/user/{app_id}/code`）下的一个 SQL 文件：包内 `database/` 目录的
+    /// 文件按原样执行，`ON_ERROR_STOP=on`，单文件原子性由 PG 事务语义决定。
+    RunSqlFile {
+        /// 应用 ID（容器内据此解析代码根）
+        app_id: String,
+        /// 相对代码根的路径（每段 `[A-Za-z0-9._-]`，不得 `..`，必须是 `.sql`）
+        path: String,
+    },
+    /// 执行一段 SQL 脚本：容器内写入 0600 临时文件 → `psql --set ON_ERROR_STOP=on -f` → 删除。
+    /// 用于"过滤掉结构 DDL 后的包内 SQL"。
+    ApplySqlScript {
+        /// 脚本原文（不得含 NUL；heredoc 分隔符独占行会被拒绝）
+        sql: String,
+    },
+    /// 业务账号 TCP（scram）凭据验证：exit 0 = 传入密码与当前一致。
+    VerifyCredentials {
+        /// 账号名（PG 标识符白名单）
+        username: String,
+        /// 待验证的密码（经 `PGPASSWORD` 环境变量传入，不进 argv）
+        password: String,
+    },
+    /// 角色存在性检查（本地 socket trust）：存在输出 `1`，不存在输出空。
+    RoleExists {
+        /// 账号名（PG 标识符白名单）
+        username: String,
+    },
+    /// 改密（本地 trust）：`ALTER USER … WITH PASSWORD '…'`。
+    AlterPassword {
+        /// 账号名（PG 标识符白名单）
+        username: String,
+        /// 新密码
+        password: String,
+    },
+    /// 建号（本地 trust）：`CREATE ROLE … LOGIN PASSWORD '…'`。
+    CreateRole {
+        /// 账号名（PG 标识符白名单）
+        username: String,
+        /// 初始密码
+        password: String,
+    },
 }
 
 impl PgCommand {
@@ -87,8 +203,16 @@ impl PgCommand {
             Self::WaitReady { .. }
             | Self::CurrentDatabase
             | Self::DumpSchema { .. }
-            | Self::DatabaseExists { .. } => PgCommandMode::ReadOnly,
-            Self::ApplySchema { .. } | Self::CreateDatabase { .. } => PgCommandMode::Write,
+            | Self::DatabaseExists { .. }
+            | Self::DownloadSnapshot { .. }
+            | Self::VerifyCredentials { .. }
+            | Self::RoleExists { .. } => PgCommandMode::ReadOnly,
+            Self::ApplySchema { .. }
+            | Self::CreateDatabase { .. }
+            | Self::RunSqlFile { .. }
+            | Self::ApplySqlScript { .. }
+            | Self::AlterPassword { .. }
+            | Self::CreateRole { .. } => PgCommandMode::Write,
         }
     }
 
@@ -133,6 +257,69 @@ impl PgCommand {
                     validate_pg_identifier(owner)?;
                 }
                 Some(database.as_str())
+            }
+            Self::DownloadSnapshot {
+                url,
+                max_bytes,
+                timeout_secs,
+            } => {
+                validate_snapshot_url(url)?;
+                if *max_bytes == 0 {
+                    return Err("max_bytes must be positive".to_owned());
+                }
+                if *timeout_secs == 0 || *timeout_secs as u64 > PG_COMMAND_MAX_TIMEOUT_SECS {
+                    return Err(format!(
+                        "download timeout must be 1..={PG_COMMAND_MAX_TIMEOUT_SECS} seconds"
+                    ));
+                }
+                None
+            }
+            Self::RunSqlFile { app_id, path } => {
+                if app_id.is_empty()
+                    || !app_id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    return Err("app_id must be non-empty [A-Za-z0-9_-]".to_owned());
+                }
+                validate_sql_file_path(path)?;
+                None
+            }
+            Self::ApplySqlScript { sql } => {
+                if sql.contains('\0') {
+                    return Err("sql must not contain NUL bytes".to_owned());
+                }
+                if sql
+                    .lines()
+                    .any(|line| line.trim_end() == PG_APPLY_HEREDOC_DELIMITER)
+                {
+                    return Err(format!(
+                        "sql contains the heredoc delimiter {PG_APPLY_HEREDOC_DELIMITER}"
+                    ));
+                }
+                None
+            }
+            Self::VerifyCredentials { username, password } => {
+                validate_pg_identifier(username)?;
+                if password.contains('\0') {
+                    return Err("password must not contain NUL".to_owned());
+                }
+                None
+            }
+            Self::RoleExists { username } => {
+                validate_pg_identifier(username)?;
+                None
+            }
+            Self::AlterPassword { username, password }
+            | Self::CreateRole { username, password } => {
+                validate_pg_identifier(username)?;
+                if password.is_empty() {
+                    return Err("password must not be empty".to_owned());
+                }
+                if password.contains('\0') {
+                    return Err("password must not contain NUL".to_owned());
+                }
+                None
             }
         };
         if let Some(database) = database {
@@ -183,6 +370,23 @@ echo \"postgres or business db $POSTGRES_DB not ready\" >&2; exit 1"
                 "psql -U \"$POSTGRES_USER\" -d postgres -v ON_ERROR_STOP=1 -c {}",
                 pg_shell_quote(&create_database_sql(database, owner.as_deref()))
             ),
+            Self::DownloadSnapshot {
+                url,
+                max_bytes,
+                timeout_secs,
+            } => snapshot_download_script(url, *max_bytes, *timeout_secs as u64),
+            Self::RunSqlFile { app_id, path } => format!(
+                "psql -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" --set ON_ERROR_STOP=on -f '{}/{}'",
+                crate::paths::app_code_root(app_id),
+                path
+            ),
+            Self::ApplySqlScript { sql } => sql_script(sql),
+            Self::VerifyCredentials { username, password } => {
+                pg_verify_credentials_cmd(username, password)
+            }
+            Self::RoleExists { username } => pg_role_exists_cmd(username),
+            Self::AlterPassword { username, password } => pg_alter_password_cmd(username, password),
+            Self::CreateRole { username, password } => pg_create_role_cmd(username, password),
         }
     }
 
@@ -228,6 +432,38 @@ echo \"postgres or business db $POSTGRES_DB not ready\" >&2; exit 1"
     }
 }
 
+/// 快照下载脚本（shell 形态，与 HTTP 执行器的退出码契约一致）：
+/// 临时文件 → `curl`（仅 http/https、重定向同限、限时、限大小）→ 再按字节数兜底 → 输出。
+pub fn snapshot_download_script(url: &str, max_bytes: usize, timeout_secs: u64) -> String {
+    format!(
+        "f=$(mktemp /tmp/rcoder-dev-schema.XXXXXX) || exit {local}; \
+trap 'rm -f \"$f\"' EXIT; \
+curl -fsSL --proto '=http,https' --proto-redir '=http,https' --max-time {timeout} --max-filesize {max} -o \"$f\" -- {url} || exit $?; \
+size=$(wc -c <\"$f\") || exit {local}; \
+if [ \"$size\" -gt {max} ]; then echo \"dev schema snapshot is $size bytes, exceeding the limit of {max} bytes\" >&2; exit {oversized}; fi; \
+cat -- \"$f\"",
+        local = EXIT_DOWNLOAD_LOCAL,
+        oversized = EXIT_DOWNLOAD_OVERSIZED,
+        timeout = timeout_secs,
+        url = crate::shell::single_quote(url),
+        max = max_bytes,
+    )
+}
+
+/// SQL 脚本的 shell 形态：事务脚本同款的 0600 临时文件 + 带引号 heredoc（不分行展开）。
+fn sql_script(sql: &str) -> String {
+    format!(
+        "umask 077\nf=\"$(mktemp /tmp/rcoder-sql-script.XXXXXX)\" || exit {env_error}\n\
+finish() {{ rc=\"$1\"; if [ -n \"$f\" ]; then rm -f \"$f\"; fi; exit \"$rc\"; }}\n\
+cat > \"$f\" <<'{delimiter}'\n{body}\n{delimiter}\n\
+psql -X -q -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -v ON_ERROR_STOP=on -f \"$f\"; rc=$?\n\
+finish \"$rc\"\n",
+        env_error = PG_APPLY_EXIT_ENV_ERROR,
+        delimiter = PG_APPLY_HEREDOC_DELIMITER,
+        body = sql.trim_end(),
+    )
+}
+
 /// `database` 的 shell 形态：`None` → `"$POSTGRES_DB"`（由 shell 展开）。
 fn shell_database(database: Option<&str>) -> String {
     database
@@ -235,11 +471,65 @@ fn shell_database(database: Option<&str>) -> String {
         .unwrap_or_else(|| "\"$POSTGRES_DB\"".to_owned())
 }
 
+/// 凭据验证命令的 psql 参数（与 [`pg_verify_credentials_cmd`] 同一语义；密码经 `PGPASSWORD`
+/// 环境变量传入）。
+pub fn verify_credentials_process(
+    username: &str,
+    password: &str,
+) -> (Vec<String>, Vec<(&'static str, String)>) {
+    let args = vec![
+        "-X".to_owned(),
+        "-w".to_owned(),
+        "-h".to_owned(),
+        "127.0.0.1".to_owned(),
+        "-U".to_owned(),
+        pg_quote_ident(username),
+        "-d".to_owned(),
+        "postgres".to_owned(),
+        "-v".to_owned(),
+        "ON_ERROR_STOP=1".to_owned(),
+        "-tAc".to_owned(),
+        "SELECT 1".to_owned(),
+    ];
+    let env = vec![
+        ("PGPASSWORD", password.to_owned()),
+        ("PGCONNECT_TIMEOUT", "5".to_owned()),
+        ("PGOPTIONS", "-c statement_timeout=5000".to_owned()),
+    ];
+    (args, env)
+}
+
 /// 库存在性 SQL（rcoder 渲染与容器侧无 shell 执行共用同一拼装）。
 pub fn database_exists_sql(database: &str) -> String {
     format!(
         "SELECT 1 FROM pg_database WHERE datname='{}'",
         pg_escape_literal(database)
+    )
+}
+
+/// 角色存在性 SQL（与 [`pg_role_exists_cmd`] 内嵌的 SQL 同一拼装）。
+pub fn role_exists_sql(username: &str) -> String {
+    format!(
+        "SELECT 1 FROM pg_roles WHERE rolname='{}'",
+        pg_escape_literal(username)
+    )
+}
+
+/// 改密 SQL（与 [`pg_alter_password_cmd`] 内嵌的 SQL 同一拼装）。
+pub fn alter_password_sql(username: &str, password: &str) -> String {
+    format!(
+        "ALTER USER {} WITH PASSWORD '{}'",
+        pg_quote_ident(username),
+        pg_escape_literal(password)
+    )
+}
+
+/// 建号 SQL（与 [`pg_create_role_cmd`] 内嵌的 SQL 同一拼装）。
+pub fn create_role_sql(username: &str, password: &str) -> String {
+    format!(
+        "CREATE ROLE {} LOGIN PASSWORD '{}'",
+        pg_quote_ident(username),
+        pg_escape_literal(password)
     )
 }
 
@@ -406,6 +696,187 @@ finish 0\n"
         assert!(serde_json::from_str::<PgCommand>(r#"{"op":"sh","command":"id"}"#).is_err());
         assert!(serde_json::from_str::<PgCommand>(r#"{"op":"create_database"}"#).is_err());
         assert!(serde_json::from_str::<PgCommand>(r#""ls -la""#).is_err());
+    }
+
+    /// 部署链新变体：shell 形态与既有字符串/脚本逐字节一致（旧通道仍可用，行为不变）。
+    #[test]
+    fn deploy_chain_variants_render_the_legacy_shell_forms() {
+        let download = PgCommand::DownloadSnapshot {
+            url: "https://files.example/a'b(v2).sql".into(),
+            max_bytes: 4096,
+            timeout_secs: 30,
+        }
+        .shell();
+        assert_eq!(
+            download,
+            "f=$(mktemp /tmp/rcoder-dev-schema.XXXXXX) || exit 97; \
+trap 'rm -f \"$f\"' EXIT; \
+curl -fsSL --proto '=http,https' --proto-redir '=http,https' --max-time 30 --max-filesize 4096 -o \"$f\" -- 'https://files.example/a'\\''b(v2).sql' || exit $?; \
+size=$(wc -c <\"$f\") || exit 97; \
+if [ \"$size\" -gt 4096 ]; then echo \"dev schema snapshot is $size bytes, exceeding the limit of 4096 bytes\" >&2; exit 98; fi; \
+cat -- \"$f\""
+        );
+        assert_eq!(
+            PgCommand::RunSqlFile {
+                app_id: "app-1".into(),
+                path: "database/001_init.sql".into(),
+            }
+            .shell(),
+            "psql -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" --set ON_ERROR_STOP=on -f '/home/user/app-1/code/database/001_init.sql'"
+        );
+        let script = PgCommand::ApplySqlScript {
+            sql: "INSERT INTO t VALUES (1);\n".into(),
+        }
+        .shell();
+        assert!(
+            script
+                .starts_with("umask 077\nf=\"$(mktemp /tmp/rcoder-sql-script.XXXXXX)\" || exit 97"),
+            "{script}"
+        );
+        assert!(
+            script.contains(
+                "<<'RCODER_SCHEMA_APPLY_EOF'\nINSERT INTO t VALUES (1);\nRCODER_SCHEMA_APPLY_EOF"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains("--set ON_ERROR_STOP=on") || script.contains("-v ON_ERROR_STOP=on")
+        );
+        assert_eq!(
+            PgCommand::VerifyCredentials {
+                username: "biz".into(),
+                password: "p'w".into(),
+            }
+            .shell(),
+            pg_verify_credentials_cmd("biz", "p'w")
+        );
+        assert_eq!(
+            PgCommand::RoleExists {
+                username: "biz".into()
+            }
+            .shell(),
+            pg_role_exists_cmd("biz")
+        );
+        assert_eq!(
+            PgCommand::AlterPassword {
+                username: "biz".into(),
+                password: "p'w".into(),
+            }
+            .shell(),
+            pg_alter_password_cmd("biz", "p'w")
+        );
+        assert_eq!(
+            PgCommand::CreateRole {
+                username: "newbie".into(),
+                password: "p".into(),
+            }
+            .shell(),
+            pg_create_role_cmd("newbie", "p")
+        );
+    }
+
+    #[test]
+    fn deploy_chain_variants_validate_untrusted_input_and_wire_as_snake_case() {
+        let ok = |command: &PgCommand| command.validate().is_ok();
+        assert!(ok(&PgCommand::DownloadSnapshot {
+            url: "http://10.0.0.1:8080/dev.sql".into(),
+            max_bytes: 1024,
+            timeout_secs: 5,
+        }));
+        for bad in [
+            PgCommand::DownloadSnapshot {
+                url: "ftp://x/dev.sql".into(),
+                max_bytes: 1024,
+                timeout_secs: 5,
+            },
+            PgCommand::DownloadSnapshot {
+                url: "http://x/a b.sql".into(),
+                max_bytes: 1024,
+                timeout_secs: 5,
+            },
+            PgCommand::DownloadSnapshot {
+                url: "http://x/dev.sql".into(),
+                max_bytes: 0,
+                timeout_secs: 5,
+            },
+            PgCommand::DownloadSnapshot {
+                url: "http://x/dev.sql".into(),
+                max_bytes: 1024,
+                timeout_secs: 0,
+            },
+            PgCommand::RunSqlFile {
+                app_id: "app-1".into(),
+                path: "../etc/passwd.sql".into(),
+            },
+            PgCommand::RunSqlFile {
+                app_id: "app-1".into(),
+                path: "/etc/passwd.sql".into(),
+            },
+            PgCommand::RunSqlFile {
+                app_id: "app-1".into(),
+                path: "database/建表.sql".into(),
+            },
+            PgCommand::RunSqlFile {
+                app_id: "app-1".into(),
+                path: "database/init.txt".into(),
+            },
+            PgCommand::RunSqlFile {
+                app_id: "app id".into(),
+                path: "database/init.sql".into(),
+            },
+            PgCommand::ApplySqlScript { sql: "a\0b".into() },
+            PgCommand::ApplySqlScript {
+                sql: "select 1\nRCODER_SCHEMA_APPLY_EOF".into(),
+            },
+            PgCommand::VerifyCredentials {
+                username: "x'; DROP".into(),
+                password: "p".into(),
+            },
+            PgCommand::AlterPassword {
+                username: "biz".into(),
+                password: String::new(),
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        assert!(ok(&PgCommand::RunSqlFile {
+            app_id: "app-1".into(),
+            path: "backend-go/database/V1__init.sql".into(),
+        }));
+        assert_eq!(
+            PgCommand::RunSqlFile {
+                app_id: "a".into(),
+                path: "p.sql".into(),
+            }
+            .mode(),
+            PgCommandMode::Write
+        );
+        assert_eq!(
+            PgCommand::DownloadSnapshot {
+                url: "http://x".into(),
+                max_bytes: 1,
+                timeout_secs: 1,
+            }
+            .mode(),
+            PgCommandMode::ReadOnly
+        );
+        let wire = serde_json::to_value(PgCommand::VerifyCredentials {
+            username: "biz".into(),
+            password: "p".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"op": "verify_credentials", "username": "biz", "password": "p"})
+        );
+        assert!(
+            serde_json::from_str::<PgCommand>(
+                r#"{"op":"run_sql_file","app_id":"a","path":"x.sql","extra":1}"#
+            )
+            .is_err()
+        );
+        // 命令级预算与契约常量一致
+        assert_eq!(PG_COMMAND_MAX_TIMEOUT_SECS, 7200);
     }
 
     #[test]

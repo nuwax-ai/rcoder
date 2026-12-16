@@ -11,6 +11,9 @@
 
 use std::time::{Duration, Instant};
 
+use shared_types::pg_command::{
+    EXIT_DOWNLOAD_LOCAL, EXIT_DOWNLOAD_OVERSIZED, EXIT_DOWNLOAD_STOPPED, PgCommand,
+};
 use shared_types::pg_schema::sync::{SchemaSyncReport, SchemaSyncStage};
 use shared_types::pg_utils::pg_wait_ready_cmd;
 use shared_types::{
@@ -27,31 +30,15 @@ use crate::runtime::db::RuntimeExecRunner;
 use crate::service::{AppOperationGuard, AppService, OwnedOperation};
 use pg_schema_diff::sync::MAX_ERROR_BRIEF_CHARS;
 
-/// 下载脚本自定义退出码：97 = mktemp/wc 等本地步骤失败；98 = 下载后校验超过大小上限。
-const EXIT_DOWNLOAD_LOCAL: i64 = 97;
-const EXIT_DOWNLOAD_OVERSIZED: i64 = 98;
-/// curl `CURLE_FILESIZE_EXCEEDED`：Content-Length 已知且超过 `--max-filesize` 时中途终止。
-const CURL_EXIT_FILESIZE_EXCEEDED: i64 = 63;
-
-/// 容器内下载命令：curl 落临时文件 → 校验大小 → 输出内容；退出时清理临时文件。
-/// URL 已过 [`crate::lifecycle::start::validate_dev_schema_sql_url`]（仅 http/https、
-/// 无空白/控制字符），这里再单引号转义交给 `sh -c`。`--proto`/`--proto-redir` 把初始
-/// 请求与重定向都限制在 http/https；`--max-filesize` 让已知长度的超大文件中途终止，
-/// 未知长度（chunked）再由下载后的 `wc -c` 校验兜底。
+/// 容器内下载命令的 shell 形态（prod 仍走 exec 期间使用；契约与退出码见
+/// [`PgCommand::DownloadSnapshot`]，与 HTTP 执行器同一份定义）。
 pub(super) fn download_command(url: &str, max_bytes: usize, timeout_secs: u64) -> String {
-    format!(
-        "f=$(mktemp /tmp/rcoder-dev-schema.XXXXXX) || exit {local}; \
-         trap 'rm -f \"$f\"' EXIT; \
-         curl -fsSL --proto '=http,https' --proto-redir '=http,https' --max-time {timeout} --max-filesize {max} -o \"$f\" -- {url} || exit $?; \
-         size=$(wc -c <\"$f\") || exit {local}; \
-         if [ \"$size\" -gt {max} ]; then echo \"dev schema snapshot is $size bytes, exceeding the limit of {max} bytes\" >&2; exit {oversized}; fi; \
-         cat -- \"$f\"",
-        local = EXIT_DOWNLOAD_LOCAL,
-        oversized = EXIT_DOWNLOAD_OVERSIZED,
-        timeout = timeout_secs,
-        url = shared_types::shell::single_quote(url),
-        max = max_bytes,
-    )
+    PgCommand::DownloadSnapshot {
+        url: url.to_owned(),
+        max_bytes,
+        timeout_secs: usize::try_from(timeout_secs).unwrap_or(usize::MAX),
+    }
+    .shell()
 }
 
 fn brief(text: &str) -> String {
@@ -205,7 +192,7 @@ async fn run_schema_sync(
         Ok(outcome) if outcome.exit_code == EXIT_DOWNLOAD_OVERSIZED => {
             return download_failure(ERR_PG_SCHEMA_SNAPSHOT_INVALID, brief(&outcome.stderr));
         }
-        Ok(outcome) if outcome.exit_code == CURL_EXIT_FILESIZE_EXCEEDED => {
+        Ok(outcome) if outcome.exit_code == EXIT_DOWNLOAD_STOPPED => {
             return download_failure(
                 ERR_PG_SCHEMA_SNAPSHOT_INVALID,
                 format!(
@@ -371,11 +358,11 @@ mod tests {
 
     #[test]
     fn download_command_quotes_the_url_and_bounds_size_and_time() {
-        let command = download_command("https://files.example/a'b (v2).sql", 4096, 30);
+        let command = download_command("https://files.example/a'b(v2).sql", 4096, 30);
         assert!(command.contains("--max-time 30"), "{command}");
         assert!(command.contains("-gt 4096"), "{command}");
         assert!(
-            command.contains("-- 'https://files.example/a'\\''b (v2).sql'"),
+            command.contains("-- 'https://files.example/a'\\''b(v2).sql'"),
             "{command}"
         );
         assert!(
