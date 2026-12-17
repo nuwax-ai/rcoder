@@ -118,6 +118,11 @@ pub(crate) struct SupervisordProcessInfo {
     pub pid: Option<i64>,
     #[serde(default)]
     pub start: Option<i64>,
+    /// 最近一次退出状态（supervisord `exitstatus`；信号终止为负）。进程启动即
+    /// 退出时 supervisord 置 None、XML-RPC 以 0 顶替——只有 EXITED 终态的值
+    /// 可信（启动失败诊断消费）
+    #[serde(default)]
+    pub exitstatus: Option<i64>,
     #[serde(default)]
     pub description: Option<String>,
 }

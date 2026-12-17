@@ -1,4 +1,5 @@
 use super::*;
+use crate::orchestration::start_failure::StartFailureRecord;
 
 type NativeControlProbe = Box<dyn Fn() -> Option<(String, String)> + Send + Sync>;
 type BusinessIntentCapture =
@@ -52,6 +53,8 @@ pub struct ServerState {
     pub(super) business_generation: RwLock<Option<String>>,
     pub(super) native_control: std::sync::OnceLock<NativeControlProbe>,
     pub(super) phase: RwLock<ServerPhase>,
+    /// 最近一次编排启动失败的服务级证据（`SupervisordHost` 记录；非 Failed 相位清空）。
+    pub(super) start_failure: RwLock<Option<StartFailureRecord>>,
     pub(super) release: RwLock<Option<ReleaseLock>>,
     pub(super) ready: RuntimeStatusService,
     /// 最近一次部署的进度快照（/v1/deploy/status 消费）。
@@ -618,5 +621,45 @@ impl From<&ServerPhase> for AppCliDeployPhase {
             ServerPhase::Running => AppCliDeployPhase::Running,
             ServerPhase::Failed(_) => AppCliDeployPhase::Failed,
         }
+    }
+}
+
+#[cfg(test)]
+mod start_failure_state_tests {
+    use super::*;
+
+    #[test]
+    fn start_failure_record_is_cleared_outside_failed_phase() {
+        let state = ServerState::new(RuntimeStatusService::default());
+        let record = StartFailureRecord {
+            service_id: "web".into(),
+            failure: shared_types::UserAppServiceFailure {
+                exit_code: Some(1),
+                attempts: None,
+                fault: Some("SPAWN_ERROR: app-svc-web".into()),
+                last_output: Some("Cannot find module".into()),
+            },
+        };
+        state.set_phase(ServerPhase::Orchestrating);
+        state.record_start_failure(record.clone());
+        assert_eq!(state.start_failure(), Some(record.clone()));
+        state.set_phase(ServerPhase::Failed("orchestrate failed".into()));
+        assert_eq!(state.start_failure(), Some(record.clone()));
+        state.set_phase(ServerPhase::Orchestrating);
+        assert_eq!(state.start_failure(), None);
+        state.record_start_failure(record);
+        state.set_phase(ServerPhase::Running);
+        assert_eq!(state.start_failure(), None);
+        state.record_start_failure(StartFailureRecord {
+            service_id: "web".into(),
+            failure: shared_types::UserAppServiceFailure {
+                exit_code: None,
+                attempts: None,
+                fault: Some("f".into()),
+                last_output: None,
+            },
+        });
+        state.clear_start_failure();
+        assert_eq!(state.start_failure(), None);
     }
 }

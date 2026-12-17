@@ -284,6 +284,7 @@ NODE_ENV = "production"
         let host = SupervisordHost {
             client: SupervisorClient::new(socket),
             conf_path: conf,
+            start_failure: StartFailureSlot::default(),
             fixture_argv: None,
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -410,6 +411,7 @@ NODE_ENV = "production"
         let host = SupervisordHost {
             client: SupervisorClient::new(path),
             conf_path: root.path().join("unused.conf"),
+            start_failure: StartFailureSlot::default(),
             fixture_argv: None,
         };
         let error = host.stop_business().await.unwrap_err().to_string();

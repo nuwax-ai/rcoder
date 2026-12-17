@@ -1528,6 +1528,9 @@ pub(super) async fn server_loop(
                     preflight_rejected = true;
                 } else {
                     tracing::error!("server: orchestration failed: {e:#}");
+                    if let Some(record) = host.take_start_failure() {
+                        state.record_start_failure(record);
+                    }
                     if let Err(stop_error) = host.finish_business_session(Some(&standby_root)).await
                     {
                         hold_unconfirmed(

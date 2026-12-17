@@ -55,7 +55,7 @@ pub use userapp::business_readiness::{
     UserAppContainerStatus, UserAppNoComputeState, UserAppProxyReadiness, UserAppReadinessChannel,
     UserAppReadinessObservation, UserAppReadinessPhysical, UserAppReadinessReader,
     UserAppReadinessReason, UserAppReadinessResponse, UserAppReadinessStatus,
-    UserAppServiceReadiness, X_PINGAP_ETYPE_HEADER,
+    UserAppServiceFailure, UserAppServiceReadiness, X_PINGAP_ETYPE_HEADER,
 };
 pub use userapp::db_admin::{
     DbAdminError, DbUserUpsertOutcome, StartPgCredential, UserappDbCreateDatabaseRequest,

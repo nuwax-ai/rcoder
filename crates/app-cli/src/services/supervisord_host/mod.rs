@@ -38,10 +38,12 @@ mod relative_bootstrap;
 #[cfg(all(test, unix))]
 mod relative_bootstrap_tests;
 mod resident;
+mod start_failure_capture;
 mod withdrawn;
 
 use legacy::*;
 use receipt::*;
+use start_failure_capture::StartFailureSlot;
 
 /// 动态 program 名前缀（与镜像固定 program 命名空间隔离）。
 pub(crate) const SVC_PROGRAM_PREFIX: &str = "app-svc-";
@@ -61,6 +63,7 @@ type FixtureArgvObserver = std::sync::Arc<dyn Fn(i64) -> Result<Vec<String>> + S
 pub(crate) struct SupervisordHost {
     client: SupervisorClient,
     conf_path: PathBuf,
+    start_failure: StartFailureSlot,
     #[cfg(test)]
     fixture_argv: Option<FixtureArgvObserver>,
 }
@@ -91,6 +94,7 @@ impl SupervisordHost {
         Ok(Some(Self {
             client,
             conf_path: CONF_PATH.into(),
+            start_failure: StartFailureSlot::default(),
             #[cfg(test)]
             fixture_argv: None,
         }))
@@ -112,6 +116,7 @@ impl SupervisordHost {
         Self {
             client: SupervisorClient::new(socket),
             conf_path,
+            start_failure: StartFailureSlot::default(),
             fixture_argv: None,
         }
     }
@@ -168,6 +173,7 @@ impl SupervisordHost {
         Ok(Some(Self {
             client,
             conf_path: PathBuf::from(CONF_PATH),
+            start_failure: StartFailureSlot::default(),
             #[cfg(test)]
             fixture_argv: None,
         }))
@@ -185,6 +191,7 @@ impl SupervisordHost {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<()> {
         anyhow::ensure!(!cancel.is_cancelled(), "Orchestration cancelled");
+        self.clear_start_failure();
         let supervisor::RunProfile {
             run_migrations,
             dev_profile,
@@ -446,6 +453,17 @@ impl SupervisordHost {
                             error: format!("{error:#}"),
                         },
                     );
+                    // 结果未确认（丢回复/超时/未确认变更）不是确定失败证据，
+                    // 也不在未确认窗口里追加 RPC 探测；只采集确定的启动失败。
+                    if error
+                        .downcast_ref::<supervisor::ShutdownUnconfirmed>()
+                        .is_none()
+                    {
+                        let record = self
+                            .collect_start_failure(spec, &name, &error, &args.log_dir)
+                            .await;
+                        self.store_start_failure(record);
+                    }
                     return Err(error).with_context(|| format!("start {name}"));
                 }
             }
