@@ -6,7 +6,7 @@
 
 | 层级 | 入口 | 证明什么 |
 |---|---|---|
-| Rust单元/组件/集成目标 | nextest、make test、独立make test-app-cli | 对应代码、状态机和测试调用链 |
+| Rust单元/组件/集成目标 | nextest、make test、make test-app-cli（聚焦 app-cli） | 对应代码、状态机和测试调用链 |
 | Python工具自测 | unittest tools/test_*.py | 契约、来源、身份和清理规则；部分使用受控响应 |
 | 严格业务场景 | make test-e2e* → tools/run.py | 已选择场景真实行为、报告及清理 |
 | 独立专项 | root-logs、app-cli recovery、CephFS、真实agent、K8s工具 | 专项声明范围，不自动等于默认全集 |
