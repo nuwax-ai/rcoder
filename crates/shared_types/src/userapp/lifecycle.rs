@@ -1685,6 +1685,20 @@ pub trait UserAppLifecycleStore: Send + Sync {
             "Interrupted deletion requeue is unsupported".into(),
         ))
     }
+    /// Settle a claimed deletion that ended before recording its capture
+    /// checkpoint (`step == "claimed"`, null checkpoint): no runtime write was
+    /// authorized, so once the original holder is confirmed dead the claim is
+    /// closed as Failed and its slot freed. Never succeeds a deletion; exact
+    /// snapshot and holding context are mandatory.
+    async fn settle_unstarted_deletion(
+        &self,
+        _snapshot: &UserAppOperationRecord,
+        _evidence: &serde_json::Value,
+    ) -> Result<UserAppOperationRecord, UserAppStoreError> {
+        Err(UserAppStoreError::InvalidOperation(
+            "Unstarted deletion settlement is unsupported".into(),
+        ))
+    }
     /// Finalize an uncertain password operation after identity-bound remote
     /// receipt verification (and TCP verification for Verified). Exact snapshot
     /// CAS, original lease and physical target are mandatory. Does not release

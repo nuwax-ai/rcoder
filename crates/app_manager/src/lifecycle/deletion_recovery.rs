@@ -28,6 +28,9 @@ impl AppService {
         {
             return Ok(false);
         }
+        if snapshot.checkpoint.is_null() && snapshot.step == "claimed" {
+            return self.settle_unstarted_deletion(snapshot).await;
+        }
         let checkpoint: UserAppDeletionCheckpoint =
             serde_json::from_value(snapshot.checkpoint.clone()).map_err(|error| {
                 AppOperationError::Conflict(format!(
@@ -188,6 +191,72 @@ impl AppService {
         {
             Ok(_) => {
                 self.metadata.store.forget_operation_lease(&binding).await?;
+                self.invalidate_deploy_cache().await;
+                Ok(true)
+            }
+            Err(UserAppStoreError::VersionConflict | UserAppStoreError::LifecycleConflict) => {
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// 已 claim 但还没写到捕获检查点就中断的删除（Running 或 RecoveryRequired）：还没 authorize 过
+    /// 任何资源写。原持有者确认已死（有租约回执：租约过期/被接管；无回执：绑定尚未落盘）后按
+    /// Failed 收尾并把槽还回去，与进程内同阶段失败的结算一致（DeleteApplication 的 Deleting
+    /// 墓碑随之撤回为 Active）。原租约回执的物理清理留给终态租约扫描器。
+    async fn settle_unstarted_deletion(
+        &self,
+        snapshot: &UserAppOperationRecord,
+    ) -> AppResult<bool> {
+        let executor_id = snapshot.executor_id.clone().ok_or_else(|| {
+            AppOperationError::Conflict("Claimed deletion has no executor identity".into())
+        })?;
+        let context = shared_types::UserAppExecutionContext {
+            app_id: snapshot.app_id.clone(),
+            lifecycle_id: snapshot.lifecycle_id.clone(),
+            operation_id: snapshot.operation_id.clone(),
+            executor_id,
+            request_fingerprint: snapshot.request_fingerprint.clone(),
+        };
+        let holder_dead = match self
+            .metadata
+            .store
+            .get_operation_lease(&snapshot.app_id, &snapshot.operation_id)
+            .await?
+        {
+            Some(binding) => {
+                if binding.context != context {
+                    return Err(AppOperationError::Conflict(
+                        "Deletion lease does not belong to the claimed executor".into(),
+                    ));
+                }
+                self.runtime
+                    .app_operation_receipt_holder_dead(&binding.context, &binding.receipt)
+                    .await
+                    .map_err(|error| {
+                        map_runtime_error("Inspect unstarted deletion holder", error)
+                    })?
+            }
+            // 绑定还没落盘就没有可续租的物理回执；若执行者其实还活着，它的下一写（绑定/检查点）
+            // 会因操作已不在 Running 而被拒，不会发出任何资源写。
+            None => true,
+        };
+        if !holder_dead {
+            return Ok(false);
+        }
+        let evidence = serde_json::json!({
+            "context": context,
+            "holder_dead": true,
+            "observed_state": snapshot.state,
+        });
+        match self
+            .metadata
+            .store
+            .settle_unstarted_deletion(snapshot, &evidence)
+            .await
+        {
+            Ok(_) => {
                 self.invalidate_deploy_cache().await;
                 Ok(true)
             }
@@ -578,5 +647,189 @@ mod tests {
         assert_eq!(runtime.delete_calls.load(Ordering::SeqCst), 1);
         assert_eq!(runtime.destroy_pvc_calls.load(Ordering::SeqCst), 1);
         drop(lease);
+    }
+
+    #[tokio::test]
+    async fn unstarted_delete_before_capture_settles_failed_after_holder_dead() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(MockRuntime::default());
+        let service = test_service(directory.path(), runtime.clone()).await;
+        let store = &service.metadata.store;
+        let app_id = "unstartedfulldelete";
+        let admission = UserAppAdmission {
+            app_id: app_id.into(),
+            lifecycle_id: None,
+            operation_id: "unstarted-delete-operation".into(),
+            request_id: Some("unstarted-delete-request".into()),
+            request_fingerprint: "a".repeat(64),
+            kind: UserAppOperationKind::DeleteApplication,
+            command: Some(shared_types::UserAppControlCommand::DeleteApplication),
+            metadata: None,
+            runtime_policy_on_success: None,
+        };
+        let pending = match store.admit(&admission).await.unwrap() {
+            UserAppAdmissionOutcome::Accepted(operation) => operation,
+            UserAppAdmissionOutcome::Existing(_) => panic!("new operation expected"),
+        };
+        let running = store
+            .advance(&shared_types::UserAppOperationProgress {
+                app_id: pending.app_id.clone(),
+                lifecycle_id: pending.lifecycle_id.clone(),
+                operation_id: pending.operation_id.clone(),
+                expected_revision: pending.revision,
+                executor_id: "original-executor".into(),
+                state: UserAppOperationState::Running,
+                step: "claimed".into(),
+                checkpoint: serde_json::Value::Null,
+                error_code: None,
+                error_message: None,
+            })
+            .await
+            .unwrap();
+        let context = shared_types::UserAppExecutionContext {
+            app_id: running.app_id.clone(),
+            lifecycle_id: running.lifecycle_id.clone(),
+            operation_id: running.operation_id.clone(),
+            executor_id: running.executor_id.clone().unwrap(),
+            request_fingerprint: running.request_fingerprint.clone(),
+        };
+        let lease = runtime
+            .acquire_app_operation(&running.app_id)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .bind_operation_lease(&context, &lease.receipt().unwrap())
+            .await
+            .unwrap();
+        // 持有者还活着：不打断。
+        assert!(
+            !service
+                .reconcile_interrupted_deletion(&running)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get_operation(app_id, "unstarted-delete-operation")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            UserAppOperationState::Running
+        );
+        // 持有者已死（租约过期）：捕获检查点之前中断 = 没 authorize 过任何写 → 落 Failed 还槽，
+        // Deleting 墓碑撤回 Active（与进程内同阶段失败一致）。
+        runtime.lease_held.store(false, Ordering::SeqCst);
+        assert!(
+            service
+                .reconcile_interrupted_deletion(&running)
+                .await
+                .unwrap()
+        );
+        let settled = store
+            .get_operation(app_id, "unstarted-delete-operation")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.state, UserAppOperationState::Failed);
+        assert_eq!(settled.step, "failed");
+        assert!(settled.checkpoint.is_null());
+        assert_eq!(
+            settled.error_code.as_deref(),
+            Some("ERR_DELETION_INSPECTION")
+        );
+        assert!(
+            settled
+                .error_message
+                .as_deref()
+                .unwrap()
+                .contains("before its capture checkpoint")
+        );
+        assert_eq!(settled.revision, running.revision + 1);
+        let identity = store.get_application(app_id).await.unwrap().unwrap();
+        assert_eq!(identity.state, shared_types::UserAppLifecycleState::Active);
+        assert!(identity.active_operations.is_empty());
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn unstarted_recovery_required_delete_without_binding_settles() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(MockRuntime::default());
+        let service = test_service(directory.path(), runtime.clone()).await;
+        let store = &service.metadata.store;
+        let app_id = "unstarteddeletecompute";
+        let admission = UserAppAdmission {
+            app_id: app_id.into(),
+            lifecycle_id: None,
+            operation_id: "unstarted-compute-delete".into(),
+            request_id: Some("unstarted-compute-request".into()),
+            request_fingerprint: "a".repeat(64),
+            kind: UserAppOperationKind::DeleteCompute,
+            command: Some(shared_types::UserAppControlCommand::DeleteResources {
+                purge: false,
+                expected_resource_version: None,
+            }),
+            metadata: None,
+            runtime_policy_on_success: None,
+        };
+        let pending = match store.admit(&admission).await.unwrap() {
+            UserAppAdmissionOutcome::Accepted(operation) => operation,
+            UserAppAdmissionOutcome::Existing(_) => panic!("new operation expected"),
+        };
+        let running = store
+            .advance(&shared_types::UserAppOperationProgress {
+                app_id: pending.app_id.clone(),
+                lifecycle_id: pending.lifecycle_id.clone(),
+                operation_id: pending.operation_id.clone(),
+                expected_revision: pending.revision,
+                executor_id: "original-executor".into(),
+                state: UserAppOperationState::Running,
+                step: "claimed".into(),
+                checkpoint: serde_json::Value::Null,
+                error_code: None,
+                error_message: None,
+            })
+            .await
+            .unwrap();
+        // 捕获前的未知结果（如捕获调用超时）落 RecoveryRequired，且从没绑定过租约。
+        let fenced = store
+            .advance(&shared_types::UserAppOperationProgress {
+                app_id: running.app_id.clone(),
+                lifecycle_id: running.lifecycle_id.clone(),
+                operation_id: running.operation_id.clone(),
+                expected_revision: running.revision,
+                executor_id: "original-executor".into(),
+                state: UserAppOperationState::RecoveryRequired,
+                step: "claimed".into(),
+                checkpoint: serde_json::Value::Null,
+                error_code: Some("ERR_OPERATION_OUTCOME_UNKNOWN".into()),
+                error_message: Some("capture timed out".into()),
+            })
+            .await
+            .unwrap();
+        assert!(
+            service
+                .reconcile_interrupted_deletion(&fenced)
+                .await
+                .unwrap()
+        );
+        let settled = store
+            .get_operation(app_id, "unstarted-compute-delete")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.state, UserAppOperationState::Failed);
+        assert!(
+            settled
+                .error_message
+                .as_deref()
+                .unwrap()
+                .contains("RecoveryRequired")
+        );
+        let identity = store.get_application(app_id).await.unwrap().unwrap();
+        assert_eq!(identity.state, shared_types::UserAppLifecycleState::Active);
+        assert!(identity.active_operations.is_empty());
     }
 }

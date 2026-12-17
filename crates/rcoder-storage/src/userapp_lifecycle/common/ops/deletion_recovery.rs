@@ -171,3 +171,107 @@ pub(crate) async fn requeue_interrupted_deletion(
     delete_operation_lease_row(tx, backend, &binding).await?;
     Ok(operation)
 }
+
+/// Close a claimed deletion (DeleteCompute/PurgeResources/DeleteApplication)
+/// that ended after claim and before recording its capture checkpoint: no
+/// runtime write was authorized yet, so once the original holder is confirmed
+/// dead the claim is settled Failed and its admission slot freed. Exact
+/// snapshot and holding context are mandatory; never succeeds a deletion.
+pub(crate) async fn settle_unstarted_deletion(
+    tx: &mut dyn Executor,
+    backend: Backend,
+    snapshot: &UserAppOperationRecord,
+    evidence: &serde_json::Value,
+) -> Result<UserAppOperationRecord, Error> {
+    let (mut app, mut operation) = current(
+        tx,
+        backend,
+        &snapshot.app_id,
+        &snapshot.operation_id,
+        &snapshot.lifecycle_id,
+    )
+    .await?;
+    if operation != *snapshot
+        || !matches!(
+            operation.kind,
+            UserAppOperationKind::DeleteCompute
+                | UserAppOperationKind::PurgeResources
+                | UserAppOperationKind::DeleteApplication
+        )
+        || !matches!(
+            operation.state,
+            UserAppOperationState::Running | UserAppOperationState::RecoveryRequired
+        )
+        || operation.step != "claimed"
+        || !operation.checkpoint.is_null()
+    {
+        return Err(Error::VersionConflict);
+    }
+    let Some(executor_id) = operation.executor_id.clone() else {
+        return Err(Error::InvalidOperation(
+            "Unstarted deletion settlement requires a claimed executor".into(),
+        ));
+    };
+    if operation.kind.ends_lifecycle() != (app.state == UserAppLifecycleState::Deleting) {
+        return Err(Error::LifecycleConflict);
+    }
+    let context: UserAppExecutionContext = evidence
+        .get("context")
+        .cloned()
+        .ok_or_else(|| {
+            Error::InvalidOperation(
+                "Unstarted deletion settlement requires its original context".into(),
+            )
+        })
+        .and_then(|value| {
+            serde_json::from_value(value).map_err(|_| {
+                Error::InvalidOperation("Unstarted deletion context is invalid".into())
+            })
+        })?;
+    if context.app_id != operation.app_id
+        || context.lifecycle_id != operation.lifecycle_id
+        || context.operation_id != operation.operation_id
+        || context.executor_id != executor_id
+        || context.request_fingerprint != operation.request_fingerprint
+        || evidence.get("holder_dead") != Some(&serde_json::Value::Bool(true))
+    {
+        return Err(Error::InvalidOperation(
+            "Unstarted deletion settlement does not match the claimed execution".into(),
+        ));
+    }
+    let before_app = app.clone();
+    let observed_state = operation.state;
+    if operation.state == UserAppOperationState::RecoveryRequired {
+        // 内部跳到 Running：状态机的执行者认领从 Running 出发（同 settle_fenced_operation）。
+        operation.state = UserAppOperationState::Running;
+    }
+    let progress = UserAppOperationProgress {
+        app_id: operation.app_id.clone(),
+        lifecycle_id: operation.lifecycle_id.clone(),
+        operation_id: operation.operation_id.clone(),
+        expected_revision: operation.revision,
+        executor_id,
+        state: UserAppOperationState::Failed,
+        step: "failed".into(),
+        checkpoint: serde_json::Value::Null,
+        error_code: Some("ERR_DELETION_INSPECTION".into()),
+        error_message: Some(format!(
+            "Deletion ended in {observed_state:?} after claim and before its capture checkpoint; no resource writes were dispatched and the claim was settled as failed"
+        )),
+    };
+    domain::advance(&mut app, &mut operation, &progress)?;
+    repo::save_operation(tx, backend, &operation, snapshot).await?;
+    repo::save_app(
+        tx,
+        backend,
+        &app,
+        &before_app.lifecycle_id,
+        before_app.metadata_revision,
+    )
+    .await?;
+    repo::save_slots(tx, backend, &app, &before_app).await?;
+    models::OperationInput::delete_by_operation_id(tx, &operation.operation_id)
+        .await
+        .map_err(storage)?;
+    Ok(operation)
+}
