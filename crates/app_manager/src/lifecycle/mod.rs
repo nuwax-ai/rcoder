@@ -19,3 +19,6 @@ mod stats;
 mod status;
 mod update;
 mod wake;
+
+#[cfg(test)]
+pub(crate) use status::set_runtime_entry_probe;

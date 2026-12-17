@@ -117,6 +117,37 @@ pub struct AppRuntimeInfo {
     pub created_at: Option<String>,
 }
 
+impl AppRuntimeInfo {
+    /// 运行容器的实例 IP（日志/文件/PG 命令的共用定位口径）：Pod 已调度即有值，
+    /// **未就绪、启动中、已失败**（Pod Running 但容器 0/1）都算容器在跑；
+    /// 已停止或尚未拿到 IP 时为 None。不触发唤醒、不登记操作。
+    pub fn running_instance_ip(&self) -> Option<&str> {
+        if matches!(self.status, AppStatus::Stopped) {
+            return None;
+        }
+        self.pod_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|ip| !ip.is_empty())
+            .or_else(|| {
+                self.health
+                    .instance
+                    .as_ref()
+                    .map(|instance| instance.ip.trim())
+                    .filter(|ip| !ip.is_empty())
+            })
+    }
+}
+
+/// 入口唤醒（[`crate::AppServiceTrait::wake_prod_entry`]）的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProdEntryWake {
+    /// 运行容器入口可用（`http://{ip}:{port}`）。
+    Running(String),
+    /// 唤醒没有带来可用的入口。
+    Setback(shared_types::WakeSetback),
+}
+
 /// 健康信息
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct HealthInfo {
@@ -256,4 +287,76 @@ pub struct FileInfo {
     pub is_dir: bool,
     /// 最后修改时间（RFC3339）
     pub modified_at: String,
+}
+
+#[cfg(test)]
+mod running_instance_ip_tests {
+    use super::*;
+
+    /// 只填与实例定位有关的字段，其余取可反序列化的最小值。
+    fn runtime(status: &str, pod_ip: Option<&str>, instance_ip: Option<&str>) -> AppRuntimeInfo {
+        let instance = instance_ip.map(|ip| {
+            serde_json::json!({
+                "name": "rcoder-app-appx",
+                "phase": "Running",
+                "ready": false,
+                "restart_count": 0,
+                "node": "node-1",
+                "ip": ip,
+                "started_at": null,
+            })
+        });
+        serde_json::from_value(serde_json::json!({
+            "app_id": "appx",
+            "status": status,
+            "phase": "Running",
+            "message": null,
+            "replicas": 1,
+            "ready_replicas": 0,
+            "restart_count": 0,
+            "pod_ip": pod_ip,
+            "node": null,
+            "started_at": null,
+            "ports": [],
+            "access": {
+                "external": {"http": null, "tcp": []},
+                "internal": {"domain": "svc.ns.svc.cluster.local", "short_domain": "svc.ns", "ports": []}
+            },
+            "conditions": [],
+            "health": {"status": "Running", "instance": instance, "probes": null}
+        }))
+        .expect("runtime info deserializes")
+    }
+
+    /// (status, pod_ip, health.instance.ip, 期望)：容器在跑即取值（未就绪/启动中/
+    /// 已失败都算），stopped 即使残留 IP 也算不在跑；pod_ip 优先，缺失或空白时
+    /// 回退到 health.instance.ip，并去掉首尾空白。
+    #[test]
+    fn running_instance_ip_requires_a_running_workload_and_prefers_pod_ip() {
+        let cases = [
+            (
+                "running",
+                Some("10.0.0.1"),
+                Some("10.0.0.9"),
+                Some("10.0.0.1"),
+            ),
+            ("starting", Some("10.0.0.2"), Some(""), Some("10.0.0.2")),
+            ("error", Some("10.0.0.3"), None, Some("10.0.0.3")),
+            ("created", Some("10.0.0.4"), None, Some("10.0.0.4")),
+            ("running", None, Some("10.0.0.5"), Some("10.0.0.5")),
+            ("running", Some(""), Some("10.0.0.6"), Some("10.0.0.6")),
+            ("running", Some("  "), Some(" 10.0.0.7 "), Some("10.0.0.7")),
+            ("running", None, Some(""), None),
+            ("running", None, None, None),
+            ("stopped", Some("10.0.0.8"), Some("10.0.0.8"), None),
+            ("stopped", None, Some("10.0.0.9"), None),
+        ];
+        for (status, pod_ip, instance_ip, expected) in cases {
+            assert_eq!(
+                runtime(status, pod_ip, instance_ip).running_instance_ip(),
+                expected,
+                "status={status} pod_ip={pod_ip:?} instance_ip={instance_ip:?}"
+            );
+        }
+    }
 }

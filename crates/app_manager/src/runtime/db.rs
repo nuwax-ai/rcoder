@@ -30,7 +30,8 @@ pub(crate) struct ContainerHttpPgRunner {
 }
 
 impl ContainerHttpPgRunner {
-    /// 解析通道（独立请求入口）：唤醒（有请求即唤醒）→ 运行容器 IP → 等容器内 PG 就绪。
+    /// 解析通道（独立请求入口，寻址口径同文件转发）：容器在跑直接定位，已停止
+    /// 才唤醒 → 等容器内 PG 就绪。
     pub(crate) async fn resolve(
         service: &AppService,
         app_id: &str,
@@ -59,15 +60,13 @@ impl ContainerHttpPgRunner {
             None => {
                 let runtime = service.get_app(app_id).await?;
                 let ip = runtime
-                    .health
-                    .instance
-                    .map(|instance| instance.ip)
-                    .filter(|ip| !ip.is_empty())
+                    .running_instance_ip()
                     .ok_or_else(|| {
                         AppOperationError::InvalidState(format!(
                             "app {app_id} has no ready runtime IP for PostgreSQL commands"
                         ))
-                    })?;
+                    })?
+                    .to_owned();
                 format!("http://{ip}:{}", shared_types::AGENT_FILE_SERVER_PORT)
             }
         };

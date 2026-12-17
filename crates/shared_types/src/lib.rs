@@ -42,7 +42,7 @@ pub use pg_command::{
 pub use pg_command_http::{PgHttpChannel, pg_command_diagnostic};
 pub use userapp::activity::{
     ActivityPersistence, ActivityRow, AppAccessTracker, AppWakeControl, RemoteWakeState,
-    WakeFailure, WakeOutcome,
+    WakeFailure, WakeOutcome, WakeSetback, running_workload_present,
 };
 pub use userapp::app_files::{
     UserappAppFilesEntry, UserappAppFilesListResult, UserappAppFilesUploadResult,

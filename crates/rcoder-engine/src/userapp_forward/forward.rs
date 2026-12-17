@@ -3,7 +3,8 @@
 //! **dev/prod 两阶段分派**（`X-App-Stage` header，缺省 dev——同一 app_id 可同时
 //! 存在开发容器与生产 Deployment，必须显式区分）：
 //! - `dev`：UserappBuilder 开发容器（注册表定位 + 探活自愈，miss 幂等 ensure）
-//! - `prod`：Userapp 生产运行容器（存在性检查 + 唤醒 + 确定性命名定位）
+//! - `prod`：Userapp 生产运行容器（存在性检查 + 已停止才唤醒 + 确定性命名定位；唤醒
+//!   没等到就绪而容器已经在时照常转发）
 //!
 //! 三类入口：
 //! - [`forward_userapp`]：`/api/v1/userapp/*` 显式透传（容器懒启动语义分派见

@@ -5,7 +5,8 @@
 //! file-server-proxy (:60000) 的 `/api/v1/userapp/app-files/*` 内部契约。
 //! file-server 侧同语义实现（魔数识别 zip/tar.gz 解压 + flatten、防穿越），
 //! REST 契约（handbook）对 Java 保持不变。
-//! - `app_stage=prod`：唤醒（闲置回收的 app 自动拉起）→ 运行容器；target 相对 /app 根
+//! - `app_stage=prod`：容器在跑直接定位（入口未监听时等它监听），已停止（含闲置回收）
+//!   才唤醒；唤醒没等到就绪而容器已经在时同样直接定位。target 相对 /app 根
 //! - `app_stage=dev`：幂等 ensure 开发容器（UserappBuilder）；target 相对 workspace 根
 
 use std::sync::LazyLock;
@@ -13,7 +14,7 @@ use std::time::Duration;
 
 use tracing::{info, instrument, warn};
 
-use shared_types::{AppWakeControl, UserappStage};
+use shared_types::UserappStage;
 
 use crate::models::*;
 use crate::service::AppService;
@@ -57,9 +58,12 @@ pub(crate) fn forward_client() -> &'static reqwest::Client {
 impl AppService {
     /// 唤醒/定位 + 解析目标容器 file-server 基址（`http://{host}:60000`）。
     ///
-    /// - `app_stage=prod`：`ensure_running` 唤醒（闲置回收的 app 自动拉起）→ `get_app`
-    ///   拿运行容器 IP。幻报拦截：`ensure_running` 对不存在的 app 返回
-    ///   AlreadyRunning（stopped-set 语义），后续 `get_app` NotFound 兜底 404。
+    /// - `app_stage=prod`：容器在跑（有实例 IP，未就绪/启动中/已失败都算）直接定位
+    ///   并刷新最近访问时间，不再走唤醒；只有已停止或尚未拿到 IP 才唤醒（闲置回收
+    ///   的 app 自动拉起）。未就绪的容器先等 file-server 入口监听；唤醒没等到就绪而
+    ///   容器已经在时照常提供入口——见 [`Self::prod_direct_entry`] 与
+    ///   [`Self::wake_prod_entry`]。不存在的 app 在前置 `get_app` 直接
+    ///   ERR_APP_NOT_FOUND（不再先唤醒把不存在吞成 AlreadyRunning）。
     /// - `app_stage=dev`：经 `UserappDevLocator` 契约幂等 ensure UserappBuilder（探活
     ///   自愈，开发容器常驻无唤醒语义——app_manager 的 runtime 视图无 agent
     ///   能力，委托宿主 rcoder）。
@@ -96,30 +100,15 @@ impl AppService {
                 ))
             });
         }
-        match self.activity.ensure_running(app_id).await {
-            shared_types::WakeOutcome::Ready | shared_types::WakeOutcome::AlreadyRunning => {}
-            shared_types::WakeOutcome::Timeout(detail) => {
-                return Err(AppOperationError::Diagnostic(detail));
-            }
-            shared_types::WakeOutcome::Blocked { message, blocker } => {
-                return Err(AppOperationError::ConflictBlocked { message, blocker });
-            }
-            shared_types::WakeOutcome::Failed(detail) => {
-                return Err(AppOperationError::Diagnostic(detail));
-            }
+        let port = APP_FILE_SERVER_PORT;
+        if let Some(base) = self.prod_direct_entry(app_id, port).await? {
+            self.activity.seed_accessed(app_id);
+            return Ok(base);
         }
-        let runtime = self.get_app(app_id).await?;
-        let ip = runtime
-            .health
-            .instance
-            .map(|instance| instance.ip)
-            .filter(|ip| !ip.is_empty())
-            .ok_or_else(|| {
-                AppOperationError::InvalidState(format!(
-                    "app {app_id} has no ready runtime IP for file access"
-                ))
-            })?;
-        Ok(format!("http://{ip}:{APP_FILE_SERVER_PORT}"))
+        match self.wake_prod_entry(app_id, port, "file access").await? {
+            ProdEntryWake::Running(base) => Ok(base),
+            ProdEntryWake::Setback(setback) => Err(AppOperationError::entry_setback(setback)),
+        }
     }
 
     /// 上传文件 / 压缩包（转发目标容器 file-server，解压/flatten 语义同旧直读写实现）。
@@ -547,6 +536,42 @@ mod tests {
     fn urlencode_encodes_reserved_chars() {
         assert_eq!(urlencode("a b&c=d"), "a%20b%26c%3Dd");
         assert_eq!(urlencode("app1.2_x"), "app1.2_x");
+    }
+
+    #[tokio::test]
+    async fn prod_unready_pod_files_base_is_direct_and_refreshes_access() {
+        use crate::test_support::{MockRuntime, test_service};
+        use container_runtime_api::DeploymentStatus;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(MockRuntime::default());
+        runtime.deployments.insert(
+            "app1".to_string(),
+            DeploymentStatus {
+                app_id: "app1".to_string(),
+                replicas: 1,
+                ready_replicas: 0,
+                phase: "Starting".to_string(),
+                pod_ip: Some("10.0.0.5".to_string()),
+                ..Default::default()
+            },
+        );
+        let service = test_service(root.path(), runtime.clone()).await;
+        assert!(service.activity.last_accessed_at("app1").is_none());
+
+        let base = service
+            .app_files_base(UserappStage::Prod, "app1")
+            .await
+            .expect("running unready pod files base");
+        assert_eq!(base, "http://10.0.0.5:60000");
+        assert!(
+            service.activity.last_accessed_at("app1").is_some(),
+            "direct file access still counts as recent access"
+        );
+        assert_eq!(runtime.scale_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(runtime.management_start_calls.load(Ordering::SeqCst), 0);
     }
 }
 

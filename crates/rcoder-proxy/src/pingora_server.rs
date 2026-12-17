@@ -350,6 +350,20 @@ impl ProxyHttp for ProxyServiceWrapper {
                 .app_connect_recovery
                 .as_ref()
                 .is_some_and(|state| state.unavailable_response);
+        // 工具族唤醒没等到就绪、改走直连的请求最终没连上：按原唤醒失败收尾
+        // （与不改走直连时的响应一致）。下游已断开时不再写响应。
+        if !matches!(error.esource(), pingora::ErrorSource::Downstream)
+            && let Some(failure) = ctx
+                .app_connect_recovery
+                .as_mut()
+                .and_then(|state| state.deferred_wake_failure.take())
+        {
+            let status = self.inner.respond_wake_failure(session, ctx, failure).await;
+            return FailToProxy {
+                error_code: status,
+                can_reuse_downstream: false,
+            };
+        }
         if should_report_unavailable {
             // 恢复期上游不可用：503 + Retry-After（有呈现器时带友好正文——
             // 真实状态与恢复预算不变）。dev 路由按等待窗口内提前采集的

@@ -119,6 +119,17 @@ pub trait AppServiceTrait: Send + Sync {
     /// 获取应用运行时详情（实时查集群）
     async fn get_app(&self, app_id: &str) -> AppResult<AppRuntimeInfo>;
 
+    /// 唤醒应用并定位其运行容器入口（`http://{ip}:{port}`；日志/文件/PG 命令共用）。
+    /// 调用方先按 [`Self::get_app`] 的实例 IP 直连，容器不在跑才调本方法。唤醒没有
+    /// 等到就绪而运行容器已经在时照常提供入口；[`ProdEntryWake::Setback`] 交回
+    /// 唤醒的失败。`purpose` 用在唤醒成功却定位不到实例时的错误里（如 `log access`）。
+    async fn wake_prod_entry(
+        &self,
+        app_id: &str,
+        port: u16,
+        purpose: &'static str,
+    ) -> AppResult<ProdEntryWake>;
+
     /// Public owner-scoped read. The second identity read prevents returning a
     /// runtime observation across deletion/recreation without taking a write lease.
     async fn get_app_for_owner(&self, app_id: &str) -> AppResult<AppRuntimeInfo> {
