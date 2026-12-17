@@ -441,3 +441,126 @@ async fn docker_form_dials_the_runtime_container_ipv4() {
     assert_eq!(host, "203.0.113.9");
     assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+/// pingora 的阶段序是「先选上游、后改写请求」：开发域 IME / 音频两条路由必须在上游选择
+/// 阶段自己定位容器。历史实现在那一阶段去读请求改写阶段才写入的 `ctx.upstream_host`，
+/// 任何运行形态下都是 502。按真实时序串联两阶段（回归即红）。
+#[tokio::test]
+async fn dev_ime_and_audio_locate_the_container_in_the_upstream_phase() {
+    use crate::route_type::RouteType;
+    use crate::router::create_router;
+    use crate::service::types::{ProxyMetrics, TrackingCtx};
+
+    const IP: &str = "10.42.1.142";
+    // (路径, 容器端口, deploy-host Published 下发布的宿主机端口, 改写后交给上游的路径)
+    let cases = [
+        (
+            "/api/v1/userapp/proxy/ime/dev/u1/238/",
+            shared_types::IME_PORT,
+            43291u16,
+            "/",
+        ),
+        (
+            "/api/v1/userapp/proxy/audio/dev/u1/238/ws",
+            6089u16,
+            43289u16,
+            "/ws",
+        ),
+        (
+            "/api/v1/userapp/proxy/audio/dev/u1/238/chime.ogg",
+            6090u16,
+            43290u16,
+            "/chime.ogg",
+        ),
+    ];
+    #[cfg(feature = "deploy-host")]
+    for (_path, port, host_port, _target) in cases {
+        shared_types::published::register_port(LOCATED_NAME, port, host_port);
+    }
+
+    let router = create_router().expect("router");
+    let metrics = Arc::new(ProxyMetrics::default());
+    let lookup: Option<Arc<dyn shared_types::ContainerLookup>> = None;
+    let dial_host = expected_dial_host(LOCATED_NAME, IP);
+    for (uri, port, host_port, target) in cases {
+        let slot = slot_with(MockEnsure::new(vec![Ok(instance(IP))], vec![]));
+        let deps = super::dev_terminal::DevProxyDeps {
+            metrics: &metrics,
+            container_lookup: &lookup,
+            dev_ensure: &slot,
+        };
+        // 阶段一：上游选择（此刻请求还没有被改写）
+        let matched = router
+            .at(crate::service::utils::normalize_path(uri))
+            .expect("route match");
+        let mut ctx = TrackingCtx::new();
+        let peer = match matched.value {
+            RouteType::DevImeProxy => {
+                super::dev_terminal::handle_dev_ime_upstream(&mut ctx, matched.params, &deps).await
+            }
+            RouteType::DevAudioProxy => {
+                super::dev_terminal::handle_dev_audio_upstream(&mut ctx, matched.params, &deps)
+                    .await
+            }
+            _ => panic!("{uri}: unexpected route {:?}", matched.value),
+        }
+        .expect("the upstream phase locates the container before the request is rewritten");
+        let expected = if cfg!(feature = "deploy-host") {
+            format!("127.0.0.1:{host_port}")
+        } else {
+            format!("{IP}:{port}")
+        };
+        assert_eq!(
+            peer._address.as_inet(),
+            Some(&expected.parse().expect("socket address")),
+            "{uri}"
+        );
+        assert_eq!(
+            ctx.vnc_target_ip.as_deref(),
+            Some(dial_host.as_str()),
+            "{uri}"
+        );
+
+        // 阶段二：请求改写（沿用上游选择阶段定位到的容器）
+        let original: http::Uri = uri.parse().expect("uri");
+        let mut header =
+            pingora_http::RequestHeader::build(&http::Method::GET, uri.as_bytes(), None)
+                .expect("header");
+        let matched = router
+            .at(crate::service::utils::normalize_path(uri))
+            .expect("route match");
+        match matched.value {
+            RouteType::DevImeProxy => {
+                super::dev_terminal::handle_dev_ime_request(
+                    &mut header,
+                    &original,
+                    matched.params,
+                    &ctx,
+                )
+                .await
+            }
+            RouteType::DevAudioProxy => {
+                super::dev_terminal::handle_dev_audio_request(
+                    &mut header,
+                    &original,
+                    matched.params,
+                    &ctx,
+                )
+                .await
+            }
+            _ => panic!("{uri}: unexpected route {:?}", matched.value),
+        }
+        .expect("request phase");
+        assert_eq!(
+            header
+                .headers
+                .get("Host")
+                .and_then(|value| value.to_str().ok()),
+            Some(dial_host.as_str()),
+            "{uri}: Host carries the dial identity"
+        );
+        assert_eq!(header.uri.path(), target, "{uri}: rewritten path");
+    }
+    #[cfg(feature = "deploy-host")]
+    shared_types::published::unregister(LOCATED_NAME);
+}

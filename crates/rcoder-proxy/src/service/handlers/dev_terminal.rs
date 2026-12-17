@@ -351,44 +351,23 @@ pub async fn handle_dev_vnc_upstream(
 
 // ── 音频 ────────────────────────────────────────────────────────────────────────
 
-/// `/userapp/audio/{app_id}/{*path}` 请求重写（ws → 6089 流，其余 → 6090 静态；
-/// 分流规则与 computer 族 audio 一致）。
+/// `/userapp/audio/{app_id}/{*path}` 请求重写（上游地址已在上游选择阶段定位）。
 pub async fn handle_dev_audio_request(
     upstream_request: &mut RequestHeader,
     original_uri: &http::Uri,
     params: Params<'_, '_>,
-    ctx: &mut TrackingCtx,
-    deps: &DevProxyDeps<'_>,
+    ctx: &TrackingCtx,
 ) -> PingoraResult<()> {
     let app_id = require_app_id(&params)?;
     let remaining = params.get("path").unwrap_or("");
-    let is_ws = remaining == "ws" || remaining.starts_with("ws/");
-    let target_port = if is_ws {
-        crate::service::types::AUDIO_WS_PORT
-    } else {
-        crate::service::types::AUDIO_HTTP_PORT
-    };
     let target_path = if remaining.is_empty() {
         "/".to_string()
     } else {
         format!("/{remaining}")
     };
 
-    accept_placeholder_user_id(&params)?;
-    let container_ip = find_dev_container(deps.dev_ensure, &app_id).await?;
-    deps.metrics.record_request();
-    deps.metrics.record_request_port(target_port);
-    ctx.target_port = Some(target_port);
-    ctx.upstream_host = Some(super::super::upstream::dial_addr(
-        &container_ip,
-        target_port,
-    )?);
-    info!(
-        "[DEV_AUDIO] app_id={}, path={}, target={}:{}",
-        app_id, remaining, container_ip, target_port
-    );
-
-    upstream_request.insert_header("Host", &container_ip)?;
+    let host = ctx.vnc_target_ip.as_deref().unwrap_or("127.0.0.1");
+    upstream_request.insert_header("Host", host)?;
     let new_uri = utils::rewrite_uri(original_uri, target_path)?;
     upstream_request.set_uri(new_uri);
     utils::set_common_headers(upstream_request)?;
@@ -397,57 +376,59 @@ pub async fn handle_dev_audio_request(
     Ok(())
 }
 
-/// 音频上游（由 request 阶段写入的 ctx.upstream_host 直连；音频流可持续数小时）。
+/// 音频上游：定位开发容器，按路径分流（`ws` → 6089 流，其余 → 6090 静态，与
+/// computer 族 audio 一致）；音频流可持续数小时。
 pub async fn handle_dev_audio_upstream(
     ctx: &mut TrackingCtx,
-    metrics: &Arc<ProxyMetrics>,
+    params: Params<'_, '_>,
+    deps: &DevProxyDeps<'_>,
 ) -> PingoraResult<Box<HttpPeer>> {
-    let host = ctx.upstream_host.clone().ok_or_else(|| {
-        error!("[DEV_AUDIO] upstream_host missing (request phase failed?)");
-        pingora_core::Error::new(pingora_core::ErrorType::HTTPStatus(502))
-    })?;
+    let app_id = require_app_id(&params)?;
+    accept_placeholder_user_id(&params)?;
+    let remaining = params.get("path").unwrap_or("");
+    let is_ws = remaining == "ws" || remaining.starts_with("ws/");
+    let target_port = if is_ws {
+        crate::service::types::AUDIO_WS_PORT
+    } else {
+        crate::service::types::AUDIO_HTTP_PORT
+    };
+    let upstream_host = find_dev_container(deps.dev_ensure, &app_id).await?;
+
+    if !ctx.dev_request_recorded {
+        deps.metrics.record_request();
+        ctx.dev_request_recorded = true;
+    }
     if !ctx.dev_metrics_counted {
-        metrics.inc_active();
+        deps.metrics.inc_active();
         ctx.dev_metrics_counted = true;
     }
+    deps.metrics.record_request_port(target_port);
+    ctx.target_port = Some(target_port);
+    ctx.vnc_target_ip = Some(upstream_host.clone());
+    info!(
+        "[DEV_AUDIO] app_id={}, path={}, target={}:{}",
+        app_id, remaining, upstream_host, target_port
+    );
 
-    let mut peer = super::super::upstream::ConnectBudget::streaming()
-        .peer_from_addr(&host)
-        .await?;
+    let mut peer = super::super::upstream::dial_peer(&upstream_host, target_port).await?;
     super::streaming_peer_options(&mut peer, Duration::from_secs(3600));
     Ok(Box::new(peer))
 }
 
 // ── IME ─────────────────────────────────────────────────────────────────────────
 
-/// `/userapp/ime/{app_id}/{*path}` 请求重写。
+/// `/userapp/ime/{app_id}/{*path}` 请求重写（上游地址已在上游选择阶段定位）。
 pub async fn handle_dev_ime_request(
     upstream_request: &mut RequestHeader,
     original_uri: &http::Uri,
     params: Params<'_, '_>,
-    ctx: &mut TrackingCtx,
-    deps: &DevProxyDeps<'_>,
+    ctx: &TrackingCtx,
 ) -> PingoraResult<()> {
     let app_id = require_app_id(&params)?;
-    accept_placeholder_user_id(&params)?;
     let target_path = target_path_of(&params);
 
-    let container_ip = find_dev_container(deps.dev_ensure, &app_id).await?;
-    deps.metrics.record_request();
-    deps.metrics.record_request_port(shared_types::IME_PORT);
-    ctx.target_port = Some(shared_types::IME_PORT);
-    ctx.upstream_host = Some(super::super::upstream::dial_addr(
-        &container_ip,
-        shared_types::IME_PORT,
-    )?);
-    debug!(
-        "[DEV_IME] app_id={} -> {}:{}",
-        app_id,
-        container_ip,
-        shared_types::IME_PORT
-    );
-
-    upstream_request.insert_header("Host", &container_ip)?;
+    let host = ctx.vnc_target_ip.as_deref().unwrap_or("127.0.0.1");
+    upstream_request.insert_header("Host", host)?;
     let new_uri = utils::rewrite_uri(original_uri, target_path)?;
     upstream_request.set_uri(new_uri);
     utils::set_common_headers(upstream_request)?;
@@ -456,23 +437,36 @@ pub async fn handle_dev_ime_request(
     Ok(())
 }
 
-/// IME 上游（WebSocket，由 ctx.upstream_host 直连）。
+/// IME 上游（WebSocket）：定位开发容器 + 直连 IME_PORT。
 pub async fn handle_dev_ime_upstream(
     ctx: &mut TrackingCtx,
-    metrics: &Arc<ProxyMetrics>,
+    params: Params<'_, '_>,
+    deps: &DevProxyDeps<'_>,
 ) -> PingoraResult<Box<HttpPeer>> {
-    let host = ctx.upstream_host.clone().ok_or_else(|| {
-        error!("[DEV_IME] upstream_host missing (request phase failed?)");
-        pingora_core::Error::new(pingora_core::ErrorType::HTTPStatus(502))
-    })?;
+    let app_id = require_app_id(&params)?;
+    accept_placeholder_user_id(&params)?;
+    let upstream_host = find_dev_container(deps.dev_ensure, &app_id).await?;
+
+    if !ctx.dev_request_recorded {
+        deps.metrics.record_request();
+        ctx.dev_request_recorded = true;
+    }
     if !ctx.dev_metrics_counted {
-        metrics.inc_active();
+        deps.metrics.inc_active();
         ctx.dev_metrics_counted = true;
     }
+    deps.metrics.record_request_port(shared_types::IME_PORT);
+    ctx.target_port = Some(shared_types::IME_PORT);
+    ctx.vnc_target_ip = Some(upstream_host.clone());
+    debug!(
+        "[DEV_IME] app_id={} -> {}:{}",
+        app_id,
+        upstream_host,
+        shared_types::IME_PORT
+    );
 
-    let mut peer = super::super::upstream::ConnectBudget::streaming()
-        .peer_from_addr(&host)
-        .await?;
+    let mut peer =
+        super::super::upstream::dial_peer(&upstream_host, shared_types::IME_PORT).await?;
     super::streaming_peer_options(&mut peer, Duration::from_secs(3600));
     Ok(Box::new(peer))
 }

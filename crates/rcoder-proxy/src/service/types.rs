@@ -376,8 +376,9 @@ impl TrackingCtx {
 // 端口常量
 // ============================================================================
 
-/// 音频服务端口（rcoder-proxy 专用，shared_types 未定义——builder 容器内无
-/// 音频服务，不进 K8s Service 端口清单）
+/// 音频服务端口（rcoder-proxy 专用，shared_types 未定义）。容器形态代理直连
+/// pod IP，不经 Service；deploy-host 宿主机形态经发布端口 / Service nodePort
+/// 拨上游，对应清单里要有这两个端口（`docker_manager::deploy_host_ports` 另有同名常量）。
 pub const AUDIO_HTTP_PORT: u16 = 6090; // 音频静态文件服务
 pub const AUDIO_WS_PORT: u16 = 6089; // 音频 WebSocket 流
 
