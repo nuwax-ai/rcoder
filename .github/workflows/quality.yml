@@ -1,4 +1,4 @@
-# 质量门禁 CI：格式 / 默认及全 feature Lint、测试 / 依赖安全 / 许可证合规
+# 质量门禁 CI：格式 / 默认、全 feature 及单 feature 组合的 Lint 与测试 / 依赖安全 / 许可证合规
 # 口径分两档:
 #   拦截档（失败即红）: fmt / clippy -D warnings / vulnerability / 违禁许可证 / 未知来源
 #   观察档（只警告）: unmaintained 依赖、重复版本（bans.multiple-versions=warn）
@@ -64,13 +64,93 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # features: 传给 cargo 的 feature 参数。工作区是虚拟工作区，按包开 feature 只认 "包名/feature" 写法；
+        #   清单是全部声明了该 feature 的 crate，新增这类 crate 时同步。
+        # test_scope: nextest 的包选择参数，不能留空（不带包选择时 cargo 只跑 default-members）。
         include:
           - name: default features
             features: ""
+            test_scope: --workspace
           - name: all features
             features: --all-features
+            test_scope: --workspace
+          # 后三腿补上此前没有任何一腿编译的组合：默认腿不开这些 feature，全 feature 腿里它们与其余
+          # feature 同开，单开时的 cfg 分支照不到。测试只跑声明了这腿 feature 的 crate，其余 crate
+          # 在这一腿只做编译检查。
+          # 已知盲区：rcoder-proxy、rcoder-storage 没声明 kubernetes，但调用
+          # shared_types::is_kubernetes_runtime()，在 kubernetes 腿里行为同样随它变；它们的测试
+          # 还没在这个组合下跑过（rcoder-proxy 的 docker_form_dials_the_runtime_container_ipv4
+          # 只排除了 deploy-host，kubernetes 开着时按 K8s 形态走会红），暂不纳入。
+          - name: kubernetes only
+            features: >-
+              --features app_manager/kubernetes
+              --features docker_manager/kubernetes
+              --features file-server/kubernetes
+              --features http-server/kubernetes
+              --features rcoder/kubernetes
+              --features rcoder-engine/kubernetes
+              --features shared_types/kubernetes
+            test_scope: >-
+              -p app_manager
+              -p docker_manager
+              -p file-server
+              -p http-server
+              -p rcoder
+              -p rcoder-engine
+              -p shared_types
+          - name: deploy-host only
+            features: >-
+              --features app_manager/deploy-host
+              --features desktop/deploy-host
+              --features docker_manager/deploy-host
+              --features http-server/deploy-host
+              --features rcoder/deploy-host
+              --features rcoder-engine/deploy-host
+              --features rcoder-proxy/deploy-host
+              --features rcoder-storage/deploy-host
+              --features shared_types/deploy-host
+            test_scope: >-
+              -p app_manager
+              -p desktop
+              -p docker_manager
+              -p http-server
+              -p rcoder
+              -p rcoder-engine
+              -p rcoder-proxy
+              -p rcoder-storage
+              -p shared_types
+          - name: kubernetes and deploy-host
+            features: >-
+              --features app_manager/kubernetes
+              --features app_manager/deploy-host
+              --features desktop/deploy-host
+              --features docker_manager/kubernetes
+              --features docker_manager/deploy-host
+              --features file-server/kubernetes
+              --features http-server/kubernetes
+              --features http-server/deploy-host
+              --features rcoder/kubernetes
+              --features rcoder/deploy-host
+              --features rcoder-engine/kubernetes
+              --features rcoder-engine/deploy-host
+              --features rcoder-proxy/deploy-host
+              --features rcoder-storage/deploy-host
+              --features shared_types/kubernetes
+              --features shared_types/deploy-host
+            test_scope: >-
+              -p app_manager
+              -p desktop
+              -p docker_manager
+              -p file-server
+              -p http-server
+              -p rcoder
+              -p rcoder-engine
+              -p rcoder-proxy
+              -p rcoder-storage
+              -p shared_types
     env:
       FEATURE_ARGS: ${{ matrix.features }}
+      TEST_SCOPE: ${{ matrix.test_scope }}
       # PG contracts create private schemas; never point CI at a shared database.
       RCODER_PG_TEST_DSN: postgres://rcoder_test:rcoder_test@127.0.0.1:5432/rcoder_test
     services:
@@ -135,7 +215,9 @@ jobs:
         run: |
           feature_args=()
           if [ -n "$FEATURE_ARGS" ]; then read -r -a feature_args <<< "$FEATURE_ARGS"; fi
-          cargo nextest run --workspace --no-fail-fast "${feature_args[@]}"
+          test_args=()
+          if [ -n "$TEST_SCOPE" ]; then read -r -a test_args <<< "$TEST_SCOPE"; fi
+          cargo nextest run "${test_args[@]}" --no-fail-fast "${feature_args[@]}"
 
   app-cli-audit:
     name: app-cli independent audit + deny
