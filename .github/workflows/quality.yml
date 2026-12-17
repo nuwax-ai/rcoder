@@ -3,7 +3,8 @@
 #   拦截档（失败即红）: fmt / clippy -D warnings / vulnerability / 违禁许可证 / 未知来源
 #   观察档（只警告）: unmaintained 依赖、重复版本（bans.multiple-versions=warn）
 # 存量清理完后可将 audit 加 --deny-warnings、deny 的 bans 拉严。
-# audit/deny 以当次执行结果为准；app-cli 独立 lockfile 需单独检查。
+# audit/deny 以当次执行结果为准。app-cli 已并入 workspace（2026-11-18），与其余成员共用根
+# Cargo.lock，由 quality 作业的 audit / deny 一并覆盖，不再单列任务。
 # 既有例外登记在 .cargo/audit.toml 与 deny.toml，本批不新增漏洞忽略项。
 name: quality
 
@@ -218,20 +219,3 @@ jobs:
           test_args=()
           if [ -n "$TEST_SCOPE" ]; then read -r -a test_args <<< "$TEST_SCOPE"; fi
           cargo nextest run "${test_args[@]}" --no-fail-fast "${feature_args[@]}"
-
-  app-cli-audit:
-    name: app-cli independent audit + deny
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates/app-cli
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit,cargo-deny
-      - name: Audit the independent lockfile
-        run: cargo audit --file crates/app-cli/Cargo.lock
-      - name: Check the independent dependency graph
-        run: cargo deny --locked --manifest-path crates/app-cli/Cargo.toml --config deny.toml check
