@@ -36,6 +36,16 @@ impl KubernetesRuntime {
     ) -> ContainerRuntimeResult<()> {
         let tenant_id = params.tenant_id.as_deref();
         let space_id = params.space_id.as_deref();
+        let AppServicePorts {
+            ports,
+            skipped_builtins,
+        } = app_service_ports(params)?;
+        for (builtin, user_port) in skipped_builtins {
+            warn!(
+                "[K8S] app {} Service port name '{}' occupied by user port {}, skipping builtin exposure",
+                app_id, builtin, user_port
+            );
+        }
         let svc = Service {
             metadata: ObjectMeta {
                 name: Some(self.app_service_name(app_id)),
@@ -46,7 +56,7 @@ impl KubernetesRuntime {
             spec: Some(ServiceSpec {
                 // selector 用稳定 core（创建后不可变）
                 selector: Some(self.build_app_labels(app_id, None, None)),
-                ..app_service_spec(app_id, params)?
+                ..app_service_spec_from_ports(ports)
             }),
             ..Default::default()
         };
@@ -75,14 +85,14 @@ impl KubernetesRuntime {
         Ok(())
     }
 
-    /// 写任何对象之前先确认 app Service 的端口集合法（见 [`app_service_spec`]）：等到
-    /// `apply_app_service` 那一步才失败的话，Deployment 已经改了。
+    /// 写任何对象之前先确认 app Service 的端口集合法（见 `app_service_ports`）：等到
+    /// `apply_app_service` 那一步才失败的话，Deployment 已经改了。撞名跳过不在这里告警，
+    /// 留给真正写 Service 的 `apply_app_service` 打一次。
     pub(super) fn ensure_app_service_ports(
         &self,
-        app_id: &str,
         params: &ContainerCreateParams,
     ) -> ContainerRuntimeResult<()> {
-        app_service_spec(app_id, params).map(|_| ())
+        app_service_ports(params).map(|_| ())
     }
 
     /// apply HTTPRoute（HTTP 端口 → Gateway）—— SSA create-or-update，path prefix `/apps/{app_id}`
@@ -235,9 +245,17 @@ impl KubernetesRuntime {
     }
 }
 
-/// app Service 的期望 spec（不含 selector——调用方按稳定 core 补）。
-///
-/// 用户端口在前，其后是运行容器的固定端口——rcoder 进程在运行容器上直拨的上游：
+/// app Service 的端口集与撞名跳过的固定端口（[`app_service_spec_from_ports`] 的输入）。
+/// 纯计算、不告警：校验入口 `ensure_app_service_ports` 只用 `ports` 判合法，告警只由写
+/// Service 的 `apply_app_service` 按 `skipped_builtins` 打一次。
+struct AppServicePorts {
+    ports: Vec<ServicePort>,
+    /// (固定端口名, 占用它的用户端口号)。
+    skipped_builtins: Vec<(&'static str, i32)>,
+}
+
+/// 组装 app Service 的端口集：用户端口在前，其后是运行容器的固定端口——rcoder 进程在
+/// 运行容器上直拨的上游：
 /// - ttyd 7681 / dbx 4224：`/api/v1/userapp/proxy/{ttyd,dbx}/prod/{app_id}` 的上游
 ///   （容器形态为 Service FQDN，不在 Service ports 内则连接超时）。app-runtime 镜像
 ///   supervisor 恒起 ttyd/dbx-web，targetPort 恒可达；
@@ -249,21 +267,16 @@ impl KubernetesRuntime {
 /// 用户 ports 为空时同样需要本 Service（仅含固定端口也建）——平台内定四要素下 ports
 /// 恒非空，此分支防御直接 REST create 的调用方。
 ///
-/// 类型：deploy-host 宿主机形态 NodePort（rcoder 进程在集群外，经节点地址触达，
-/// nodePort 读回后登记 published 注册表）；容器形态 ClusterIP（集群内 Service FQDN 直达）。
-///
 /// 撞名即跳过（不论端口值）：再 push 同名端口会撞 K8s 校验 "port names must be
 /// unique"，整个 Service 被拒绝。用户占用保留名属自担行为（对应上游未暴露，依赖
-/// 它的入口不可达）。
+/// 它的入口不可达）。跳过的固定端口列入 `skipped_builtins`，告警只由写 Service 的
+/// `apply_app_service` 打一次，校验入口不告警。
 ///
 /// 同号即拒绝：Service 里同协议的端口号不能重复。用户端口的号与某个固定端口相同、名字
 /// 又不同时，那个固定端口照常声明，apiserver 会以 "Duplicate value" 拒掉整个 Service。
 /// 调用方在发出任何请求之前先在这里拒绝，错误点明是哪个端口、撞的是哪个平台端口；
 /// 创建入口（app_manager `app_service_platform_port`）按同一份清单更早拒绝。
-pub(super) fn app_service_spec(
-    app_id: &str,
-    params: &ContainerCreateParams,
-) -> ContainerRuntimeResult<ServiceSpec> {
+fn app_service_ports(params: &ContainerCreateParams) -> ContainerRuntimeResult<AppServicePorts> {
     let mut ports: Vec<ServicePort> = params
         .ports
         .as_ref()
@@ -280,6 +293,7 @@ pub(super) fn app_service_spec(
         })
         .unwrap_or_default();
     let user_ports = ports.len();
+    let mut skipped_builtins = Vec::new();
     #[cfg(not(feature = "deploy-host"))]
     let builtin = vec![
         ("ttyd", shared_types::TTYD_PORT),
@@ -295,10 +309,7 @@ pub(super) fn app_service_spec(
     ];
     for (name, port) in builtin {
         if let Some(conflict) = ports.iter().find(|p| p.name.as_deref() == Some(name)) {
-            warn!(
-                "[K8S] app {} Service port name '{}' occupied by user port {}, skipping builtin exposure",
-                app_id, name, conflict.port
-            );
+            skipped_builtins.push((name, conflict.port));
             continue;
         }
         ports.push(ServicePort {
@@ -328,7 +339,18 @@ pub(super) fn app_service_spec(
         };
         return Err(ContainerRuntimeError::ConfigurationError(message));
     }
-    Ok(ServiceSpec {
+    Ok(AppServicePorts {
+        ports,
+        skipped_builtins,
+    })
+}
+
+/// 把端口集组装成 app Service 的期望 spec（不含 selector——调用方按稳定 core 补）。
+///
+/// 类型：deploy-host 宿主机形态 NodePort（rcoder 进程在集群外，经节点地址触达，
+/// nodePort 读回后登记 published 注册表）；容器形态 ClusterIP（集群内 Service FQDN 直达）。
+fn app_service_spec_from_ports(ports: Vec<ServicePort>) -> ServiceSpec {
+    ServiceSpec {
         // deploy-host：NodePort（写后读回 nodePort 登记 published 注册表，rcoder 进程经
         // RCODER_K8S_NODE_IP 指定的节点地址触达运行容器）
         #[cfg(feature = "deploy-host")]
@@ -348,7 +370,7 @@ pub(super) fn app_service_spec(
         // rcoder-proxy 直连 Service 排障，不再等应用就绪。
         publish_not_ready_addresses: Some(true),
         ..Default::default()
-    })
+    }
 }
 
 /// 条件化 upsert（Service）：活对象 → uid+RV 前置 merge patch；缺席 →

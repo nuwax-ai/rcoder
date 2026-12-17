@@ -31,6 +31,12 @@ fn user_port(name: &str, port: u16) -> AppPortSpec {
     }
 }
 
+/// 测试侧的期望 spec：与 `apply_app_service` 相同的两步（`app_service_ports` →
+/// `app_service_spec_from_ports`，不算告警）。
+fn app_service_spec(params: &ContainerCreateParams) -> ContainerRuntimeResult<ServiceSpec> {
+    app_service_ports(params).map(|service| app_service_spec_from_ports(service.ports))
+}
+
 fn names(ports: &[ServicePort]) -> Vec<&str> {
     ports
         .iter()
@@ -43,7 +49,7 @@ fn names(ports: &[ServicePort]) -> Vec<&str> {
 #[cfg(not(feature = "deploy-host"))]
 #[test]
 fn container_form_service_is_cluster_ip_with_tool_ports() {
-    let spec = app_service_spec("app1", &params(vec![http_port()])).expect("service spec");
+    let spec = app_service_spec(&params(vec![http_port()])).expect("service spec");
     assert_eq!(spec.type_.as_deref(), Some("ClusterIP"));
     let ports = spec.ports.expect("ports");
     assert_eq!(names(&ports), ["http", "ttyd", "dbx", "file-server"]);
@@ -60,7 +66,7 @@ fn container_form_service_is_cluster_ip_with_tool_ports() {
 #[cfg(feature = "deploy-host")]
 #[test]
 fn host_form_service_is_node_port_with_the_admin_port() {
-    let spec = app_service_spec("app1", &params(vec![http_port()])).expect("service spec");
+    let spec = app_service_spec(&params(vec![http_port()])).expect("service spec");
     assert_eq!(spec.type_.as_deref(), Some("NodePort"));
     let ports = spec.ports.expect("ports");
     assert_eq!(
@@ -87,8 +93,7 @@ fn user_port_named_like_a_builtin_keeps_its_name_and_port() {
         expose_type: ExposeType::Tcp,
         strip_prefix: None,
     };
-    let spec =
-        app_service_spec("app1", &params(vec![user_ttyd, http_port()])).expect("service spec");
+    let spec = app_service_spec(&params(vec![user_ttyd, http_port()])).expect("service spec");
     let ports = spec.ports.expect("ports");
     let user = ports
         .iter()
@@ -111,7 +116,7 @@ fn user_port_named_like_a_builtin_keeps_its_name_and_port() {
 /// 用户 ports 为空时仍建 Service（只含固定端口）。
 #[test]
 fn service_is_built_from_builtin_ports_without_user_ports() {
-    let spec = app_service_spec("app1", &params(vec![])).expect("service spec");
+    let spec = app_service_spec(&params(vec![])).expect("service spec");
     let ports = spec.ports.expect("ports");
     assert_eq!(&names(&ports)[..3], ["ttyd", "dbx", "file-server"]);
 }
@@ -134,7 +139,7 @@ fn user_port_numbered_like_a_builtin_is_rejected() {
         ("admin", 3010, "app-cli-admin"),
     ];
     for (name, number, builtin) in reserved {
-        let error = app_service_spec("app1", &params(vec![user_port(name, *number)]))
+        let error = app_service_spec(&params(vec![user_port(name, *number)]))
             .expect_err("two ports with one number cannot share a Service");
         assert!(
             matches!(
@@ -162,7 +167,7 @@ fn user_port_named_and_numbered_like_a_builtin_is_kept() {
         ("app-cli-admin", 3010),
     ];
     for (name, number) in colliding {
-        let spec = app_service_spec("app1", &params(vec![user_port(name, *number)]))
+        let spec = app_service_spec(&params(vec![user_port(name, *number)]))
             .expect("the user port wins its name");
         let ports = spec.ports.expect("ports");
         assert_eq!(names(&ports)[0], *name);
@@ -175,13 +180,35 @@ fn user_port_named_and_numbered_like_a_builtin_is_kept() {
     }
 }
 
+/// 被用户端口按撞名挤掉的固定端口由 `app_service_ports` 一次算出、记录在
+/// `skipped_builtins`：校验入口只用 `ports` 判合法，告警只留给写 Service 的
+/// `apply_app_service` 打一次。
+#[test]
+fn occupied_builtins_are_reported_for_the_single_warning() {
+    let AppServicePorts {
+        ports,
+        skipped_builtins,
+    } = app_service_ports(&params(vec![
+        user_port("ttyd", 9000),
+        user_port("dbx", 4224),
+    ]))
+    .expect("name collisions are kept, not rejected");
+    assert_eq!(skipped_builtins, [("ttyd", 9000), ("dbx", 4224)]);
+    let user_ttyd: Vec<_> = ports
+        .iter()
+        .filter(|port| port.name.as_deref() == Some("ttyd"))
+        .collect();
+    assert_eq!(user_ttyd.len(), 1);
+    assert_eq!(user_ttyd[0].port, 9000);
+}
+
 /// 两个用户端口同号：同样进不了 Service（更新请求的端口不经创建时的校验）。
 #[test]
 fn user_ports_sharing_a_number_are_rejected() {
-    let error = app_service_spec(
-        "app1",
-        &params(vec![user_port("api", 8080), user_port("web", 8080)]),
-    )
+    let error = app_service_spec(&params(vec![
+        user_port("api", 8080),
+        user_port("web", 8080),
+    ]))
     .expect_err("two ports with one number cannot share a Service");
     assert!(
         matches!(
