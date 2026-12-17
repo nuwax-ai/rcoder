@@ -1,4 +1,5 @@
 //! Retire interrupted deletion writes, never replay an unknown purge.
+//! 写者静止后的整删（DeleteApplication）重新排成 Pending，由扫描器以新执行者重新捕获重跑。
 use crate::models::{AppOperationError, AppResult};
 use crate::service::AppService;
 use crate::utils::map_runtime_error;
@@ -136,18 +137,11 @@ impl AppService {
                 }
             }
         }
-        // Retiring writes does not cancel a lifecycle deletion intent. In
-        // particular, releasing an Application slot must never revive its tombstone.
-        if snapshot.kind == UserAppOperationKind::DeleteApplication {
-            return self
-                .record_deletion_inspection(
-                    &reserved,
-                    DeletionInspection::Unknown(
-                        "Original deletion writes are retired; lifecycle deletion intent remains protected and requires explicit completion".into(),
-                    ),
-                )
-                .await;
-        }
+        // 写者已全部静止（生产资源与开发清理都确认 quiescent）：原执行者不再持有写权限。
+        // 非生命周期删除落 Failed 释放槽即可；EndsLifecycle 的 DeleteApplication 不能落
+        // Failed（会把 Deleting 墓碑翻回 Active），也不能假装 Succeeded——把操作重新排成
+        // Pending，由扫描器的 resume_pending_control 以新执行者按新捕获重跑整删（成功即
+        // Succeeded + Deleted），Deleting 生命周期与 Application 槽仍归这条操作所有。
         if let Err(error) = self
             .runtime
             .release_app_operation_receipt(&binding.context, &binding.receipt)
@@ -169,6 +163,23 @@ impl AppService {
             "production_remaining": production_remaining,
             "development_remaining": development_remaining,
         });
+        if snapshot.kind == UserAppOperationKind::DeleteApplication {
+            return match self
+                .metadata
+                .store
+                .requeue_interrupted_deletion(&reserved, &evidence)
+                .await
+            {
+                Ok(_) => {
+                    self.invalidate_deploy_cache().await;
+                    Ok(true)
+                }
+                Err(UserAppStoreError::VersionConflict | UserAppStoreError::LifecycleConflict) => {
+                    Ok(false)
+                }
+                Err(error) => Err(error.into()),
+            };
+        }
         match self
             .metadata
             .store
@@ -392,6 +403,180 @@ mod tests {
             0,
             "recovery may retire writes but cannot execute the unknown purge"
         );
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn interrupted_full_delete_is_requeued_then_resumed_by_pending_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(MockRuntime::default());
+        let service = test_service(directory.path(), runtime.clone()).await;
+        let dev = Arc::new(crate::test_support::StubDevCleanup::default());
+        service.set_dev_cleanup(dev.clone()).expect("dev cleanup");
+        let store = &service.metadata.store;
+        let app_id = "interruptedfulldelete";
+        let admission = UserAppAdmission {
+            app_id: app_id.into(),
+            lifecycle_id: None,
+            operation_id: "full-delete-operation".into(),
+            request_id: Some("original-full-delete-request".into()),
+            request_fingerprint: "a".repeat(64),
+            kind: UserAppOperationKind::DeleteApplication,
+            command: Some(shared_types::UserAppControlCommand::DeleteApplication),
+            metadata: None,
+            runtime_policy_on_success: None,
+        };
+        let pending = match store.admit(&admission).await.unwrap() {
+            UserAppAdmissionOutcome::Accepted(operation) => operation,
+            UserAppAdmissionOutcome::Existing(_) => panic!("new operation expected"),
+        };
+        let running = store
+            .advance(&shared_types::UserAppOperationProgress {
+                app_id: pending.app_id.clone(),
+                lifecycle_id: pending.lifecycle_id.clone(),
+                operation_id: pending.operation_id.clone(),
+                expected_revision: pending.revision,
+                executor_id: "original-executor".into(),
+                state: UserAppOperationState::Running,
+                step: "claimed".into(),
+                checkpoint: serde_json::Value::Null,
+                error_code: None,
+                error_message: None,
+            })
+            .await
+            .unwrap();
+        let context = shared_types::UserAppExecutionContext {
+            app_id: running.app_id.clone(),
+            lifecycle_id: running.lifecycle_id.clone(),
+            operation_id: running.operation_id.clone(),
+            executor_id: running.executor_id.clone().unwrap(),
+            request_fingerprint: running.request_fingerprint.clone(),
+        };
+        let lease = runtime
+            .acquire_app_operation(&running.app_id)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .bind_operation_lease(&context, &lease.receipt().unwrap())
+            .await
+            .unwrap();
+        let checkpoint = UserAppDeletionCheckpoint {
+            stage: shared_types::UserAppDeletionStage::Captured,
+            schema_version: 1,
+            kind: running.kind,
+            context: context.clone(),
+            production: shared_types::AppDeletionSnapshot {
+                app_id: app_id.into(),
+                operation_id: "captured-runtime-operation".into(),
+                resources: vec![],
+                directories: None,
+            },
+            development: Some(crate::test_support::dev_deletion_receipt(app_id)),
+        };
+        let captured = store
+            .advance(&shared_types::UserAppOperationProgress {
+                app_id: running.app_id.clone(),
+                lifecycle_id: running.lifecycle_id.clone(),
+                operation_id: running.operation_id.clone(),
+                expected_revision: running.revision,
+                executor_id: context.executor_id.clone(),
+                state: UserAppOperationState::Running,
+                step: "deleting_resources".into(),
+                checkpoint: serde_json::to_value(&checkpoint).unwrap(),
+                error_code: None,
+                error_message: None,
+            })
+            .await
+            .unwrap();
+        runtime.deployments.insert(
+            app_id.into(),
+            container_runtime_api::DeploymentStatus {
+                app_id: app_id.into(),
+                replicas: 1,
+                ready_replicas: 1,
+                phase: "Running".into(),
+                ..Default::default()
+            },
+        );
+        // 写者未静止（仍有 terminating）时只记录问题、保持 RecoveryRequired，不重新入队。
+        *runtime.deletion_inspection.lock().unwrap() =
+            Some(DeletionInspection::Unknown("still terminating".into()));
+        runtime.lease_held.store(false, Ordering::SeqCst);
+        assert!(
+            service
+                .reconcile_interrupted_deletion(&captured)
+                .await
+                .unwrap()
+        );
+        let fenced = store
+            .get_operation(app_id, "full-delete-operation")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fenced.state, UserAppOperationState::RecoveryRequired);
+        assert!(
+            fenced
+                .error_message
+                .as_deref()
+                .unwrap()
+                .contains("still terminating")
+        );
+        // 原执行者已死且只读取证确认生产与开发写者都静止后，整删操作重新排成
+        // Pending（清执行者/checkpoint/错误），Deleting 墓碑与 Application 槽不变。
+        *runtime.deletion_inspection.lock().unwrap() =
+            Some(DeletionInspection::ConfirmedQuiescent {
+                remaining_resources: vec![],
+            });
+        assert!(
+            service
+                .reconcile_interrupted_deletion(&fenced)
+                .await
+                .unwrap()
+        );
+        let requeued = store
+            .get_operation(app_id, "full-delete-operation")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(requeued.state, UserAppOperationState::Pending);
+        assert_eq!(requeued.step, "admitted");
+        assert_eq!(requeued.executor_id, None);
+        assert!(requeued.checkpoint.is_null());
+        assert_eq!(requeued.error_code, None);
+        assert_eq!(requeued.error_message, None);
+        assert_eq!(requeued.revision, fenced.revision + 2);
+        assert!(
+            store
+                .get_operation_lease(app_id, "full-delete-operation")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let deleting = store.get_application(app_id).await.unwrap().unwrap();
+        assert_eq!(
+            deleting.state,
+            shared_types::UserAppLifecycleState::Deleting
+        );
+        assert_eq!(
+            deleting.active_operations.application.as_deref(),
+            Some("full-delete-operation")
+        );
+        // 扫描器的 Pending 续跑路径（resume_pending_control）用新执行者重跑整删：
+        // 重新捕获 → 拆计算 → 清理开发资源 → Succeeded + Deleted。
+        assert!(service.resume_pending_control(&requeued).await.unwrap());
+        let done = store
+            .get_operation(app_id, "full-delete-operation")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.state, UserAppOperationState::Succeeded);
+        let deleted = store.get_application(app_id).await.unwrap().unwrap();
+        assert_eq!(deleted.state, shared_types::UserAppLifecycleState::Deleted);
+        assert!(deleted.active_operations.is_empty());
+        assert_eq!(dev.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.delete_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.destroy_pvc_calls.load(Ordering::SeqCst), 1);
         drop(lease);
     }
 }

@@ -119,3 +119,55 @@ pub(crate) async fn finalize_interrupted_deletion(
     )
     .await
 }
+
+pub(crate) async fn requeue_interrupted_deletion(
+    tx: &mut dyn Executor,
+    backend: Backend,
+    snapshot: &UserAppOperationRecord,
+    evidence: &serde_json::Value,
+) -> Result<UserAppOperationRecord, Error> {
+    let mut operation = deletion_snapshot(tx, backend, snapshot).await?;
+    let app = repo::app(tx, &operation.app_id)
+        .await?
+        .ok_or(Error::NotFound)?;
+    if operation.kind != UserAppOperationKind::DeleteApplication
+        || operation.state != UserAppOperationState::RecoveryRequired
+    {
+        return Err(Error::InvalidOperation(
+            "Only a fenced lifecycle deletion can be requeued".into(),
+        ));
+    }
+    if app.lifecycle_id != operation.lifecycle_id
+        || app.state != UserAppLifecycleState::Deleting
+        || app.active_operations.application.as_deref() != Some(operation.operation_id.as_str())
+    {
+        return Err(Error::LifecycleConflict);
+    }
+    if evidence.get("execution_quiescent") != Some(&serde_json::Value::Bool(true))
+        || evidence.get("captured_checkpoint") != Some(&operation.checkpoint)
+        || evidence.get("context") != operation.checkpoint.get("context")
+    {
+        return Err(Error::InvalidOperation(
+            "Lifecycle deletion requeue requires all original write scopes to be retired".into(),
+        ));
+    }
+    let before = operation.clone();
+    let binding = get_operation_lease(tx, backend, &operation.app_id, &operation.operation_id)
+        .await?
+        .ok_or_else(|| {
+            Error::InvalidOperation("Deletion recovery lease receipt is missing".into())
+        })?;
+    operation.state = UserAppOperationState::Pending;
+    operation.step = "admitted".into();
+    operation.executor_id = None;
+    operation.checkpoint = serde_json::Value::Null;
+    operation.error_code = None;
+    operation.error_message = None;
+    operation.revision = operation
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| Error::InvalidOperation("Operation revision exhausted".into()))?;
+    repo::save_operation(tx, backend, &operation, &before).await?;
+    delete_operation_lease_row(tx, backend, &binding).await?;
+    Ok(operation)
+}

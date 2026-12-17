@@ -1446,6 +1446,16 @@ impl shared_types::UserappDevCleanup for StubDevCleanup {
             fails: self.fails.clone(),
         }))
     }
+
+    async fn inspect_captured(
+        &self,
+        _context: &shared_types::UserAppExecutionContext,
+        _receipt: &shared_types::UserappDevDeletionReceipt,
+    ) -> Result<shared_types::DeletionInspection, String> {
+        Ok(shared_types::DeletionInspection::ConfirmedQuiescent {
+            remaining_resources: Vec::new(),
+        })
+    }
 }
 struct StubDevDeletion {
     app_id: String,

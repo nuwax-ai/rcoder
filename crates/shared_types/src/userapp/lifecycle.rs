@@ -1670,6 +1670,21 @@ pub trait UserAppLifecycleStore: Send + Sync {
             "Interrupted deletion finalization is unsupported".into(),
         ))
     }
+    /// Requeue a lifecycle deletion (`DeleteApplication`) whose captured write
+    /// scopes were verified retired: reset the operation to its admitted shape
+    /// (Pending / "admitted" / no executor, checkpoint or error) so a fresh
+    /// executor can re-run the purge in the Deleting lifecycle it still owns.
+    /// Never settles the operation or revives the tombstone; exact snapshot,
+    /// binding and evidence are mandatory.
+    async fn requeue_interrupted_deletion(
+        &self,
+        _snapshot: &UserAppOperationRecord,
+        _evidence: &serde_json::Value,
+    ) -> Result<UserAppOperationRecord, UserAppStoreError> {
+        Err(UserAppStoreError::InvalidOperation(
+            "Interrupted deletion requeue is unsupported".into(),
+        ))
+    }
     /// Finalize an uncertain password operation after identity-bound remote
     /// receipt verification (and TCP verification for Verified). Exact snapshot
     /// CAS, original lease and physical target are mandatory. Does not release

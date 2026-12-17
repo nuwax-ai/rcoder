@@ -1137,6 +1137,20 @@ impl UserAppLifecycleStore for ToastyUserAppStore {
         })
         .await
     }
+    async fn requeue_interrupted_deletion(
+        &self,
+        snapshot: &UserAppOperationRecord,
+        evidence: &serde_json::Value,
+    ) -> Result<UserAppOperationRecord, UserAppStoreError> {
+        let snapshot = snapshot.clone();
+        let evidence = evidence.clone();
+        self.run(false, move |tx, backend| {
+            Box::pin(async move {
+                ops::requeue_interrupted_deletion(tx, backend, &snapshot, &evidence).await
+            })
+        })
+        .await
+    }
     async fn finalize_password_recovery(
         &self,
         snapshot: &UserAppOperationRecord,

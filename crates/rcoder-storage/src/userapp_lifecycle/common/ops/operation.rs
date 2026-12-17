@@ -582,18 +582,11 @@ pub(crate) async fn scan_terminal_operation_leases(
         exhausted,
     })
 }
-pub(crate) async fn forget_operation_lease(
+pub(crate) async fn delete_operation_lease_row(
     tx: &mut dyn Executor,
     backend: Backend,
     binding: &UserAppOperationLeaseBinding,
 ) -> Result<(), Error> {
-    repo::claim_app(tx, backend, &binding.context.app_id).await?;
-    let op = repo::operation(tx, &binding.context.app_id, &binding.context.operation_id)
-        .await?
-        .ok_or(Error::NotFound)?;
-    if !op.state.is_terminal() || !owns(&binding.context, &op) {
-        return Err(Error::VersionConflict);
-    }
     if let Some(stored) = get_operation_lease(
         tx,
         backend,
@@ -614,4 +607,19 @@ pub(crate) async fn forget_operation_lease(
         }
     }
     Ok(())
+}
+
+pub(crate) async fn forget_operation_lease(
+    tx: &mut dyn Executor,
+    backend: Backend,
+    binding: &UserAppOperationLeaseBinding,
+) -> Result<(), Error> {
+    repo::claim_app(tx, backend, &binding.context.app_id).await?;
+    let op = repo::operation(tx, &binding.context.app_id, &binding.context.operation_id)
+        .await?
+        .ok_or(Error::NotFound)?;
+    if !op.state.is_terminal() || !owns(&binding.context, &op) {
+        return Err(Error::VersionConflict);
+    }
+    delete_operation_lease_row(tx, backend, binding).await
 }
