@@ -2876,6 +2876,57 @@ async fn create_reserved_env_rejection_does_not_provision_or_retain_ownership() 
     }
 }
 
+/// 应用端口与 K8s 运行容器 Service 恒声明的平台端口同号：Service 会被 apiserver 拒掉，
+/// 所以在创建入口就拒绝，不 provision、不留所有权。Docker 形态没有 Service，不做这项检查。
+#[tokio::test]
+async fn create_reserved_port_number_is_rejected_on_kubernetes_before_provisioning() {
+    use crate::models::{ExposeType, PortConfig};
+    for kubernetes in [false, true] {
+        let root = tempfile::tempdir().expect("directory");
+        let runtime = Arc::new(MockRuntime::default());
+        let mut service = test_service(root.path(), runtime.clone()).await;
+        if kubernetes {
+            service.config.access_mode = AppAccessMode::Kubernetes;
+        }
+        let mut request = create_request("reservedport");
+        request.ports = Some(vec![PortConfig {
+            name: "web".into(),
+            port: 7681,
+            expose_type: ExposeType::Http,
+            strip_prefix: None,
+        }]);
+        let result = service.create_app(request).await;
+        if kubernetes {
+            assert!(
+                matches!(
+                    &result,
+                    Err(AppOperationError::Validation(message))
+                        if message.contains("7681") && message.contains("ttyd")
+                ),
+                "{result:?}"
+            );
+            assert_eq!(runtime.ensure_workspace_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(runtime.create_calls.load(Ordering::SeqCst), 0);
+            service
+                .try_acquire_process_release_lock("reservedport")
+                .await
+                .expect("rejection releases ownership")
+                .finish()
+                .await
+                .expect("release next operation");
+        } else {
+            assert!(
+                !matches!(
+                    &result,
+                    Err(AppOperationError::Validation(message))
+                        if message.contains("reserved for platform builtin services")
+                ),
+                "{result:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn update_reserved_secrets_rejects_before_mutation_and_releases_ownership() {
     for kubernetes in [false, true] {

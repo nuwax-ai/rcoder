@@ -46,7 +46,7 @@ impl KubernetesRuntime {
             spec: Some(ServiceSpec {
                 // selector 用稳定 core（创建后不可变）
                 selector: Some(self.build_app_labels(app_id, None, None)),
-                ..app_service_spec(app_id, params)
+                ..app_service_spec(app_id, params)?
             }),
             ..Default::default()
         };
@@ -73,6 +73,16 @@ impl KubernetesRuntime {
         #[cfg(not(feature = "deploy-host"))]
         drop(service);
         Ok(())
+    }
+
+    /// 写任何对象之前先确认 app Service 的端口集合法（见 [`app_service_spec`]）：等到
+    /// `apply_app_service` 那一步才失败的话，Deployment 已经改了。
+    pub(super) fn ensure_app_service_ports(
+        &self,
+        app_id: &str,
+        params: &ContainerCreateParams,
+    ) -> ContainerRuntimeResult<()> {
+        app_service_spec(app_id, params).map(|_| ())
     }
 
     /// apply HTTPRoute（HTTP 端口 → Gateway）—— SSA create-or-update，path prefix `/apps/{app_id}`
@@ -245,7 +255,15 @@ impl KubernetesRuntime {
 /// 撞名即跳过（不论端口值）：再 push 同名端口会撞 K8s 校验 "port names must be
 /// unique"，整个 Service 被拒绝。用户占用保留名属自担行为（对应上游未暴露，依赖
 /// 它的入口不可达）。
-pub(super) fn app_service_spec(app_id: &str, params: &ContainerCreateParams) -> ServiceSpec {
+///
+/// 同号即拒绝：Service 里同协议的端口号不能重复。用户端口的号与某个固定端口相同、名字
+/// 又不同时，那个固定端口照常声明，apiserver 会以 "Duplicate value" 拒掉整个 Service。
+/// 调用方在发出任何请求之前先在这里拒绝，错误点明是哪个端口、撞的是哪个平台端口；
+/// 创建入口（app_manager `app_service_platform_port`）按同一份清单更早拒绝。
+pub(super) fn app_service_spec(
+    app_id: &str,
+    params: &ContainerCreateParams,
+) -> ContainerRuntimeResult<ServiceSpec> {
     let mut ports: Vec<ServicePort> = params
         .ports
         .as_ref()
@@ -261,6 +279,7 @@ pub(super) fn app_service_spec(app_id: &str, params: &ContainerCreateParams) -> 
                 .collect()
         })
         .unwrap_or_default();
+    let user_ports = ports.len();
     #[cfg(not(feature = "deploy-host"))]
     let builtin = vec![
         ("ttyd", shared_types::TTYD_PORT),
@@ -290,7 +309,26 @@ pub(super) fn app_service_spec(app_id: &str, params: &ContainerCreateParams) -> 
             ..Default::default()
         });
     }
-    ServiceSpec {
+    for (index, port) in ports.iter().enumerate() {
+        let Some(previous) = ports[..index].iter().find(|other| other.port == port.port) else {
+            continue;
+        };
+        let first = previous.name.as_deref().unwrap_or_default();
+        let second = port.name.as_deref().unwrap_or_default();
+        let message = if index < user_ports {
+            format!(
+                "application ports '{first}' and '{second}' both use port {}",
+                port.port
+            )
+        } else {
+            format!(
+                "application port '{first}' cannot use port {}: it is the platform's '{second}' port inside the runtime container",
+                port.port
+            )
+        };
+        return Err(ContainerRuntimeError::ConfigurationError(message));
+    }
+    Ok(ServiceSpec {
         // deploy-host：NodePort（写后读回 nodePort 登记 published 注册表，rcoder 进程经
         // RCODER_K8S_NODE_IP 指定的节点地址触达运行容器）
         #[cfg(feature = "deploy-host")]
@@ -310,7 +348,7 @@ pub(super) fn app_service_spec(app_id: &str, params: &ContainerCreateParams) -> 
         // rcoder-proxy 直连 Service 排障，不再等应用就绪。
         publish_not_ready_addresses: Some(true),
         ..Default::default()
-    }
+    })
 }
 
 /// 条件化 upsert（Service）：活对象 → uid+RV 前置 merge patch；缺席 →

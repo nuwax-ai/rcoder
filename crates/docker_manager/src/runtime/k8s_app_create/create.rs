@@ -613,6 +613,15 @@ impl KubernetesRuntime {
                 source: Box::new(source),
             }
         };
+        // 端口集不合法：此时一个请求都没发出，带着这份证明上抛，操作才能按"未变更、被拒"
+        // 收尾，而不是当成写到一半失败去恢复。
+        if let Err(error) = self.ensure_app_service_ports(app_id, params) {
+            return Err(aborted(
+                container_runtime_api::CreationStage::Capture,
+                &mut progress,
+                error,
+            ));
+        }
         let target = if let Some(target) = &params.mutation_target {
             let resource = &target.resource;
             if resource.kind != shared_types::AppResourceKind::Deployment
