@@ -971,6 +971,7 @@ async fn dev_locator_accepts_only_verified_current_builder() {
             .unwrap(),
         Some(shared_types::DevBuilderInstance {
             address: "10.42.0.9".into(),
+            container_name: "builder-locator-app-0".into(),
             container_id: "pod-current".into(),
         })
     );

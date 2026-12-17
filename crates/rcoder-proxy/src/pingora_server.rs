@@ -1408,6 +1408,7 @@ mod implementation_probe_timeout_tests {
             drop(reservation);
             Ok(Some(shared_types::DevBuilderInstance {
                 address: "127.0.0.2".into(),
+                container_name: "127.0.0.2".into(),
                 container_id: format!("dead-port-{port}"),
             }))
         }
