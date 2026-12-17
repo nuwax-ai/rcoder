@@ -2927,6 +2927,33 @@ async fn create_reserved_port_number_is_rejected_on_kubernetes_before_provisioni
     }
 }
 
+/// 用户端口连名带号都占平台固定端口（dbx 4224、file-server 60000，宿主机形态另有
+/// app-cli-admin 3010）：按撞名处理，固定端口不再声明、Service 里号只出现一次，所以创建
+/// 入口放行，与 runtime 的 `app_service_spec` 一致（ttyd 仍被上面的保留名规则拒绝）。
+#[tokio::test]
+async fn create_port_named_and_numbered_like_platform_builtin_is_kept_on_kubernetes() {
+    use crate::models::{ExposeType, PortConfig};
+    let mut cases: Vec<(&str, u16)> = vec![("dbx", 4224), ("file-server", 60000)];
+    if shared_types::is_deploy_host() {
+        cases.push(("app-cli-admin", 3010));
+    }
+    for (name, port) in cases {
+        let root = tempfile::tempdir().expect("directory");
+        let runtime = Arc::new(MockRuntime::default());
+        let mut service = test_service(root.path(), runtime.clone()).await;
+        service.config.access_mode = AppAccessMode::Kubernetes;
+        let mut request = create_request(&format!("same{port}"));
+        request.ports = Some(vec![PortConfig {
+            name: name.into(),
+            port,
+            expose_type: ExposeType::Tcp,
+            strip_prefix: None,
+        }]);
+        let result = service.create_app(request).await;
+        assert!(result.is_ok(), "{name}={port}: {result:?}");
+    }
+}
+
 #[tokio::test]
 async fn update_reserved_secrets_rejects_before_mutation_and_releases_ownership() {
     for kubernetes in [false, true] {

@@ -149,16 +149,30 @@ fn user_port_numbered_like_a_builtin_is_rejected() {
 }
 
 /// 用户端口连名带号都占了固定端口的：按撞名处理，保留用户端口、固定端口不再声明，
-/// Service 里这个端口号只出现一次。
+/// Service 里这个端口号只出现一次。容器形态的 Service 不声明管理口，3010 不在其中。
 #[test]
 fn user_port_named_and_numbered_like_a_builtin_is_kept() {
-    let spec = app_service_spec("app1", &params(vec![user_port("ttyd", 7681)]))
-        .expect("the user port wins its name");
-    let ports = spec.ports.expect("ports");
-    assert_eq!(names(&ports)[0], "ttyd");
-    let with_that_number: Vec<_> = ports.iter().filter(|port| port.port == 7681).collect();
-    assert_eq!(with_that_number.len(), 1);
-    assert_eq!(with_that_number[0].name.as_deref(), Some("ttyd"));
+    #[cfg(not(feature = "deploy-host"))]
+    let colliding: &[(&str, u16)] = &[("ttyd", 7681), ("dbx", 4224), ("file-server", 60000)];
+    #[cfg(feature = "deploy-host")]
+    let colliding: &[(&str, u16)] = &[
+        ("ttyd", 7681),
+        ("dbx", 4224),
+        ("file-server", 60000),
+        ("app-cli-admin", 3010),
+    ];
+    for (name, number) in colliding {
+        let spec = app_service_spec("app1", &params(vec![user_port(name, *number)]))
+            .expect("the user port wins its name");
+        let ports = spec.ports.expect("ports");
+        assert_eq!(names(&ports)[0], *name);
+        let with_that_number: Vec<_> = ports
+            .iter()
+            .filter(|port| port.port == i32::from(*number))
+            .collect();
+        assert_eq!(with_that_number.len(), 1);
+        assert_eq!(with_that_number[0].name.as_deref(), Some(*name));
+    }
 }
 
 /// 两个用户端口同号：同样进不了 Service（更新请求的端口不经创建时的校验）。

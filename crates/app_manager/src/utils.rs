@@ -127,9 +127,9 @@ pub(super) fn validate_upload_target(target: &str) -> AppResult<()> {
 }
 
 /// K8s 运行容器 Service 恒声明的平台端口里，与 `port` 同号的那一个（名字）；没有则 None。
-/// 应用自己的端口与它同号时，Service 会被 apiserver 以 "Duplicate value" 整个拒掉，
-/// 创建入口据此拒绝。清单与 docker_manager `app_service_spec` 补的平台端口相同，改动要同步；
-/// 宿主机形态的 Service 另声明 app-cli 管理口。
+/// 应用自己的端口与它同号、名字又不同时，Service 会被 apiserver 以 "Duplicate value" 整个
+/// 拒掉，创建入口据此拒绝（同名同号按撞名处理，不在此列）。清单与 docker_manager
+/// `app_service_spec` 补的平台端口相同，改动要同步；宿主机形态的 Service 另声明 app-cli 管理口。
 pub(super) fn app_service_platform_port(port: u16) -> Option<&'static str> {
     match port {
         shared_types::TTYD_PORT => Some("ttyd"),
