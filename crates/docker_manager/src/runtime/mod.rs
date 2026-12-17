@@ -22,6 +22,9 @@ mod docker_app_recreate_tests;
 /// 测试用的假 Docker daemon
 #[cfg(test)]
 pub(crate) mod fake_daemon;
+/// 测试用的假 K8s API 与运行时夹具
+#[cfg(all(test, feature = "kubernetes", feature = "deploy-host"))]
+pub(crate) mod fake_kube_api;
 
 pub(crate) mod docker_disk_usage;
 mod docker_readiness;

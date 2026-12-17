@@ -797,18 +797,14 @@ async fn resolve_prod_addr(state: &AppState, app_id: &str) -> Result<ProdTarget,
 /// 运行容器 file-server 的拨号地址（`host:port`）；没有可用的 `host`、或宿主机形态下
 /// 注册表里没有这个容器的 file-server 端口时为 None。
 ///
-/// deploy-host 宿主机形态经 published 注册表按容器名查表，传进来的 `host` 只用来判断
-/// 容器定位到了没有：K8s 分支拿到的是注册表键（容器名），Docker 分支是宿主机不可路由
-/// 的容器网段 IP，都不能直接拨。运行容器目前只在宿主机 Docker 形态登记注册表，宿主机
-/// K8s 形态下没有登记，这里恒为 None。容器 / K8s 形态沿用 `host`（Service FQDN /
-/// 容器 IPv4）。
+/// deploy-host 宿主机形态经 published 注册表按容器名查表（Docker 形态由容器 inspect
+/// 登记、K8s 形态由 Service 的 nodePort 登记），传进来的 `host` 只用来判断容器定位到了
+/// 没有：K8s 分支拿到的是注册表键（容器名），Docker 分支是宿主机不一定可路由的容器网段
+/// IP，都不能直接拨。容器 / K8s 形态沿用 `host`（Service FQDN / 容器 IPv4）。
 fn prod_file_server_addr(app_id: &str, host: Option<&str>) -> Option<String> {
     let host = host.filter(|host| !host.is_empty())?;
-    let container = format!(
-        "{}-{app_id}",
-        shared_types::ServiceType::Userapp.container_prefix()
-    );
-    shared_types::runtime_file_server_addr(&container, host).ok()
+    shared_types::runtime_file_server_addr(&shared_types::app_runtime_container_name(app_id), host)
+        .ok()
 }
 
 /// 运行容器暂时没有可路由地址（回收过渡态等）。

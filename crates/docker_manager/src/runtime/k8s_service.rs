@@ -57,16 +57,16 @@ fn tcp_service_port(name: &str, port: u16) -> ServicePort {
 
 /// agent per-pod Service 端口清单（创建与存量收敛共用同一期望）。
 ///
-/// 基础六端口恒暴露；UserappBuilder 追加三个专属端口：
+/// 基础六端口恒暴露；UserappBuilder 追加专属端口：
 /// - app-cli 管理/日志 3010：app_manager `log_api_base` dev 分支按
 ///   `{svc}:{APP_CLI_ADMIN_PORT}` 连容器内 app-cli；
 /// - 应用流量入口 9080（pingap）：dev 应用代理（rcoder-proxy dev_app_proxy）
 ///   按 `{svc}:{APP_ENTRY_PORT}` 拨上游；
 /// - 输入法 6091：ImeProxy（computer/userapp 两族）按 `{svc}:{IME_PORT}`
-///   拨上游（agent-runner 镜像 supervisor 恒起）。
-///
-/// 音频 6089/6090 不在此列：builder 容器内无音频服务（userapp 开发容器
-/// 无桌面音频），声明了也无对应监听。
+///   拨上游（agent-runner 镜像 supervisor 恒起）；
+/// - 音频 6089/6090：只在 deploy-host 宿主机形态声明（rcoder-proxy 开发域音频
+///   路由的上游）——该形态的拨号经 Service nodePort；容器形态代理直连 pod IP，
+///   不经 Service。
 ///
 /// ClusterIP 未声明的端口无 kube-proxy/Cilium 转发规则（SYN 被丢弃
 /// → 连接超时）。其他 agent 类型容器内不跑 app-cli/pingap/ime 桥接，不暴露。
@@ -83,6 +83,17 @@ fn agent_service_ports(service_type: &ServiceType) -> Vec<ServicePort> {
         ports.push(tcp_service_port("app-cli-admin", APP_CLI_ADMIN_PORT));
         ports.push(tcp_service_port("app-entry", APP_ENTRY_PORT));
         ports.push(tcp_service_port("ime", IME_PORT));
+        #[cfg(feature = "deploy-host")]
+        if shared_types::is_deploy_host() {
+            ports.push(tcp_service_port(
+                "audio-ws",
+                crate::deploy_host_ports::AUDIO_WS_PORT,
+            ));
+            ports.push(tcp_service_port(
+                "audio-http",
+                crate::deploy_host_ports::AUDIO_HTTP_PORT,
+            ));
+        }
     }
     ports
 }
@@ -191,7 +202,7 @@ fn node_ports_assigned(svc: &Service) -> bool {
 }
 
 #[cfg(feature = "deploy-host")]
-async fn register_service_node_ports_when_ready(
+pub(super) async fn register_service_node_ports_when_ready(
     services: &Api<Service>,
     svc_name: &str,
     identifier: &str,
@@ -773,8 +784,24 @@ mod tests {
                 )
             )
         );
-        // builder 总端口数 = 基础六 + 3010 + 9080 + 6091
-        assert_eq!(ports.len(), 9, "ports={ports:?}");
+        // builder 总端口数 = 基础六 + 3010 + 9080 + 6091；deploy-host 宿主机形态
+        // 经 Service nodePort 拨上游，再加音频两端口（开发域音频路由的上游）
+        if cfg!(feature = "deploy-host") {
+            assert_eq!(ports.len(), 11, "ports={ports:?}");
+            for (name, port) in [("audio-ws", 6089), ("audio-http", 6090)] {
+                let audio = ports
+                    .iter()
+                    .find(|p| p.name.as_deref() == Some(name))
+                    .unwrap_or_else(|| panic!("builder Service 必须暴露 {name}"));
+                assert_eq!(audio.port, port);
+                assert_eq!(
+                    audio.target_port,
+                    Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(port))
+                );
+            }
+        } else {
+            assert_eq!(ports.len(), 9, "ports={ports:?}");
+        }
         // ime：ImeProxy 按 {svc}:{IME_PORT} 拨上游（userapp 族）
         let ime = ports
             .iter()
