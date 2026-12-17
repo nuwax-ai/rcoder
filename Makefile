@@ -3,7 +3,7 @@
 
 # Phony targets
 .PHONY: help \
-	build install install-agent uninstall \
+	build install uninstall \
 	dev-build dev-up dev-restart dev-down dev-logs dev-clean \
 	dev-build-k8s dev-up-k8s dev-restart-k8s dev-down-k8s dev-logs-k8s \
 	dev-build-k8s-local dev-up-k8s-local dev-restart-k8s-local dev-down-k8s-local dev-logs-k8s-local dev-local-k8s \
@@ -49,26 +49,18 @@ build:
 	@echo "✅ 编译完成！"
 	@echo "可执行文件: ./target/release/rcoder"
 
-# 安装 codex-acp-agent
-install-agent:
-	@echo "📦 安装 codex-acp-agent..."
-	@cargo install --path crates/codex-acp-agent --bin codex-acp-agent --force
-	@echo "✅ codex-acp-agent 已安装到: ~/.cargo/bin/codex-acp-agent"
-
-# 安装所有二进制到系统
+# 安装 rcoder 到系统
 install: build
 	@echo "📥 安装 rcoder 到系统..."
 	@cargo install --path crates/rcoder --bin rcoder --force
 	@echo ""
 	@echo "✅ 已安装："
-	@echo "  - codex-acp-agent -> ~/.cargo/bin/codex-acp-agent"
 	@echo "  - rcoder -> ~/.cargo/bin/rcoder"
 
-# 卸载所有二进制
+# 卸载 rcoder
 uninstall:
 	@echo "🗑️  卸载二进制..."
 	@cargo uninstall rcoder 2>/dev/null || echo "rcoder 未安装"
-	@cargo uninstall codex-acp-agent 2>/dev/null || echo "codex-acp-agent 未安装"
 	@echo "✅ 卸载完成"
 
 # 默认目标：显示帮助信息
@@ -76,16 +68,15 @@ help:
 	@echo "  make remote-k8s-verify SUITE=smoke - 远端同步、构建、部署及验证（配置见 specs/remote-k8s-dev/README.md）"
 	@echo "  make file-server-ab - 本地独立运行 Rust/TypeScript file-server HTTP 对照（参数见 make file-server-ab-help）"
 	@echo ""
-	@echo "🖥️  deploy-host 宿主机运行形态（详见 docs/deploy-host.md）："
+	@echo "🖥️  deploy-host 宿主机运行形态（详见 docs/deployment/host.md）："
 	@echo "  make dev-host       - 宿主机 Docker 形态（--features deploy-host，默认 ~/.rcoder）"
 	@echo "  make dev-host-k8s   - 宿主机 K8s 形态（--features kubernetes,deploy-host + kubeconfig）"
 	@echo "rcoder 开发模式 Makefile"
 	@echo ""
 	@echo "📦 编译和安装："
 	@echo "  make build          - 本地编译 rcoder（仅编译）"
-	@echo "  make install        - 安装所有二进制到 ~/.cargo/bin/"
-	@echo "  make install-agent  - 仅安装 codex-acp-agent"
-	@echo "  make uninstall      - 卸载所有二进制"
+	@echo "  make install        - 安装 rcoder 到 ~/.cargo/bin/"
+	@echo "  make uninstall      - 卸载 rcoder"
 	@echo ""
 	@echo "🐳 Docker 镜像构建："
 	@echo "  make docker-build                 - 构建所有 Docker 镜像"
@@ -164,7 +155,7 @@ help:
 	@echo "  make test-unit      - nextest 库单元测试"
 	@echo "  make test-integration - nextest Rust 集成测试目标（非 Compose E2E）"
 	@echo "  make test-blocking  - testing feature 阻塞场景，串行测试"
-	@echo "  make test-app-cli   - nextest 独立 app-cli 项目"
+	@echo "  make test-app-cli   - nextest 聚焦 app-cli（workspace 成员）"
 	@echo "  make test-doc       - workspace + app-cli 文档测试"
 	@echo "  make test-all       - 串行运行 test + test-app-cli + test-doc（不含 E2E）"
 	@echo "  make test-e2e       - 本地 Compose 核心业务回归，防止逻辑偏移"
@@ -190,7 +181,7 @@ help:
 	@echo "  或者手动进入容器："
 	@echo "    1. make devspace-dev     # 启动开发模式"
 	@echo "    2. make devspace-enter   # 进入容器"
-	@echo "    3. cargo run --bin rcoder --features otel,debug,dial9,kubernetes -- --port 8290"
+	@echo "    3. cargo run --bin rcoder --features debug,dial9,kubernetes -- --port 8290"
 	@echo ""
 	@echo "  传统 Docker 模式："
 	@echo "    1. make dev-build    # 首次：构建所有 Docker 镜像（容器内编译）"
