@@ -330,6 +330,7 @@ async fn prod_unready_pod_logs_base_is_direct_and_refreshes_access() {
             ..Default::default()
         },
     );
+    crate::test_support::register_prod_entry_direct("app1", "10.0.0.5");
     let service = test_service(root.path(), runtime.clone()).await;
     assert!(service.activity.last_accessed_at("app1").is_none());
 

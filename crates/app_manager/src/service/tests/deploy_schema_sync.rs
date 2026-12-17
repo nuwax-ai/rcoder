@@ -318,6 +318,8 @@ async fn deploy_schema_sync_runs_in_hot_mode_without_replacing_the_container() {
         .get_mut("hotsync")
         .expect("mock deployment")
         .pod_ip = Some("127.0.0.1".into());
+    // 宿主机形态下热部署受理经 published 注册表找 app-cli 管理口：按实例 IP 登记。
+    crate::test_support::register_prod_entry_direct("hotsync", "127.0.0.1");
     runtime.specs.insert(
         "hotsync".into(),
         container_runtime_api::ContainerSpecSnapshot {

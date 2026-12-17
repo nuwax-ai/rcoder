@@ -25,7 +25,7 @@ test-group = 'userapp-file-peer-60000'
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = '(package(file-server) & test(owner_probe_branches)) | (package(app_manager) & test(lifecycle::recovery::identity_tests::purged_witness::))'
+filter = '(package(file-server) & test(owner_probe_branches)) | (package(app_manager) & (test(lifecycle::recovery::identity_tests::purged_witness::) | test(service::tests::deploy_schema_sync::deploy_schema_sync_runs_in_hot_mode_without_replacing_the_container)))'
 test-group = 'app-cli-admin-3010'
 
 # app-cli 的生产代理监听契约含真实 0.0.0.0:9080；协议生命周期 fixture 与就绪

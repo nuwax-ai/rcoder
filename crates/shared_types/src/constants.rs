@@ -487,24 +487,45 @@ pub fn build_container_port_addr(
     Ok(format!("{}:{}", backend_addr, port))
 }
 
-/// 运行容器 file-server 的拨号地址（`host:port`）：
-/// - deploy-host 宿主机形态：经 published-port 注册表拨 `127.0.0.1:{host_port}`（容器
-///   网段在 macOS 宿主机不可路由，发布端口是唯一可达路径）；
-/// - 容器 / K8s 形态：容器 IP 直拨（pod 网络内直达）。
-///
-/// 与 dev 侧 `dev_file_server_addr`（`build_container_port_addr`）同一收敛语义，供 prod
-/// 容器 HTTP（文件转发、PG 命令通道）在各形态共用；运行容器入口的监听探测也拨它。
+/// 运行容器 file-server 的拨号地址（`host:port`）：即 [`runtime_port_addr`] 在 file-server
+/// 端口上的取值，供 prod 容器 HTTP（文件转发、PG 命令通道）在各形态共用；运行容器入口的
+/// 监听探测也拨它。
 pub fn runtime_file_server_addr(
     container_name: &str,
     container_ip: &str,
 ) -> Result<String, ReachNotReady> {
+    runtime_port_addr(container_name, container_ip, AGENT_FILE_SERVER_PORT)
+}
+
+/// 运行容器某个平台端口（file-server、app-cli 管理口等）的拨号地址（`host:port`）：
+/// - deploy-host 宿主机形态：经 published 注册表解析（Docker Published 拨
+///   `127.0.0.1:{host_port}`、宿主机 K8s 拨 `{node}:{node_port}`、Direct 拨容器 IP）——容器
+///   网段对宿主机不一定可路由，发布端口是唯一保证可达的路径；
+/// - 容器 / K8s 形态：容器 IP 直拨（pod 网络内直达）。
+///
+/// `container_name` 是注册表键（[`app_runtime_container_name`]），`container_ip` 取自运行态
+/// 观测。与 dev 侧 `dev_file_server_addr`（`build_container_port_addr`）同一收敛语义。
+pub fn runtime_port_addr(
+    container_name: &str,
+    container_ip: &str,
+    port: u16,
+) -> Result<String, ReachNotReady> {
     #[cfg(feature = "deploy-host")]
     if is_deploy_host() {
-        return crate::published::resolve_published_addr(container_name, AGENT_FILE_SERVER_PORT)
+        return crate::published::resolve_published_addr(container_name, port)
             .map(|addr| addr.to_string());
     }
     let _ = container_name;
-    Ok(format!("{container_ip}:{AGENT_FILE_SERVER_PORT}"))
+    Ok(format!("{container_ip}:{port}"))
+}
+
+/// 运行容器（`ServiceType::Userapp`）的确定性容器名：published 注册表的键，也是各形态
+/// 确定性命名构造（K8s Service 名、Docker 容器名）的基名。
+pub fn app_runtime_container_name(app_id: &str) -> String {
+    format!(
+        "{}-{app_id}",
+        crate::ServiceType::Userapp.container_prefix()
+    )
 }
 
 /// 运行容器 file-server 基址（`http://` + [`runtime_file_server_addr`]）。

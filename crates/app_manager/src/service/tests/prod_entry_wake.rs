@@ -324,10 +324,10 @@ async fn ready_pod_skips_the_entry_probe() {
     }
 }
 
-/// 入口拨号地址：只有 file-server 端口按运行形态解析（deploy-host 经 published 注册表，
-/// 夹具按 Direct 登记，所以与非 deploy-host 构建同址）；其他入口恒为容器 IP。
+/// 入口拨号地址：平台入口（file-server 60000、app-cli 管理口 3010）按运行形态解析，其余
+/// 端口恒为容器 IP。夹具按 Direct 登记，所以平台入口与非 deploy-host 构建同址。
 #[tokio::test]
-async fn only_the_file_server_entry_is_resolved_by_reach() {
+async fn platform_entries_resolve_by_reach_and_other_ports_dial_the_container_ip() {
     let root = tempfile::tempdir().unwrap();
     let runtime = Arc::new(MockRuntime::default());
     runtime
@@ -337,23 +337,30 @@ async fn only_the_file_server_entry_is_resolved_by_reach() {
     let info = service.get_app("app1").await.expect("read app");
     let ip = info.running_instance_ip().expect("running instance IP");
 
+    for port in [
+        shared_types::APP_CLI_ADMIN_PORT,
+        shared_types::AGENT_FILE_SERVER_PORT,
+    ] {
+        assert_eq!(
+            crate::lifecycle::prod_entry_address(&info, ip, port)
+                .expect("a platform entry resolves to its container IP"),
+            format!("{ip}:{port}"),
+            "port {port}"
+        );
+    }
+    let user_port = shared_types::APP_ENTRY_PORT;
     assert_eq!(
-        crate::lifecycle::prod_entry_address(&info, ip, shared_types::APP_CLI_ADMIN_PORT)
-            .expect("the admin entry is dialed by container IP"),
-        format!("{ip}:{}", shared_types::APP_CLI_ADMIN_PORT)
-    );
-    assert_eq!(
-        crate::lifecycle::prod_entry_address(&info, ip, shared_types::AGENT_FILE_SERVER_PORT)
-            .expect("the file-server entry is dialed by container IP"),
-        format!("{ip}:{}", shared_types::AGENT_FILE_SERVER_PORT)
+        crate::lifecycle::prod_entry_address(&info, ip, user_port)
+            .expect("other ports never consult the registry"),
+        format!("{ip}:{user_port}")
     );
 }
 
-/// deploy-host 形态下 file-server 入口只认 published 注册表：没登记的容器报地址未就绪；
-/// 日志入口（app-cli 管理端口）不查注册表，照常按容器 IP。
+/// deploy-host 形态下平台入口只认 published 注册表：没登记的容器报地址未就绪；
+/// 其余端口不查注册表，照常按容器 IP。
 #[cfg(feature = "deploy-host")]
 #[tokio::test]
-async fn deploy_host_file_server_entry_requires_a_registered_address() {
+async fn deploy_host_platform_entries_require_a_registered_address() {
     let root = tempfile::tempdir().unwrap();
     let runtime = Arc::new(MockRuntime::default());
     runtime.deployments.insert(
@@ -370,14 +377,89 @@ async fn deploy_host_file_server_entry_requires_a_registered_address() {
     let service = test_service(root.path(), runtime).await;
     let info = service.get_app("unregistered").await.expect("read app");
 
-    assert!(
-        crate::lifecycle::prod_entry_address(&info, POD_IP, shared_types::AGENT_FILE_SERVER_PORT)
-            .is_err(),
-        "an unregistered container has no dialable file-server address"
-    );
+    for port in [
+        shared_types::AGENT_FILE_SERVER_PORT,
+        shared_types::APP_CLI_ADMIN_PORT,
+    ] {
+        assert!(
+            crate::lifecycle::prod_entry_address(&info, POD_IP, port).is_err(),
+            "port {port}: an unregistered container has no dialable platform entry"
+        );
+    }
+    let user_port = shared_types::APP_ENTRY_PORT;
     assert_eq!(
-        crate::lifecycle::prod_entry_address(&info, POD_IP, shared_types::APP_CLI_ADMIN_PORT)
-            .expect("the admin entry never consults the registry"),
-        format!("{POD_IP}:{}", shared_types::APP_CLI_ADMIN_PORT)
+        crate::lifecycle::prod_entry_address(&info, POD_IP, user_port)
+            .expect("other ports never consult the registry"),
+        format!("{POD_IP}:{user_port}")
     );
+}
+
+/// deploy-host Published：日志与文件入口拨容器发布到宿主机的端口，不拨容器 IP。
+#[cfg(feature = "deploy-host")]
+#[tokio::test]
+async fn deploy_host_published_entries_dial_the_published_host_port() {
+    const APP: &str = "publishedapp";
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(MockRuntime::default());
+    runtime.deployments.insert(
+        APP.into(),
+        DeploymentStatus {
+            app_id: APP.into(),
+            replicas: 1,
+            ready_replicas: 1,
+            phase: "Running".into(),
+            pod_ip: Some(POD_IP.into()),
+            ..Default::default()
+        },
+    );
+    let container = shared_types::app_runtime_container_name(APP);
+    shared_types::published::register_port(&container, shared_types::APP_CLI_ADMIN_PORT, 33010);
+    shared_types::published::register_port(&container, shared_types::AGENT_FILE_SERVER_PORT, 36000);
+    let service = test_service(root.path(), runtime).await;
+
+    let logs = service
+        .log_api_base(UserappStage::Prod, APP)
+        .await
+        .expect("log entry");
+    assert_eq!(logs, "http://127.0.0.1:33010");
+    let files = service
+        .app_files_base(UserappStage::Prod, APP)
+        .await
+        .expect("file entry");
+    assert_eq!(files, "http://127.0.0.1:36000");
+}
+
+/// deploy-host 形态下运行容器没登记注册表：日志入口与文件入口一样报可重试的
+/// ERR_RUNTIME_UNAVAILABLE（容器在跑，不走唤醒），而不是拨一个不可路由的地址。
+#[cfg(feature = "deploy-host")]
+#[tokio::test]
+async fn deploy_host_unregistered_container_reports_the_entry_unavailable() {
+    const APP: &str = "unregisteredentry";
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(MockRuntime::default());
+    runtime.deployments.insert(
+        APP.into(),
+        DeploymentStatus {
+            app_id: APP.into(),
+            replicas: 1,
+            ready_replicas: 1,
+            phase: "Running".into(),
+            pod_ip: Some(POD_IP.into()),
+            ..Default::default()
+        },
+    );
+    let service = test_service(root.path(), runtime.clone()).await;
+
+    for kind in ["logs", "files"] {
+        let error = base_of(kind, &service, APP)
+            .await
+            .expect_err("an unregistered container has no dialable platform entry");
+        assert_eq!(
+            error.code(),
+            shared_types::ERR_RUNTIME_UNAVAILABLE,
+            "{kind}: {error}"
+        );
+        assert!(error.message().contains("not ready"), "{kind}: {error}");
+    }
+    assert_eq!(runtime.scale_calls.load(Ordering::SeqCst), 0);
 }

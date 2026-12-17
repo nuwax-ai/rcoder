@@ -393,6 +393,48 @@ mod tests {
         unregister(&container);
     }
 
+    /// 平台端口一律按 Reach 解析：同一容器上 file-server 与 app-cli 管理口各用各的映射，
+    /// 没有映射的端口明确报未就绪；Direct 形态回到容器 IP 原端口。
+    #[test]
+    fn runtime_platform_ports_resolve_by_reach() {
+        let container = crate::app_runtime_container_name("rt-ports");
+        register_port(&container, crate::AGENT_FILE_SERVER_PORT, 32210);
+        register_port(&container, crate::APP_CLI_ADMIN_PORT, 33010);
+        let file_server =
+            crate::runtime_port_addr(&container, "10.9.8.7", crate::AGENT_FILE_SERVER_PORT)
+                .expect("file-server address");
+        let admin = crate::runtime_port_addr(&container, "10.9.8.7", crate::APP_CLI_ADMIN_PORT)
+            .expect("admin address");
+        #[cfg(feature = "deploy-host")]
+        let unmapped = crate::runtime_port_addr(&container, "10.9.8.7", 9080);
+        unregister(&container);
+        #[cfg(feature = "deploy-host")]
+        {
+            assert_eq!(file_server, "127.0.0.1:32210");
+            assert_eq!(admin, "127.0.0.1:33010");
+            assert!(
+                unmapped.is_err(),
+                "a port without a mapping has no dialable address"
+            );
+            register_direct(&container, "10.9.8.7".parse().expect("test IP"));
+            assert_eq!(
+                crate::runtime_port_addr(&container, "10.9.8.7", crate::APP_CLI_ADMIN_PORT)
+                    .expect("direct admin address"),
+                format!("10.9.8.7:{}", crate::APP_CLI_ADMIN_PORT)
+            );
+            unregister(&container);
+        }
+        #[cfg(not(feature = "deploy-host"))]
+        {
+            assert_eq!(
+                file_server,
+                format!("10.9.8.7:{}", crate::AGENT_FILE_SERVER_PORT)
+            );
+            assert_eq!(admin, format!("10.9.8.7:{}", crate::APP_CLI_ADMIN_PORT));
+        }
+        assert_eq!(container, "rcoder-app-rt-ports");
+    }
+
     #[test]
     fn resolve_unregistered_reports_not_ready() {
         let container = unique_container("fallback");

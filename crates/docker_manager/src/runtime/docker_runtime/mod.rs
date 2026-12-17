@@ -104,7 +104,7 @@ fn workspace_disk_cache(
 ///
 /// 前缀取自 `ServiceType::Userapp::container_prefix()`，避免散落硬编码；改前缀只需改一处。
 pub(super) fn app_deployment_name(app_id: &str) -> String {
-    format!("{}-{app_id}", ServiceType::Userapp.container_prefix())
+    shared_types::app_runtime_container_name(app_id)
 }
 
 /// 容器 ports 元数据 label（update live 回退数据源；编码 "8080:http,5432:tcp"，

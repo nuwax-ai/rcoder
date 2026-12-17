@@ -4,6 +4,7 @@ use container_runtime_api::{
     ContainerFailureReason, ContainerRuntimeError, CreationStage, DeploymentStatus,
     ExposeType as RtExposeType, HealthCheckType as RtHealthCheckType,
 };
+#[cfg(test)]
 use shared_types::ServiceType;
 
 use super::models::*;
@@ -261,11 +262,7 @@ pub(super) fn health_from_status(status: &DeploymentStatus) -> HealthInfo {
     HealthInfo {
         status: status.phase.clone(),
         instance: Some(InstanceInfo {
-            name: format!(
-                "{}-{}",
-                ServiceType::Userapp.container_prefix(),
-                status.app_id
-            ),
+            name: shared_types::app_runtime_container_name(&status.app_id),
             phase: status.phase.clone(),
             ready: status.ready_replicas > 0,
             restart_count: status.restart_count,

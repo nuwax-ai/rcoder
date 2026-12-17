@@ -51,7 +51,7 @@ impl KubernetesRuntime {
     /// 前缀取自 `ServiceType::Userapp::container_prefix()`（单一来源），与 Docker 侧
     /// `docker_runtime::app_deployment_name` 对称，避免硬编码散落；改前缀只需改一处。
     pub fn app_deployment_name(&self, app_id: &str) -> String {
-        format!("{}-{app_id}", ServiceType::Userapp.container_prefix())
+        shared_types::app_runtime_container_name(app_id)
     }
 
     pub(crate) fn app_config_name(&self, app_id: &str) -> String {

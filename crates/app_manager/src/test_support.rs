@@ -1362,7 +1362,7 @@ pub(crate) async fn test_service_with_wake_timeout(
 pub(crate) fn register_prod_entry_direct(app_id: &str, instance_ip: &str) {
     #[cfg(feature = "deploy-host")]
     {
-        let name = format!("{}-{app_id}", ServiceType::Userapp.container_prefix());
+        let name = shared_types::app_runtime_container_name(app_id);
         let host: std::net::IpAddr = instance_ip
             .parse()
             .expect("instance IP must be a valid address");

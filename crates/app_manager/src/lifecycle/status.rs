@@ -72,25 +72,28 @@ async fn wait_entry_listening(
     }
 }
 
-/// 运行容器入口的拨号地址（`host:port`）。file-server（60000）按运行形态解析：
-/// deploy-host 宿主机形态经 published 注册表（容器网段不可路由），容器 / K8s 形态
-/// 容器 IP 直拨——与 [`shared_types::runtime_file_server_base`] 同一寻址；其余入口
-/// （app-cli 管理端口）只有容器 IP 直拨。`ip` 取自 [`AppRuntimeInfo::running_instance_ip`]。
+/// 运行容器平台入口的拨号地址（`host:port`）。file-server（60000：文件、PG 命令）与
+/// app-cli 管理端口（3010：日志、热部署受理、部署状态轮询）按运行形态解析：deploy-host
+/// 宿主机形态经 published 注册表（容器网段不可路由），容器 / K8s 形态容器 IP 直拨——
+/// 与 [`shared_types::runtime_file_server_base`] 同一寻址；其余入口恒为容器 IP 直拨。
+/// `ip` 取自 [`AppRuntimeInfo::running_instance_ip`]。
 pub(crate) fn prod_entry_address(
     runtime: &AppRuntimeInfo,
     ip: &str,
     port: u16,
 ) -> Result<String, shared_types::ReachNotReady> {
-    if port != shared_types::AGENT_FILE_SERVER_PORT {
-        return Ok(format!("{ip}:{port}"));
-    }
     let name = runtime
         .health
         .instance
         .as_ref()
         .map(|instance| instance.name.as_str())
         .unwrap_or_default();
-    shared_types::runtime_file_server_addr(name, ip)
+    match port {
+        shared_types::AGENT_FILE_SERVER_PORT | shared_types::APP_CLI_ADMIN_PORT => {
+            shared_types::runtime_port_addr(name, ip, port)
+        }
+        _ => Ok(format!("{ip}:{port}")),
+    }
 }
 
 /// 入口探测地址；None 表示不探测。
@@ -561,7 +564,7 @@ impl AppService {
         // internal domain：K8s = ClusterIP Service FQDN；Docker = 容器名（= 资源名）
         #[cfg(feature = "deploy-host")]
         let (domain, short_domain) = if shared_types::is_deploy_host() {
-            let name = format!("{}-{app_id}", ServiceType::Userapp.container_prefix());
+            let name = shared_types::app_runtime_container_name(app_id);
             (name.clone(), name)
         } else {
             self.access_domains(app_id)
