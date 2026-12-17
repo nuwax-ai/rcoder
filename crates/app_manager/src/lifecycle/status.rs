@@ -12,6 +12,143 @@ use crate::models::*;
 use crate::service::AppService;
 use crate::utils::*;
 
+/// 入口在监听时连接毫秒级完成，被拒也是立即返回；给 1 秒上限是为了不让 SYN 被丢弃的
+/// 地址（容器网络尚未就绪）拖住轮询。
+const ENTRY_CONNECT_ATTEMPT: std::time::Duration = std::time::Duration::from_secs(1);
+const ENTRY_CONNECT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// 探测一次：入口端口此刻是否接受连接。
+async fn accepts_connection(address: &str) -> bool {
+    matches!(
+        tokio::time::timeout(
+            ENTRY_CONNECT_ATTEMPT,
+            tokio::net::TcpStream::connect(address)
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+/// 等运行容器入口端口接受连接；到 `deadline` 仍未监听时返回可重试的
+/// ERR_RUNTIME_UNAVAILABLE（与唤醒超时同一错误形态）。`deadline` 已过时只探测一次。
+async fn wait_entry_listening(
+    app_id: &str,
+    address: &str,
+    deadline: tokio::time::Instant,
+) -> AppResult<()> {
+    let started = tokio::time::Instant::now();
+    loop {
+        if accepts_connection(address).await {
+            if started.elapsed() > ENTRY_CONNECT_RETRY_DELAY {
+                info!(
+                    app_id,
+                    address,
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "Application runtime entry started accepting connections"
+                );
+            }
+            return Ok(());
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            warn!(
+                app_id,
+                address,
+                waited_ms = started.elapsed().as_millis() as u64,
+                "Application runtime entry is not accepting connections"
+            );
+            return Err(AppOperationError::Diagnostic(shared_types::WakeFailure {
+                retryable: true,
+                ..shared_types::WakeFailure::new(
+                    shared_types::ERR_RUNTIME_UNAVAILABLE,
+                    "runtime_entry",
+                    format!(
+                        "Application runtime entry for app {app_id} is not accepting connections yet; retry later"
+                    ),
+                )
+            }));
+        }
+        tokio::time::sleep(ENTRY_CONNECT_RETRY_DELAY.min(deadline - now)).await;
+    }
+}
+
+/// 运行容器入口的拨号地址（`host:port`）。file-server（60000）按运行形态解析：
+/// deploy-host 宿主机形态经 published 注册表（容器网段不可路由），容器 / K8s 形态
+/// 容器 IP 直拨——与 [`shared_types::runtime_file_server_base`] 同一寻址；其余入口
+/// （app-cli 管理端口）只有容器 IP 直拨。`ip` 取自 [`AppRuntimeInfo::running_instance_ip`]。
+pub(crate) fn prod_entry_address(
+    runtime: &AppRuntimeInfo,
+    ip: &str,
+    port: u16,
+) -> Result<String, shared_types::ReachNotReady> {
+    if port != shared_types::AGENT_FILE_SERVER_PORT {
+        return Ok(format!("{ip}:{port}"));
+    }
+    let name = runtime
+        .health
+        .instance
+        .as_ref()
+        .map(|instance| instance.name.as_str())
+        .unwrap_or_default();
+    shared_types::runtime_file_server_addr(name, ip)
+}
+
+/// 入口探测地址；None 表示不探测。
+#[cfg(not(test))]
+fn entry_probe_address(address: &str) -> Option<String> {
+    Some(address.to_owned())
+}
+
+#[cfg(test)]
+static TEST_ENTRY_PROBE_ADDRESS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// 夹具里的 Pod IP 不可达：测试经 [`set_runtime_entry_probe`] 显式指定探测地址，
+/// 未指定则不探测。
+#[cfg(test)]
+fn entry_probe_address(address: &str) -> Option<String> {
+    let _ = address;
+    TEST_ENTRY_PROBE_ADDRESS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// 测试用：指定运行容器入口的探测地址，`None` 恢复为不探测（nextest 每个用例独立进程，
+/// 进程级覆盖安全）。
+#[cfg(test)]
+pub(crate) fn set_runtime_entry_probe(address: Option<String>) {
+    *TEST_ENTRY_PROBE_ADDRESS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = address;
+}
+
+/// 容器有实例 IP 时返回入口基址（`http://` + [`prod_entry_address`]）；未就绪的容器
+/// 先等入口端口开始监听，到 `deadline` 仍未监听返回可重试的 ERR_RUNTIME_UNAVAILABLE。
+/// 没有实例 IP 返回 None。
+async fn listening_entry(
+    app_id: &str,
+    runtime: &AppRuntimeInfo,
+    port: u16,
+    deadline: tokio::time::Instant,
+) -> AppResult<Option<String>> {
+    let Some(ip) = runtime.running_instance_ip() else {
+        return Ok(None);
+    };
+    let address = prod_entry_address(runtime, ip, port).map_err(|error| {
+        AppOperationError::Diagnostic(shared_types::WakeFailure::new(
+            shared_types::ERR_RUNTIME_UNAVAILABLE,
+            "runtime_entry",
+            error.to_string(),
+        ))
+    })?;
+    if runtime.ready_replicas < runtime.replicas
+        && let Some(probe) = entry_probe_address(&address)
+    {
+        wait_entry_listening(app_id, &probe, deadline).await?;
+    }
+    Ok(Some(format!("http://{address}")))
+}
+
 impl AppService {
     pub(crate) async fn overlay_stored_runtime_policy(
         &self,
@@ -112,6 +249,111 @@ impl AppService {
     /// may produce ERR_APP_NOT_FOUND. Physical absence never authorizes creation.
     pub(super) async fn ensure_app_exists(&self, app_id: &str) -> AppResult<()> {
         self.fetch_runtime_status_or_err(app_id).await.map(|_| ())
+    }
+
+    /// 生产运行容器的直连入口（日志/文件/PG 命令共用）：容器在跑（有实例 IP——
+    /// 未就绪/启动中/已失败都算）时返回入口基址（`http://` + [`prod_entry_address`]）；
+    /// 已停止或尚未拿到 IP 时返回 None，由调用方走唤醒路径。**不唤醒、不登记操作**；
+    /// 不存在的 app 直接 ERR_APP_NOT_FOUND（保留权威存在性检查）。
+    ///
+    /// 未就绪的容器先等入口端口开始监听：入口（app-cli 管理端口、file-server-proxy）
+    /// 可能晚于容器 Running 才监听（启动窗口内的镜像拉取、进程启动），此时直连会被拒。
+    /// 业务是否就绪不在此判断——业务已失败的容器入口照常监听，一次探测即过；已就绪
+    /// 的容器入口必然在监听，不探测。
+    pub(crate) async fn prod_direct_entry(
+        &self,
+        app_id: &str,
+        port: u16,
+    ) -> AppResult<Option<String>> {
+        use shared_types::AppWakeControl as _;
+
+        let runtime = self.get_app(app_id).await?;
+        let deadline = tokio::time::Instant::now() + self.activity.wake_timeout();
+        listening_entry(app_id, &runtime, port, deadline).await
+    }
+
+    /// 唤醒应用并定位其运行容器入口（日志/文件/PG 命令共用；容器在跑时调用方
+    /// 先走 [`Self::prod_direct_entry`]，这里只处理不在跑的）。`purpose` 用在
+    /// 唤醒成功却定位不到实例时的错误里（如 `log access`）。
+    ///
+    /// 唤醒没有等到就绪（启动失败或超时）而运行容器已经在时，不把唤醒的失败
+    /// 交回：容器一拿到实例 IP、入口开始监听就照常提供入口——业务启动失败的
+    /// 应用，日志、文件、数据库这些入口仍然可用。等待只花本次唤醒剩余的预算
+    /// （总时长不超过一次唤醒超时）；预算内入口没起来、应用被停掉，交回原来的
+    /// 唤醒失败。被其他操作挡住（[`shared_types::WakeOutcome::Blocked`]）不在此列。
+    pub async fn wake_prod_entry(
+        &self,
+        app_id: &str,
+        port: u16,
+        purpose: &'static str,
+    ) -> AppResult<ProdEntryWake> {
+        use shared_types::AppWakeControl as _;
+
+        let deadline = tokio::time::Instant::now() + self.activity.wake_timeout();
+        let failure = match self.activity.ensure_running(app_id).await {
+            shared_types::WakeOutcome::Ready | shared_types::WakeOutcome::AlreadyRunning => None,
+            shared_types::WakeOutcome::Blocked { message, blocker } => {
+                return Ok(ProdEntryWake::Setback(shared_types::WakeSetback::Blocked {
+                    message,
+                    blocker,
+                }));
+            }
+            shared_types::WakeOutcome::Failed(failure)
+            | shared_types::WakeOutcome::Timeout(failure) => Some(failure),
+        };
+        if let Some(failure) = failure.as_ref() {
+            if shared_types::running_workload_present(self.activity.as_ref(), app_id).await {
+                info!(
+                    app_id,
+                    code = %failure.code,
+                    stage = %failure.stage,
+                    "Application wake did not reach readiness; locating the running container entry"
+                );
+            } else {
+                return Ok(ProdEntryWake::Setback(shared_types::WakeSetback::Failed(
+                    failure.clone(),
+                )));
+            }
+        }
+        let Some(entry) = self.entry_by_deadline(app_id, port, deadline).await? else {
+            return match failure {
+                Some(failure) => Ok(ProdEntryWake::Setback(shared_types::WakeSetback::Failed(
+                    failure,
+                ))),
+                None => Err(AppOperationError::InvalidState(format!(
+                    "app {app_id} has no ready runtime IP for {purpose}"
+                ))),
+            };
+        };
+        Ok(ProdEntryWake::Running(entry))
+    }
+
+    /// 到 `deadline` 为止定位监听中的运行容器入口：容器还没拿到实例 IP（Pod
+    /// 重建中）时轮询；应用被停止或预算用完返回 None。
+    async fn entry_by_deadline(
+        &self,
+        app_id: &str,
+        port: u16,
+        deadline: tokio::time::Instant,
+    ) -> AppResult<Option<String>> {
+        loop {
+            let runtime = self.get_app(app_id).await?;
+            if matches!(runtime.status, AppStatus::Stopped) {
+                return Ok(None);
+            }
+            match listening_entry(app_id, &runtime, port, deadline).await {
+                Ok(Some(base)) => return Ok(Some(base)),
+                // 还没有实例 IP：到预算为止轮询。
+                Ok(None) => {}
+                // 入口等待只在预算用完时出错：按“没等到”处理，由调用方交回唤醒失败。
+                Err(_) => return Ok(None),
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            tokio::time::sleep(ENTRY_CONNECT_RETRY_DELAY.min(deadline - now)).await;
+        }
     }
 
     /// DeploymentStatus → AppRuntimeInfo（含访问地址构建 + conditions 派生）

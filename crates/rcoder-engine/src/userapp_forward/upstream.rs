@@ -1,8 +1,10 @@
 //! userApp 透传层的上游定位与转发内核。
 //!
 //! - 定位契约：dev=注册表 + 探活自愈（30s 正缓存；脏值清 container 字段重建，
-//!   不 remove_project 保 PG 会话映射）；prod=存在性检查 + 唤醒（stopped/starting
-//!   等待，503+Retry-After）+ 确定性命名/容器 IPv4 + 发送请求体前确认端口可连
+//!   不 remove_project 保 PG 会话映射）；prod=存在性检查 + 唤醒（仅 stopped 等待，
+//!   503+Retry-After；starting/Running 直接转发；唤醒没等到就绪而运行容器已经在
+//!   时同样直接转发，入口连不上才交回唤醒失败）+ 确定性命名/容器 IPv4 + 发送
+//!   请求体前确认端口可连
 //! - 转发内核：method/path/query/headers/body 全量流式（multipart/SSE 天然
 //!   支持），hop-by-hop 头按 RFC 9110 剥离（静态表 ∪ Connection 动态列举）
 //! - 容器定位按 `X-App-Id` header（白名单校验）；容器不在线 502（dev）/
@@ -574,22 +576,27 @@ async fn tcp_connect_once_within(host: &str, port: u16, deadline: tokio::time::I
 /// 定位语义（与 pod ensure prod 分支同款）：
 /// 1. 存在性检查（`get_app`）——读取应用详情并区分不存在与查询失败；
 ///    后续唤醒还会在协调器内独立验证生命周期与物理资源身份；
-/// 2. 唤醒——闲置回收（scale 0）的 app 自动拉起（用户拍板：文件操作前容器没启动
-///    要自动启动）；Timeout/Failed → 503 + Retry-After（对齐 proxy_http 流量唤醒）；
+/// 2. 唤醒——仅闲置回收（scale 0）的 app 由 `ensure_running` 自动拉起（用户拍板：
+///    文件操作前容器没启动要自动启动）；Timeout/Failed → 503 + Retry-After（对齐
+///    proxy_http 流量唤醒）。starting 的容器已在跑（file-server-proxy 与业务
+///    进程独立），不等待应用就绪、直接转发；唤醒没等到就绪而运行容器已经在时
+///    同样直接转发，入口连不上才交回唤醒的失败；
 /// 3. 地址——K8s 确定性命名 FQDN（Service 换 Pod DNS 自愈）；Docker 直查容器 IPv4
 ///    （容器名 DNS 可能返回 AAAA 而容器内 file-server 只 bind IPv4）。
 ///
-/// Starting 由生命周期协调器等待到 Running。该观察不证明实际 Service
-/// 路径已可连接；转发层还需处理连接建立前的短暂不可达窗口。
+/// 该观察不证明实际 Service 路径已可连接；转发层还需处理连接建立前的短暂
+/// 不可达窗口（starting 时端口可能晚几秒监听，在预算内重试连接）。
 pub(crate) async fn forward_to_prod(state: &AppState, app_id: &str, req: Request) -> Response {
     use shared_types::AppWakeControl;
 
     let deadline = tokio::time::Instant::now() + state.activity.wake_timeout();
-    let addr = match resolve_prod_addr(state, app_id).await {
-        Ok(addr) => addr,
+    let target = match resolve_prod_addr(state, app_id).await {
+        Ok(target) => target,
         Err(resp) => return super::error_body::reject(req, *resp).await,
     };
-    if let Err(error) = wait_for_prod_service(state, app_id, &addr, deadline).await {
+    if let Err(error) =
+        wait_for_prod_service(state, app_id, &target.addr, target.setback, deadline).await
+    {
         return super::error_body::reject(req, error.into_response()).await;
     }
     forward_to_configured_addr(
@@ -597,11 +604,18 @@ pub(crate) async fn forward_to_prod(state: &AppState, app_id: &str, req: Request
         shared_types::UserappStage::Prod,
         ForwardKind::ProdRuntime,
         app_id,
-        &addr,
+        &target.addr,
         req,
         deadline,
     )
     .await
+}
+
+/// 生产运行容器的转发目标：地址，加上唤醒没等到就绪而运行容器已经在时留下的
+/// 唤醒失败——入口在预算内连不上就交回它。
+struct ProdTarget {
+    addr: String,
+    setback: Option<shared_types::WakeFailure>,
 }
 
 /// The request body is a single-use stream. Check the real Service path before
@@ -610,6 +624,7 @@ async fn wait_for_prod_service(
     state: &AppState,
     app_id: &str,
     addr: &str,
+    mut setback: Option<shared_types::WakeFailure>,
     deadline: tokio::time::Instant,
 ) -> Result<(), HttpResultError> {
     use shared_types::AppWakeControl;
@@ -627,6 +642,9 @@ async fn wait_for_prod_service(
     let mut checked_runtime = false;
     loop {
         if tokio::time::Instant::now() >= deadline {
+            if let Some(failure) = setback {
+                return Err(HttpResultError::from_app_error(failure.into_app_error()));
+            }
             return Err(HttpResultError::service_unavailable(
                 format!("app {app_id} service connection timed out; retry later"),
                 WAKE_503_RETRY_AFTER_SECS,
@@ -652,7 +670,16 @@ async fn wait_for_prod_service(
                             shared_types::WakeOutcome::Failed(failure)
                             | shared_types::WakeOutcome::Timeout(failure),
                         ) => {
-                            return Err(HttpResultError::from_app_error(failure.into_app_error()));
+                            match failed_wake_setback(state.activity.as_ref(), app_id, failure)
+                                .await
+                            {
+                                UnreadyWake::Running(failure) => setback = Some(failure),
+                                UnreadyWake::Absent(failure) => {
+                                    return Err(HttpResultError::from_app_error(
+                                        failure.into_app_error(),
+                                    ));
+                                }
+                            }
                         }
                         Ok(shared_types::WakeOutcome::Blocked { message, blocker }) => {
                             return Err(HttpResultError::from_app_error(
@@ -667,7 +694,10 @@ async fn wait_for_prod_service(
                         }
                     }
                 }
-                Ok(shared_types::RemoteWakeState::Running) => {}
+                Ok(
+                    shared_types::RemoteWakeState::Starting
+                    | shared_types::RemoteWakeState::Running,
+                ) => {}
                 Ok(
                     shared_types::RemoteWakeState::Missing
                     | shared_types::RemoteWakeState::Unavailable,
@@ -693,21 +723,29 @@ async fn wait_for_prod_service(
 }
 
 /// 定位（含唤醒）生产运行容器 file-server addr（`http://{host}:60000`）。
-async fn resolve_prod_addr(state: &AppState, app_id: &str) -> Result<String, Box<Response>> {
-    if let Err(e) = state.app_service.get_app(app_id).await {
+async fn resolve_prod_addr(state: &AppState, app_id: &str) -> Result<ProdTarget, Box<Response>> {
+    let runtime = state.app_service.get_app(app_id).await.map_err(|e| {
         info!("[USERAPP_FORWARD] prod forward target check failed: app_id={app_id}: {e}");
-        return Err(Box::new(shared_types::AppError::from(e).into_response()));
-    }
-    // 唤醒（stopped 或 starting 时触发——Running 高频文件操作零开销）。
-    // is_stopped 为内存视图，远端状态查询兜底多副本/重启后的漂移。
+        Box::new(shared_types::AppError::from(e).into_response())
+    })?;
+    // 唤醒（容器不在跑才触发；starting/Running 直接按现有地址转发——容器在跑）。
+    // 先看实时状态、再看标记：is_stopped 是内存视图，唤醒没等到就绪后标记会留到
+    // 下次成功唤醒，容器其实在跑；远端状态查询兜底多副本/重启后的漂移。
     use shared_types::AppWakeControl;
-    if state.activity.is_stopped(app_id) || state.activity.remote_wake_pending(app_id).await {
+    let mut setback = None;
+    if runtime.running_instance_ip().is_none()
+        && (state.activity.is_stopped(app_id) || state.activity.remote_wake_pending(app_id).await)
+    {
         match state.activity.ensure_running(app_id).await {
             shared_types::WakeOutcome::Ready | shared_types::WakeOutcome::AlreadyRunning => {}
             shared_types::WakeOutcome::Timeout(failure)
             | shared_types::WakeOutcome::Failed(failure) => {
-                warn!(%app_id, code = %failure.code, stage = %failure.stage, "Production wake failed");
-                return Err(Box::new(failure.into_app_error().into_response()));
+                match failed_wake_setback(state.activity.as_ref(), app_id, failure).await {
+                    UnreadyWake::Running(failure) => setback = Some(failure),
+                    UnreadyWake::Absent(failure) => {
+                        return Err(Box::new(failure.into_app_error().into_response()));
+                    }
+                }
             }
             shared_types::WakeOutcome::Blocked { message, blocker } => {
                 return Err(Box::new(
@@ -741,30 +779,57 @@ async fn resolve_prod_addr(state: &AppState, app_id: &str) -> Result<String, Box
             .map(|info| info.container_ip)
             .filter(|ip| !ip.is_empty())
     };
-    match host.filter(|h| !h.is_empty()) {
-        Some(host) => Ok(format!(
-            "http://{host}:{}",
-            shared_types::AGENT_FILE_SERVER_PORT
-        )),
-        None => {
-            // 走到这里 = get_app 成功但容器定位失败（回收过渡态等）
-            warn!("[USERAPP_FORWARD] prod runtime addr unavailable: app_id={app_id}");
-            Err(Box::new(
-                shared_types::AppError::with_message(
-                    shared_types::ERR_CONTAINER_ADDRESS_NOT_READY,
-                    format!("Runtime address for app {app_id} is not ready"),
-                )
-                .with_error_detail(
-                    shared_types::ErrorDetail::new(
-                        shared_types::ERR_CONTAINER_ADDRESS_NOT_READY,
-                        "production_address_lookup",
-                        "Container exists but no routable address is available",
-                    )
-                    .with_retryable(true),
-                )
-                .into_response(),
-            ))
-        }
+    let Some(host) = host.filter(|h| !h.is_empty()) else {
+        // 走到这里 = get_app 成功但容器定位失败（回收过渡态等）
+        warn!("[USERAPP_FORWARD] prod runtime addr unavailable: app_id={app_id}");
+        return Err(Box::new(match setback {
+            Some(failure) => failure.into_app_error().into_response(),
+            None => address_not_ready(app_id).into_response(),
+        }));
+    };
+    Ok(ProdTarget {
+        addr: format!("http://{host}:{}", shared_types::AGENT_FILE_SERVER_PORT),
+        setback,
+    })
+}
+
+/// 运行容器暂时没有可路由地址（回收过渡态等）。
+fn address_not_ready(app_id: &str) -> shared_types::AppError {
+    shared_types::AppError::with_message(
+        shared_types::ERR_CONTAINER_ADDRESS_NOT_READY,
+        format!("Runtime address for app {app_id} is not ready"),
+    )
+    .with_error_detail(
+        shared_types::ErrorDetail::new(
+            shared_types::ERR_CONTAINER_ADDRESS_NOT_READY,
+            "production_address_lookup",
+            "Container exists but no routable address is available",
+        )
+        .with_retryable(true),
+    )
+}
+
+/// 唤醒没等到就绪之后怎么走。
+enum UnreadyWake {
+    /// 运行容器已经在：继续连接它的入口，连不上再交回这个唤醒失败。
+    Running(shared_types::WakeFailure),
+    /// 运行容器不在：以唤醒失败结束。
+    Absent(shared_types::WakeFailure),
+}
+
+/// 业务启动失败的应用永远等不到就绪，但容器在跑：文件入口照常可用，唤醒的
+/// 失败只在入口连不上时交回。容器不在（停、缺、查不到）就交回唤醒失败。
+async fn failed_wake_setback(
+    wc: &dyn shared_types::AppWakeControl,
+    app_id: &str,
+    failure: shared_types::WakeFailure,
+) -> UnreadyWake {
+    if shared_types::running_workload_present(wc, app_id).await {
+        warn!(%app_id, code = %failure.code, stage = %failure.stage, "Production wake did not reach readiness; forwarding to the running container");
+        UnreadyWake::Running(failure)
+    } else {
+        warn!(%app_id, code = %failure.code, stage = %failure.stage, "Production wake failed");
+        UnreadyWake::Absent(failure)
     }
 }
 
@@ -841,6 +906,10 @@ mod diagnostics_forward_tests;
 #[cfg(test)]
 #[path = "upstream_connect_wait_tests.rs"]
 mod connect_wait_tests;
+
+#[cfg(test)]
+#[path = "upstream_failed_wake_tests.rs"]
+mod failed_wake_tests;
 
 #[cfg(test)]
 mod implementation_file_boundary_baseline_tests {

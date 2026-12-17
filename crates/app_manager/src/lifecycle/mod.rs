@@ -19,3 +19,8 @@ mod stats;
 mod status;
 mod update;
 mod wake;
+
+pub(crate) use status::prod_entry_address;
+
+#[cfg(test)]
+pub(crate) use status::set_runtime_entry_probe;

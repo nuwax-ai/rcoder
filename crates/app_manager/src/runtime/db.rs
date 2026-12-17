@@ -30,7 +30,8 @@ pub(crate) struct ContainerHttpPgRunner {
 }
 
 impl ContainerHttpPgRunner {
-    /// 解析通道（独立请求入口）：唤醒（有请求即唤醒）→ 运行容器 IP → 等容器内 PG 就绪。
+    /// 解析通道（独立请求入口，寻址口径同文件转发）：容器在跑直接定位，已停止
+    /// 才唤醒 → 等容器内 PG 就绪。
     pub(crate) async fn resolve(
         service: &AppService,
         app_id: &str,
@@ -58,27 +59,29 @@ impl ContainerHttpPgRunner {
             Some(base) => base,
             None => {
                 let runtime = service.get_app(app_id).await?;
-                let instance = runtime.health.instance.ok_or_else(|| {
-                    AppOperationError::InvalidState(format!(
-                        "app {app_id} has no ready runtime IP for PostgreSQL commands"
-                    ))
-                })?;
-                if instance.ip.is_empty() {
-                    return Err(AppOperationError::InvalidState(format!(
-                        "app {app_id} has no ready runtime IP for PostgreSQL commands"
-                    )));
-                }
+                let ip = runtime
+                    .running_instance_ip()
+                    .ok_or_else(|| {
+                        AppOperationError::InvalidState(format!(
+                            "app {app_id} has no ready runtime IP for PostgreSQL commands"
+                        ))
+                    })?
+                    .to_owned();
                 // deploy-host 形态经 published 注册表拨 127.0.0.1:{host_port}；
                 // 容器 / K8s 形态容器 IP 直拨
-                shared_types::runtime_file_server_base(&instance.name, &instance.ip).map_err(
-                    |error| {
-                        AppOperationError::Diagnostic(shared_types::WakeFailure::new(
-                            shared_types::ERR_RUNTIME_UNAVAILABLE,
-                            "pg_command",
-                            error.to_string(),
-                        ))
-                    },
-                )?
+                let address = crate::lifecycle::prod_entry_address(
+                    &runtime,
+                    &ip,
+                    shared_types::AGENT_FILE_SERVER_PORT,
+                )
+                .map_err(|error| {
+                    AppOperationError::Diagnostic(shared_types::WakeFailure::new(
+                        shared_types::ERR_RUNTIME_UNAVAILABLE,
+                        "pg_command",
+                        error.to_string(),
+                    ))
+                })?;
+                format!("http://{address}")
             }
         };
         Self::with_base(service, app_id, base, command_timeout).await

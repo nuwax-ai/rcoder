@@ -448,6 +448,69 @@ mod cases {
         }
     }
 
+    /// 新一轮编排受理即作废上一轮启动失败证据：受理回执的早退分支（无操作号、
+    /// 无 journal）与落盘分支一致，旧证据不会在后续其它原因的 Failed 相位里误报。
+    #[test]
+    fn runtime_deployment_receipt_invalidates_the_previous_start_failure() {
+        use crate::orchestration::start_failure::StartFailureRecord;
+
+        fn start_failure() -> StartFailureRecord {
+            StartFailureRecord {
+                service_id: "web".into(),
+                failure: shared_types::UserAppServiceFailure {
+                    exit_code: None,
+                    attempts: None,
+                    fault: Some("SPAWN_ERROR: app-svc-web".into()),
+                    last_output: None,
+                },
+            }
+        }
+        fn record_failure(state: &ServerState) {
+            // 相位不走 set_phase：那条路径自己会清证据，这里只验受理回执。
+            state.record_start_failure(start_failure());
+            assert_eq!(state.start_failure(), Some(start_failure()));
+        }
+
+        let legacy = state();
+        record_failure(&legacy);
+        legacy
+            .record_runtime_deployment(&DeployRequest {
+                runtime_operation_id: Some("legacy-runtime".into()),
+                ..request()
+            })
+            .unwrap();
+        assert_eq!(legacy.start_failure(), None, "no journal still clears");
+
+        record_failure(&legacy);
+        legacy.record_runtime_deployment(&request()).unwrap();
+        assert_eq!(legacy.start_failure(), None, "no operation id still clears");
+
+        let dir = tempfile::tempdir().unwrap();
+        let args = RuntimeArgs {
+            workspace: dir.path().join("workspace"),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&args.workspace).unwrap();
+        let durable = state();
+        *durable.journal.lock().unwrap() = Some(Journal::open(&args.workspace).unwrap());
+        record_failure(&durable);
+        let mut deploy = request();
+        deploy.runtime_operation_id = Some("next-runtime".into());
+        deploy.execution_target = Some(ExecutionTarget::Source);
+        durable.record_runtime_deployment(&deploy).unwrap();
+        assert_eq!(durable.start_failure(), None);
+        let receipt = durable
+            .journal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .receipt
+            .clone()
+            .unwrap();
+        assert_eq!(receipt.operation.operation_id, "next-runtime");
+    }
+
     #[test]
     fn local_artifact_recovery_refuses_unknown_target() {
         let dir = tempfile::tempdir().unwrap();

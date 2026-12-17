@@ -42,7 +42,7 @@ pub use pg_command::{
 pub use pg_command_http::{PgHttpChannel, pg_command_diagnostic};
 pub use userapp::activity::{
     ActivityPersistence, ActivityRow, AppAccessTracker, AppWakeControl, RemoteWakeState,
-    WakeFailure, WakeOutcome,
+    WakeFailure, WakeOutcome, WakeSetback, running_workload_present,
 };
 pub use userapp::app_files::{
     UserappAppFilesEntry, UserappAppFilesListResult, UserappAppFilesUploadResult,
@@ -55,7 +55,7 @@ pub use userapp::business_readiness::{
     UserAppContainerStatus, UserAppNoComputeState, UserAppProxyReadiness, UserAppReadinessChannel,
     UserAppReadinessObservation, UserAppReadinessPhysical, UserAppReadinessReader,
     UserAppReadinessReason, UserAppReadinessResponse, UserAppReadinessStatus,
-    UserAppServiceReadiness, X_PINGAP_ETYPE_HEADER,
+    UserAppServiceFailure, UserAppServiceReadiness, X_PINGAP_ETYPE_HEADER,
 };
 pub use userapp::db_admin::{
     DbAdminError, DbUserUpsertOutcome, StartPgCredential, UserappDbCreateDatabaseRequest,

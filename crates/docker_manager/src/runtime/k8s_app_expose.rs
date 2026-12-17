@@ -86,6 +86,10 @@ impl KubernetesRuntime {
                 // selector 用稳定 core（创建后不可变）
                 selector: Some(self.build_app_labels(app_id, None, None)),
                 ports: Some(ports),
+                // 运行容器尚未通过就绪探针时（应用启动中/启动失败，容器本身
+                // 和 ttyd/dbx/file-server 都在跑）也要有可用端点：工具族经
+                // rcoder-proxy 直连 Service 排障，不再等应用就绪。
+                publish_not_ready_addresses: Some(true),
                 ..Default::default()
             }),
             ..Default::default()

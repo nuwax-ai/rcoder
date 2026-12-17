@@ -62,6 +62,7 @@ impl SupervisordHost {
                 Self {
                     client,
                     conf_path: CONF_PATH.into(),
+                    start_failure: StartFailureSlot::default(),
                     #[cfg(test)]
                     fixture_argv: None,
                 }

@@ -5610,6 +5610,11 @@ mod traffic_reconstruction_cancellation;
 #[path = "tests/deploy_schema_sync.rs"]
 mod deploy_schema_sync;
 
+#[path = "tests/prod_entry_fallthrough.rs"]
+mod prod_entry_fallthrough;
+#[path = "tests/prod_entry_wake.rs"]
+mod prod_entry_wake;
+
 mod retained_traffic_runtime_tests {
     use super::*;
     use shared_types::{AppWakeControl, WakeOutcome};

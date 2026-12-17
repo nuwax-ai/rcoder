@@ -29,6 +29,7 @@ use shared_types::{
 };
 use workspace_manifest::ProjectKind;
 
+use crate::orchestration::start_failure::{append_unprobed_start_failure, apply_start_failure};
 use crate::proxy::admin_probe;
 use crate::server::{ServerPhase, ServerState};
 
@@ -520,6 +521,7 @@ impl BusinessReadinessObserver {
         .await;
         let mut services = probes;
         services.sort_by(|a, b| a.service_id.cmp(&b.service_id));
+        overlay_start_failure(server, &phase, &mut services);
 
         // 代理就绪：入口监听 + 生效 hash 匹配（upstream 健康归各服务结果）。
         let (proxy_ready, proxy_status, proxy_reason, origin_contract) = derive_proxy(
@@ -532,10 +534,12 @@ impl BusinessReadinessObserver {
         let target_release_id = target_release_hint(server, publication.1.as_deref().unwrap_or(""));
 
         let readiness = derive_top_level(phase.clone(), &services, proxy_ready, proxy_status);
+        let top_reason = top_level_reason(readiness, &services);
+        append_unprobed_failure(server, &phase, &mut services);
         UserAppBusinessReadiness {
             ready: readiness.is_ready(),
             status: readiness,
-            reason_code: top_level_reason(readiness, &services),
+            reason_code: top_reason,
             checked_at,
             runtime_instance_id: instance_id,
             serving_release_id: if readiness.is_ready() {
@@ -620,6 +624,7 @@ async fn probe_service(
             ready: false,
             status: UserAppReadinessStatus::Unknown,
             reason_code: Some(UserAppReadinessReason::ObserveIncomplete),
+            failure: None,
         };
     }
     let http_ok = match tokio::time::timeout(budget, http_probe(&url, budget)).await {
@@ -682,12 +687,14 @@ async fn probe_service(
             ready: true,
             status: UserAppReadinessStatus::Ready,
             reason_code: None,
+            failure: None,
         },
         Some((status, reason)) => UserAppServiceReadiness {
             service_id: service.service_id.clone(),
             ready: false,
             status,
             reason_code: Some(reason),
+            failure: None,
         },
     }
 }
@@ -930,6 +937,33 @@ fn derive_proxy(
 }
 
 /// 顶层状态推导（Plan §4.3 判定顺序的纯函数）。
+/// 只有 Failed 相位读取并叠加启动失败证据：其余相位不读记录，探测结果原样保留。
+fn overlay_start_failure(
+    server: &ServerState,
+    phase: &ServerPhase,
+    services: &mut [UserAppServiceReadiness],
+) {
+    if matches!(phase, ServerPhase::Failed(_))
+        && let Some(record) = server.start_failure()
+    {
+        apply_start_failure(services, &record);
+    }
+}
+
+/// 顶层状态与原因定下来之后才补不在探测集合里的失败服务：补入的条目
+/// 只作诊断列出，不参与可访问性聚合（与 worker 的既有口径一致）。
+fn append_unprobed_failure(
+    server: &ServerState,
+    phase: &ServerPhase,
+    services: &mut Vec<UserAppServiceReadiness>,
+) {
+    if matches!(phase, ServerPhase::Failed(_))
+        && let Some(record) = server.start_failure()
+    {
+        append_unprobed_start_failure(services, &record);
+    }
+}
+
 fn derive_top_level(
     phase: ServerPhase,
     services: &[UserAppServiceReadiness],
@@ -1001,6 +1035,106 @@ fn top_level_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 启动失败证据只在 Failed 相位叠加：Running/Orchestrating 等相位即使留有
+    /// 记录也不改写探测结果；Failed 相位没有记录时同样原样保留。
+    #[test]
+    fn start_failure_overlay_applies_only_in_failed_phase() {
+        use crate::orchestration::start_failure::StartFailureRecord;
+        use crate::runtime_status::RuntimeStatusService;
+
+        let unprobed = |id: &str| UserAppServiceReadiness {
+            service_id: id.into(),
+            ready: false,
+            status: UserAppReadinessStatus::Starting,
+            reason_code: Some(UserAppReadinessReason::ServiceStarting),
+            failure: None,
+        };
+        let failed = ServerPhase::Failed("orchestrate failed".into());
+        let untouched = || vec![unprobed("web"), unprobed("api")];
+        let mut services = untouched();
+
+        let empty = ServerState::new(RuntimeStatusService::default());
+        overlay_start_failure(&empty, &failed, &mut services);
+        assert_eq!(
+            services,
+            untouched(),
+            "no record leaves the probes untouched"
+        );
+
+        let state = ServerState::new(RuntimeStatusService::default());
+        state.record_start_failure(StartFailureRecord {
+            service_id: "web".into(),
+            failure: shared_types::UserAppServiceFailure {
+                exit_code: None,
+                attempts: None,
+                fault: Some("SPAWN_ERROR: app-svc-web".into()),
+                last_output: Some("Cannot find module".into()),
+            },
+        });
+        for phase in [
+            ServerPhase::Idle,
+            ServerPhase::Orchestrating,
+            ServerPhase::Running,
+        ] {
+            overlay_start_failure(&state, &phase, &mut services);
+            assert_eq!(
+                services,
+                untouched(),
+                "phase {phase:?} must not read the record"
+            );
+        }
+
+        overlay_start_failure(&state, &failed, &mut services);
+        assert_eq!(services[0].status, UserAppReadinessStatus::Failed);
+        assert_eq!(
+            services[0].reason_code,
+            Some(UserAppReadinessReason::ServiceStartFailed)
+        );
+        assert!(
+            services[0].failure.is_some(),
+            "the failed service carries the evidence"
+        );
+        assert_eq!(services[1].status, UserAppReadinessStatus::Stopped);
+        assert_eq!(services[1].reason_code, None);
+        assert!(
+            services[1].failure.is_none(),
+            "other services only report stopped"
+        );
+
+        // 不在探测集合里的失败服务（worker）同样只在 Failed 相位补入。
+        let worker = ServerState::new(RuntimeStatusService::default());
+        worker.record_start_failure(StartFailureRecord {
+            service_id: "worker".into(),
+            failure: shared_types::UserAppServiceFailure {
+                exit_code: None,
+                attempts: None,
+                fault: Some("SPAWN_ERROR: app-svc-worker".into()),
+                last_output: None,
+            },
+        });
+        let mut probed = vec![unprobed("web")];
+        for phase in [
+            ServerPhase::Idle,
+            ServerPhase::Orchestrating,
+            ServerPhase::Running,
+        ] {
+            append_unprobed_failure(&worker, &phase, &mut probed);
+            assert_eq!(probed.len(), 1, "phase {phase:?} must not read the record");
+        }
+        append_unprobed_failure(&empty, &failed, &mut probed);
+        assert_eq!(probed.len(), 1, "no record leaves the probes untouched");
+
+        append_unprobed_failure(&worker, &failed, &mut probed);
+        assert_eq!(probed.len(), 2);
+        assert_eq!(probed[1].service_id, "worker");
+        assert_eq!(probed[1].status, UserAppReadinessStatus::Failed);
+        assert_eq!(
+            probed[1].reason_code,
+            Some(UserAppReadinessReason::ServiceStartFailed)
+        );
+        assert!(probed[1].failure.is_some());
+    }
 
     /// standby 摘流确认后：hash 匹配即透出来源契约（故障页管线据此信任
     /// `X-Pingap-EType: rcoder-standby`），代理不宣称 ready，原因标 PROXY_STANDBY。
@@ -1599,6 +1733,7 @@ mod tests {
                 UserAppReadinessStatus::Degraded
             },
             reason_code: reason,
+            failure: None,
         }
     }
 

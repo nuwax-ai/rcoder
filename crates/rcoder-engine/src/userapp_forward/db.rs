@@ -4,8 +4,10 @@
 //! 统一前缀 `/api/v1/userapp/db/*`（路径段区分环境，可滤镜、可扩展）：
 //! - `dev` → 该 app 的 UserappBuilder 开发容器（容器内 file-server 的类型化 PG 命令
 //!   接口 `pg-command`，不经 shell；含 PG 就绪等待）
-//! - `prod` → Userapp 运行容器（同一类型化 `pg-command` 接口；有请求即唤醒，按形态寻址：
-//!   deploy-host 经 published 注册表，容器/K8s 直拨容器 IP）
+//! - `prod` → Userapp 运行容器（同一类型化 `pg-command` 接口；容器在跑直接定位其
+//!   file-server 入口，已停止才唤醒——改密、建库同一口径；唤醒没等到就绪而容器已经在时
+//!   照常执行。入口地址按运行形态解析：deploy-host 经 published 注册表，容器/K8s 直拨
+//!   容器 IP）
 //!
 //! 流程单头 [`shared_types::upsert_pg_user`]/[`create_pg_database`]；密码不落日志。
 //! （PG 凭据对齐不在此面——start 部署链内嵌（请求 `pg.username`/`pg.password`
@@ -19,21 +21,25 @@ use axum::Json;
 use axum::extract::{Path, State};
 use tracing::info;
 
-// ExecRunner 方法语法调用所需（trait 本体经 shared_types 全路径引用）
-use shared_types::PgCommandRunner as _;
 use shared_types::UserappStage;
+// 测试里按方法语法调用 `run_pg`（trait 本体经 shared_types 全路径引用）
+#[cfg(test)]
+use shared_types::PgCommandRunner as _;
 
 use crate::app_state::AppState;
 use crate::userapp_builder::ensure_userapp_builder_probed;
 use crate::{AppError, HttpResult};
+
+/// 入口未监听时就绪探测的重试间隔（容器入口通常在容器 Running 后数秒内监听）。
+const PG_ENTRY_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// rcoder 侧 PG 命令执行通道：dev / prod 都走目标容器内常驻 file-server 的类型化
 /// `pg-command` 接口（HTTP，容器间网络；载荷走请求体，容器侧不经 shell）。
 ///
 /// - dev：开发容器（UserappBuilder）——`ContainerRuntime::exec` 是 **Userapp 运行容器**的
 ///   app_id 语义，不能用于 dev；
-/// - prod：运行容器（唤醒后经 `runtime_file_server_base` 定位其 file-server 入口：
-///   deploy-host 走 published 注册表，容器/K8s 直拨容器 IP）。
+/// - prod：运行容器（容器在跑直接定位其 file-server 入口，已停止才唤醒；入口地址按
+///   运行形态解析：deploy-host 走 published 注册表，容器/K8s 直拨容器 IP）。
 ///
 /// 请求/证据逻辑在 [`shared_types::PgHttpChannel`]（与 app_manager 的 prod 部署链共用）。
 pub(super) struct ExecChannel {
@@ -80,12 +86,14 @@ impl shared_types::PgCommandRunner for ExecChannel {
     }
 }
 
-/// 解析 PG 命令通道目标并做存在性/就绪校验（"有请求即唤醒"平台语义）：
+/// 解析 PG 命令通道目标并做存在性/就绪校验：
 /// - dev：`ensure_userapp_builder_probed`（幂等 + 探活自愈——注册缓存指向
 ///   stopped/exited 的 Docker builder 时自动重建；pod ensure dev 同款）
-/// - prod：`get_app` 前置（防 ensure_running 对不存在 app 的 AlreadyRunning
-///   幻报）→ `activity.ensure_running` 自动唤醒（single-flight scale-up，
-///   hold-and-wait ≤ wake_timeout 默认 60s；与文件透传/pod ensure prod 同款）
+/// - prod：不存在的 app 直接 ERR_APP_NOT_FOUND（入口定位的前置 `get_app` 保留权威存在性
+///   检查，不被唤醒吞成 AlreadyRunning）；容器在跑（未就绪/启动中/已失败都算）直接
+///   定位并刷新最近访问时间，与文件转发同一口径；只有已停止或尚未拿到 IP 才唤醒
+///   （single-flight scale-up，hold-and-wait ≤ wake_timeout 默认 60s）。唤醒没等到就绪
+///   而运行容器已经在时照常提供入口；唤醒被挡或失败且容器不在，交回唤醒的失败
 pub(super) async fn resolve_exec_target(
     state: &AppState,
     app_stage: UserappStage,
@@ -102,6 +110,9 @@ pub(super) async fn resolve_exec_target_with_timeout(
     app_id: &str,
     command_timeout: std::time::Duration,
 ) -> Result<ExecChannel, AppError> {
+    use shared_types::AppWakeControl as _;
+
+    let port = shared_types::AGENT_FILE_SERVER_PORT;
     let base = match app_stage {
         UserappStage::Dev => {
             let (info, _recreated) = ensure_userapp_builder_probed(state, app_id)
@@ -110,47 +121,27 @@ pub(super) async fn resolve_exec_target_with_timeout(
             crate::userapp_builder::dev_file_server_addr(state, &info)?
         }
         UserappStage::Prod => {
-            state
+            if let Some(base) = state
                 .app_service
-                .get_app(app_id)
+                .prod_direct_entry(app_id, port)
                 .await
-                .map_err(AppError::from)?;
-            use shared_types::AppWakeControl;
-            match state.activity.ensure_running(app_id).await {
-                shared_types::WakeOutcome::Ready | shared_types::WakeOutcome::AlreadyRunning => {}
-                shared_types::WakeOutcome::Blocked { message, blocker } => {
-                    return Err(AppError::conflict(&message).with_blocker(blocker));
-                }
-                shared_types::WakeOutcome::Timeout(failure)
-                | shared_types::WakeOutcome::Failed(failure) => {
-                    return Err(failure.into_app_error());
+                .map_err(AppError::from)?
+            {
+                state.activity.seed_accessed(app_id);
+                base
+            } else {
+                match state
+                    .app_service
+                    .wake_prod_entry(app_id, port, "PostgreSQL commands")
+                    .await
+                    .map_err(AppError::from)?
+                {
+                    app_manager::ProdEntryWake::Running(base) => base,
+                    app_manager::ProdEntryWake::Setback(setback) => {
+                        return Err(setback.into_app_error());
+                    }
                 }
             }
-            // 唤醒后运行容器的 file-server 入口（与 app_manager 文件转发同一寻址）
-            let runtime = state
-                .app_service
-                .get_app(app_id)
-                .await
-                .map_err(AppError::from)?;
-            let instance = runtime.health.instance.ok_or_else(|| {
-                AppError::with_message(
-                    shared_types::ERR_RUNTIME_UNAVAILABLE,
-                    format!("app {app_id} has no ready runtime IP for PostgreSQL commands"),
-                )
-            })?;
-            if instance.ip.is_empty() {
-                return Err(AppError::with_message(
-                    shared_types::ERR_RUNTIME_UNAVAILABLE,
-                    format!("app {app_id} has no ready runtime IP for PostgreSQL commands"),
-                ));
-            }
-            // deploy-host 形态经 published 注册表拨 127.0.0.1:{host_port}；
-            // 容器 / K8s 形态容器 IP 直拨
-            shared_types::runtime_file_server_base(&instance.name, &instance.ip).map_err(
-                |error| {
-                    AppError::with_message(shared_types::ERR_RUNTIME_UNAVAILABLE, error.to_string())
-                },
-            )?
         }
     };
     let channel = ExecChannel {
@@ -167,15 +158,19 @@ pub(super) async fn resolve_exec_target_with_timeout(
         .map_err(shared_types::WakeFailure::into_app_error)?,
         command_timeout,
     };
-    // 容器内 PG 可能刚启动（builder 刚 initdb / 运行容器唤醒后的启动窗口）：等就绪再交还通道
-    let wait = channel
-        .run_pg(&shared_types::PgCommand::WaitReady { timeout_secs: 60 })
-        .await
-        .map_err(|error| error.into_app_error("database_readiness"))?;
+    // 容器内 PG 可能刚启动（builder 刚 initdb / 运行容器启动后的启动窗口）：等就绪
+    // 再交还通道。入口晚于容器 Running 才监听时，沿用唤醒预算等它监听。
+    let wait = wait_entry_ready(
+        &channel,
+        tokio::time::Instant::now() + state.activity.wake_timeout(),
+        PG_ENTRY_RETRY_DELAY,
+    )
+    .await
+    .map_err(|error| error.into_app_error("database_readiness"))?;
     if wait.exit_code != 0 {
         let message = match app_stage {
             UserappStage::Dev => "Development PostgreSQL is not ready after container preparation",
-            UserappStage::Prod => "Production PostgreSQL is not ready after wake",
+            UserappStage::Prod => "Production PostgreSQL is not ready in the application container",
         };
         return Err(AppError::with_message(
             shared_types::ERR_DATABASE_NOT_READY,
@@ -183,6 +178,33 @@ pub(super) async fn resolve_exec_target_with_timeout(
         ));
     }
     Ok(channel)
+}
+
+/// 入口就绪等待。容器入口（file-server-proxy）可能晚于容器 Running 才监听——
+/// 启动窗口内的镜像拉取、进程启动期间直连会被拒。连接未建立即命令未派发，
+/// 在 `entry_deadline` 内按 `retry_delay` 重试；请求构造错误不会自愈，已派发
+/// 的结果更不能重试，这两类原样返回。
+pub(super) async fn wait_entry_ready(
+    runner: &dyn shared_types::PgCommandRunner,
+    entry_deadline: tokio::time::Instant,
+    retry_delay: std::time::Duration,
+) -> Result<shared_types::CommandOutcome, shared_types::PgCommandError> {
+    loop {
+        match runner
+            .run_pg(&shared_types::PgCommand::WaitReady { timeout_secs: 60 })
+            .await
+        {
+            Ok(wait) => return Ok(wait),
+            Err(error)
+                if error.evidence == shared_types::PgCommandEvidence::NotDispatched
+                    && error.code != shared_types::ERR_RUNTIME_CONFIGURATION
+                    && tokio::time::Instant::now() + retry_delay <= entry_deadline =>
+            {
+                tokio::time::sleep(retry_delay).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// 账号/库管理流程错误的错误码映射（类型化 variant 匹配，与 db_align 的
@@ -245,7 +267,7 @@ fn db_admin_app_error(error: shared_types::DbAdminError) -> AppError {
   建号后再设密。
 
 dbx 预置连接为容器内 local-pg socket 免密（与改密链解耦——改密不影响 dbx 访问）。
-prod 环境需要目标容器已运行；未运行时明确返回错误，由用户先启动容器。
+prod 环境：运行容器在跑时直连；已停止时自动唤醒并等待 PG 就绪；唤醒没有等到就绪而运行容器已经在时照常执行。
 
 运行账号也可直接改密。此接口不重启应用或容器，不主动断开现有数据库会话。
 已认证会话继续使用；后续采用密码认证的新连接必须使用新密码。应用连接配置更新及重启由用户决定。

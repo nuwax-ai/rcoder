@@ -130,6 +130,12 @@ pub(crate) struct MockRuntime {
     /// start_app（scale>0）后 phase 停在 Error：模拟新版本启动即崩（部署段
     /// 等待器的 Error 态快速失败测试用）。
     pub crash_on_start: AtomicBool,
+    /// start_app 之后业务启动失败：容器在跑但未就绪（replicas=1、ready=0、
+    /// phase=Starting），唤醒等不到就绪。
+    pub startup_fails_on_start: AtomicBool,
+    /// 普通流量唤醒只持进程级 release 锁、不持运行时租约（serving 唤醒才持）：
+    /// 置位后配置目标与 exec 不再要求租约（流量唤醒的启动失败诊断用例用）。
+    pub configuration_without_lease: AtomicBool,
     pub specs: DashMap<String, ContainerSpecSnapshot>,
     pub deployments: DashMap<String, DeploymentStatus>,
     /// create/patch 收到的参数调用历史（key=project_id 按序追加；断言取首次创建
@@ -642,7 +648,10 @@ impl UserAppDeploymentRuntime for MockRuntime {
         context: &shared_types::UserAppExecutionContext,
         generation: &str,
     ) -> ContainerRuntimeResult<shared_types::RuntimeConfigurationTarget> {
-        assert!(self.lease_held.load(Ordering::SeqCst));
+        assert!(
+            self.lease_held.load(Ordering::SeqCst)
+                || self.configuration_without_lease.load(Ordering::SeqCst)
+        );
         let target = shared_types::RuntimeConfigurationTarget {
             physical_uid: format!("test-{}", context.lifecycle_id),
             deployment_generation: generation.into(),
@@ -660,7 +669,10 @@ impl UserAppDeploymentRuntime for MockRuntime {
         target: &shared_types::RuntimeConfigurationTarget,
         command: Vec<String>,
     ) -> ContainerRuntimeResult<container_runtime_api::ExecResult> {
-        assert!(self.lease_held.load(Ordering::SeqCst));
+        assert!(
+            self.lease_held.load(Ordering::SeqCst)
+                || self.configuration_without_lease.load(Ordering::SeqCst)
+        );
         assert_eq!(
             target.physical_uid,
             format!("test-{}", context.lifecycle_id)
@@ -1024,15 +1036,17 @@ impl UserAppDeploymentRuntime for MockRuntime {
                         "Start target version changed".into(),
                     ));
                 }
+                let (ready_replicas, phase) = if self.crash_on_start.load(Ordering::SeqCst) {
+                    (1, "Error")
+                } else if self.startup_fails_on_start.load(Ordering::SeqCst) {
+                    (0, "Starting")
+                } else {
+                    (1, "Running")
+                };
                 let status = entry.get_mut();
                 status.replicas = 1;
-                status.ready_replicas = 1;
-                status.phase = if self.crash_on_start.load(Ordering::SeqCst) {
-                    "Error"
-                } else {
-                    "Running"
-                }
-                .into();
+                status.ready_replicas = ready_replicas;
+                status.phase = phase.into();
                 status.wake_on_traffic = Some(true);
                 self.status_fails.store(
                     self.post_activation_status_fails.load(Ordering::SeqCst),
@@ -1288,6 +1302,18 @@ pub(crate) async fn test_service_with_store(
     AppService,
     Arc<rcoder_storage::userapp_lifecycle::TursoUserAppStore>,
 ) {
+    test_service_with_wake_timeout(workspace_root, runtime, Duration::from_secs(300)).await
+}
+
+/// 指定唤醒预算的测试服务：入口等待、唤醒超时这类用例需要短预算。
+pub(crate) async fn test_service_with_wake_timeout(
+    workspace_root: &Path,
+    runtime: Arc<MockRuntime>,
+    wake_timeout: Duration,
+) -> (
+    AppService,
+    Arc<rcoder_storage::userapp_lifecycle::TursoUserAppStore>,
+) {
     tokio::fs::create_dir_all(workspace_root)
         .await
         .expect("test workspace");
@@ -1315,7 +1341,7 @@ pub(crate) async fn test_service_with_store(
         file_credentials: std::sync::OnceLock::new(),
         config,
         runtime: runtime as Arc<dyn UserAppRuntime>,
-        activity: Arc::new(AppActivityRegistry::new(Duration::from_secs(300))),
+        activity: Arc::new(AppActivityRegistry::new(wake_timeout)),
         pingora: None,
         pingora_ports: DashMap::new(),
         release_locks: DashMap::new(),
@@ -1328,6 +1354,22 @@ pub(crate) async fn test_service_with_store(
         deploy_list_cache: tokio::sync::Mutex::new(None),
     };
     (service, store)
+}
+
+/// deploy-host 特性下，运行容器 file-server 的地址经 published 注册表解析：测试夹具里的
+/// 运行容器实例按 Direct 形态登记（拨 `{实例 IP}:{端口}`，与非 deploy-host 构建同址）。
+/// 登记留在测试进程内、不单独注销（nextest 每个用例独立进程）。
+pub(crate) fn register_prod_entry_direct(app_id: &str, instance_ip: &str) {
+    #[cfg(feature = "deploy-host")]
+    {
+        let name = format!("{}-{app_id}", ServiceType::Userapp.container_prefix());
+        let host: std::net::IpAddr = instance_ip
+            .parse()
+            .expect("instance IP must be a valid address");
+        shared_types::published::register_direct(&name, host);
+    }
+    #[cfg(not(feature = "deploy-host"))]
+    let _ = (app_id, instance_ip);
 }
 
 /// 合法 schema_version=1 release lock（build_container_params 的 inject_release_identity

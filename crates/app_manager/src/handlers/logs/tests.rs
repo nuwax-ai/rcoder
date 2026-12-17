@@ -312,3 +312,36 @@ async fn dev_log_credential_failure_does_not_wake_and_prod_skips_file_credential
     assert_eq!(runtime.scale_calls.load(Ordering::SeqCst), 0);
     assert_eq!(runtime.management_start_calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn prod_unready_pod_logs_base_is_direct_and_refreshes_access() {
+    use container_runtime_api::DeploymentStatus;
+
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(MockRuntime::default());
+    runtime.deployments.insert(
+        "app1".to_string(),
+        DeploymentStatus {
+            app_id: "app1".to_string(),
+            replicas: 1,
+            ready_replicas: 0,
+            phase: "Starting".to_string(),
+            pod_ip: Some("10.0.0.5".to_string()),
+            ..Default::default()
+        },
+    );
+    let service = test_service(root.path(), runtime.clone()).await;
+    assert!(service.activity.last_accessed_at("app1").is_none());
+
+    let base = service
+        .log_api_base(shared_types::UserappStage::Prod, "app1")
+        .await
+        .expect("running unready pod log base");
+    assert_eq!(base, "http://10.0.0.5:3010");
+    assert!(
+        service.activity.last_accessed_at("app1").is_some(),
+        "direct log access still counts as recent access"
+    );
+    assert_eq!(runtime.scale_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(runtime.management_start_calls.load(Ordering::SeqCst), 0);
+}

@@ -374,6 +374,19 @@ impl super::AppServiceTrait for AppService {
         self.get_app(app_id).await
     }
 
+    async fn prod_direct_entry(&self, app_id: &str, port: u16) -> AppResult<Option<String>> {
+        AppService::prod_direct_entry(self, app_id, port).await
+    }
+
+    async fn wake_prod_entry(
+        &self,
+        app_id: &str,
+        port: u16,
+        purpose: &'static str,
+    ) -> AppResult<ProdEntryWake> {
+        AppService::wake_prod_entry(self, app_id, port, purpose).await
+    }
+
     async fn update_app(
         &self,
         app_id: &str,

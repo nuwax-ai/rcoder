@@ -1,4 +1,5 @@
 use super::*;
+use crate::orchestration::start_failure::StartFailureRecord;
 
 impl ServerState {
     pub fn new(ready: RuntimeStatusService) -> Self {
@@ -46,6 +47,7 @@ impl ServerState {
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             ),
             phase: RwLock::new(ServerPhase::Idle),
+            start_failure: RwLock::new(None),
             release: RwLock::new(None),
             ready,
             deploy_status: RwLock::new(DeployStatus {
@@ -823,6 +825,30 @@ impl ServerState {
         self.set_phase_locked(phase);
     }
 
+    /// 记录最近一次编排启动失败的服务级证据（仅 Failed 相位读取）。
+    pub(crate) fn record_start_failure(&self, record: StartFailureRecord) {
+        *self
+            .start_failure
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record);
+    }
+
+    /// 最近一次启动失败证据（没有或已被新编排清空时为 None）。
+    pub(crate) fn start_failure(&self) -> Option<StartFailureRecord> {
+        self.start_failure
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// 清除上一次启动失败证据（新一轮编排受理、离开 Failed 相位时调用）。
+    pub(crate) fn clear_start_failure(&self) {
+        self.start_failure
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+
     pub(super) fn set_phase_locked(&self, phase: ServerPhase) {
         // Ordinary runtime transitions cannot prove that an unconfirmed writer
         // stopped. Keep admission closed until explicit shutdown reconciliation.
@@ -834,12 +860,18 @@ impl ServerState {
         {
             return;
         }
+        let is_failed = matches!(phase, ServerPhase::Failed(_));
         let mut guard = self
             .phase
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = phase.clone();
         drop(guard);
+        // 新编排开始/进入非 Failed 相位时清掉上一次启动失败证据，避免陈旧
+        // 记录在后续其它原因的 Failed 相位里误报。
+        if !is_failed {
+            self.clear_start_failure();
+        }
         let mut status = self
             .deploy_status
             .write()
@@ -1438,7 +1470,10 @@ impl ServerState {
 
     /// Runtime admission already owns the operation slot. Persist its execution
     /// receipt before preparation, source switching, or any business mutation.
+    /// A newly accepted orchestration invalidates the previous start-failure
+    /// evidence, including the early-return paths below.
     pub(super) fn record_runtime_deployment(&self, request: &DeployRequest) -> Result<()> {
+        self.clear_start_failure();
         let Some(operation_id) = request.runtime_operation_id.as_ref() else {
             return Ok(()); // legacy admission already wrote this receipt
         };
