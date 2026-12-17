@@ -331,6 +331,16 @@ impl AppService {
                         p.name
                     )));
                 }
+                // 端口号也不能是 K8s 运行容器 Service 恒声明的平台端口：同号时整个 Service
+                // 被 apiserver 拒掉，等到那一步 Deployment 已经建了
+                if self.config.access_mode == crate::config::AppAccessMode::Kubernetes
+                    && let Some(builtin) = app_service_platform_port(p.port)
+                {
+                    return Err(AppOperationError::Validation(format!(
+                        "port number {} is reserved for platform builtin services ({}={})",
+                        p.port, builtin, p.port
+                    )));
+                }
             }
         }
         Ok(app_id)

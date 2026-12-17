@@ -397,3 +397,95 @@ async fn host_form_incomplete_read_back_keeps_the_existing_registration() {
     );
     shared_types::published::unregister(KEY);
 }
+
+/// 用户端口的号撞上平台固定端口：写任何对象之前就拒绝，apiserver 一个请求都收不到，
+/// 并且带着"没有派发任何写"的证明（操作按未变更被拒收尾）。等到写 Service 那一步才被拒
+/// 的话，Deployment 已经改了。创建和更新走同一个入口，两种写法都要这样。
+#[tokio::test]
+async fn conflicting_user_port_is_rejected_before_any_request() {
+    const APP: &str = "hostconflict";
+    // None = 创建；Some = 更新（带活对象的 resourceVersion 和已准入的操作上下文）。
+    for version in [None, Some("71")] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (first_request_tx, first_request_rx) = tokio::sync::oneshot::channel::<String>();
+        let mut first_request_tx = Some(first_request_tx);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (head, _) = read_request(&mut stream).await;
+                if let Some(sender) = first_request_tx.take()
+                    && sender.send(head).is_err()
+                {
+                    break;
+                }
+                respond(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &serde_json::json!({
+                        "apiVersion":"v1","kind":"Status","status":"Failure",
+                        "reason":"InternalError","message":"unexpected request","code":500
+                    }),
+                )
+                .await;
+            }
+        });
+
+        let mut request = params(vec![user_port("web", 7681)]);
+        if let Some(version) = version {
+            let context = shared_types::UserAppExecutionContext {
+                app_id: APP.into(),
+                lifecycle_id: "life-one".into(),
+                operation_id: "update-one".into(),
+                executor_id: "executor-one".into(),
+                request_fingerprint: "a".repeat(64),
+            };
+            request.project_id = Some(APP.into());
+            request.mutation_target = Some(shared_types::UserAppMutationTarget {
+                context: context.clone(),
+                resource: shared_types::AppResourceIdentity {
+                    kind: shared_types::AppResourceKind::Deployment,
+                    name: shared_types::app_runtime_container_name(APP),
+                    uid: "uid-one".into(),
+                    resource_version: Some(version.into()),
+                },
+            });
+            request.execution_context = Some(context);
+        }
+        let error = runtime(client(address))
+            .write_app_resources(
+                APP,
+                &request,
+                None,
+                None,
+                container_runtime_api::HttpExpose::Pingora,
+                version,
+            )
+            .await
+            .expect_err("a port number taken by the platform is rejected");
+        let reached =
+            tokio::time::timeout(std::time::Duration::from_millis(500), first_request_rx).await;
+        server.abort();
+
+        assert!(
+            matches!(
+                error,
+                ContainerRuntimeError::CreationAborted { ref progress, ref source }
+                    if progress.safe_finish_ok()
+                        && matches!(
+                            **source,
+                            ContainerRuntimeError::ConfigurationError(ref message)
+                                if message.contains("'web' cannot use port 7681")
+                                    && message.contains("'ttyd' port inside the runtime container")
+                        )
+            ),
+            "version {version:?}: {error}"
+        );
+        assert!(
+            reached.is_err(),
+            "version {version:?}: a request reached the apiserver: {:?}",
+            reached.ok().and_then(|inner| inner.ok())
+        );
+    }
+}
