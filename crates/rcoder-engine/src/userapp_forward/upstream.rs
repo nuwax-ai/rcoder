@@ -3,8 +3,8 @@
 //! - 定位契约：dev=注册表 + 探活自愈（30s 正缓存；脏值清 container 字段重建，
 //!   不 remove_project 保 PG 会话映射）；prod=存在性检查 + 唤醒（仅 stopped 等待，
 //!   503+Retry-After；starting/Running 直接转发；唤醒没等到就绪而运行容器已经在
-//!   时同样直接转发，入口连不上才交回唤醒失败）+ 确定性命名/容器 IPv4 + 发送
-//!   请求体前确认端口可连
+//!   时同样直接转发，入口连不上才交回唤醒失败）+ 确定性命名/容器 IPv4（宿主机
+//!   形态经 published 注册表）+ 发送请求体前确认端口可连
 //! - 转发内核：method/path/query/headers/body 全量流式（multipart/SSE 天然
 //!   支持），hop-by-hop 头按 RFC 9110 剥离（静态表 ∪ Connection 动态列举）
 //! - 容器定位按 `X-App-Id` header（白名单校验）；容器不在线 502（dev）/
@@ -582,7 +582,8 @@ async fn tcp_connect_once_within(host: &str, port: u16, deadline: tokio::time::I
 ///    进程独立），不等待应用就绪、直接转发；唤醒没等到就绪而运行容器已经在时
 ///    同样直接转发，入口连不上才交回唤醒的失败；
 /// 3. 地址——K8s 确定性命名 FQDN（Service 换 Pod DNS 自愈）；Docker 直查容器 IPv4
-///    （容器名 DNS 可能返回 AAAA 而容器内 file-server 只 bind IPv4）。
+///    （容器名 DNS 可能返回 AAAA 而容器内 file-server 只 bind IPv4）；deploy-host
+///    宿主机形态两者都经 published 注册表按容器名查表（[`prod_file_server_addr`]）。
 ///
 /// 该观察不证明实际 Service 路径已可连接；转发层还需处理连接建立前的短暂
 /// 不可达窗口（starting 时端口可能晚几秒监听，在预算内重试连接）。
@@ -722,7 +723,7 @@ async fn wait_for_prod_service(
     }
 }
 
-/// 定位（含唤醒）生产运行容器 file-server addr（`http://{host}:60000`）。
+/// 定位（含唤醒）生产运行容器 file-server addr（`http://` + [`prod_file_server_addr`]）。
 async fn resolve_prod_addr(state: &AppState, app_id: &str) -> Result<ProdTarget, Box<Response>> {
     let runtime = state.app_service.get_app(app_id).await.map_err(|e| {
         info!("[USERAPP_FORWARD] prod forward target check failed: app_id={app_id}: {e}");
@@ -777,10 +778,10 @@ async fn resolve_prod_addr(state: &AppState, app_id: &str) -> Result<ProdTarget,
                 )
             })?
             .map(|info| info.container_ip)
-            .filter(|ip| !ip.is_empty())
     };
-    let Some(host) = host.filter(|h| !h.is_empty()) else {
-        // 走到这里 = get_app 成功但容器定位失败（回收过渡态等）
+    let Some(address) = prod_file_server_addr(app_id, host.as_deref()) else {
+        // 走到这里 = get_app 成功但没拿到可拨的入口地址（容器定位失败的回收过渡态、
+        // 宿主机形态注册表未登记等）
         warn!("[USERAPP_FORWARD] prod runtime addr unavailable: app_id={app_id}");
         return Err(Box::new(match setback {
             Some(failure) => failure.into_app_error().into_response(),
@@ -788,9 +789,26 @@ async fn resolve_prod_addr(state: &AppState, app_id: &str) -> Result<ProdTarget,
         }));
     };
     Ok(ProdTarget {
-        addr: format!("http://{host}:{}", shared_types::AGENT_FILE_SERVER_PORT),
+        addr: format!("http://{address}"),
         setback,
     })
+}
+
+/// 运行容器 file-server 的拨号地址（`host:port`）；没有可用的 `host`、或宿主机形态下
+/// 注册表里没有这个容器的 file-server 端口时为 None。
+///
+/// deploy-host 宿主机形态经 published 注册表按容器名查表，传进来的 `host` 只用来判断
+/// 容器定位到了没有：K8s 分支拿到的是注册表键（容器名），Docker 分支是宿主机不可路由
+/// 的容器网段 IP，都不能直接拨。运行容器目前只在宿主机 Docker 形态登记注册表，宿主机
+/// K8s 形态下没有登记，这里恒为 None。容器 / K8s 形态沿用 `host`（Service FQDN /
+/// 容器 IPv4）。
+fn prod_file_server_addr(app_id: &str, host: Option<&str>) -> Option<String> {
+    let host = host.filter(|host| !host.is_empty())?;
+    let container = format!(
+        "{}-{app_id}",
+        shared_types::ServiceType::Userapp.container_prefix()
+    );
+    shared_types::runtime_file_server_addr(&container, host).ok()
 }
 
 /// 运行容器暂时没有可路由地址（回收过渡态等）。
@@ -910,6 +928,10 @@ mod connect_wait_tests;
 #[cfg(test)]
 #[path = "upstream_failed_wake_tests.rs"]
 mod failed_wake_tests;
+
+#[cfg(test)]
+#[path = "upstream_prod_addr_tests.rs"]
+mod prod_addr_tests;
 
 #[cfg(test)]
 mod implementation_file_boundary_baseline_tests {
