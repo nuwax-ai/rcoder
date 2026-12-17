@@ -30,9 +30,6 @@ use crate::app_state::AppState;
 use crate::userapp_builder::ensure_userapp_builder_probed;
 use crate::{AppError, HttpResult};
 
-/// 入口未监听时就绪探测的重试间隔（容器入口通常在容器 Running 后数秒内监听）。
-const PG_ENTRY_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// rcoder 侧 PG 命令执行通道：dev / prod 都走目标容器内常驻 file-server 的类型化
 /// `pg-command` 接口（HTTP，容器间网络；载荷走请求体，容器侧不经 shell）。
 ///
@@ -160,10 +157,9 @@ pub(super) async fn resolve_exec_target_with_timeout(
     };
     // 容器内 PG 可能刚启动（builder 刚 initdb / 运行容器启动后的启动窗口）：等就绪
     // 再交还通道。入口晚于容器 Running 才监听时，沿用唤醒预算等它监听。
-    let wait = wait_entry_ready(
+    let wait = shared_types::wait_entry_ready(
         &channel,
         tokio::time::Instant::now() + state.activity.wake_timeout(),
-        PG_ENTRY_RETRY_DELAY,
     )
     .await
     .map_err(|error| error.into_app_error("database_readiness"))?;
@@ -178,33 +174,6 @@ pub(super) async fn resolve_exec_target_with_timeout(
         ));
     }
     Ok(channel)
-}
-
-/// 入口就绪等待。容器入口（file-server-proxy）可能晚于容器 Running 才监听——
-/// 启动窗口内的镜像拉取、进程启动期间直连会被拒。连接未建立即命令未派发，
-/// 在 `entry_deadline` 内按 `retry_delay` 重试；请求构造错误不会自愈，已派发
-/// 的结果更不能重试，这两类原样返回。
-pub(super) async fn wait_entry_ready(
-    runner: &dyn shared_types::PgCommandRunner,
-    entry_deadline: tokio::time::Instant,
-    retry_delay: std::time::Duration,
-) -> Result<shared_types::CommandOutcome, shared_types::PgCommandError> {
-    loop {
-        match runner
-            .run_pg(&shared_types::PgCommand::WaitReady { timeout_secs: 60 })
-            .await
-        {
-            Ok(wait) => return Ok(wait),
-            Err(error)
-                if error.evidence == shared_types::PgCommandEvidence::NotDispatched
-                    && error.code != shared_types::ERR_RUNTIME_CONFIGURATION
-                    && tokio::time::Instant::now() + retry_delay <= entry_deadline =>
-            {
-                tokio::time::sleep(retry_delay).await;
-            }
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 /// 账号/库管理流程错误的错误码映射（类型化 variant 匹配，与 db_align 的

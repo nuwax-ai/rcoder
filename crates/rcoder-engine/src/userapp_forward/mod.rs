@@ -13,8 +13,6 @@
 //! （幂等；注册 state.projects 防孤立清理）。
 
 pub mod db;
-#[cfg(test)]
-mod db_entry_wait_tests;
 mod db_password;
 pub mod db_schema;
 #[cfg(test)]

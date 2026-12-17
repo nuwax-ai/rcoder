@@ -96,6 +96,8 @@ shared_types_grpc = { workspace = true }
 tempfile = { workspace = true }
 serde_yaml = { workspace = true }
 toml = { workspace = true }
+# 按预算重试的用例用暂停时钟（`#[tokio::test(start_paused = true)]`）。
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }

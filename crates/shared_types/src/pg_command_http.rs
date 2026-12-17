@@ -15,7 +15,7 @@ use crate::{
     CommandOutcome, ERR_CONTAINER_EXEC_FAILED, ERR_OPERATION_OUTCOME_UNKNOWN,
     ERR_RUNTIME_CONFIGURATION, ERR_RUNTIME_TIMEOUT, ERR_RUNTIME_UNAVAILABLE, ERR_VALIDATION,
     FileServerRequestCredentials, PgCommandDiagnostic, PgCommandError, PgCommandEvidence,
-    PgCommandMode,
+    PgCommandMode, PgCommandRunner,
 };
 
 /// 容器间 PG 命令 HTTP 通道。
@@ -141,6 +141,55 @@ impl PgHttpChannel<'_> {
     }
 }
 
+/// 入口等待里两轮就绪探测的间隔（容器入口通常在容器 Running 后数秒内监听）。
+const ENTRY_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// 单轮就绪探测在容器内的等待上限（秒）：PostgreSQL 刚启动时容器侧按它轮询。
+const ENTRY_READY_TIMEOUT_SECS: usize = 60;
+
+/// 等容器入口后的 PostgreSQL 就绪：一轮轮派发只读的 [`PgCommand::WaitReady`]，直到探测
+/// 成功、失败不可能自愈，或 `entry_deadline` 用完。
+///
+/// 容器入口（file-server）可能晚于容器 Running 才监听，启动窗口内连接会被拒；宿主机
+/// 形态下 docker-proxy 先接受连接、容器进程尚未监听时得到的是传输失败（连接重置、
+/// 响应不完整）。这两类都在预算内重试——探测只读，重试没有副作用。不重试的只有
+/// 对端明确拒绝（4xx、输入校验失败）和请求构造失败（重试不会自愈，早暴露）。容器侧
+/// 回了失败信封的按结果未知同样重试，容器里固定的故障要到预算用完才报出。
+///
+/// `entry_deadline` 只决定还开不开下一轮：到期前发出的那一轮会跑完——容器内最多再等
+/// 60 秒；入口接受连接后不回应时，到这一轮自己的命令超时为止。
+pub async fn wait_entry_ready(
+    runner: &dyn PgCommandRunner,
+    entry_deadline: tokio::time::Instant,
+) -> Result<CommandOutcome, PgCommandError> {
+    loop {
+        match runner
+            .run_pg(&PgCommand::WaitReady {
+                timeout_secs: ENTRY_READY_TIMEOUT_SECS,
+            })
+            .await
+        {
+            Ok(wait) => return Ok(wait),
+            Err(error)
+                if retryable_at_entry(&error)
+                    && tokio::time::Instant::now() + ENTRY_RETRY_DELAY <= entry_deadline =>
+            {
+                tokio::time::sleep(ENTRY_RETRY_DELAY).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// 入口等待里重试有可能等来结果的失败。
+fn retryable_at_entry(error: &PgCommandError) -> bool {
+    match error.evidence {
+        PgCommandEvidence::NotDispatched => error.code != ERR_RUNTIME_CONFIGURATION,
+        PgCommandEvidence::DefinitivelyRejected => false,
+        PgCommandEvidence::OutcomeUnknown => true,
+    }
+}
+
 /// 对端失败信封里的诊断（错误码、操作身份、阻塞项、结构化 error_detail）。
 ///
 /// `secret`：需要在对端诊断文本里脱敏的请求片段；类型化请求不携带 shell 命令，常规调用传
@@ -183,7 +232,7 @@ pub fn pg_command_diagnostic(body: &Value, secret: Option<&str>) -> Option<PgCom
 }
 
 #[async_trait::async_trait]
-impl crate::PgCommandRunner for PgHttpChannel<'_> {
+impl PgCommandRunner for PgHttpChannel<'_> {
     async fn run(
         &self,
         _command: &str,
@@ -201,3 +250,7 @@ impl crate::PgCommandRunner for PgHttpChannel<'_> {
         self.dispatch(command).await
     }
 }
+
+#[cfg(test)]
+#[path = "pg_command_http_tests.rs"]
+mod tests;

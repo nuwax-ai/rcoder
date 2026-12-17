@@ -125,36 +125,20 @@ impl ContainerHttpPgRunner {
     /// AlreadyRunning 时首轮即过，开销一次探测。
     ///
     /// 入口本身也可能还没就绪：轻量部署（无 url）刚重建容器时 file-server-proxy 的 60000
-    /// 晚于容器 Running 几秒才开始监听（带 url 的部署经部署段等待天然就绪）。连接被拒
-    /// （未派发）或传输失败（host 形态 docker-proxy 先接受连接、容器进程尚未监听时的
-    /// 重置/非 JSON 响应）都在预算内重试——WaitReady 只读，重试无副作用；只有明确拒绝
-    /// （`DefinitivelyRejected`，输入/镜像问题）不重试。不把"入口尚未就绪"误报成失败。
+    /// 晚于容器 Running 几秒才开始监听（带 url 的部署经部署段等待天然就绪）。入口等待的
+    /// 重试规则与 rcoder 侧改密/建库通道共用 [`shared_types::wait_entry_ready`]，预算 60s。
+    /// 不把"入口尚未就绪"误报成失败。
     pub(crate) async fn wait_ready(&self) -> AppResult<()> {
-        use shared_types::PgCommandRunner as _;
         let entry_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        let wait = loop {
-            match self
-                .run_pg(&shared_types::PgCommand::WaitReady { timeout_secs: 60 })
-                .await
-            {
-                Ok(wait) => break wait,
-                Err(error)
-                    if error.evidence != shared_types::PgCommandEvidence::DefinitivelyRejected
-                        && tokio::time::Instant::now() < entry_deadline =>
-                {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                Err(error) => {
-                    return Err(AppOperationError::Diagnostic(
-                        shared_types::WakeFailure::new(
-                            error.code,
-                            "database_readiness",
-                            error.detail,
-                        ),
-                    ));
-                }
-            }
-        };
+        let wait = shared_types::wait_entry_ready(self, entry_deadline)
+            .await
+            .map_err(|error| {
+                AppOperationError::Diagnostic(shared_types::WakeFailure::new(
+                    error.code,
+                    "database_readiness",
+                    error.detail,
+                ))
+            })?;
         if wait.exit_code != 0 {
             return Err(AppOperationError::Diagnostic(
                 shared_types::WakeFailure::new(
