@@ -37,6 +37,7 @@ pub fn init(config: FileServerProxyConfig) {
 pub fn init_result(config: Result<FileServerProxyConfig, String>) {
     let config = config.and_then(|mut config| {
         config.apply_auth_token_env()?;
+        config.apply_timeout_env();
         Ok(config)
     });
     if CONFIG.set(config).is_err() {
@@ -146,6 +147,9 @@ pub async fn try_start() -> Result<String, String> {
         .get()
         .ok_or("file-server proxy configuration has not been initialized")?
         .clone()?;
+    // 0 秒的上限会让每个请求立即失败（config.yml 写得出来，env 通道给不出）：
+    // 在绑定端口之前拒绝，不留下"监听正常但请求全 502"的半死状态。
+    config.validate_timeouts()?;
     let lock_file = instance_lock_path(&config)?;
 
     // N07（修订）：非 loopback + 无令牌 + **显式 public_bind_declared:false**
@@ -194,8 +198,12 @@ pub async fn try_start() -> Result<String, String> {
         let _lock = lock_file;
         info!(
             "file-server 分流代理运行中 ({listening_addr}; {USERAPP_PATH_PREFIX}* 或 \
-             {SERVICE_TYPE_HEADER}: {SERVICE_TYPE_USERAPP} → 127.0.0.1:{}, 其余 → 127.0.0.1:{})",
-            config.rust_upstream_port, config.ts_upstream_port
+             {SERVICE_TYPE_HEADER}: {SERVICE_TYPE_USERAPP} → 127.0.0.1:{}, 其余 → 127.0.0.1:{}; \
+             等上游响应头 {}s, 响应体空闲 {}s)",
+            config.rust_upstream_port,
+            config.ts_upstream_port,
+            config.upstream_response_timeout_secs,
+            config.response_body_idle_secs
         );
         serve(listener, client, config, token).await
     });

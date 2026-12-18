@@ -18,13 +18,13 @@ use super::userapp_files::require_app_field;
 use crate::UserAppState;
 use crate::models::{
     UserappDownloadQuery, UserappEnsureWorkspaceBody, UserappEnsureWorkspaceData,
-    UserappExecCommandBody, UserappGetLogsQuery, UserappInitTemplateForm, UserappInstallBody,
-    UserappPushSkillsForm, UserappZipBody,
+    UserappGetLogsQuery, UserappInitTemplateForm, UserappInstallBody, UserappPushSkillsForm,
+    UserappZipBody,
 };
 use file_server::error::AppError;
 use file_server::extract::{AppJson as Json, AppMultipart as Multipart, AppQuery as Query};
 use file_server::ops::archive::{download_all_files_impl, zip_workspace_impl};
-use file_server::ops::exec::{LogsOutcome, execute_command_core, get_logs_core};
+use file_server::ops::exec::{LogsOutcome, get_logs_core};
 use file_server::ops::multipart::{file_field, text_field};
 use file_server::ops::packages::install_project_core;
 use file_server::ops::workspace::{init_project_template_core, push_skills_core};
@@ -34,7 +34,7 @@ use file_server::workspace::resolve_userapp_dev;
 
 /// 幂等建 workspace 目录
 ///
-/// create-workspace 链路首建；execute-command 等接口要求 cwd 已存在，
+/// create-workspace 链路首建；镜像族接口要求 cwd 已存在，
 /// 故目录创建须先于业务调用。
 #[utoipa::path(post, path = "/ensure-workspace", request_body = UserappEnsureWorkspaceBody, responses((status = 200, body = HttpResult<UserappEnsureWorkspaceData>, description = "workspace 目录已就绪（含绝对路径）")), tag = "Userapp · dev · 工作区与工具链")]
 pub(crate) async fn ensure_workspace(
@@ -58,49 +58,6 @@ pub(crate) async fn ensure_workspace(
         })
     };
     reply(result.await)
-}
-
-// ── execute-command ─────────────────────────────────────────────────────────────
-
-/// 终端命令执行（cwd=workspace）
-///
-/// 经 shell -c 执行，带超时捕获。
-#[utoipa::path(post, path = "/execute-command", request_body = UserappExecCommandBody, responses(file_server::openapi::JsonApiResponses), tag = "Userapp · dev · 工作区与工具链")]
-pub(crate) async fn execute_command(
-    State(state): State<UserAppState>,
-    Json(body): Json<UserappExecCommandBody>,
-) -> Result<Json<Value>, AppError> {
-    body.validate().map_err(file_server::error::from_garde)?;
-    let activity = state
-        .build_tasks
-        .workspace_activity(&body.app_id)
-        .await
-        .read_owned()
-        .await;
-    let cwd = resolve_userapp_dev(&body.app_id, None, &state.fs.config)?;
-    let workers = state.build_tasks.workers.clone();
-    let identity = process_utils::command_context::WorkIdentity {
-        task_id: None,
-        app_id: Some(body.app_id.clone()),
-    };
-    let r = workers
-        .spawn_identified(identity, async move {
-            let _activity = activity;
-            execute_command_core(&state.fs, cwd, &body.command).await
-        })
-        .map_err(AppError::system)?
-        .await
-        .map_err(|error| {
-            AppError::system(format!("Workspace command worker interrupted: {error}"))
-        })?
-        .map_err(AppError::system)??;
-    // 外层恒 success=true，命令结果由 exit_code 表达（语义同 computer 域 TS 契约）
-    Ok(Json(json!({
-        "success": true,
-        "stdout": r.stdout,
-        "stderr": r.stderr,
-        "exit_code": r.exit_code,
-    })))
 }
 
 // ── get-logs ────────────────────────────────────────────────────────────────────
@@ -416,36 +373,4 @@ pub(crate) async fn push_skills_to_workspace(
         "updated_skills": r.updated,
         "failed_skills": r.failed_skills,
     })))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::handlers::userapp_files::tests_support::make_state;
-    use file_server::extract::AppJson;
-
-    /// execute-command 响应键 snake（exit_code）+ 命令真实执行语义。
-    #[tokio::test]
-    async fn execute_command_snake_response() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let state = make_state(tmp.path().to_path_buf());
-        tokio::fs::create_dir_all(tmp.path().join("app-exec"))
-            .await
-            .unwrap();
-        let res = execute_command(
-            State(state),
-            AppJson(UserappExecCommandBody {
-                app_id: "app-exec".into(),
-                command: "printf out-xyz".into(),
-            }),
-        )
-        .await
-        .expect("exec ok");
-        assert_eq!(res.0["success"], serde_json::json!(true));
-        assert_eq!(res.0["exit_code"], serde_json::json!(0));
-        assert_eq!(res.0["stdout"].as_str().unwrap(), "out-xyz");
-        // 旧 camel 键不再出现（concat 拼装避免键风格守卫自命中）
-        let legacy_key = ["exit", "Code"].concat();
-        assert!(res.0.get(&legacy_key).is_none());
-    }
 }

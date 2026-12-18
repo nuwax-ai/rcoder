@@ -105,6 +105,7 @@ async fn purge(
             collaborators: Vec::new(),
             directories: None,
         }),
+        resume: None,
     };
     for stage in [
         UserAppDeletionStage::Captured,

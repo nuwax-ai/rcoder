@@ -135,6 +135,11 @@ pub(super) fn verify_existing_builder_views(app_id: &str, spec: &PodSpec) -> Res
 
 /// Ordinary platform configuration is not ownership. Keep the already bound
 /// compute usable while checking the fixed storage and execution-domain views.
+///
+/// 只比数据视图：工作区卷、它的挂载、执行域、Pod 身份。`rcoder-platform-binding` 是平台
+/// 自己的只读管理注入，不算在内（与上面 [`verify_existing_builder_views`] 同一个口径）：
+/// 它是后来才加进配方的，在它之前建的 builder 模板里没有；算进来，那些 builder 一重启
+/// 就报"存储绑定变了"并停在排空阶段，而重启恰恰是替它们补上这个卷的时候。
 pub(crate) fn verify_bound_builder_storage(desired: &PodSpec, actual: &PodSpec) -> Result<()> {
     let project = |spec: &PodSpec| -> Result<PodSpec> {
         let agent = spec
@@ -151,9 +156,7 @@ pub(crate) fn verify_bound_builder_storage(desired: &PodSpec, actual: &PodSpec) 
                 .volume_mounts
                 .iter()
                 .flatten()
-                .filter(|mount| {
-                    mount.name == "workspace" || mount.name == "rcoder-platform-binding"
-                })
+                .filter(|mount| mount.name == "workspace")
                 .cloned()
                 .collect(),
         );
@@ -175,9 +178,7 @@ pub(crate) fn verify_bound_builder_storage(desired: &PodSpec, actual: &PodSpec) 
                 spec.volumes
                     .iter()
                     .flatten()
-                    .filter(|volume| {
-                        volume.name == "workspace" || volume.name == "rcoder-platform-binding"
-                    })
+                    .filter(|volume| volume.name == "workspace")
                     .cloned()
                     .collect(),
             ),

@@ -123,9 +123,11 @@ impl AppService {
     }
 
     /// 日志转发基址。dev 只读定位已有 file-server，业务与 owner 未运行也可查。
-    /// prod=唤醒后运行实例 IP
-    /// （读日志是使用语义，闲置回收的 stopped 容器自动拉起——与文件族
-    /// `app_files_base` prod 分支同款 wake）；dev=从
+    /// prod：容器在跑（有实例 IP——未就绪/启动中/已失败都算）直接定位并刷新最近
+    /// 访问时间，不再走唤醒；只有已停止或尚未拿到 IP 才唤醒（读日志是使用语义，
+    /// 闲置回收的 stopped 容器自动拉起）。未就绪的容器先等 app-cli 管理端口监听；
+    /// 唤醒没等到就绪而容器已经在时照常提供入口——两步见
+    /// [`Self::prod_direct_entry`] 与 [`Self::wake_prod_entry`]。dev=从
     /// `UserappDevLocator.dev_logs_file_server_addr`，不唤醒或创建开发容器。
     #[instrument(skip(self))]
     pub async fn log_api_base(
@@ -135,35 +137,15 @@ impl AppService {
     ) -> AppResult<String> {
         validate_app_id(app_id)?;
         if app_stage == shared_types::UserappStage::Prod {
-            // 权威存在性检查前移：不存在的 app 直接 ERR_APP_NOT_FOUND。唤醒
-            // 协调器现在会校验权威身份，对无记录 app 返回 Failed（runtime
-            // 缺失），若先唤醒会把"应用不存在"吞成可重试的唤醒失败。
-            self.get_app(app_id).await?;
-            use shared_types::AppWakeControl;
-            match self.activity.ensure_running(app_id).await {
-                shared_types::WakeOutcome::Ready | shared_types::WakeOutcome::AlreadyRunning => {}
-                shared_types::WakeOutcome::Timeout(detail) => {
-                    return Err(AppOperationError::Diagnostic(detail));
-                }
-                shared_types::WakeOutcome::Blocked { message, blocker } => {
-                    return Err(AppOperationError::ConflictBlocked { message, blocker });
-                }
-                shared_types::WakeOutcome::Failed(detail) => {
-                    return Err(AppOperationError::Diagnostic(detail));
-                }
+            let port = shared_types::APP_CLI_ADMIN_PORT;
+            if let Some(base) = self.prod_direct_entry(app_id, port).await? {
+                self.activity.seed_accessed(app_id);
+                return Ok(base);
             }
-            let runtime = self.get_app(app_id).await?;
-            let ip = runtime
-                .health
-                .instance
-                .map(|instance| instance.ip)
-                .filter(|ip| !ip.is_empty())
-                .ok_or_else(|| {
-                    AppOperationError::InvalidState(format!(
-                        "app {app_id} has no ready runtime IP for log access"
-                    ))
-                })?;
-            return Ok(format!("http://{ip}:{}", shared_types::APP_CLI_ADMIN_PORT));
+            return match self.wake_prod_entry(app_id, port, "log access").await? {
+                ProdEntryWake::Running(base) => Ok(base),
+                ProdEntryWake::Setback(setback) => Err(AppOperationError::entry_setback(setback)),
+            };
         }
         let locator = self
             .dev_locator

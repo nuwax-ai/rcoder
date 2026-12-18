@@ -19,6 +19,7 @@ mod docs;
 pub mod error_page_admin;
 mod health_handler;
 mod internal_handler;
+pub mod migration_api;
 mod permission_handler;
 pub mod pod_handler;
 pub mod proxy_api;

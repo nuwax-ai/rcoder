@@ -1,6 +1,6 @@
 # app-cli 使用指南
 
-app-cli 是 UserApp 的跨平台构建与服务管理器，通过当前工作区的 manifest、Pingap 和管理 API 编排服务。它是[独立 Cargo 项目](../../crates/app-cli/Cargo.toml)，通过 npm 包 `@nuwax-ai/app-cli` 分发。
+app-cli 是 UserApp 的跨平台构建与服务管理器，通过当前工作区的 manifest、Pingap 和管理 API 编排服务。它是[根 workspace 成员](../../crates/app-cli/Cargo.toml)，通过 npm 包 `@nuwax-ai/app-cli` 分发。
 
 ## 安装与前置
 

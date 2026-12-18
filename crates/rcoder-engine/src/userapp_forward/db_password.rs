@@ -119,7 +119,7 @@ fn classify_lease_error(error: &container_runtime_api::ContainerRuntimeError) ->
 }
 
 /// Cancellation of a read does not authorize cancelling a store transaction.
-async fn read_before<T>(
+pub(super) async fn read_before<T>(
     deadline: Instant,
     read: impl Future<Output = Result<T, UserAppStoreError>>,
 ) -> Result<T, AppError> {

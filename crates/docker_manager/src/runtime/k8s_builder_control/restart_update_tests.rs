@@ -16,6 +16,219 @@ async fn captured(
         .expect("captured builder")
 }
 
+/// 把现场的 StatefulSet 模板和 Pod 改回平台绑定卷进入 builder 配方之前的样子
+/// （2026-10-15 之前建的 builder）：没有这个卷，agent 容器也没有它的挂载。其余不变。
+fn without_platform_binding(state: &std::sync::Arc<std::sync::Mutex<resume_tests::ApiState>>) {
+    fn remove(spec: &mut serde_json::Value) {
+        const VOLUME: &str = "rcoder-platform-binding";
+        spec["volumes"]
+            .as_array_mut()
+            .expect("volumes")
+            .retain(|volume| volume["name"] != VOLUME);
+        spec["containers"][0]["volumeMounts"]
+            .as_array_mut()
+            .expect("volumeMounts")
+            .retain(|mount| mount["name"] != VOLUME);
+    }
+    let mut state = state.lock().expect("state");
+    remove(&mut state.sts["spec"]["template"]["spec"]);
+    remove(&mut state.pod["spec"]);
+}
+
+fn platform_binding_present(spec: &serde_json::Value) -> (bool, bool) {
+    let volume = spec["volumes"].as_array().is_some_and(|volumes| {
+        volumes
+            .iter()
+            .any(|volume| volume["name"] == "rcoder-platform-binding")
+    });
+    let mount = spec["containers"][0]["volumeMounts"]
+        .as_array()
+        .is_some_and(|mounts| {
+            mounts
+                .iter()
+                .any(|mount| mount["name"] == "rcoder-platform-binding")
+        });
+    (volume, mount)
+}
+
+/// 平台绑定卷是平台自己的只读管理注入，不是 builder 的数据视图。重启前核对的是数据视图
+/// （工作区卷、它的挂载、执行域）；这个卷是后来才加进配方的，在它之前建的 builder 模板里
+/// 没有。把它算进去的话，那些 builder 一重启就报"存储绑定变了"，而且恢复扫描会一直
+/// 重试同一个失败（.19 上 app 93 就是这么卡住的）。
+#[tokio::test]
+async fn restart_adds_the_platform_binding_to_a_builder_created_before_it_existed() {
+    let (runtime, params, state, server) = resume_tests::fixture(None).await;
+    without_platform_binding(&state);
+    state.lock().expect("state").allow_writes = true;
+    let original_pvc = {
+        let state = state.lock().expect("state");
+        assert_eq!(
+            platform_binding_present(&state.sts["spec"]["template"]["spec"]),
+            (false, false),
+            "the fixture must look like a builder created before the volume existed"
+        );
+        assert_eq!(platform_binding_present(&state.pod["spec"]), (false, false));
+        state.sts["spec"]["template"]["spec"]["volumes"][0]["persistentVolumeClaim"]["claimName"]
+            .clone()
+    };
+
+    let mut source = captured(&runtime, &params).await;
+    source.restart_image = Some("paired-runtime:new".into());
+    let template = runtime
+        .archive_builder_restart(&source)
+        .await
+        .expect("a builder without the platform-binding volume stays restartable")
+        .expect("K8s archive");
+    assert!(
+        runtime
+            .apply_builder_control(&source, false)
+            .await
+            .expect("actual stop")
+            .is_none()
+    );
+    let mut stopped = captured(&runtime, &params).await;
+    stopped.restart_image = source.restart_image.clone();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.start_builder_control_with_restart(&stopped, &template),
+    )
+    .await
+    .expect("start budget")
+    .expect("restarted")
+    .expect("ready");
+
+    {
+        let state = state.lock().expect("state");
+        let written = state
+            .puts
+            .iter()
+            .chain(state.patches.iter())
+            .find(|object| {
+                object["kind"] == "StatefulSet" || object["metadata"]["name"].is_string()
+            })
+            .cloned()
+            .expect("the replacement StatefulSet write");
+        let spec = &written["spec"]["template"]["spec"];
+        assert_eq!(
+            platform_binding_present(spec),
+            (true, true),
+            "the replacement is built from the current recipe and carries the platform binding"
+        );
+        assert_eq!(
+            spec["volumes"]
+                .as_array()
+                .expect("volumes")
+                .iter()
+                .find(|volume| volume["name"] == "workspace")
+                .map(|volume| volume["persistentVolumeClaim"]["claimName"].clone()),
+            Some(original_pvc),
+            "the workspace keeps its PVC"
+        );
+    }
+    server.abort();
+}
+
+/// 对现场 StatefulSet 模板做的一处改动
+type TemplateChange = fn(&mut serde_json::Value);
+
+/// 比对只放行"缺平台绑定卷"这一种差别。数据视图真变了——工作区卷被改成只读、挂载视图
+/// 变了、执行域指向别的卷、Pod 身份不再取自 Pod 的 UID——重启仍然要拒绝在同一个检查上：
+/// 前三样会把 builder 的数据指到别处，最后一样会让容器认错自己属于哪个 Pod。
+#[tokio::test]
+async fn restart_still_refuses_a_builder_whose_data_view_changed() {
+    const DOMAIN: &str = runtime_supervisor::domain::DOMAIN_ENV;
+    let changes: [(&str, TemplateChange); 4] = [
+        ("workspace volume made read-only", |spec| {
+            let volumes = spec["volumes"].as_array_mut().expect("volumes");
+            let workspace = volumes
+                .iter_mut()
+                .find(|volume| volume["name"] == "workspace")
+                .expect("workspace volume");
+            workspace["persistentVolumeClaim"]["readOnly"] = true.into();
+        }),
+        ("pod identity source", |spec| {
+            let env = spec["containers"][0]["env"].as_array_mut().expect("env");
+            let uid = env
+                .iter_mut()
+                .find(|entry| entry["name"] == "RCODER_PHYSICAL_POD_UID")
+                .expect("pod uid env");
+            *uid =
+                serde_json::json!({"name": "RCODER_PHYSICAL_POD_UID", "value": "some-other-pod"});
+        }),
+        ("workspace mount view", |spec| {
+            let mounts = spec["containers"][0]["volumeMounts"]
+                .as_array_mut()
+                .expect("volumeMounts");
+            let home = mounts
+                .iter_mut()
+                .find(|mount| {
+                    mount["mountPath"] == shared_types::paths::userapp_dev_workspace("app")
+                })
+                .expect("home mount");
+            home["subPath"] = "another-app".into();
+        }),
+        ("execution domain", |spec| {
+            let domain = spec["containers"][0]["env"]
+                .as_array_mut()
+                .expect("env")
+                .iter_mut()
+                .find(|entry| entry["name"] == DOMAIN)
+                .expect("domain");
+            let mut value: serde_json::Value =
+                serde_json::from_str(domain["value"].as_str().expect("domain value"))
+                    .expect("json");
+            value["volume"] = "pvc:someone-elses-workspace:deadbeef".into();
+            domain["value"] = value.to_string().into();
+        }),
+    ];
+    for (what, change) in changes {
+        let (runtime, params, state, server) = resume_tests::fixture(None).await;
+        state.lock().expect("state").allow_writes = true;
+        {
+            let mut state = state.lock().expect("state");
+            change(&mut state.sts["spec"]["template"]["spec"]);
+        }
+        let mut source = captured(&runtime, &params).await;
+        source.restart_image = Some("paired-runtime:new".into());
+        let outcome = runtime.archive_builder_restart(&source).await;
+        let refusal = outcome
+            .err()
+            .unwrap_or_else(|| panic!("a changed {what} must block the restart"));
+        assert_eq!(
+            refusal.to_string(),
+            "Concurrent resource update: Bound builder workspace or execution-domain binding changed",
+            "{what}: {refusal:?}"
+        );
+        server.abort();
+    }
+}
+
+/// 工作区换了 PVC：在更早的发现阶段就被拦下，走不到这个比对。同样必须拒绝。
+#[tokio::test]
+async fn restart_refuses_a_builder_whose_workspace_pvc_was_replaced() {
+    let (runtime, params, state, server) = resume_tests::fixture(None).await;
+    state.lock().expect("state").allow_writes = true;
+    {
+        let mut state = state.lock().expect("state");
+        let volumes = state.sts["spec"]["template"]["spec"]["volumes"]
+            .as_array_mut()
+            .expect("volumes");
+        let workspace = volumes
+            .iter_mut()
+            .find(|volume| volume["name"] == "workspace")
+            .expect("workspace volume");
+        workspace["persistentVolumeClaim"]["claimName"] = "another-pvc".into();
+    }
+    let mut source = captured(&runtime, &params).await;
+    source.restart_image = Some("paired-runtime:new".into());
+    let outcome = runtime.archive_builder_restart(&source).await;
+    assert!(
+        outcome.is_err(),
+        "a replaced workspace PVC must block the restart: {outcome:?}"
+    );
+    server.abort();
+}
+
 #[tokio::test]
 async fn explicit_restart_applies_frozen_template_once_and_retains_token_pvc_and_user_resources() {
     for lose_response in [false, true] {
@@ -248,7 +461,10 @@ async fn non_rollout_restart_freezes_existing_configuration() {
     );
     let state = state.lock().expect("state");
     let candidate = &state.puts[0]["spec"]["template"]["spec"];
-    assert_eq!(candidate["containers"][0]["image"], "old-release:1");
+    assert_eq!(
+        candidate["containers"][0]["image"],
+        "paired-runtime:old-release"
+    );
     assert_eq!(candidate["serviceAccountName"], "test");
     assert_eq!(
         candidate["containers"][0]["resources"], legacy_resources,
@@ -609,5 +825,84 @@ async fn restart_applies_frozen_archive_resources_without_policy_catch_up() {
         "the frozen archive value wins; a later policy never rewrites it"
     );
     assert_eq!(resources["limits"]["memory"], "6Gi");
+    server.abort();
+}
+
+/// 外部仓库镜像的冷启动唤醒：归属守卫跳过滚动，保留模板原样扩容（spec
+/// sandbox-image-version-drift R1——仅平台管理镜像才对齐）。
+#[tokio::test]
+async fn foreign_agent_image_cold_wake_keeps_template_without_rolling() {
+    let (runtime, params, state, server) = resume_tests::fixture(None).await;
+    state.lock().expect("state").allow_writes = true;
+    state.lock().expect("state").sts["spec"]["template"]["spec"]["containers"][0]["image"] =
+        "custom.example/someone/agent:1".into();
+    {
+        let mut state = state.lock().expect("state");
+        state.sts["spec"]["replicas"] = 0.into();
+        state.sts["metadata"]["resourceVersion"] = "9".into();
+        state.pod = serde_json::Value::Null;
+    }
+    let mut target = captured(&runtime, &params).await;
+    target.restart_image = Some("paired-runtime:new".into());
+    let started = runtime
+        .start_builder_compute(&target)
+        .await
+        .expect("foreign cold wake")
+        .expect("ready");
+    assert_eq!(started.container_id, "pod-updated");
+    let state = state.lock().expect("state");
+    assert_eq!(
+        state.sts["spec"]["template"]["spec"]["containers"][0]["image"],
+        "custom.example/someone/agent:1",
+        "foreign template image must be retained on cold wake"
+    );
+    assert_eq!(state.sts["spec"]["replicas"], 1);
+    assert!(
+        !state
+            .patches
+            .iter()
+            .any(|patch| patch["spec"]["template"]["spec"]["containers"][0]
+                .get("image")
+                .is_some()),
+        "no write may roll the foreign image"
+    );
+    server.abort();
+}
+
+/// 外部仓库镜像的重启归档：平台配方不应用，候选保留原镜像与配置。
+#[tokio::test]
+async fn foreign_agent_image_restart_archive_keeps_original_configuration() {
+    let (runtime, params, state, server) = resume_tests::fixture(None).await;
+    state.lock().expect("state").allow_writes = true;
+    state.lock().expect("state").sts["spec"]["template"]["spec"]["containers"][0]["image"] =
+        "custom.example/someone/agent:1".into();
+    let mut source = captured(&runtime, &params).await;
+    source.restart_image = Some("paired-runtime:new".into());
+    let template = runtime
+        .archive_builder_restart(&source)
+        .await
+        .expect("archive")
+        .expect("template");
+    assert!(
+        runtime
+            .apply_builder_control(&source, false)
+            .await
+            .expect("stop")
+            .is_none()
+    );
+    let mut stopped = captured(&runtime, &params).await;
+    stopped.restart_image = source.restart_image.clone();
+    let restarted = runtime
+        .start_builder_control_with_restart(&stopped, &template)
+        .await
+        .expect("foreign archive restart")
+        .expect("ready");
+    assert_eq!(restarted.container_id, "pod-updated");
+    let state = state.lock().expect("state");
+    let candidate = &state.puts[0]["spec"]["template"]["spec"];
+    assert_eq!(
+        candidate["containers"][0]["image"], "custom.example/someone/agent:1",
+        "foreign original image must survive the restart archive"
+    );
     server.abort();
 }

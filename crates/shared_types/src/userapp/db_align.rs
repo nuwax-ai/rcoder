@@ -6,14 +6,13 @@
 //! 验证（TCP scram）→ 不一致则重置（本地 trust ALTER USER）。
 //!
 //! 流程单头在 [`align_pg_credentials`]，执行通道（容器 exec / 容器内 file-server
-//! execute-command）由宿主以 [`PgCommandRunner`] 注入。
+//! 的类型化 PG 命令接口）由宿主以 [`PgCommandRunner`] 注入。
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::pg_utils::{
-    pg_alter_password_cmd, pg_role_exists_cmd, pg_verify_credentials_cmd, validate_pg_identifier,
-};
+use crate::PgCommand;
+use crate::pg_utils::validate_pg_identifier;
 
 /// start 部署链 PG 凭据对齐请求体（`pg.username`/`pg.password` 装配而来，
 /// app_manager 函数级消费；原独立 HTTP 入口 align-credentials 已下线）。
@@ -241,16 +240,27 @@ pub fn single_statement_write_evidence(exit_code: i64) -> PgCommandEvidence {
     }
 }
 
-/// 容器内 shell 命令执行通道（宿主注入）：
-/// - prod：app_manager 经 runtime exec（Userapp 运行容器）
-/// - dev：rcoder 经开发容器内 file-server `execute-command`（HTTP）
+/// 容器内 PostgreSQL 命令执行通道（宿主注入）：
+/// - dev（开发容器）与 prod（运行容器）默认都经容器内 file-server 的类型化 PG 命令接口
+///   （HTTP，只收 [`PgCommand`]，容器侧不经 shell；见 [`crate::PgHttpChannel`]）——该通道
+///   对 shell 字符串 Fail Fast；
+/// - 仍走平台 exec（`sh -c`）的只有身份绑定的恢复/回执流程等例外（不是本轮部署链 PG 操作）。
 #[async_trait]
 pub trait PgCommandRunner: Send + Sync {
+    /// 平台 exec 通道的 shell 命令（`sh -c`）。只有受信 exec 传输（docker/kube exec）
+    /// 的实现才真正执行；容器 HTTP 通道的实现必须拒绝（未派发）。
     async fn run(
         &self,
         command: &str,
         mode: PgCommandMode,
     ) -> Result<CommandOutcome, PgCommandError>;
+
+    /// 类型化 PostgreSQL 命令。默认实现渲染为 shell（[`crate::pg_command::PgCommand::shell`]，
+    /// 与历史字符串逐字节一致）后经 [`Self::run`] 派发——平台 exec 实现与测试替身零改动；
+    /// 容器 HTTP 通道覆写为类型化 JSON。读写模式取命令自带的 [`PgCommand::mode`]。
+    async fn run_pg(&self, command: &PgCommand) -> Result<CommandOutcome, PgCommandError> {
+        self.run(&command.shell(), command.mode()).await
+    }
 }
 
 /// 凭据对齐流程错误（类型化——调用方按 variant 映射 HTTP 错误码，
@@ -331,10 +341,10 @@ async fn align_pg_credentials_inner(
 
     // 1. 验证（TCP scram）：exit 0 = 一致，直接返回
     let verify = runner
-        .run(
-            &pg_verify_credentials_cmd(username, password),
-            PgCommandMode::ReadOnly,
-        )
+        .run_pg(&PgCommand::VerifyCredentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        })
         .await
         .map_err(|error| AlignError::Command {
             diagnostic: error.diagnostic,
@@ -353,26 +363,31 @@ async fn align_pg_credentials_inner(
         });
     }
 
-    // 2. 不一致 → 角色存在检查（区分"密码不同"与"账号不存在"，后者明确报错）
-    let exists = runner
-        .run(
-            &match admin {
-                Some(admin) => admin
-                    .role_exists_command(username)
-                    .map_err(AlignError::InvalidInput)?,
-                None => pg_role_exists_cmd(username),
-            },
-            PgCommandMode::ReadOnly,
-        )
-        .await
-        .map_err(|e| AlignError::Command {
-            diagnostic: e.diagnostic,
-            code: e.code,
-            cause_code: e.cause_code,
-            stage: "role-exists check",
-            mutation: CredentialMutationEvidence::NotAttempted,
-            detail: crate::sanitize_error_text(&e.detail),
-        })?;
+    // 2. 不一致 → 角色存在检查（区分"密码不同"与"账号不存在"，后者明确报错）。
+    // 管理通道（身份绑定流程）仍用其管理命令串；普通通道走类型化命令。
+    let exists = match admin {
+        Some(admin) => {
+            let command = admin
+                .role_exists_command(username)
+                .map_err(AlignError::InvalidInput)?;
+            runner.run(&command, PgCommandMode::ReadOnly).await
+        }
+        None => {
+            runner
+                .run_pg(&PgCommand::RoleExists {
+                    username: username.to_owned(),
+                })
+                .await
+        }
+    }
+    .map_err(|e| AlignError::Command {
+        diagnostic: e.diagnostic,
+        code: e.code,
+        cause_code: e.cause_code,
+        stage: "role-exists check",
+        mutation: CredentialMutationEvidence::NotAttempted,
+        detail: crate::sanitize_error_text(&e.detail),
+    })?;
     if exists.exit_code != 0 {
         return Err(AlignError::Command {
             diagnostic: None,
@@ -392,27 +407,40 @@ async fn align_pg_credentials_inner(
 
     // Versioned execution can provision a missing role through its captured
     // administrator. The legacy entry point deliberately keeps reset-only semantics.
-    let mutation_command = match admin {
-        Some(admin) if missing => admin.create_role_command(username, password),
-        Some(admin) => admin.alter_password_command(username, password),
-        None => Ok(pg_alter_password_cmd(username, password)),
+    let alter = match admin {
+        Some(admin) if missing => {
+            let command = admin
+                .create_role_command(username, password)
+                .map_err(AlignError::InvalidInput)?;
+            runner.run(&command, PgCommandMode::Write).await
+        }
+        Some(admin) => {
+            let command = admin
+                .alter_password_command(username, password)
+                .map_err(AlignError::InvalidInput)?;
+            runner.run(&command, PgCommandMode::Write).await
+        }
+        None => {
+            runner
+                .run_pg(&PgCommand::AlterPassword {
+                    username: username.to_owned(),
+                    password: password.to_owned(),
+                })
+                .await
+        }
     }
-    .map_err(AlignError::InvalidInput)?;
-    let alter = runner
-        .run(&mutation_command, PgCommandMode::Write)
-        .await
-        .map_err(|error| AlignError::Command {
-            diagnostic: error.diagnostic,
-            code: error.code,
-            cause_code: error.cause_code,
-            stage: "apply credentials",
-            mutation: if error.evidence == PgCommandEvidence::OutcomeUnknown {
-                CredentialMutationEvidence::Unknown
-            } else {
-                CredentialMutationEvidence::NotAttempted
-            },
-            detail: "Credential write completion was not confirmed".into(),
-        })?;
+    .map_err(|error| AlignError::Command {
+        diagnostic: error.diagnostic,
+        code: error.code,
+        cause_code: error.cause_code,
+        stage: "apply credentials",
+        mutation: if error.evidence == PgCommandEvidence::OutcomeUnknown {
+            CredentialMutationEvidence::Unknown
+        } else {
+            CredentialMutationEvidence::NotAttempted
+        },
+        detail: "Credential write completion was not confirmed".into(),
+    })?;
     if alter.exit_code != 0 {
         return Err(AlignError::Command {
             diagnostic: None,
@@ -432,10 +460,10 @@ async fn align_pg_credentials_inner(
 
     // 4. 复验（scram 确认生效）
     let reverify = runner
-        .run(
-            &pg_verify_credentials_cmd(username, password),
-            PgCommandMode::ReadOnly,
-        )
+        .run_pg(&PgCommand::VerifyCredentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        })
         .await
         .map_err(|error| AlignError::Command {
             diagnostic: error.diagnostic,

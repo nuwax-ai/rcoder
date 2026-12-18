@@ -106,14 +106,22 @@ pub struct LogCleanupConfig {
     /// 日志保留天数，默认10天
     #[serde(default = "default_log_retention_days")]
     pub log_retention_days: u64,
+    /// 日志清理的周期（秒），默认 86400 秒（1 天）。日志清理任务每隔一个清扫间隔检查一次是否
+    /// 到期；设为 0 表示每次检查都运行。
+    #[serde(default = "default_log_cleanup_interval_seconds")]
+    pub cleanup_interval_seconds: u64,
 }
 
 fn default_log_dir() -> String {
-    "/app/logs/container".to_string()
+    shared_types::paths::CONTAINER_LOG_ROOT.to_string()
 }
 
 fn default_log_retention_days() -> u64 {
     10
+}
+
+fn default_log_cleanup_interval_seconds() -> u64 {
+    24 * 60 * 60
 }
 
 impl Default for LogCleanupConfig {
@@ -121,6 +129,7 @@ impl Default for LogCleanupConfig {
         Self {
             log_dir: default_log_dir(),
             log_retention_days: default_log_retention_days(),
+            cleanup_interval_seconds: default_log_cleanup_interval_seconds(),
         }
     }
 }
@@ -217,6 +226,54 @@ impl Default for CleanupConfigSettings {
 ///
 /// 默认 `enabled=true`：免费用户 app 闲置超阈值自动 scale0 回收；付费 app 经
 /// `CreateAppRequest.recycle_enabled=false`（注解 `rcoder.io/recycle-enabled=false`）opt-out 永不回收。
+/// UserApp 镜像漂移治理（spec sandbox-image-version-drift）：R3 只读对账
+/// 台账与 R4 观察兜底（K8s 专有；Docker 豁免 watch，仅台账）。全部只读或
+/// 有界收敛，不影响运行中工作负载。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserAppImageDriftConfig {
+    /// 只读漂移台账扫描（默认 true；纯日志，无副作用）
+    #[serde(default = "default_true")]
+    pub inventory_enabled: bool,
+    /// 台账扫描间隔（秒），默认 3600
+    #[serde(default = "default_drift_inventory_interval_seconds")]
+    pub inventory_interval_seconds: u64,
+    /// 拉取失败观察兜底（默认 true；仅平台仓库内旧模板 + 持续拉取失败才
+    /// 有界对齐一次）
+    #[serde(default = "default_true")]
+    pub watch_enabled: bool,
+    /// 拉取失败持续判定窗口（秒），默认 120
+    #[serde(default = "default_drift_pull_failure_window_seconds")]
+    pub pull_failure_window_seconds: u64,
+    /// 同一 app 收敛尝试冷却（秒），默认 3600
+    #[serde(default = "default_drift_recovery_cooldown_seconds")]
+    pub recovery_cooldown_seconds: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_drift_inventory_interval_seconds() -> u64 {
+    3600
+}
+fn default_drift_pull_failure_window_seconds() -> u64 {
+    120
+}
+fn default_drift_recovery_cooldown_seconds() -> u64 {
+    3600
+}
+
+impl Default for UserAppImageDriftConfig {
+    fn default() -> Self {
+        Self {
+            inventory_enabled: true,
+            inventory_interval_seconds: default_drift_inventory_interval_seconds(),
+            watch_enabled: true,
+            pull_failure_window_seconds: default_drift_pull_failure_window_seconds(),
+            recovery_cooldown_seconds: default_drift_recovery_cooldown_seconds(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserAppRecycleConfig {
     /// 是否启用定时闲置回收（默认 true；不关闭显式启动或流量唤醒）
@@ -238,6 +295,15 @@ pub struct UserAppRecycleConfig {
     /// 新建 app 最小保护期（秒），默认 300；龄期小于此值不回收
     #[serde(default = "default_userapp_protection_seconds")]
     pub protection_seconds: u64,
+    /// 从未访问工作负载的弃置龄期（秒），默认 86400（24h）：健康运行但
+    /// 无任何访问记录超过该龄期即回收（app-184 反例；龄期不替代近期闲置
+    /// 证据，仅闭合从未访问的永久 grace）
+    #[serde(default = "default_userapp_never_accessed_timeout_seconds")]
+    pub never_accessed_timeout_seconds: u64,
+}
+
+fn default_userapp_never_accessed_timeout_seconds() -> u64 {
+    86400
 }
 
 fn default_userapp_recycle_enabled() -> bool {
@@ -299,6 +365,7 @@ impl Default for UserAppRecycleConfig {
             wake_timeout_seconds: default_userapp_wake_timeout_seconds(),
             dev_entry_wait_timeout_seconds: default_userapp_dev_entry_wait_timeout_seconds(),
             protection_seconds: default_userapp_protection_seconds(),
+            never_accessed_timeout_seconds: default_userapp_never_accessed_timeout_seconds(),
         }
     }
 }
@@ -594,5 +661,425 @@ impl DockerConfig {
             self.cache_network_ttl_seconds.unwrap_or(15),
             self.cache_max_capacity.unwrap_or(10000)
         )
+    }
+}
+
+// ============================================================
+// OpenSandbox 兼容沙箱（v1：冷启动；启用需 kubernetes + pg）
+// ============================================================
+
+/// 配置里的密钥对环境变量的引用前缀：`env:NAME` 取环境变量 `NAME` 的值。
+const SECRET_ENV_PREFIX: &str = "env:";
+
+/// 配置里的密钥：照常从配置读入、可以当 `&str` 用，但序列化时被字段上的
+/// `skip_serializing` 省略，`Debug` 输出里也不出现明文。配置对象会整份落盘或进日志。
+///
+/// 值可以写成对环境变量的引用 `env:NAME`：Helm chart 把明文放在 Secret 里、经环境变量注入，
+/// 配置文件（ConfigMap）里只留变量名。引用在加载配置时换成变量的值，见
+/// [`OpensandboxSandboxConfig::resolve_secrets`]——所以启用了这一段的配置，只能在带齐这些环境变量的
+/// 环境里加载（容器内）；在别处拿同一份配置跑管理子命令，会因缺变量被拒。
+#[derive(Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(transparent)]
+pub struct ConfigSecret(String);
+
+impl ConfigSecret {
+    /// 显式取出明文：只在真正要用它的地方调用，免得 `{:?}` 悄悄带出去。
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// 这一段写的是不是对环境变量的引用；是的话取出变量名。
+    fn env_reference(&self) -> Option<&str> {
+        self.0.strip_prefix(SECRET_ENV_PREFIX)
+    }
+
+    /// 把 `env:NAME` 换成 `lookup(NAME)`。不是引用的原样保留（空串也保留，留不留给后面的校验去报）。
+    /// 变量没设或设成了空串、值的首尾带空白、引用本身写坏了，都返回原因。原因里只带变量名：
+    /// 写错了的可能是把明文密钥写在了 `env:` 后面，原文不能回显。
+    fn resolve_env(&mut self, lookup: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+        let Some(name) = self.env_reference() else {
+            return Ok(());
+        };
+        if name.is_empty() {
+            return Err("\"env:\" is followed by no variable name; expected env:NAME".to_string());
+        }
+        if let Some(position) = name
+            .bytes()
+            .position(|byte| !(byte.is_ascii_alphanumeric() || byte == b'_'))
+        {
+            return Err(format!(
+                "the variable name after \"env:\" has a character that is not an ASCII letter, \
+                 digit or underscore at byte {}; expected env:NAME",
+                position + 1
+            ));
+        }
+        match lookup(name).filter(|value| !value.is_empty()) {
+            // API key 是按原值算哈希的：首尾多一个换行，启动照常成功，调用方却全部 401
+            Some(value) if value.trim() != value => Err(format!(
+                "environment variable {name} starts or ends with whitespace"
+            )),
+            Some(value) => {
+                self.0 = value;
+                Ok(())
+            }
+            None => Err(format!("environment variable {name} is not set or empty")),
+        }
+    }
+}
+
+impl std::fmt::Debug for ConfigSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_empty() {
+            "ConfigSecret(<empty>)"
+        } else {
+            "ConfigSecret(<set>)"
+        })
+    }
+}
+
+impl std::ops::Deref for ConfigSecret {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for ConfigSecret {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for ConfigSecret {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+/// 代理凭据的签名密钥。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OpensandboxCredentialKeySeed {
+    /// 密钥标识，进凭据串。只能用字母、数字、下划线、横线：凭据串用点分段。
+    pub key_id: String,
+    /// 任意长度的随机串（至少 32 字节）。只用于签名与校验，不出现在日志或响应里。
+    #[serde(default, skip_serializing)]
+    pub secret: ConfigSecret,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OpensandboxApiKeySeed {
+    pub key_id: String,
+    pub tenant_id: String,
+    /// 明文 key（仅用于计算哈希入库；库中只存 sha256）。
+    #[serde(default, skip_serializing)]
+    pub secret: ConfigSecret,
+}
+
+/// 镜像模板（配置驱动）。create 请求的 `image.uri` 就是在这里登记的 `template_id`。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct OpensandboxTemplateSeed {
+    pub template_id: String,
+    /// 修订号：镜像、digest、规格、上限、runtime_class 任何一项变更都必须 +1。
+    /// 修订行不可变——同号但内容与库里已有的修订不同，rcoder 启动直接失败（而不是沿用旧镜像）。
+    pub revision: i64,
+    pub display_name: Option<String>,
+    pub enabled: bool,
+    /// 完整的镜像引用。
+    pub image: String,
+    pub image_digest: Option<String>,
+    /// None/空 = runc；如 kata-clh-runtime-rs。
+    pub runtime_class: Option<String>,
+    /// execd 在沙箱里监听的端口。
+    pub execd_port: i32,
+    pub default_cpu_millicores: i64,
+    pub default_memory_mib: i64,
+    /// 请求可以要到的上限（Guaranteed：申请多少就占多少）。
+    pub max_cpu_millicores: i64,
+    pub max_memory_mib: i64,
+    /// 存活时长上限（秒），也是实例 hard deadline 的依据。
+    pub ttl_max_seconds: i64,
+    /// 温池里为这个模板保持几个已经就绪的实例（按模板默认规格建，一直占着资源）。
+    /// 0 = 不保温；大于 0 需要 `opensandbox_sandbox.warm_pool.enabled = true`。
+    pub warm_target: u32,
+}
+
+impl Default for OpensandboxTemplateSeed {
+    fn default() -> Self {
+        Self {
+            template_id: String::new(),
+            revision: 1,
+            display_name: None,
+            enabled: true,
+            image: String::new(),
+            image_digest: None,
+            runtime_class: None,
+            execd_port: 44772,
+            default_cpu_millicores: 1000,
+            default_memory_mib: 2048,
+            max_cpu_millicores: 4000,
+            max_memory_mib: 8192,
+            ttl_max_seconds: 3600,
+            warm_target: 0,
+        }
+    }
+}
+
+/// OpenSandbox 的温池。开了之后还要在模板上给 `warm_target` 才会真的保温；
+/// 每个保温实例都按 Guaranteed 占着模板默认规格，用不用都占，所以默认不开。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct OpensandboxWarmPoolConfig {
+    pub enabled: bool,
+    /// 保温实例闲置多久没被认领就回收（秒）。下限 60。
+    pub idle_ttl_seconds: i64,
+    /// 补池器的周期（秒）；认领成功之后它会立刻补一轮，不等下一个周期。
+    pub replenish_interval_seconds: u64,
+    /// 温池实例的 PriorityClass（默认 None = 不设置）。Class 必须存在且 rcoder 有 use 权限；
+    /// 认领后的实例会沿用这个低优先级（Pod 的 priorityClassName 不可变）。
+    pub priority_class_name: Option<String>,
+}
+
+impl Default for OpensandboxWarmPoolConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle_ttl_seconds: 600,
+            replenish_interval_seconds: 10,
+            priority_class_name: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct OpensandboxSandboxConfig {
+    /// 总开关：false 时完全不装配（无监听、无任务、无存储连接）。
+    pub enabled: bool,
+    /// 专用监听端口：lifecycle 与数据面都挂在它上面，不占主服务的端口（默认 8087）。
+    pub listen_port: u16,
+    /// endpoint 里返回的 authority（不带 scheme），指向专用监听的对外地址。
+    /// 不从请求的 Host 推导：那会让凭据绑定到调用方自己声称的地址上。
+    pub endpoint_authority: String,
+    /// create 的总预算（秒）：落库、建 Pod、排队、探测到回包都算在内。
+    pub create_budget_seconds: u64,
+    /// Pod 被调度器判为放不上、持续这么多秒就算失败（不把刚有沙箱退出的瞬时争用打成失败）。
+    pub unschedulable_grace_seconds: u64,
+    /// 独立数据库的名字；连接参数复用主 PG 配置。
+    pub postgres_database: String,
+    pub reaper_interval_seconds: u64,
+    /// 沙箱 Pod 所在 namespace（独立于业务 runner）。
+    pub namespace: String,
+    /// 真实可拨号的沙箱内端口。18080 不算：它只用于 SDK 初始化，由核心单独签发凭据、本地回 400。
+    pub allowed_ports: Vec<i32>,
+    /// execd 访问令牌的加密密钥（64 位 hex = 32 字节 AES-256-GCM key）。缺失且 enabled=true 时启动失败。
+    /// 可以写成 `env:NAME`：值取自环境变量 `NAME`（见 [`OpensandboxSandboxConfig::resolve_secrets`]）。
+    #[serde(skip_serializing)]
+    pub token_key_hex: ConfigSecret,
+    /// 代理凭据的签名密钥：`active_credential_key_id` 那把用来签发，全部都可用来校验（轮换时先加新钥再切）。
+    pub credential_keys: Vec<OpensandboxCredentialKeySeed>,
+    pub active_credential_key_id: String,
+    pub api_keys: Vec<OpensandboxApiKeySeed>,
+    pub templates: Vec<OpensandboxTemplateSeed>,
+    pub warm_pool: OpensandboxWarmPoolConfig,
+}
+
+impl Default for OpensandboxSandboxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_port: 8089,
+            endpoint_authority: String::new(),
+            create_budget_seconds: 25,
+            unschedulable_grace_seconds: 5,
+            postgres_database: "rcoder_opensandbox".to_string(),
+            reaper_interval_seconds: 10,
+            // 沿用集群里已经建好的沙箱命名空间。名字来自早期的 E2B 门面，不改成 opensandbox：
+            // rcoder 对它的授权、它里面的网络策略都是按这个名字建的，改默认值不会让存量部署
+            // 自动跟过去，按默认值新建的沙箱会落进一个没配置的命名空间。
+            namespace: "nuwax-e2b".to_string(),
+            allowed_ports: vec![44772],
+            token_key_hex: ConfigSecret::default(),
+            credential_keys: Vec::new(),
+            active_credential_key_id: String::new(),
+            api_keys: Vec::new(),
+            templates: Vec::new(),
+            warm_pool: OpensandboxWarmPoolConfig::default(),
+        }
+    }
+}
+
+impl OpensandboxSandboxConfig {
+    /// 把三个密钥位置（`token_key_hex`、`credential_keys[].secret`、`api_keys[].secret`）上的
+    /// `env:NAME` 换成 `lookup(NAME)` 的值。直接写明文的不动。
+    ///
+    /// Helm chart 就是这么交付密钥的：config.yml（ConfigMap）里只写变量名，值在 Secret 里、
+    /// 经环境变量注入。引用指不到变量就失败，并点名是哪个字段、哪个变量——不让门面带着
+    /// 空的签名密钥起来，也不在报错里带出任何值。
+    pub fn resolve_secrets(
+        &mut self,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<(), String> {
+        self.token_key_hex
+            .resolve_env(lookup)
+            .map_err(|reason| format!("opensandbox_sandbox.token_key_hex: {reason}"))?;
+        for (index, key) in self.credential_keys.iter_mut().enumerate() {
+            key.secret.resolve_env(lookup).map_err(|reason| {
+                format!("opensandbox_sandbox.credential_keys[{index}]: {reason}")
+            })?;
+        }
+        for (index, key) in self.api_keys.iter_mut().enumerate() {
+            key.secret
+                .resolve_env(lookup)
+                .map_err(|reason| format!("opensandbox_sandbox.api_keys[{index}]: {reason}"))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod log_cleanup_tests {
+    use super::LogCleanupConfig;
+
+    /// 旧配置里没有这一项：按默认 1 天
+    #[test]
+    fn the_log_cleanup_interval_defaults_to_one_day() {
+        let config: LogCleanupConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(config.cleanup_interval_seconds, 24 * 60 * 60);
+        assert_eq!(config.log_retention_days, 10);
+    }
+
+    #[test]
+    fn an_explicit_log_cleanup_interval_is_honoured() {
+        let config: LogCleanupConfig =
+            serde_yaml::from_str("cleanup_interval_seconds: 3600").unwrap();
+        assert_eq!(config.cleanup_interval_seconds, 3600);
+    }
+}
+
+#[cfg(test)]
+mod opensandbox_config_tests {
+    use super::{
+        OpensandboxApiKeySeed, OpensandboxCredentialKeySeed, OpensandboxSandboxConfig,
+        OpensandboxTemplateSeed,
+    };
+
+    /// 存量配置文件里没有这一段：照常解析，按"未启用"处理。
+    /// 这一条拦的是漏写 `#[serde(default)]`——那会让所有存量部署启动即失败。
+    #[test]
+    fn a_config_file_without_the_opensandbox_section_parses_as_disabled() {
+        let config: super::super::AppConfig =
+            serde_yaml::from_str("projects_dir: /tmp/rcoder\nport: 8087\n").unwrap();
+        assert!(!config.opensandbox_sandbox.enabled);
+        assert_eq!(config.opensandbox_sandbox.listen_port, 8089);
+        // 主服务的默认端口不能被它占用
+        assert_ne!(config.opensandbox_sandbox.listen_port, config.port);
+    }
+
+    /// 启用过 E2B 门面的部署，配置文件里可能还留着 `e2b_sandbox` 这一段。门面的代码已经删掉，
+    /// 这一段必须被忽略而不是让解析失败——否则这些部署一升级就起不来。
+    #[test]
+    fn a_retired_e2b_sandbox_section_is_ignored() {
+        let config: super::super::AppConfig = serde_yaml::from_str(
+            "projects_dir: /tmp/rcoder\nport: 8087\ne2b_sandbox:\n  enabled: true\n  templates:\n    - template_id: t1\n      image: registry/envd:v1\n",
+        )
+        .unwrap();
+        assert_eq!(config.port, 8087);
+        assert!(!config.opensandbox_sandbox.enabled, "别的段不受它影响");
+    }
+
+    #[test]
+    fn a_partial_section_takes_the_remaining_values_from_the_defaults() {
+        let config: super::super::AppConfig = serde_yaml::from_str(
+            "projects_dir: /tmp/rcoder\nport: 8087\nopensandbox_sandbox:\n  enabled: true\n  endpoint_authority: rcoder.example:8089\n",
+        )
+        .unwrap();
+        let section = &config.opensandbox_sandbox;
+        assert!(section.enabled);
+        assert_eq!(section.endpoint_authority, "rcoder.example:8089");
+        assert_eq!(
+            (
+                section.listen_port,
+                section.create_budget_seconds,
+                section.unschedulable_grace_seconds,
+                section.reaper_interval_seconds,
+            ),
+            (8089, 25, 5, 10)
+        );
+        assert_eq!(section.postgres_database, "rcoder_opensandbox");
+        // 默认命名空间在集群上真实存在；要改先看默认值处的说明
+        assert_eq!(section.namespace, "nuwax-e2b");
+        assert_eq!(section.allowed_ports, vec![44772]);
+        assert!(section.credential_keys.is_empty());
+        assert!(section.api_keys.is_empty());
+        assert!(section.templates.is_empty());
+        // 温池默认关闭
+        let warm = &section.warm_pool;
+        assert!(!warm.enabled);
+        assert_eq!(
+            (warm.idle_ttl_seconds, warm.replenish_interval_seconds),
+            (600, 10)
+        );
+        assert_eq!(OpensandboxTemplateSeed::default().warm_target, 0);
+    }
+
+    #[test]
+    fn the_warm_pool_section_and_template_targets_parse() {
+        let config: super::super::AppConfig = serde_yaml::from_str(
+            "projects_dir: /tmp/rcoder\nport: 8087\nopensandbox_sandbox:\n  enabled: true\n  endpoint_authority: rcoder.example:8089\n  warm_pool:\n    enabled: true\n    idle_ttl_seconds: 1800\n  templates:\n    - template_id: osb-base\n      image: registry/base:v1\n      warm_target: 2\n",
+        )
+        .unwrap();
+        let section = &config.opensandbox_sandbox;
+        assert!(section.warm_pool.enabled);
+        assert_eq!(section.warm_pool.idle_ttl_seconds, 1800);
+        assert_eq!(section.warm_pool.replenish_interval_seconds, 10);
+        assert_eq!(section.templates[0].warm_target, 2);
+    }
+
+    /// 配置对象会被整份序列化（落盘、进日志）：密钥与明文 key 不能跟着出去。
+    #[test]
+    fn secrets_are_never_serialized_with_the_section() {
+        let section = OpensandboxSandboxConfig {
+            token_key_hex: "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+                .into(),
+            credential_keys: vec![OpensandboxCredentialKeySeed {
+                key_id: "k1".to_string(),
+                secret: "signing-secret-value".into(),
+            }],
+            api_keys: vec![OpensandboxApiKeySeed {
+                key_id: "key-1".to_string(),
+                tenant_id: "tenant-a".to_string(),
+                secret: "plain-api-key-value".into(),
+            }],
+            ..Default::default()
+        };
+        let text = serde_yaml::to_string(&section).unwrap();
+        let debug = format!("{section:?}");
+        for secret in [
+            "aabbccddeeff",
+            "signing-secret-value",
+            "plain-api-key-value",
+        ] {
+            assert!(!text.contains(secret), "{secret} 泄露进了序列化结果");
+            assert!(!debug.contains(secret), "{secret} 泄露进了 Debug 输出");
+        }
+        assert!(text.contains("key_id: k1"), "非密字段照常输出");
+        assert!(text.contains("tenant_id: tenant-a"));
+
+        // 从配置读入后照常可用
+        let parsed: OpensandboxSandboxConfig = serde_yaml::from_str(
+            "token_key_hex: aabb\ncredential_keys:\n  - key_id: k1\n    secret: signing-secret-value\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.token_key_hex.expose(), "aabb");
+        assert_eq!(
+            parsed.credential_keys[0].secret.expose(),
+            "signing-secret-value"
+        );
     }
 }

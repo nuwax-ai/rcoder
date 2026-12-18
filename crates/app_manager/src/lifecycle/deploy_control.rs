@@ -50,6 +50,7 @@ impl DeployInput {
             && self.request.env.is_none()
             && self.request.idle_timeout_seconds.is_none()
             && self.request.deploy_mode.is_none()
+            && self.request.dev_schema_sql_url.is_none()
         {
             self.params.as_ref()
         } else {
@@ -909,8 +910,27 @@ impl AppService {
                     )
                 })?;
         }
+        // 库表结构对齐（dev 快照 → prod）：部署段完成后、包内 database SQL 之前。
+        // 缺省失败只进报告不阻断（见 lifecycle/deploy_schema_sync.rs）。
+        let schema_sync = self
+            .sync_schema_during_deploy(app_id, &request, operation, &guard)
+            .await?;
         let sql_report = if url.is_some() && !hot && request.auto_execute_sql.unwrap_or(true) {
-            match self.execute_database_sql(app_id).await {
+            // 包内 SQL 的执行策略：只有请求了对齐（带 dev 快照 URL）才过滤结构 DDL；
+            // 过滤与回退由 schema_sync 选项控制，回退依据本次对齐是否收敛。
+            let sync_options = request.schema_sync.clone().unwrap_or_default();
+            let sql_policy = if request.dev_schema_sql_url.is_some() {
+                DatabaseSqlPolicy {
+                    filter_schema_ddl: sync_options.filter_database_sql,
+                    fallback_on_sync_failure: sync_options.database_sql_fallback,
+                    sync_converged: schema_sync
+                        .as_ref()
+                        .is_some_and(|report| report.converged == Some(true)),
+                }
+            } else {
+                DatabaseSqlPolicy::original()
+            };
+            match self.execute_database_sql(app_id, sql_policy).await {
                 Ok(report) => Some(report),
                 Err(error) => {
                     tracing::warn!(app_id, %error, "Deployment SQL execution failed");
@@ -939,6 +959,7 @@ impl AppService {
             pg_aligned,
             pg_error,
             sql_report,
+            schema_sync,
         };
         operation
             .checkpoint(

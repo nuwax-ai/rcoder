@@ -62,7 +62,21 @@ Restart 协调器，因此也按该真实控制动作展示。应用热部署、
 Docker 强制结束进程可能留下非零退出码（例如 137）。当前 Stop 已确认成功、
 停止意图仍有效且实例确实未运行时，返回 `stopped`；失败或待核验的 Stop
 不能用这条规则掩盖故障，后来实际运行的实例也不会被历史 Stop 显示为停止。
-业务编排已明确失败时，顶层原因为 `ORCHESTRATION_FAILED`，服务级探测明细保留。
+业务编排已明确失败时，顶层为 `failed/ORCHESTRATION_FAILED`，服务级探测明细
+保留。启动即失败的服务在 `data.services[]` 中为 `ready=false`、
+`reason_code=SERVICE_START_FAILED`，并带可选的
+`failure{exit_code, fault, last_output}`（字段取不到时不输出；`attempts`
+字段保留，当前不输出）：`fault` 是监督进程的 spawn 错误，`last_output`
+是该服务日志文件末尾（最多 4 KiB）。进程启动即退出时监督进程不保留
+退出码，`exit_code` 省略——省略不表示退出码为 0，排查以 `fault` 和
+`last_output` 为准。编排收束时尚未启动的其它服务为 `stopped`，不代表
+这些服务自身有问题。启动失败的服务不在业务探测集合里时（worker 不参与
+业务就绪探测），`data.services[]` 补一条同形的 `failed/SERVICE_START_FAILED`
+条目，只作诊断列出，不参与顶层可访问性判定。
+
+`SERVICE_START_FAILED` 与 `failure` 由容器内 app-cli 产出。RCoder 服务端
+需要先于或不晚于 UserApp 运行时镜像升级，不支持只升级 app-cli；新版
+RCoder 读取旧运行容器的快照时没有这两个字段，按原有原因码展示。
 
 `container.operation` 指向当前生命周期、当前 dev/prod 控制头的准确操作，
 包括终态 `succeeded / failed / superseded`；未终态为

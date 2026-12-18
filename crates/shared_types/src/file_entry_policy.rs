@@ -43,6 +43,21 @@ impl Route {
     }
 }
 
+/// 沙箱文件管理路由族的路径前缀（TS nuwax-file-server 的 `/api/sandbox-files/*`，
+/// 云电脑管理界面；1.6.7 起）。
+pub const SANDBOX_FILES_PATH_PREFIX: &str = "/api/sandbox-files";
+
+/// userApp 前缀判据同款的段边界形式（`/api/sandbox-files-other` 不误命中）。
+const SANDBOX_FILES_PATH_PREFIX_SLASH: &str = "/api/sandbox-files/";
+
+/// `/api/sandbox-files` 精确或 `/api/sandbox-files/*`。
+///
+/// 分流代理（ts_first 下主 pod 把这一族交给 Rust 转发层）与 computer 转发层
+/// （定位不到目标用户即拒绝）共用这一个判据。
+pub fn is_sandbox_files_path(path: &str) -> bool {
+    path == SANDBOX_FILES_PATH_PREFIX || path.starts_with(SANDBOX_FILES_PATH_PREFIX_SLASH)
+}
+
 /// Registered file-server/container routes, RCoder UserApp facade routes,
 /// documented UserApp proxy roots, and actual Swagger/static methods.
 /// Wildcard tails are limited to explicitly registered static/proxy families.
@@ -69,7 +84,8 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/computer/create-workspace-v2", Verb::Post),
     Route::new("/api/computer/delete-workspace", Verb::Post),
     Route::new("/api/computer/download-all-files", Verb::Get),
-    Route::new("/api/computer/execute-command", Verb::Post),
+    // 已下线：禁止在主服务暴露任意 shell 执行入口
+    // Route::new("/api/computer/execute-command", Verb::Post),
     Route::new("/api/computer/files-update", Verb::Post),
     Route::new("/api/computer/fs/children", Verb::Get),
     Route::new("/api/computer/fs/mkdir", Verb::Post),
@@ -130,6 +146,21 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/project/upload-batch-files", Verb::Post),
     Route::new("/api/project/upload-project", Verb::Post),
     Route::new("/api/project/upload-single-file", Verb::Post),
+    // 沙箱文件管理族（TS nuwax-file-server 1.6.7 起，云电脑管理界面）。Rust
+    // file-server 未实现：登记是为了让 rcoder 主 pod 的入口放行——请求经 computer
+    // 转发层送到用户容器，由容器里的 TS 服务。
+    Route::new("/api/sandbox-files/config", Verb::Get),
+    Route::new("/api/sandbox-files/copy", Verb::Post),
+    Route::new("/api/sandbox-files/delete", Verb::Post),
+    Route::new("/api/sandbox-files/download", Verb::Get),
+    Route::new("/api/sandbox-files/download-multi", Verb::Post),
+    Route::new("/api/sandbox-files/list", Verb::Get),
+    Route::new("/api/sandbox-files/mkdir", Verb::Post),
+    Route::new("/api/sandbox-files/move", Verb::Post),
+    Route::new("/api/sandbox-files/rename", Verb::Post),
+    Route::new("/api/sandbox-files/search", Verb::Get),
+    Route::new("/api/sandbox-files/stat", Verb::Get),
+    Route::new("/api/sandbox-files/upload", Verb::Post),
     Route::new("/api/v1/userapp/app-files/clear", Verb::Post),
     Route::new("/api/v1/userapp/app-files/clear-target", Verb::Get),
     Route::new("/api/v1/userapp/app-files/delete", Verb::Post),
@@ -143,6 +174,9 @@ pub const ROUTES: &[Route] = &[
         "/api/v1/userapp/db/{app_stage}/reset-password/recover",
         Verb::Post,
     ),
+    Route::new("/api/v1/userapp/db/{app_stage}/schema/apply", Verb::Post),
+    Route::new("/api/v1/userapp/db/{app_stage}/schema/export", Verb::Post),
+    Route::new("/api/v1/userapp/db/schema/diff", Verb::Post),
     Route::new("/api/v1/userapp/deploy-pg/recover", Verb::Post),
     Route::new("/api/v1/userapp/dev/framework-info", Verb::Get),
     Route::new("/api/v1/userapp/dev/list", Verb::Get),
@@ -155,7 +189,8 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/v1/userapp/dev/stop", Verb::Post),
     Route::new("/api/v1/userapp/download-all-files", Verb::Get),
     Route::new("/api/v1/userapp/ensure-workspace", Verb::Post),
-    Route::new("/api/v1/userapp/execute-command", Verb::Post),
+    // 已下线：禁止暴露任意 shell 执行入口
+    // Route::new("/api/v1/userapp/execute-command", Verb::Post),
     Route::new("/api/v1/userapp/files-update", Verb::Post),
     Route::new("/api/v1/userapp/generate-file", Verb::Post),
     Route::new("/api/v1/userapp/get-file-list", Verb::Get),
@@ -163,6 +198,9 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/v1/userapp/get-logs", Verb::Get),
     Route::new("/api/v1/userapp/import-project", Verb::Post),
     Route::new("/api/v1/userapp/init-project-template", Verb::Post),
+    // rcoder dev 通道专用的类型化 PG 命令（取代已下线的 execute-command）：
+    // 容器入口放行，但 rcoder 主服务的透传白名单与路由表都没有它，外部经 rcoder 不可达。
+    Route::new("/api/v1/userapp/pg-command", Verb::Post),
     Route::new(
         "/api/v1/userapp/proxy/app/dev/{user_id}/{app_id}",
         Verb::Get,
@@ -242,6 +280,7 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/v1/userapp/search-files", Verb::Get),
     Route::new("/api/v1/userapp/static/{app_id}", Verb::Get),
     Route::new("/api/v1/userapp/static/{app_id}", Verb::Options),
+    Route::new("/api/v1/userapp/static/{app_id}/meta", Verb::Get),
     Route::new("/api/v1/userapp/storage/{app_stage}/query", Verb::Post),
     Route::new("/api/v1/userapp/tasks/{task_id}", Verb::Get),
     Route::new("/api/v1/userapp/tasks/{task_id}/cancel", Verb::Post),
@@ -446,6 +485,13 @@ mod tests {
             "/api/computer/static/user/computer/css/main.css"
         ));
         assert!(allows(&Method::OPTIONS, "/api/v1/userapp/static/fixture"));
+        // 产物元数据预检（下载前 size 判阈值）：GET 放行；不挂 OPTIONS（容器侧
+        // 路由同形态，服务端调用无 preflight——若未来浏览器直调再同步放开）
+        assert!(allows(&Method::GET, "/api/v1/userapp/static/fixture/meta"));
+        assert!(!allows(
+            &Method::OPTIONS,
+            "/api/v1/userapp/static/fixture/meta"
+        ));
         assert!(!allows(
             &Method::OPTIONS,
             "/api/v1/userapp/fixture/prod/readiness"
@@ -466,5 +512,46 @@ mod tests {
         ] {
             assert!(!contains_path(path), "unexpected public route {path}");
         }
+    }
+
+    /// 沙箱文件管理族：按 TS 实际保留的 12 条登记（method + path）；族内没有的路径和
+    /// 错配的方法不放行。
+    #[test]
+    fn sandbox_file_routes_are_registered_as_typescript_serves_them() {
+        for (method, path) in [
+            (Method::GET, "/api/sandbox-files/config"),
+            (Method::GET, "/api/sandbox-files/list"),
+            (Method::GET, "/api/sandbox-files/stat"),
+            (Method::GET, "/api/sandbox-files/search"),
+            (Method::GET, "/api/sandbox-files/download"),
+            (Method::POST, "/api/sandbox-files/mkdir"),
+            (Method::POST, "/api/sandbox-files/rename"),
+            (Method::POST, "/api/sandbox-files/move"),
+            (Method::POST, "/api/sandbox-files/copy"),
+            (Method::POST, "/api/sandbox-files/delete"),
+            (Method::POST, "/api/sandbox-files/upload"),
+            (Method::POST, "/api/sandbox-files/download-multi"),
+        ] {
+            assert!(allows(&method, path), "missing {method:?} {path}");
+            if method == Method::GET {
+                assert!(allows(&Method::HEAD, path), "GET keeps HEAD: {path}");
+            }
+        }
+        // TS 第二个提交去掉的接口；错配的方法
+        assert!(!contains_path("/api/sandbox-files/create-file"));
+        assert!(!contains_path("/api/sandbox-files/content"));
+        assert!(!allows(&Method::POST, "/api/sandbox-files/list"));
+        assert!(!allows(&Method::GET, "/api/sandbox-files/upload"));
+        assert!(!contains_path("/api/sandbox-files"));
+    }
+
+    /// 段边界：前缀判据只认这一族。
+    #[test]
+    fn sandbox_file_prefix_requires_a_segment_boundary() {
+        assert!(is_sandbox_files_path("/api/sandbox-files"));
+        assert!(is_sandbox_files_path("/api/sandbox-files/"));
+        assert!(is_sandbox_files_path("/api/sandbox-files/download-multi"));
+        assert!(!is_sandbox_files_path("/api/sandbox-files-other/list"));
+        assert!(!is_sandbox_files_path("/api/computer/get-file-list"));
     }
 }

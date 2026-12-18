@@ -119,6 +119,25 @@ pub trait AppServiceTrait: Send + Sync {
     /// 获取应用运行时详情（实时查集群）
     async fn get_app(&self, app_id: &str) -> AppResult<AppRuntimeInfo>;
 
+    /// 生产运行容器的直连入口（日志/文件/PG 命令共用）：容器在跑（有实例 IP——未就绪/
+    /// 启动中/已失败都算）时返回入口基址，未就绪的容器先等入口端口监听；已停止或尚未
+    /// 拿到 IP 时返回 None，由调用方走 [`Self::wake_prod_entry`]。**不唤醒、不登记操作、
+    /// 不刷新最近访问**；不存在的 app 直接 ERR_APP_NOT_FOUND。入口基址按运行形态解析：
+    /// file-server 端口在 deploy-host 宿主机形态经 published 注册表，其余形态与端口用
+    /// 容器 IP。
+    async fn prod_direct_entry(&self, app_id: &str, port: u16) -> AppResult<Option<String>>;
+
+    /// 唤醒应用并定位其运行容器入口（日志/文件/PG 命令共用）。调用方先调
+    /// [`Self::prod_direct_entry`]，容器不在跑才调本方法。唤醒没有等到就绪而运行容器
+    /// 已经在时照常提供入口；[`ProdEntryWake::Setback`] 交回唤醒的失败。`purpose` 用在
+    /// 唤醒成功却定位不到实例时的错误里（如 `log access`）。
+    async fn wake_prod_entry(
+        &self,
+        app_id: &str,
+        port: u16,
+        purpose: &'static str,
+    ) -> AppResult<ProdEntryWake>;
+
     /// Public owner-scoped read. The second identity read prevents returning a
     /// runtime observation across deletion/recreation without taking a write lease.
     async fn get_app_for_owner(&self, app_id: &str) -> AppResult<AppRuntimeInfo> {
@@ -214,7 +233,11 @@ pub trait AppServiceTrait: Send + Sync {
     ) -> AppResult<shared_types::AlignCredentialsOutcome>;
 
     /// database 目录 SQL 自动执行（发布 activate 后；失败收集进 report 不阻断）
-    async fn execute_database_sql(&self, app_id: &str) -> AppResult<DatabaseSqlReport>;
+    async fn execute_database_sql(
+        &self,
+        app_id: &str,
+        policy: DatabaseSqlPolicy,
+    ) -> AppResult<DatabaseSqlReport>;
 
     /// 查 app 的 owner user_id（userapp_metadata；create-workspace/publish 注册）。
     /// 未注册返回 None（调用方自行兜底）。

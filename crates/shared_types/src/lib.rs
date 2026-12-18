@@ -36,9 +36,13 @@ pub mod userapp_agent;
 pub use userapp_agent::{UserAppAgentBinding, UserAppAgentSession};
 
 // Userapp 域（高内聚收拢于 userapp/ 模块）—— 活动追踪/唤醒 + 业务元数据 + build 进度事件 + 开发资源回收契约
+pub use pg_command::{
+    PG_COMMAND_MAX_TIMEOUT_SECS, PgCommand, create_database_sql, database_exists_sql,
+};
+pub use pg_command_http::{PgHttpChannel, pg_command_diagnostic, wait_entry_ready};
 pub use userapp::activity::{
     ActivityPersistence, ActivityRow, AppAccessTracker, AppWakeControl, RemoteWakeState,
-    WakeFailure, WakeOutcome,
+    WakeFailure, WakeOutcome, WakeSetback, running_workload_present,
 };
 pub use userapp::app_files::{
     UserappAppFilesEntry, UserappAppFilesListResult, UserappAppFilesUploadResult,
@@ -51,7 +55,7 @@ pub use userapp::business_readiness::{
     UserAppContainerStatus, UserAppNoComputeState, UserAppProxyReadiness, UserAppReadinessChannel,
     UserAppReadinessObservation, UserAppReadinessPhysical, UserAppReadinessReader,
     UserAppReadinessReason, UserAppReadinessResponse, UserAppReadinessStatus,
-    UserAppServiceReadiness, X_PINGAP_ETYPE_HEADER,
+    UserAppServiceFailure, UserAppServiceReadiness, X_PINGAP_ETYPE_HEADER,
 };
 pub use userapp::db_admin::{
     DbAdminError, DbUserUpsertOutcome, StartPgCredential, UserappDbCreateDatabaseRequest,
@@ -69,6 +73,9 @@ pub use userapp::dbx_readiness::{
     DbxComputeFact, DbxReadinessObservation, DbxReadinessProber, DbxReadinessReason,
     DbxReadinessResponse, DbxReadinessStatus,
 };
+pub use userapp::deletion_resume::{
+    ERR_DELETION_RESUME_EXHAUSTED, USERAPP_DELETION_RESUME_LIMIT, UserAppDeletionResume,
+};
 pub use userapp::dev_cleanup::{
     BuilderCollaboratorDeletionReceipt, BuilderDeletionSnapshot, BuilderRegistryIdentity,
     DeletionInspection, UserappDevCleanup, UserappDevDeletion, UserappDevDeletionReceipt,
@@ -80,8 +87,9 @@ pub use userapp::dev_locator::{
 pub use userapp::forward_contract::{
     APP_ID_HEADER, APP_STAGE_DEV, APP_STAGE_HEADER, APP_STAGE_PROD, ComputerServiceKind,
     SERVICE_TYPE_HEADER, SERVICE_TYPE_NORMAL_PROJECT, SERVICE_TYPE_PAGE_APP,
-    SERVICE_TYPE_TASK_AGENT, SERVICE_TYPE_USERAPP, WORKSPACE_PATH_HEADER, WORKSPACE_TYPE_HEADER,
-    is_userapp_service_type_value, normalize_computer_service_type,
+    SERVICE_TYPE_TASK_AGENT, SERVICE_TYPE_USERAPP, USER_ID_HEADER, WORKSPACE_PATH_HEADER,
+    WORKSPACE_TYPE_HEADER, is_computer_domain_service_type_value, is_userapp_service_type_value,
+    normalize_computer_service_type,
 };
 pub use userapp::http_credentials::{FileServerCredentialsProvider, FileServerRequestCredentials};
 pub use userapp::metadata::AppMetadataRecord;
@@ -104,6 +112,7 @@ pub use userapp::runtime_control::{
 
 // 灵活的字符串反序列化器（支持 JSON 字符串和数字）
 pub mod flexible_string;
+pub mod log_brief;
 pub mod version_util;
 
 // i18n 国际化模块 — 重导出自 shared_types_i18n（过渡期兼容）
@@ -113,7 +122,7 @@ pub use shared_types_i18n::{
 };
 
 pub mod request_locale;
-pub use request_locale::{current_request_locale, scope_request_locale};
+pub use request_locale::{current_request_locale, from_headers, scope_request_locale};
 
 // Custom Page（WebAgentRunner 开发阶段 Vite 预览）协调契约——身份/状态机/存储与协调
 // trait/HTTP 兼容信封；kube-free、storage-free，后端由 rcoder-storage(PG) 与
@@ -142,10 +151,26 @@ pub mod api_key_validator;
 pub use api_key_validator::{ApiKeyAuthConfig, ApiKeyAuthError, ApiKeyValidator};
 
 pub mod permission_types;
+pub mod pg_command;
+pub mod pg_command_http;
+pub mod pg_schema;
 pub mod pg_utils;
+pub mod shell;
 pub use permission_types::{
     PermissionResolveRequest, ResolvePermissionHttpRequest, ResolvePermissionRequestDto,
     ResolvePermissionResponseDto,
+};
+pub use pg_schema::http::{
+    DEFAULT_SCHEMA_SNAPSHOT_MAX_BYTES, ExecutedStatement, SchemaDiffOptions, SchemaVerification,
+    SnapshotExportSource, SnapshotSource, StatementFailure, UserappDbSchemaApplyRequest,
+    UserappDbSchemaApplyResponse, UserappDbSchemaDiffRequest, UserappDbSchemaDiffResponse,
+    UserappDbSchemaExportRequest, UserappDbSchemaExportResponse,
+};
+pub use pg_schema::model::{IgnoredStatement, QualifiedName, SchemaModel};
+pub use pg_schema::plan::{ChangeKind, DiffSummary, ObjectKind, Risk, SchemaChange, SchemaPlan};
+pub use pg_schema::sql_filter::{DroppedStatement, SqlFilterPlan, UnknownStatement};
+pub use pg_schema::sync::{
+    SchemaSyncOptions, SchemaSyncReport, SchemaSyncSkipped, SchemaSyncStage,
 };
 
 // 常量定义模块
@@ -184,7 +209,8 @@ pub use shared_types_i18n::{
     ERR_INTERNAL_SERVER_ERROR, ERR_INVALID_PARAMS, ERR_INVALID_RESOURCE_LIMITS, ERR_INVALID_STATE,
     ERR_MODEL_UNAVAILABLE, ERR_NOT_FOUND, ERR_OPERATION_IN_PROGRESS, ERR_OPERATION_NOT_SUPPORTED,
     ERR_OPERATION_OUTCOME_UNKNOWN, ERR_PERMISSION_EXPIRED, ERR_PERMISSION_NOT_FOUND,
-    ERR_PERMISSION_RESOLVE_FAILED, ERR_PROJECT_NOT_FOUND, ERR_PROXY_DISABLED,
+    ERR_PERMISSION_RESOLVE_FAILED, ERR_PG_SCHEMA_APPLY_FAILED, ERR_PG_SCHEMA_DOWNLOAD_FAILED,
+    ERR_PG_SCHEMA_SNAPSHOT_INVALID, ERR_PROJECT_NOT_FOUND, ERR_PROXY_DISABLED,
     ERR_PROXY_SERVICE_UNAVAILABLE, ERR_RESOURCE_EXHAUSTED, ERR_RESUME_FAILED, ERR_RETRY_EXHAUSTED,
     ERR_RUNTIME_ABSENT, ERR_RUNTIME_CONFIGURATION, ERR_RUNTIME_TIMEOUT, ERR_RUNTIME_UNAVAILABLE,
     ERR_SERVICE_UNAVAILABLE, ERR_SESSION_NOT_FOUND, ERR_STOP_FAILED, ERR_TOO_MANY_REQUESTS,
@@ -195,11 +221,14 @@ pub use shared_types_i18n::{
 };
 
 // Validation 模块
+pub mod migration_gate;
+pub mod sandbox;
 pub mod validation;
 pub use validation::{
-    ABSOLUTE_DIR_MAX_LEN, AGENT_WORK_DIR_MAX_SEGMENTS, IDENTIFIER_RE, USERAPP_APP_ID_MAX_LEN,
-    garde_err_to_app_error, is_absolute_path_like, normalize_absolute_dir, validate_agent_work_dir,
-    validate_agent_work_dir_for_service, validate_identifier,
+    ABSOLUTE_DIR_MAX_LEN, AGENT_WORK_DIR_MAX_SEGMENTS, IDENTIFIER_RE, MIGRATION_USER_ID_MAX_LEN,
+    USERAPP_APP_ID_MAX_LEN, garde_err_to_app_error, is_absolute_path_like, normalize_absolute_dir,
+    validate_agent_work_dir, validate_agent_work_dir_for_service, validate_identifier,
+    validate_migration_user_id,
 };
 
 pub use userapp::builder_instance::legacy_composite_app_segment;
@@ -244,6 +273,7 @@ pub use shared_types_grpc::MaskedModelConfig;
 pub use model::{
     AcpRequestPermission,
     AgentBinarySnapshot,
+    AgentExecutionStatus,
     AgentLifecycle,
     AgentLifecycleGuard,
     AgentSessionUpdate,
@@ -333,6 +363,9 @@ pub use agent::http_handlers;
 pub use agent::http_service::AgentHttpService;
 pub use agent::rcoder_types::*;
 pub use agent::types::*;
+pub use agent::workspace_disk::{
+    ComputerWorkspaceDisk, WorkspaceDiskSource, WorkspaceFilesystemUsage, used_percent,
+};
 
 // Userapp workspace manifest 类型（极轻量独立 crate，file-server build + app-cli runtime 共用）
 pub use agent::mgmt_types::{
@@ -364,6 +397,8 @@ pub use userapp::lifecycle::*;
 pub use userapp::workspace_clear::*;
 
 pub use userapp::builder_control::*;
+
+pub use userapp::image_drift::*;
 
 pub use userapp::resource_binding::{
     AdoptApplicationRequest, AdoptBuilderRequest, AppAdoptionTarget, UserAppResourceBinding,

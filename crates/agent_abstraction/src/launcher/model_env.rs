@@ -4,6 +4,9 @@ use shared_types::ModelProviderConfig;
 /// API key placeholder used when a proxy injects the real credential.
 pub const API_KEY_PLACEHOLDER: &str = "PROXY_MANAGED_KEY";
 
+/// 代理地址模板里的占位符，启动前被替换成本 agent 进程专属的 service_uuid。
+pub(crate) const SERVICE_UUID_PLACEHOLDER: &str = "{SERVICE_UUID}";
+
 /// Resolved model values used while rendering an agent subprocess environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedModelEnv {
@@ -84,7 +87,7 @@ impl ModelRuntimeEnvResolver for ProxyModelRuntimeEnvResolver {
             api_key: API_KEY_PLACEHOLDER.to_string(),
             base_url: self
                 .proxy_base_url_template
-                .replace("{SERVICE_UUID}", service_uuid),
+                .replace(SERVICE_UUID_PLACEHOLDER, service_uuid),
             default_model: provider.default_model.clone(),
             provider_name: provider.name.clone(),
             override_existing_sensitive_env: true,

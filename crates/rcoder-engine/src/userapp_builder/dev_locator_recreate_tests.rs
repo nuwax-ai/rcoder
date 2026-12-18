@@ -62,6 +62,7 @@ pub(super) async fn seed_deleted_application(
             collaborators: vec![],
             directories: None,
         }),
+        resume: None,
     };
     for (stage, step) in [
         (UserAppDeletionStage::Captured, "resources_captured"),

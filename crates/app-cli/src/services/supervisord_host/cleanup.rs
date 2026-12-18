@@ -62,6 +62,7 @@ impl SupervisordHost {
                 Self {
                     client,
                     conf_path: CONF_PATH.into(),
+                    start_failure: StartFailureSlot::default(),
                     #[cfg(test)]
                     fixture_argv: None,
                 }
@@ -245,7 +246,7 @@ impl SupervisordHost {
         self.stop_business().await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn shutdown_owner_entry(
         &self,
         runtime_root: &Path,

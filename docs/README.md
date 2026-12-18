@@ -18,6 +18,7 @@
 - [Computer Agent](concepts/computer-agent.md)：桌面、VNC、音频与输入法
 - [UserApp 应用管理](concepts/userapp.md)：开发/生产环境、构建发布与生命周期
 - [UserApp 子路径预览](concepts/userapp-subpath-routing.md)：路径与静态资源策略
+- [UserApp 库表结构对比与对齐](userapp-schema-diff.md)：导出快照、两份完整快照 diff 生成 DDL、在 prod 执行并核对
 - [项目与任务诊断](userapp-project-diagnostics.md)：预检查失败、诊断任务与日志接入
 - [运行时错误与安全重试](runtime-error-contract.md)：错误码、操作身份和结果未知
 

@@ -1,5 +1,6 @@
 """Real rcoder SIGKILL at two gated Docker API boundaries, no production hooks."""
 from concurrent.futures import ThreadPoolExecutor
+import io
 import json
 import os
 import re
@@ -8,8 +9,10 @@ import signal
 import subprocess
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 from turso_runtime_contract import REPO, command, http, wait_ready, service_config, paired_isolated_config, remove_private_config, offline_snapshot
 
 MODES = ('before_create', 'after_start')
@@ -242,16 +245,18 @@ def main():
                 current = owned_builder_rows(receipt)
                 if len(current) != 1 or not current[0]['State']['Running'] or sentinel.read_text() != receipt['app_id']:
                     raise RuntimeError('normal ensure did not restore one builder with retained data')
-                request = urllib.request.Request(base + '/api/v1/userapp/execute-command',
-                    data=json.dumps({'app_id': receipt['app_id'], 'user_id': receipt['user_id'],
-                                     # The dev execution API starts at the application
-                                     # workspace root; the retained marker is under code/.
-                                     'command': 'cat code/crash-data-marker'}).encode(),
-                    headers={'Content-Type': 'application/json', 'X-App-Id': receipt['app_id']})
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    readable = json.load(response)
+                # execute-command 已下线（防任意命令执行）：改用文件下载接口读回保留数据——
+                # 工作区整体 zip 里的 code/crash-data-marker 必须仍是原应用 ID。
+                request = urllib.request.Request(
+                    base + '/api/v1/userapp/download-all-files?app_id=' + urllib.parse.quote(receipt['app_id'])
+                    + '&user_id=' + urllib.parse.quote(receipt['user_id']),
+                    headers={'X-App-Id': receipt['app_id']})
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    archive = zipfile.ZipFile(io.BytesIO(response.read()))
+                marker = [name for name in archive.namelist() if name.endswith('code/crash-data-marker')]
+                readable = {'entries': archive.namelist(), 'marker': marker}
                 (root / 'normal-ensure-file.json').write_text(json.dumps(readable, indent=2))
-                if readable.get('exit_code') != 0 or readable.get('stdout', '').strip() != receipt['app_id']:
+                if len(marker) != 1 or archive.read(marker[0]).decode().strip() != receipt['app_id']:
                     raise RuntimeError('normal ensure file service cannot read the retained application data')
                 after_snapshot, base = offline_snapshot(root, receipt['app_id'], compose)
                 if after_snapshot['operations'][original['operation_id']] != persisted:

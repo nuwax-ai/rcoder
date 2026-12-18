@@ -116,6 +116,31 @@ REQUIRED['userapp_deploy_full_chain'] |= {
     )
 }
 
+# C5b 热部署 + 库表结构自动对齐（dev_schema_sql_url）：缺省不阻断契约与收敛证据
+REQUIRED['userapp_deploy_full_chain'] |= {
+    'C5b dev 库建表',
+    'C5b dev 快照导出含新表',
+    'C5b dev 快照 HTTP 托管就绪（rcoder 容器内）',
+    'C5b 热部署受理前相位 running',
+    'C5b hot 部署 + dev_schema_sql_url 受理',
+    'C5b 结构对齐报告 applied + converged',
+    'C5b 结构对齐报告变更数覆盖表与索引',
+    'C5b 对齐热部署容器未换（started_at 不变）',
+    'C5b prod 导出含 dev 新表',
+    'C5b prod 与 dev 快照零差异',
+    'C5b 下载失败缺省不阻断（部署成功 + 报告 stage=download）',
+    # C5c 冷部署 + 包内 database SQL 结构语句过滤：结构由对齐负责、数据照常执行
+    'C5c 包内 SQL 过滤前置：dev 容器存在',
+    'C5c 包内 SQL 写入 dev 工作区',
+    'C5c dev 快照 HTTP 托管就绪（rcoder 容器内）',
+    'C5c 冷部署 + 包内 SQL 过滤受理',
+    'C5c 结构对齐报告 applied + converged',
+    'C5c 包内两个 SQL 文件按序执行（保留部分）',
+    'C5c sql_report.filtered 逐文件记录被过滤的结构语句',
+    'C5c prod 只有 dev 快照里的表（包内结构 DDL 未执行）',
+    'C5c 包内种子数据照常执行',
+}
+
 # Frozen acceptance steps from reviewed baseline runs; never inferred at runtime.
 for _scenario, _steps in json.loads(Path(__file__).with_name('acceptance_steps.json').read_text()).items():
     REQUIRED.setdefault(_scenario, set()).update(_steps)

@@ -216,21 +216,36 @@ mod tests {
     /// camel 夹具经 concat 拼装避免守卫自命中）。
     #[test]
     fn request_bodies_are_snake_case() {
-        use super::{UserappExecCommandBody, UserappGenerateFileBody};
+        use super::{UserappGenerateFileBody, UserappPgCommandBody};
 
-        let exec = serde_json::json!({
-            "app_id": "app-1", "user_id": "u1", "command": "true"
+        let pg = serde_json::json!({
+            "app_id": "app-1", "timeout_secs": 60,
+            "command": {"op": "wait_ready", "timeout_secs": 30}
         });
-        let body: UserappExecCommandBody = serde_json::from_value(exec).expect("snake accept");
-        assert_eq!(body.app_id, "app-1");
+        let body: UserappPgCommandBody = serde_json::from_value(pg).expect("snake accept");
+        assert_eq!(body.timeout_secs, 60);
+        assert_eq!(
+            body.command,
+            shared_types::PgCommand::WaitReady { timeout_secs: 30 }
+        );
         let legacy_text = [
             r#"{ "app"#,
-            r#"Id": "app-1", "user"#,
-            r#"Id": "u1", "command": "true" }"#,
+            r#"Id": "app-1", "timeout"#,
+            r#"Secs": 60, "command": {"op": "wait_ready", "timeout_secs": 30} }"#,
         ]
         .concat();
         let legacy: Value = serde_json::from_str(&legacy_text).expect("legacy fixture parse");
-        assert!(serde_json::from_value::<UserappExecCommandBody>(legacy).is_err());
+        assert!(serde_json::from_value::<UserappPgCommandBody>(legacy).is_err());
+        // 任意命令文本无处安放：未知字段 / 未知 op 一律拒绝
+        let shell = serde_json::json!({
+            "timeout_secs": 60, "command": {"op": "wait_ready", "timeout_secs": 30},
+            "extra": "sh -c 'id'"
+        });
+        assert!(serde_json::from_value::<UserappPgCommandBody>(shell).is_err());
+        let shell = serde_json::json!({
+            "timeout_secs": 60, "command": {"op": "shell", "command": "id"}
+        });
+        assert!(serde_json::from_value::<UserappPgCommandBody>(shell).is_err());
 
         let payload = serde_json::json!({
             "app_id": "app-1", "user_id": "u1",

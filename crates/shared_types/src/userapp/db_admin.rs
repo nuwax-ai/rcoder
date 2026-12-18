@@ -10,9 +10,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::pg_command::PgCommand;
 use crate::pg_utils::{
-    pg_alter_password_cmd, pg_create_database_cmd, pg_create_role_cmd, pg_database_exists_cmd,
-    pg_role_exists_cmd, validate_pg_identifier,
+    pg_alter_password_cmd, pg_create_role_cmd, pg_role_exists_cmd, validate_pg_identifier,
 };
 
 /// `POST /api/v1/userapp/db/{app_stage}/reset-password` 请求体。
@@ -346,13 +346,15 @@ pub async fn create_pg_database(
     database: &str,
     owner: Option<&str>,
 ) -> Result<(), DbAdminError> {
-    use super::db_align::{PgCommandEvidence, PgCommandMode};
+    use super::db_align::PgCommandEvidence;
     validate_pg_identifier(database).map_err(DbAdminError::InvalidInput)?;
     if let Some(owner) = owner {
         validate_pg_identifier(owner).map_err(DbAdminError::InvalidInput)?;
     }
     let exists = runner
-        .run(&pg_database_exists_cmd(database), PgCommandMode::ReadOnly)
+        .run_pg(&PgCommand::DatabaseExists {
+            database: database.to_owned(),
+        })
         .await
         .map_err(|error| command_error("database-exists check", error))?;
     if exists.exit_code != 0 {
@@ -371,10 +373,10 @@ pub async fn create_pg_database(
         )));
     }
     let created = runner
-        .run(
-            &pg_create_database_cmd(database, owner),
-            PgCommandMode::Write,
-        )
+        .run_pg(&PgCommand::CreateDatabase {
+            database: database.to_owned(),
+            owner: owner.map(str::to_owned),
+        })
         .await
         .map_err(|error| command_error("create database", error))?;
     if created.exit_code != 0 {
@@ -399,7 +401,9 @@ pub async fn create_pg_database(
         // A definite single-statement SQL rejection permits the existing
         // read-only race check. Its failure never replaces the original SQL result.
         if let Ok(recheck) = runner
-            .run(&pg_database_exists_cmd(database), PgCommandMode::ReadOnly)
+            .run_pg(&PgCommand::DatabaseExists {
+                database: database.to_owned(),
+            })
             .await
             && recheck.exit_code == 0
             && recheck.stdout.trim() == "1"

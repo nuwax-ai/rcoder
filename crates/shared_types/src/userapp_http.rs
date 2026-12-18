@@ -24,7 +24,6 @@ pub fn is_formal_path(path: &str) -> bool {
             | "upload-files"
             | "generate-file"
             | "import-project"
-            | "execute-command"
             | "get-logs"
             | "zip-workspace"
             | "download-all-files"
@@ -317,7 +316,7 @@ mod tests {
     fn legacy_and_stream_contracts_are_explicit() {
         for path in [
             "get-file-list",
-            "execute-command",
+            "get-logs",
             "static/app",
             "proxy/app/dev/u/a/x",
             "app-files/list",
@@ -327,6 +326,8 @@ mod tests {
         for path in [
             "build",
             "ensure-workspace",
+            // rcoder dev 通道的类型化 PG 命令：Rust 新契约，错误走 HttpResult 信封
+            "pg-command",
             "tasks/id/cancel",
             "a/dev/install-project",
             "a/start",
@@ -345,7 +346,7 @@ mod tests {
                 }),
             )
             .route(
-                "/api/v1/userapp/execute-command",
+                "/api/v1/userapp/get-logs",
                 axum::routing::post(|| async { StatusCode::BAD_REQUEST }),
             )
             .layer(axum::middleware::from_fn(envelope_errors));
@@ -366,7 +367,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/userapp/execute-command")
+                    .uri("/api/v1/userapp/get-logs")
                     .body(axum::body::Body::empty())
                     .expect("legacy request"),
             )

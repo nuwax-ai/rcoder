@@ -22,10 +22,14 @@ pub mod db_admin;
 pub mod db_align;
 pub mod db_password;
 pub mod dbx_readiness;
+pub mod deletion_resume;
+#[cfg(test)]
+mod deletion_resume_tests;
 pub mod dev_cleanup;
 pub mod dev_locator;
 pub mod forward_contract;
 pub mod http_credentials;
+pub mod image_drift;
 pub mod metadata;
 pub mod run_credentials;
 
@@ -37,6 +41,8 @@ pub mod builder_control;
 pub mod resource_binding;
 
 pub mod operation_lease;
+#[cfg(test)]
+mod operation_lease_tests;
 pub mod runtime_configuration;
 pub mod runtime_control;
 

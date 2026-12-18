@@ -197,7 +197,7 @@ mod tests {
         // + /fs/rename（TS 1.5.1 目录弹窗写操作）。userApp 域
         // 33 条已拆至 file-server-userapp crate（其 routes.rs 测试守卫）。路由
         // 增删须同步本计数（防"注册了但没进文档"回归）。
-        assert_eq!(document.paths.paths.len(), 76);
+        assert_eq!(document.paths.paths.len(), 75);
         assert!(document.paths.paths.contains_key("/"));
         assert!(document.paths.paths.contains_key("/api/build/start-dev"));
         assert!(document.paths.paths.contains_key("/api/git/commit"));

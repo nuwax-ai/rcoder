@@ -3,8 +3,10 @@
 //! 支撑「闲置自动回收 + 流量唤醒」特性：
 //! - [`AppAccessTracker`]（短期身份缓存，miss 异步刷新）由 Pingora 代理热路径调用，记录每个 Userapp 的最近 HTTP 访问时间，
 //!   作为闲置回收的活动信号。缓存命中不查库；并发 miss 合流并重新核验 lifecycle。
-//! - [`AppWakeControl`]（异步）由 Pingora 在请求过滤阶段调用：当目标 app 处于 stopped 或 starting 时，
-//!   hold-and-wait 拉起（scale→1）并轮询 Ready，超时返回 [`WakeOutcome::Timeout`]。
+//! - [`AppWakeControl`]（异步）由 Pingora 在请求过滤阶段和连接失败恢复时调用：应用业务流量在
+//!   stopped/starting 时 hold-and-wait 到应用就绪，超时返回 [`WakeOutcome::Timeout`]；
+//!   工具族只在 stopped 时唤醒，starting 直连运行中的容器。工具族唤醒失败或超时、
+//!   而运行容器已经在时也直连（[`running_workload_present`]），入口连不上才交回唤醒失败。
 //!
 //! 两个 trait 仅暴露 Pingora 代理层（跨 crate 消费者）需要的方法（ISP：接口最小化）。
 //! 其余同 crate 调用者（AppService / 回收扫描器）持具体 `AppActivityRegistry` 类型，直接用其 pub 方法
@@ -39,6 +41,57 @@ pub enum WakeOutcome {
         message: String,
         blocker: crate::UserAppOperationBlocker,
     },
+}
+
+/// 唤醒没有带来可用运行实例时交回调用方的结果（已就绪不在其中）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeSetback {
+    /// 另一个持久化或运行时操作占着执行槽。
+    Blocked {
+        message: String,
+        blocker: crate::UserAppOperationBlocker,
+    },
+    /// 唤醒超时或失败，运行容器不在或它的入口没等到。
+    Failed(WakeFailure),
+}
+
+impl WakeSetback {
+    pub fn into_app_error(self) -> crate::AppError {
+        match self {
+            Self::Blocked { message, blocker } => {
+                crate::AppError::conflict(&message).with_blocker(blocker)
+            }
+            Self::Failed(failure) => failure.into_app_error(),
+        }
+    }
+}
+
+/// 核对运行容器状态的时间上限。
+const RUNNING_WORKLOAD_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 运行容器是否已经在：只读核对一次集群真实状态（有界），starting 与 running
+/// 都算在——starting 涵盖“工作负载在但未就绪”。
+///
+/// 两处使用，都只针对工具与只读入口：
+/// - 唤醒没有等到就绪之后决定是否改走直连。业务启动失败的应用永远等不到就绪，
+///   但容器在跑：日志、文件、终端这类入口照常可用，不必把唤醒的失败交回用户。
+///   Pod 还没起来的 starting 入口连不上，调用方连不上时要交回原来的唤醒失败。
+/// - 核对 stopped 标记是否已过期（唤醒没等到就绪时标记会留到下次成功唤醒）。
+///
+/// 应用业务流量不要用：失败的应用对外必须以失败结束。
+pub async fn running_workload_present(wc: &dyn AppWakeControl, app_id: &str) -> bool {
+    present_workload_within(wc, app_id, RUNNING_WORKLOAD_CHECK).await
+}
+
+async fn present_workload_within(
+    wc: &dyn AppWakeControl,
+    app_id: &str,
+    budget: std::time::Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(budget, wc.remote_wake_state_fresh(app_id)).await,
+        Ok(RemoteWakeState::Starting | RemoteWakeState::Running)
+    )
 }
 
 /// Immutable failure from the original wake attempt, shared with its followers.
@@ -142,7 +195,12 @@ impl std::fmt::Display for WakeFailure {
 /// Running observations are intentionally bypassed at this recovery boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteWakeState {
+    /// Stopped workload (replicas==0): an ordinary wake (scale-up) is required.
     WakePending,
+    /// Workload exists and is not ready yet (replicas>0, ready<replicas, not
+    /// Error). Tool/read routes forward to the running pod directly and must not
+    /// wait for readiness; real application traffic still wakes/waits.
+    Starting,
     Running,
     /// The runtime was queried successfully and its physical workload is absent.
     /// Only an application-traffic entry may authorize reconstruction from the
@@ -151,9 +209,14 @@ pub enum RemoteWakeState {
     Unavailable,
 }
 
-/// UserApp 流量唤醒控制。代理在 stopped 或 starting 时调用
-/// [`AppWakeControl::ensure_running`]，hold-and-wait 到 Running；
-/// 并发请求由实现内部合流为一次 scale-up。
+/// UserApp 流量唤醒控制。
+///
+/// 应用业务流量在 stopped 或 starting 时调用 [`AppWakeControl::ensure_serving`]，
+/// hold-and-wait 到 Running；工具/只读路由只在 stopped 时调用
+/// [`AppWakeControl::ensure_running`]，starting 不等待（容器已在跑，直连现有
+/// 实例），缺失的运行负载不重建。并发请求由实现内部合流为一次 scale-up。
+/// 唤醒没等到就绪时 stopped 标记会保留到下次成功唤醒，容器其实在跑的判定用
+/// [`running_workload_present`]，不看标记。
 #[async_trait::async_trait]
 pub trait AppWakeControl: Send + Sync {
     /// app 是否处于 stopped（scale replicas==0）。读内存表，O(1)，供 Pingora 快速短路。
@@ -177,13 +240,18 @@ pub trait AppWakeControl: Send + Sync {
         self.ensure_running(app_id).await
     }
 
-    /// Remote stopped or starting status, cached to keep hot requests cheap.
+    /// Remote stopped status (replicas==0) that needs an ordinary scale-up
+    /// wake, cached to keep hot requests cheap. A starting workload is NOT
+    /// pending here: tools/read routes forward to its running pod directly;
+    /// serving traffic uses [`Self::remote_serving_pending_result`].
     /// Probe errors do not authorize a wake and are not cached.
     async fn remote_wake_pending(&self, _app_id: &str) -> bool {
         false
     }
 
-    /// 保留只读状态查询的失败原因；旧实现默认复用 bool advisory 接口。
+    /// 只返回"需要普通拉起（stopped）"的挂起状态及只读查询失败原因；
+    /// missing 返回 Err（工具/只读入口不授权重建）；starting 返回 Ok(false)。
+    /// 旧实现默认复用 bool advisory 接口。
     /// Err 不授权唤醒，不缓存为 running 或 starting。
     async fn remote_wake_pending_result(&self, app_id: &str) -> Result<bool, WakeFailure> {
         Ok(self.remote_wake_pending(app_id).await)
@@ -197,8 +265,9 @@ pub trait AppWakeControl: Send + Sync {
     }
 
     /// Bypass the advisory cache after an actual upstream connection failure.
-    /// Physical absence is Missing; query failures and unhealthy workloads are
-    /// Unavailable. Only a serving entry may reconstruct a Missing workload.
+    /// Physical absence is Missing; a workload whose rollout reached Error, a
+    /// query failure or a missing runtime handle is Unavailable. Only a serving
+    /// entry may reconstruct a Missing workload.
     async fn remote_wake_state_fresh(&self, _app_id: &str) -> RemoteWakeState {
         RemoteWakeState::Unavailable
     }
@@ -236,6 +305,102 @@ pub trait ActivityPersistence: Send + Sync {
 
     /// 删除单行（forget_app/delete_app 后调用）
     async fn delete(&self, app_id: &str, lifecycle_id: &str) -> anyhow::Result<()>;
+}
+
+#[cfg(test)]
+mod running_workload_tests {
+    use super::*;
+
+    /// 按脚本回答核对：`Some(state)` 返回该状态，`None` 迟迟不返回，脚本用完按不可用。
+    struct ScriptedRemoteState(std::sync::Mutex<Vec<Option<RemoteWakeState>>>);
+
+    #[async_trait::async_trait]
+    impl AppWakeControl for ScriptedRemoteState {
+        fn is_stopped(&self, _app_id: &str) -> bool {
+            false
+        }
+
+        async fn ensure_running(&self, _app_id: &str) -> WakeOutcome {
+            WakeOutcome::Ready
+        }
+
+        async fn remote_wake_state_fresh(&self, _app_id: &str) -> RemoteWakeState {
+            let scripted = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop();
+            match scripted {
+                Some(Some(state)) => state,
+                Some(None) => std::future::pending().await,
+                None => RemoteWakeState::Unavailable,
+            }
+        }
+    }
+
+    /// starting（业务未就绪、容器在跑）与 running 算运行容器已在；停、缺、不可用不算。
+    #[tokio::test]
+    async fn only_a_present_workload_counts_as_running() {
+        for (state, expected) in [
+            (RemoteWakeState::Starting, true),
+            (RemoteWakeState::Running, true),
+            (RemoteWakeState::WakePending, false),
+            (RemoteWakeState::Missing, false),
+            (RemoteWakeState::Unavailable, false),
+        ] {
+            let wake = ScriptedRemoteState(std::sync::Mutex::new(vec![Some(state)]));
+            assert_eq!(
+                running_workload_present(&wake, "app-1").await,
+                expected,
+                "{state:?}"
+            );
+        }
+
+        let exhausted = ScriptedRemoteState(std::sync::Mutex::new(Vec::new()));
+        assert!(
+            !running_workload_present(&exhausted, "app-1").await,
+            "an unanswered probe does not count as a running workload"
+        );
+    }
+
+    /// 核对迟迟不返回：到上限按“容器不在”收尾，不让请求挂住。
+    #[tokio::test]
+    async fn a_stuck_state_probe_gives_up_at_the_check_budget() {
+        let wake = ScriptedRemoteState(std::sync::Mutex::new(vec![None]));
+        let budget = std::time::Duration::from_millis(40);
+        let started = tokio::time::Instant::now();
+        assert!(!present_workload_within(&wake, "app-1", budget).await);
+        assert!(
+            started.elapsed() >= budget,
+            "the probe must not be cut short"
+        );
+        assert!(
+            started.elapsed() < RUNNING_WORKLOAD_CHECK,
+            "the probe must not wait for the production budget"
+        );
+    }
+
+    #[test]
+    fn setback_maps_blocked_and_failed_wake_results_to_app_errors() {
+        let blocked = WakeSetback::Blocked {
+            message: "another operation owns the application".into(),
+            blocker: crate::UserAppOperationBlocker {
+                scope: crate::UserAppOperationScope::Prod,
+                operation_id: "op-1".into(),
+                kind: crate::UserAppOperationKind::Start,
+                state: crate::UserAppOperationState::Running,
+                step: "claimed".into(),
+            },
+        };
+        assert_eq!(blocked.into_app_error().status_code().as_u16(), 409);
+
+        let failure = WakeFailure::new(crate::ERR_RUNTIME_UNAVAILABLE, "wake", "startup failed");
+        let expected = failure.clone().into_app_error().status_code();
+        assert_eq!(
+            WakeSetback::Failed(failure).into_app_error().status_code(),
+            expected
+        );
+    }
 }
 
 #[cfg(test)]

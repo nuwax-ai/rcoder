@@ -221,7 +221,9 @@ pub struct HealthInfo {
 
 /// 请求追踪上下文
 /// 连接恢复的目标阶段——两阶段恢复语义不同：
-/// - `Prod`：走 wake control（stopped/starting 触发 ensure_running 等待拉起）；
+/// - `Prod`：走 wake control（应用流量 stopped/starting 等待拉起；工具族仅
+///   stopped 拉起，starting 不等待直接重用运行中 Pod；工具族唤醒失败后运行
+///   容器已经在时同样直接重用，连不上再按唤醒失败收尾）；
 /// - `Dev`：无唤醒语义（流量只 ensure 容器，服务编排由显式操作驱动），
 ///   仅重解析地址 + 等待端口就绪。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +247,9 @@ pub struct AppConnectRecovery {
     /// 等待）：app-cli 业务快照状态，Starting → starting 文案，其余/无 →
     /// Generic。操作 kind 白名单级证据随 P1 的 app-cli 快照扩展收窄。
     pub dev_evidence_status: Option<shared_types::UserAppReadinessStatus>,
+    /// 工具族唤醒没等到就绪、改走直连时留下的原唤醒失败：请求最终没连上就按它
+    /// 收尾；连上即随本上下文丢弃。
+    pub deferred_wake_failure: Option<shared_types::WakeFailure>,
 }
 
 /// UserApp app 代理路由上下文（URI 改写前捕获；失败出口/响应阶段读取，
@@ -371,8 +376,9 @@ impl TrackingCtx {
 // 端口常量
 // ============================================================================
 
-/// 音频服务端口（rcoder-proxy 专用，shared_types 未定义——builder 容器内无
-/// 音频服务，不进 K8s Service 端口清单）
+/// 音频服务端口（rcoder-proxy 专用，shared_types 未定义）。容器形态代理直连
+/// pod IP，不经 Service；deploy-host 宿主机形态经发布端口 / Service nodePort
+/// 拨上游，对应清单里要有这两个端口（`docker_manager::deploy_host_ports` 另有同名常量）。
 pub const AUDIO_HTTP_PORT: u16 = 6090; // 音频静态文件服务
 pub const AUDIO_WS_PORT: u16 = 6089; // 音频 WebSocket 流
 

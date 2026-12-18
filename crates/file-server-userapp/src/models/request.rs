@@ -8,6 +8,7 @@ use garde::Validate;
 use serde::Deserialize;
 
 use file_server::models::BinaryFile;
+use shared_types::PgCommand;
 
 // ── 构建任务域（userapp.rs）─────────────────────────────────────────────────────
 
@@ -113,16 +114,27 @@ pub struct UserappEnsureWorkspaceBody {
     pub app_id: String,
 }
 
+/// `POST /api/v1/userapp/pg-command` 请求体：rcoder dev 通道的类型化 PostgreSQL 命令。
+///
+/// 取代已下线的 `execute-command`：请求里只有命令**类型与参数**，没有任何 shell 文本；
+/// 容器侧按变体直接起 `psql`/`pg_dump` 进程。
 #[derive(Deserialize, Validate, utoipa::ToSchema)]
 #[garde(allow_unvalidated)]
-pub struct UserappExecCommandBody {
-    #[serde(deserialize_with = "file_server::extract::deserialize_id_string")]
-    #[garde(custom(file_server::validation_rules::not_blank))]
-    /// Userapp 应用 ID（workspace 定位 = `{USERAPP_WORKSPACE_DIR}/{app_id}`）
-    pub app_id: String,
-    #[garde(custom(file_server::validation_rules::not_blank))]
-    /// shell 命令串（经 shell -c 执行，cwd=workspace）
-    pub command: String,
+#[serde(deny_unknown_fields)]
+pub struct UserappPgCommandBody {
+    /// 发起方应用 ID（仅用于请求追踪与日志归属，不参与授权，也不定位 workspace）
+    #[serde(default)]
+    pub app_id: Option<String>,
+    /// 整条命令（含 apply 的多步）的执行预算，秒，1..=7200（与
+    /// `shared_types::PG_COMMAND_MAX_TIMEOUT_SECS` 一致，单测钉住）；超时按非零退出码
+    /// 汇报，调用方按结果未知处理
+    #[garde(range(min = 1, max = 7200))]
+    pub timeout_secs: u64,
+    /// 类型化 PostgreSQL 命令（`op` 取值：wait_ready / current_database / dump_schema /
+    /// apply_schema / database_exists / create_database / download_snapshot / run_sql_file /
+    /// apply_sql_script / verify_credentials / role_exists / alter_password / create_role；
+    /// 未知字段与未知 op 一律拒绝）
+    pub command: PgCommand,
 }
 
 #[derive(Deserialize, Validate, utoipa::IntoParams)]

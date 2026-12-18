@@ -37,6 +37,8 @@ impl shared_types::UserappDevEnsure for FixedDevEnsure {
     ) -> Result<Option<shared_types::DevBuilderInstance>, shared_types::DevEnsureError> {
         Ok(Some(shared_types::DevBuilderInstance {
             address: "::1".into(),
+            // 宿主机形态按 container_name 查注册表；夹具沿用回环字面量，复用下面按该键做的登记
+            container_name: "::1".into(),
             container_id: "client-disconnect-fixture".into(),
         }))
     }

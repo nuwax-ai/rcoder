@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeaseAcquisition {
+    Takeover,
+    Vacant,
+    CreationFence,
+}
+
 impl KubernetesRuntime {
     /// A successor Lease retires the captured authority only. This never proves
     /// old resource writes complete and never releases the successor's mutex.
@@ -489,7 +496,7 @@ impl KubernetesRuntime {
         // Lease delete attempt doubles as the kind dispatch: a single read
         // resolves existence, identity and the live resourceVersion.
         let lease_api: Api<Lease> = Api::namespaced(self.client.clone(), namespace);
-        match remove_owned_lease(&lease_api, name, uid, token).await {
+        match remove_owned_lease(&lease_api, name, uid, token, None).await {
             Ok(LeaseRemoval::Deleted) => return Ok(()),
             Ok(LeaseRemoval::TakenOver) => {
                 // The successor's Lease now owns the object — this receipt's
@@ -649,16 +656,121 @@ impl KubernetesRuntime {
         context: Option<&shared_types::UserAppExecutionContext>,
         compute: bool,
     ) -> ContainerRuntimeResult<Box<dyn AppOperationLease>> {
-        self.acquire_operation_lease_mode(app_id, service_type, context, compute, true, None)
+        self.acquire_operation_lease_mode(
+            app_id,
+            service_type,
+            context,
+            compute,
+            LeaseAcquisition::Takeover,
+            None,
+        )
+        .await
+    }
+
+    /// Create the context-bound mutex of an execution whose mutex is absent.
+    /// Never takes an occupied name over: `Ok(None)` means someone holds it now.
+    pub(super) async fn register_operation_fence(
+        &self,
+        app_id: &str,
+        service_type: &ServiceType,
+        context: &shared_types::UserAppExecutionContext,
+    ) -> ContainerRuntimeResult<Option<Box<dyn AppOperationLease>>> {
+        match self
+            .acquire_operation_lease_mode(
+                app_id,
+                service_type,
+                Some(context),
+                false,
+                LeaseAcquisition::CreationFence,
+                None,
+            )
             .await
+        {
+            Ok(lease) => Ok(Some(lease)),
+            Err(ContainerRuntimeError::OperationInProgress(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn clear_expired_registered_creation_k8s_fence(
+        &self,
+        context: &shared_types::UserAppExecutionContext,
+        observed: &shared_types::UserAppOperationLeaseReceipt,
+    ) -> ContainerRuntimeResult<bool> {
+        use container_runtime_api::UnboundBuilderCreationAuthority;
+        // The complete original execution identity must still match, including
+        // its fingerprint. The captured RV prevents deleting a renewed fence.
+        let UnboundBuilderCreationAuthority::ExpiredOriginal { receipt, .. } = self
+            .observe_unbound_builder_creation_authority(context)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if &receipt != observed {
+            return Ok(false);
+        }
+        let shared_types::UserAppOperationLeaseReceipt::Kubernetes {
+            namespace,
+            name,
+            uid,
+            resource_version,
+            ..
+        } = &receipt
+        else {
+            return Ok(false);
+        };
+        let api: Api<Lease> = Api::namespaced(self.client.clone(), namespace);
+        let Some(current) = api.get_opt(name).await.map_err(|error| {
+            ContainerRuntimeError::K8sError(format!("Inspect expired creation fence: {error}"))
+        })?
+        else {
+            return Ok(true);
+        };
+        if current.metadata.uid.as_deref() != Some(uid)
+            || current.metadata.resource_version.as_deref() != Some(resource_version)
+            || !current
+                .metadata
+                .annotations
+                .as_ref()
+                .is_some_and(|annotations| {
+                    annotations
+                        .get(SETTLEMENT_REGISTERED)
+                        .is_some_and(|value| value == "true")
+                })
+            || !lease_expired_at(k8s_openapi::jiff::Timestamp::now(), &current)
+        {
+            return Ok(false);
+        }
+        let params = DeleteParams {
+            preconditions: Some(Preconditions {
+                uid: Some(uid.clone()),
+                resource_version: Some(resource_version.clone()),
+            }),
+            ..Default::default()
+        };
+        match api.delete(name, &params).await {
+            Ok(_) => Ok(true),
+            Err(kube::Error::Api(status)) if status.code == 404 => Ok(true),
+            Err(kube::Error::Api(status)) if status.code == 409 => Ok(false),
+            Err(error) => Err(ContainerRuntimeError::K8sError(format!(
+                "Release expired registered creation fence: {error}"
+            ))),
+        }
     }
 
     pub(crate) async fn acquire_vacant_application_operation(
         &self,
         app_id: &str,
     ) -> ContainerRuntimeResult<Box<dyn AppOperationLease>> {
-        self.acquire_operation_lease_mode(app_id, &ServiceType::Userapp, None, false, false, None)
-            .await
+        self.acquire_operation_lease_mode(
+            app_id,
+            &ServiceType::Userapp,
+            None,
+            false,
+            LeaseAcquisition::Vacant,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn acquire_observed_expired_application_operation(
@@ -685,7 +797,7 @@ impl KubernetesRuntime {
             &ServiceType::Userapp,
             None,
             false,
-            false,
+            LeaseAcquisition::Vacant,
             Some((current_lifecycle_id, observed)),
         )
         .await
@@ -697,7 +809,7 @@ impl KubernetesRuntime {
         service_type: &ServiceType,
         context: Option<&shared_types::UserAppExecutionContext>,
         compute: bool,
-        allow_takeover: bool,
+        acquisition: LeaseAcquisition,
         observed_expired: Option<(&str, &container_runtime_api::AppOperationMutexIdentity)>,
     ) -> ContainerRuntimeResult<Box<dyn AppOperationLease>> {
         if !matches!(
@@ -746,6 +858,9 @@ impl KubernetesRuntime {
             })?;
             annotations.insert("rcoder.io/lease-token".into(), context.executor_id.clone());
             annotations.insert("rcoder.io/compute-lease".into(), "true".into());
+        }
+        if acquisition == LeaseAcquisition::CreationFence {
+            annotations.insert(SETTLEMENT_REGISTERED.into(), "true".into());
         }
         let token = annotations
             .get("rcoder.io/lease-token")
@@ -809,7 +924,7 @@ impl KubernetesRuntime {
             match api.create(&PostParams::default(), &object).await {
                 Ok(created) => created,
                 Err(kube::Error::Api(status)) if status.code == 409 => {
-                    if !allow_takeover {
+                    if acquisition != LeaseAcquisition::Takeover {
                         // The losing create is definitively rejected. Observe only;
                         // expiry and preflight absence never authorize a patch.
                         let current = api.get_opt(&name).await.map_err(|error| {
@@ -870,12 +985,17 @@ impl KubernetesRuntime {
                     "acquired operation lease has no version".into(),
                 )
             })?;
+        let transitions = acquired
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.lease_transitions);
         let cancel = tokio_util::sync::CancellationToken::new();
         spawn_renewal(
             api.clone(),
             name.clone(),
             uid.clone(),
             token.clone(),
+            transitions,
             cancel.clone(),
         );
         let receipt = shared_types::UserAppOperationLeaseReceipt::Kubernetes {
@@ -892,6 +1012,7 @@ impl KubernetesRuntime {
             name,
             uid,
             token,
+            transitions,
             released: false,
             cancel,
         }))

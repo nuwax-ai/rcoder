@@ -25,6 +25,7 @@ pub(crate) const USER_ID: &str = "user-1";
 
 #[derive(Debug, Clone)]
 pub(crate) enum AgentCall {
+    #[allow(dead_code)] // 请求体只有直拨本夹具的用例会读，纯 kubernetes 构建下那些用例不编译
     Chat(Box<ChatRequest>),
     Status(GetStatusRequest),
     Cancel(CancelRequest),

@@ -795,9 +795,10 @@ async fn rejected_computer_replacement_warn_carries_full_chain_category_and_iden
         text.contains("sts-1") && text.contains("sts-2"),
         "新旧 workload UID 必须出现在诊断字段：{text}"
     );
+    // 脱敏已移除：cause 链原样保留，便于定位是哪个 token 触发拒绝。
     assert!(
-        !text.contains("secret-diag-token"),
-        "cause 链中的凭据必须脱敏：{text}"
+        text.contains("secret-diag-token"),
+        "cause 链应原样保留：{text}"
     );
     server.abort();
 }
