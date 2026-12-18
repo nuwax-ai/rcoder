@@ -1109,6 +1109,18 @@ impl UserAppLifecycleStore for ToastyUserAppStore {
         })
         .await
     }
+    async fn reserve_interrupted_deletion_resume(
+        &self,
+        snapshot: &UserAppOperationRecord,
+    ) -> Result<UserAppOperationRecord, UserAppStoreError> {
+        let snapshot = snapshot.clone();
+        self.run(false, move |tx, backend| {
+            Box::pin(async move {
+                ops::reserve_interrupted_deletion_resume(tx, backend, &snapshot).await
+            })
+        })
+        .await
+    }
     async fn record_deletion_recovery_problem(
         &self,
         snapshot: &UserAppOperationRecord,
@@ -1147,6 +1159,36 @@ impl UserAppLifecycleStore for ToastyUserAppStore {
         self.run(false, move |tx, backend| {
             Box::pin(async move {
                 ops::requeue_interrupted_deletion(tx, backend, &snapshot, &evidence).await
+            })
+        })
+        .await
+    }
+    async fn requeue_uncaptured_resume_deletion(
+        &self,
+        snapshot: &UserAppOperationRecord,
+        evidence: &serde_json::Value,
+    ) -> Result<UserAppOperationRecord, UserAppStoreError> {
+        let snapshot = snapshot.clone();
+        let evidence = evidence.clone();
+        self.run(false, move |tx, backend| {
+            Box::pin(async move {
+                ops::requeue_uncaptured_resume_deletion(tx, backend, &snapshot, &evidence).await
+            })
+        })
+        .await
+    }
+    async fn abandon_interrupted_deletion(
+        &self,
+        snapshot: &UserAppOperationRecord,
+        evidence: &serde_json::Value,
+        reason: &str,
+    ) -> Result<UserAppOperationRecord, UserAppStoreError> {
+        let snapshot = snapshot.clone();
+        let evidence = evidence.clone();
+        let reason = reason.to_owned();
+        self.run(false, move |tx, backend| {
+            Box::pin(async move {
+                ops::abandon_interrupted_deletion(tx, backend, &snapshot, &evidence, &reason).await
             })
         })
         .await
@@ -1394,6 +1436,18 @@ impl UserAppLifecycleStore for ToastyUserAppStore {
         let progress = progress.clone();
         self.run(false, move |tx, backend| {
             Box::pin(async move { ops::advance(tx, backend, &progress).await })
+        })
+        .await
+    }
+    async fn claim_with_lease(
+        &self,
+        progress: &UserAppOperationProgress,
+        receipt: &UserAppOperationLeaseReceipt,
+    ) -> Result<UserAppOperationRecord, UserAppStoreError> {
+        let progress = progress.clone();
+        let receipt = receipt.clone();
+        self.run(false, move |tx, backend| {
+            Box::pin(async move { ops::claim_with_lease(tx, backend, &progress, &receipt).await })
         })
         .await
     }

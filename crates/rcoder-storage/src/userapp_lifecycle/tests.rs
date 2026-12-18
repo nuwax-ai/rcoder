@@ -100,6 +100,7 @@ async fn interrupted_deletion_recovery_contract(
                     directories: None,
                 }
             }),
+            resume: None,
         };
         let mut captured = progress(&running, State::Running);
         captured.step = "deleting_resources".into();
@@ -1888,6 +1889,7 @@ async fn deletion_success_requires_committed_evidence(store: &dyn UserAppLifecyc
             },
             registry: None,
         }),
+        resume: None,
     };
     let mut update = progress(&running, State::Running);
     update.checkpoint = serde_json::to_value(&checkpoint).unwrap();
@@ -2054,6 +2056,7 @@ async fn complete(store: &dyn UserAppLifecycleStore, op: &UserAppOperationRecord
                     registry: None,
                 }
             }),
+            resume: None,
         };
         let stages: &[Stage] = if op.kind == Kind::DeleteCompute {
             &[Stage::Captured, Stage::ComputeRemoved]

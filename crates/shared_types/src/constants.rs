@@ -528,6 +528,11 @@ pub fn app_runtime_container_name(app_id: &str) -> String {
     )
 }
 
+/// 运行容器的主 Service 名：创建、更新、撤销登记与启动回填共用的登记来源。
+pub fn app_service_name(app_id: &str) -> String {
+    format!("{}-svc", app_runtime_container_name(app_id))
+}
+
 /// 运行容器 file-server 基址（`http://` + [`runtime_file_server_addr`]）。
 pub fn runtime_file_server_base(
     container_name: &str,

@@ -66,6 +66,7 @@ async fn holder(fixture: &Fixture, kind: UserAppOperationKind) -> HotHolder {
                 collaborators: vec![],
                 directories: None,
             }),
+            resume: None,
         };
         operation
             .checkpoint(

@@ -359,7 +359,9 @@ async fn rehydrate_deploy_host_node_ports() -> anyhow::Result<()> {
 }
 
 /// 运行容器 Service → 注册表：键 = 运行容器名（与创建链登记同键）。返回
-/// （登记数，宿主机不可达数——Service 不是 NodePort 或 nodePort 未分配齐）。
+/// （登记数，宿主机不可达数——主 Service 不是 NodePort 或 nodePort 未分配齐）。
+/// 只认主 Service（`<运行容器名>-svc`）：同应用的其他同标签 Service 各管各的端口，
+/// 列在后面也不能整表覆盖主 Service 的映射；正在删除的对象跳过。
 #[cfg(all(feature = "kubernetes", feature = "deploy-host"))]
 fn register_app_service_node_ports(
     services: Vec<k8s_openapi::api::core::v1::Service>,
@@ -367,6 +369,9 @@ fn register_app_service_node_ports(
 ) -> (usize, usize) {
     let mut counts = (0usize, 0usize);
     for svc in services {
+        if svc.metadata.deletion_timestamp.is_some() {
+            continue;
+        }
         let Some(app_id) = svc
             .metadata
             .labels
@@ -375,6 +380,9 @@ fn register_app_service_node_ports(
         else {
             continue;
         };
+        if svc.metadata.name.as_deref() != Some(shared_types::app_service_name(app_id).as_str()) {
+            continue;
+        }
         let Some(map) = node_port_map(svc.spec.as_ref()) else {
             counts.1 += 1;
             tracing::warn!(

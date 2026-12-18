@@ -316,7 +316,7 @@ impl crate::service::AppService {
         if app.state == shared_types::UserAppLifecycleState::Deleted {
             return Ok(());
         }
-        let mut operation = crate::service::OwnedOperation::admit(
+        let mut operation = crate::service::OwnedOperation::admit_with_lease(
             self.metadata.store.clone(),
             shared_types::UserAppAdmission {
                 runtime_policy_on_success: None,
@@ -329,6 +329,7 @@ impl crate::service::AppService {
                 request_fingerprint: fingerprint,
                 kind: shared_types::UserAppOperationKind::DeleteApplication,
             },
+            release_lock,
         )
         .await?;
         match self
@@ -369,6 +370,8 @@ impl crate::service::AppService {
             .capture_app_deletion(app_id, None)
             .await
             .map_err(|e| map_runtime_error("capture purge resources", e))?;
+        // A retried deletion validates its recapture inside checkpoint.validate():
+        // the capture must stay inside the first execution's authorized identities.
         let mut checkpoint = shared_types::UserAppDeletionCheckpoint {
             stage: shared_types::UserAppDeletionStage::Captured,
             schema_version: 1,
@@ -376,6 +379,7 @@ impl crate::service::AppService {
             kind: shared_types::UserAppOperationKind::DeleteApplication,
             production: snapshot.clone(),
             development: Some(dev_deletion.receipt()),
+            resume: operation.deletion_resume(),
         };
         checkpoint.validate().map_err(AppOperationError::Conflict)?;
         operation

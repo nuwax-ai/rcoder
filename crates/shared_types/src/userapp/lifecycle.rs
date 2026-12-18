@@ -1672,10 +1672,12 @@ pub trait UserAppLifecycleStore: Send + Sync {
     }
     /// Requeue a lifecycle deletion (`DeleteApplication`) whose captured write
     /// scopes were verified retired: reset the operation to its admitted shape
-    /// (Pending / "admitted" / no executor, checkpoint or error) so a fresh
-    /// executor can re-run the purge in the Deleting lifecycle it still owns.
-    /// Never settles the operation or revives the tombstone; exact snapshot,
-    /// binding and evidence are mandatory.
+    /// (Pending / "admitted" / no executor or error) so a fresh executor can
+    /// re-run the purge in the Deleting lifecycle it still owns. The checkpoint
+    /// becomes the retry boundary: the identities the first execution was
+    /// authorized to delete and the number of resumes performed. Never settles
+    /// the operation or revives the tombstone; exact snapshot, binding and
+    /// evidence are mandatory.
     async fn requeue_interrupted_deletion(
         &self,
         _snapshot: &UserAppOperationRecord,
@@ -1685,11 +1687,56 @@ pub trait UserAppLifecycleStore: Send + Sync {
             "Interrupted deletion requeue is unsupported".into(),
         ))
     }
+    /// Revoke a resumed lifecycle deletion whose executor was interrupted
+    /// before it re-captured (`Running`, `step == "claimed"`, retry boundary as
+    /// checkpoint): move it to RecoveryRequired unchanged otherwise, so its
+    /// lease receipt can be released before it is requeued. Exact snapshot
+    /// mandatory; grants no resource mutation.
+    async fn reserve_interrupted_deletion_resume(
+        &self,
+        _snapshot: &UserAppOperationRecord,
+    ) -> Result<UserAppOperationRecord, UserAppStoreError> {
+        Err(UserAppStoreError::InvalidOperation(
+            "Interrupted deletion resume reservation is unsupported".into(),
+        ))
+    }
+    /// Requeue a resumed lifecycle deletion whose executor was interrupted
+    /// before it re-captured (`step == "claimed"`, retry boundary as
+    /// checkpoint). That execution dispatched no write; an earlier one may
+    /// have, so the claim is never settled as Failed. The boundary is kept and
+    /// one more resume is counted; exact snapshot, binding and evidence are
+    /// mandatory.
+    async fn requeue_uncaptured_resume_deletion(
+        &self,
+        _snapshot: &UserAppOperationRecord,
+        _evidence: &serde_json::Value,
+    ) -> Result<UserAppOperationRecord, UserAppStoreError> {
+        Err(UserAppStoreError::InvalidOperation(
+            "Uncaptured deletion resume requeue is unsupported".into(),
+        ))
+    }
+    /// Close a lifecycle deletion whose automatic resumes are exhausted or
+    /// blocked, after every writer was verified quiescent: Failed with `reason`,
+    /// tombstone withdrawn to Active and the slot freed, so the owner can issue
+    /// a new deletion. Refuses an operation that may still be requeued; exact
+    /// snapshot and evidence are mandatory.
+    async fn abandon_interrupted_deletion(
+        &self,
+        _snapshot: &UserAppOperationRecord,
+        _evidence: &serde_json::Value,
+        _reason: &str,
+    ) -> Result<UserAppOperationRecord, UserAppStoreError> {
+        Err(UserAppStoreError::InvalidOperation(
+            "Interrupted deletion abandonment is unsupported".into(),
+        ))
+    }
     /// Settle a claimed deletion that ended before recording its capture
     /// checkpoint (`step == "claimed"`, null checkpoint): no runtime write was
     /// authorized, so once the original holder is confirmed dead the claim is
-    /// closed as Failed and its slot freed. Never succeeds a deletion; exact
-    /// snapshot and holding context are mandatory.
+    /// closed as Failed and its slot freed. The lease observation the caller
+    /// probed (`lease_binding`: the exact binding, or null) must still hold
+    /// inside the transaction. Never succeeds a deletion; exact snapshot and
+    /// holding context are mandatory.
     async fn settle_unstarted_deletion(
         &self,
         _snapshot: &UserAppOperationRecord,
@@ -1900,6 +1947,19 @@ pub trait UserAppLifecycleStore: Send + Sync {
         &self,
         progress: &UserAppOperationProgress,
     ) -> Result<UserAppOperationRecord, UserAppStoreError>;
+    /// Claim an operation and bind the caller's physical lease receipt in the
+    /// same transaction, so a claimed operation is never observable without the
+    /// receipt that later proves its holder dead. Only a claim to `Running` by
+    /// `progress.executor_id` is accepted; any failure rolls back both writes.
+    async fn claim_with_lease(
+        &self,
+        _progress: &UserAppOperationProgress,
+        _receipt: &crate::UserAppOperationLeaseReceipt,
+    ) -> Result<UserAppOperationRecord, UserAppStoreError> {
+        Err(UserAppStoreError::InvalidOperation(
+            "Lease-bound claim is unsupported".into(),
+        ))
+    }
     /// Resolve an admitted caller token, including tokens joined to an operation.
     async fn get_operation_by_request(
         &self,

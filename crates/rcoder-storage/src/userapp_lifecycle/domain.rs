@@ -386,6 +386,43 @@ fn failure_checkpoint_preserved(previous: &serde_json::Value, next: &serde_json:
     previous == &serde_json::Value::Object(map)
 }
 
+/// Terminal exit for a lifecycle deletion whose interrupted execution cannot be
+/// resumed automatically. Unlike a pre-capture failure this withdraws the
+/// Deleting tombstone deliberately, so callers must first verify that every
+/// writer of the deletion is quiescent.
+pub(super) fn abandon_deletion(
+    app: &mut UserAppLifecycleRecord,
+    operation: &mut UserAppOperationRecord,
+    reason: &str,
+) -> Result<(), Error> {
+    if !operation.kind.ends_lifecycle()
+        || app.lifecycle_id != operation.lifecycle_id
+        || app.state != AppState::Deleting
+        || app.active_operations.application.as_deref() != Some(operation.operation_id.as_str())
+        || !matches!(
+            operation.state,
+            OpState::Running | OpState::RecoveryRequired
+        )
+        || operation.executor_id.is_none()
+        || reason.trim().is_empty()
+    {
+        return Err(Error::VersionConflict);
+    }
+    app.active_operations
+        .set(UserAppOperationScope::Application, None);
+    app.state = AppState::Active;
+    operation.revision = operation
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| Error::InvalidOperation("operation revision exhausted".into()))?;
+    operation.state = OpState::Failed;
+    operation.step = "failed".into();
+    operation.checkpoint = serde_json::Value::Null;
+    operation.error_code = Some(shared_types::ERR_DELETION_RESUME_EXHAUSTED.into());
+    operation.error_message = Some(reason.into());
+    Ok(())
+}
+
 /// SQL callers cannot bypass the coordinator's deletion evidence ordering.
 fn validate_deletion_progress(
     _app: &UserAppLifecycleRecord,
@@ -414,6 +451,32 @@ fn validate_deletion_progress(
         && progress.checkpoint.is_null()
         && operation.checkpoint.is_null()
     {
+        return Ok(());
+    }
+    // A resumed lifecycle deletion carries its retry boundary until this
+    // executor records a capture that stays inside it.
+    if operation.kind == UserAppOperationKind::DeleteApplication
+        && let Some(resume) = shared_types::UserAppDeletionResume::parse(&operation.checkpoint)
+    {
+        if progress.state != OpState::Running {
+            return Err(Error::InvalidOperation(
+                "A resumed deletion must record its capture before it can end".into(),
+            ));
+        }
+        if progress.checkpoint == operation.checkpoint {
+            return Ok(());
+        }
+        let next: Checkpoint =
+            serde_json::from_value(progress.checkpoint.clone()).map_err(|_| {
+                Error::InvalidOperation("Resumed deletion requires a complete typed capture".into())
+            })?;
+        next.validate_operation(operation)
+            .map_err(Error::InvalidOperation)?;
+        if next.stage != Stage::Captured || next.resume.as_ref() != Some(&resume) {
+            return Err(Error::InvalidOperation(
+                "Resumed deletion must first record a capture inside its original scope".into(),
+            ));
+        }
         return Ok(());
     }
     let next: Checkpoint = serde_json::from_value(progress.checkpoint.clone()).map_err(|_| {

@@ -725,6 +725,12 @@ impl UserAppDeploymentRuntime for MockRuntime {
         context: &shared_types::UserAppExecutionContext,
         receipt: &shared_types::UserAppOperationLeaseReceipt,
     ) -> ContainerRuntimeResult<()> {
+        if let shared_types::UserAppOperationLeaseReceipt::Docker { .. } = receipt {
+            // Docker 接入形态的守卫持文件锁、带 Docker 回执；文件锁由守卫自己释放，
+            // 这里只需让出模拟租约，与真实 Docker 运行时的条件释放一致。
+            self.lease_held.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
         let expected = MockOperationLease(
             self.lease_held.clone(),
             context.app_id.clone(),
@@ -1532,6 +1538,7 @@ pub(crate) async fn complete_empty_deletion_fixture(mut operation: crate::servic
             collaborators: Vec::new(),
             directories: None,
         }),
+        resume: None,
     };
     operation
         .checkpoint(

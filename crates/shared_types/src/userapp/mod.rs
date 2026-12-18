@@ -22,6 +22,9 @@ pub mod db_admin;
 pub mod db_align;
 pub mod db_password;
 pub mod dbx_readiness;
+pub mod deletion_resume;
+#[cfg(test)]
+mod deletion_resume_tests;
 pub mod dev_cleanup;
 pub mod dev_locator;
 pub mod forward_contract;

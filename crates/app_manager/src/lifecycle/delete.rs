@@ -75,7 +75,7 @@ impl AppService {
             // A known lifecycle may already have no compute workload. Still
             // capture typed residual resources; query failures are never absence.
             self.get_lifecycle(app_id).await?;
-            let mut durable = crate::service::OwnedOperation::admit(
+            let mut durable = crate::service::OwnedOperation::admit_with_lease(
                 self.metadata.store.clone(),
                 shared_types::UserAppAdmission {
                     runtime_policy_on_success: None,
@@ -91,6 +91,7 @@ impl AppService {
                     kind,
                     metadata: None,
                 },
+                &release_lock,
             )
             .await?;
             let mutation = self
@@ -189,6 +190,7 @@ impl AppService {
             kind,
             production: snapshot.clone(),
             development: dev_deletion.as_ref().map(|deletion| deletion.receipt()),
+            resume: None,
         };
         checkpoint.validate().map_err(AppOperationError::Conflict)?;
         durable

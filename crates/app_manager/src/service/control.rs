@@ -30,31 +30,36 @@ impl OwnedOperation {
         store: Arc<dyn UserAppLifecycleStore>,
         record: UserAppOperationRecord,
     ) -> AppResult<Option<Self>> {
-        if record.state != UserAppOperationState::Pending
-            || record.step != "admitted"
-            || record.executor_id.is_some()
-            || !record.checkpoint.is_null()
-            || record
-                .command
-                .as_ref()
-                .is_none_or(|command| command.kind() != record.kind)
-        {
+        let Some(progress) = Self::claim_progress(&record) else {
             return Ok(None);
-        }
-        let executor = uuid::Uuid::new_v4().to_string();
-        let progress = UserAppOperationProgress {
-            app_id: record.app_id.clone(),
-            lifecycle_id: record.lifecycle_id.clone(),
-            operation_id: record.operation_id.clone(),
-            expected_revision: record.revision,
-            executor_id: executor.clone(),
-            state: UserAppOperationState::Running,
-            step: "claimed".into(),
-            checkpoint: serde_json::Value::Null,
-            error_code: None,
-            error_message: None,
         };
+        let executor = progress.executor_id.clone();
         let record = match store.advance(&progress).await {
+            Ok(record) => record,
+            Err(shared_types::UserAppStoreError::VersionConflict) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Some(Self {
+            store,
+            record,
+            executor,
+        }))
+    }
+
+    /// [`Self::claim_pending`] for deletions: the claim also binds `guard`'s
+    /// lease, so a claimed deletion is never observed without the receipt that
+    /// later proves its holder dead.
+    pub(crate) async fn claim_pending_with_lease(
+        store: Arc<dyn UserAppLifecycleStore>,
+        record: UserAppOperationRecord,
+        guard: &super::AppOperationGuard,
+    ) -> AppResult<Option<Self>> {
+        let Some(progress) = Self::claim_progress(&record) else {
+            return Ok(None);
+        };
+        let executor = progress.executor_id.clone();
+        let receipt = guard.lease_receipt()?;
+        let record = match store.claim_with_lease(&progress, &receipt).await {
             Ok(record) => record,
             Err(shared_types::UserAppStoreError::VersionConflict) => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -73,19 +78,31 @@ impl OwnedOperation {
         Self::admit_with_input(store, request, None).await
     }
 
+    /// [`Self::admit`] for deletions whose caller already holds `guard`: the
+    /// claim binds that lease in the same transaction.
+    pub(crate) async fn admit_with_lease(
+        store: Arc<dyn UserAppLifecycleStore>,
+        request: UserAppAdmission,
+        guard: &super::AppOperationGuard,
+    ) -> AppResult<Self> {
+        let receipt = guard.lease_receipt()?;
+        Self::admit_with_configuration(store, request, None, None, Some(&receipt)).await
+    }
+
     pub(crate) async fn admit_with_input(
         store: Arc<dyn UserAppLifecycleStore>,
         request: UserAppAdmission,
         input: Option<&shared_types::UserAppExecutionInput>,
     ) -> AppResult<Self> {
-        Self::admit_with_configuration(store, request, input, None).await
+        Self::admit_with_configuration(store, request, input, None, None).await
     }
 
-    pub(crate) async fn admit_with_configuration(
+    async fn admit_with_configuration(
         store: Arc<dyn UserAppLifecycleStore>,
         request: UserAppAdmission,
         input: Option<&shared_types::UserAppExecutionInput>,
         pg: Option<&shared_types::StartPgCredential>,
+        lease: Option<&shared_types::UserAppOperationLeaseReceipt>,
     ) -> AppResult<Self> {
         super::restart_wait::begin_admission()?;
         let outcome = if let Some(input) = input {
@@ -133,13 +150,14 @@ impl OwnedOperation {
                 )));
             }
         };
-        Self::claim_admitted(store, record).await
+        Self::claim_admitted(store, record, lease).await
     }
 
     /// The record is already durable even if the execution claim fails.
     async fn claim_admitted(
         store: Arc<dyn UserAppLifecycleStore>,
         record: UserAppOperationRecord,
+        lease: Option<&shared_types::UserAppOperationLeaseReceipt>,
     ) -> AppResult<Self> {
         let operation_id = record.operation_id.clone();
         let mut owned = Self {
@@ -147,16 +165,73 @@ impl OwnedOperation {
             record,
             executor: uuid::Uuid::new_v4().to_string(),
         };
-        owned
-            .advance(
-                UserAppOperationState::Running,
-                "claimed",
-                serde_json::Value::Null,
-                None,
-            )
-            .await
-            .map_err(|error| error.with_operation_id(operation_id))?;
+        match lease {
+            Some(receipt) => {
+                let progress = UserAppOperationProgress {
+                    app_id: owned.record.app_id.clone(),
+                    lifecycle_id: owned.record.lifecycle_id.clone(),
+                    operation_id: owned.record.operation_id.clone(),
+                    expected_revision: owned.record.revision,
+                    executor_id: owned.executor.clone(),
+                    state: UserAppOperationState::Running,
+                    step: "claimed".into(),
+                    checkpoint: serde_json::Value::Null,
+                    error_code: None,
+                    error_message: None,
+                };
+                owned.record = owned
+                    .store
+                    .claim_with_lease(&progress, receipt)
+                    .await
+                    .map_err(|error| {
+                        AppOperationError::from(error).with_operation_id(operation_id)
+                    })?;
+            }
+            None => {
+                owned
+                    .advance(
+                        UserAppOperationState::Running,
+                        "claimed",
+                        serde_json::Value::Null,
+                        None,
+                    )
+                    .await
+                    .map_err(|error| error.with_operation_id(operation_id))?;
+            }
+        }
         Ok(owned)
+    }
+
+    /// The claim `record` admits, or None when it is not an unclaimed command.
+    /// A requeued lifecycle deletion keeps its retry boundary as checkpoint.
+    fn claim_progress(record: &UserAppOperationRecord) -> Option<UserAppOperationProgress> {
+        let boundary = record.checkpoint.is_null()
+            || (record.kind == shared_types::UserAppOperationKind::DeleteApplication
+                && shared_types::UserAppDeletionResume::parse(&record.checkpoint)
+                    .is_some_and(|resume| resume.validate().is_ok()));
+        if record.state != UserAppOperationState::Pending
+            || record.step != "admitted"
+            || record.executor_id.is_some()
+            || !boundary
+            || record
+                .command
+                .as_ref()
+                .is_none_or(|command| command.kind() != record.kind)
+        {
+            return None;
+        }
+        Some(UserAppOperationProgress {
+            app_id: record.app_id.clone(),
+            lifecycle_id: record.lifecycle_id.clone(),
+            operation_id: record.operation_id.clone(),
+            expected_revision: record.revision,
+            executor_id: uuid::Uuid::new_v4().to_string(),
+            state: UserAppOperationState::Running,
+            step: "claimed".into(),
+            checkpoint: record.checkpoint.clone(),
+            error_code: None,
+            error_message: None,
+        })
     }
 
     /// Bind before runtime writes, retaining the accepted identity on failure.
@@ -369,6 +444,11 @@ impl OwnedOperation {
             Some(error),
         )
         .await
+    }
+
+    /// Retry boundary of a resumed lifecycle deletion that has not re-captured.
+    pub(crate) fn deletion_resume(&self) -> Option<shared_types::UserAppDeletionResume> {
+        shared_types::UserAppDeletionResume::parse(&self.record.checkpoint)
     }
 
     pub(crate) fn execution_context(&self) -> shared_types::UserAppExecutionContext {
@@ -779,12 +859,14 @@ mod tests {
             panic!("fresh request must be accepted");
         };
         let owner =
-            OwnedOperation::claim_admitted(service.metadata.store.clone(), admitted.clone())
+            OwnedOperation::claim_admitted(service.metadata.store.clone(), admitted.clone(), None)
                 .await
                 .unwrap();
         // The accepted receipt became stale before another executor's claim.
         let claim_error =
-            match OwnedOperation::claim_admitted(service.metadata.store.clone(), admitted).await {
+            match OwnedOperation::claim_admitted(service.metadata.store.clone(), admitted, None)
+                .await
+            {
                 Ok(_) => panic!("stale claim must not replace the executor"),
                 Err(error) => error,
             };

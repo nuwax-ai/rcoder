@@ -128,6 +128,11 @@ pub struct UserAppDeletionCheckpoint {
     pub kind: crate::UserAppOperationKind,
     pub production: AppDeletionSnapshot,
     pub development: Option<crate::UserappDevDeletionReceipt>,
+    /// Present only on an automatic retry of a lifecycle deletion: the physical
+    /// identities its first execution was authorized to delete. This capture
+    /// must stay inside that boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<crate::userapp::deletion_resume::UserAppDeletionResume>,
 }
 
 impl UserAppDeletionCheckpoint {
@@ -175,6 +180,16 @@ impl UserAppDeletionCheckpoint {
                 return Err("Development registry identity is incomplete".into());
             }
         }
+        if let Some(resume) = &self.resume {
+            if self.kind != crate::UserAppOperationKind::DeleteApplication {
+                return Err("Only a lifecycle deletion retries inside a recorded scope".into());
+            }
+            resume.validate()?;
+            let development = self.development.as_ref().ok_or_else(|| {
+                "A retried lifecycle deletion requires its development capture".to_string()
+            })?;
+            resume.validate_recapture(&self.production, development)?;
+        }
         Ok(())
     }
 
@@ -197,7 +212,7 @@ impl UserAppDeletionCheckpoint {
     }
 }
 
-fn validate_deletion_resources(
+pub(crate) fn validate_deletion_resources(
     operation_id: &str,
     resources: &[AppResourceIdentity],
 ) -> Result<(), String> {

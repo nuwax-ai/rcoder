@@ -73,6 +73,9 @@ pub use userapp::dbx_readiness::{
     DbxComputeFact, DbxReadinessObservation, DbxReadinessProber, DbxReadinessReason,
     DbxReadinessResponse, DbxReadinessStatus,
 };
+pub use userapp::deletion_resume::{
+    ERR_DELETION_RESUME_EXHAUSTED, USERAPP_DELETION_RESUME_LIMIT, UserAppDeletionResume,
+};
 pub use userapp::dev_cleanup::{
     BuilderCollaboratorDeletionReceipt, BuilderDeletionSnapshot, BuilderRegistryIdentity,
     DeletionInspection, UserappDevCleanup, UserappDevDeletion, UserappDevDeletionReceipt,

@@ -100,6 +100,55 @@ fn application_services_register_their_node_ports_under_the_runtime_container_na
     shared_types::published::unregister(&shared_types::app_runtime_container_name("hostapp"));
 }
 
+/// 同应用的另一条同标签 Service（如预留的 `<app>-nodeport`）不是登记来源：列在主 Service
+/// 之后也不能覆盖主 Service 的整张映射；同名但正在删除的对象同样跳过。
+#[test]
+fn only_the_primary_application_service_registers_its_node_ports() {
+    const NODE: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let primary = service(
+        "rcoder-app-sharedapp-svc",
+        Some("sharedapp"),
+        "NodePort",
+        vec![
+            port("http", 9080, Some(31080)),
+            port("app-cli-admin", 3010, Some(31010)),
+        ],
+    );
+    let extra = service(
+        "rcoder-app-sharedapp-nodeport",
+        Some("sharedapp"),
+        "NodePort",
+        vec![port("tcp", 8080, Some(31880))],
+    );
+    let mut terminating = service(
+        "rcoder-app-sharedapp-svc",
+        Some("sharedapp"),
+        "NodePort",
+        vec![port("http", 9080, Some(39999))],
+    );
+    terminating.metadata.deletion_timestamp = Some(
+        k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(k8s_openapi::jiff::Timestamp::now()),
+    );
+
+    let counts = register_app_service_node_ports(vec![primary, extra, terminating], NODE);
+
+    assert_eq!(counts, (1, 0));
+    assert_eq!(
+        resolve("sharedapp", shared_types::APP_ENTRY_PORT),
+        Some(std::net::SocketAddr::new(NODE, 31080)),
+        "the extra Service must not replace the primary mapping"
+    );
+    assert_eq!(
+        resolve("sharedapp", shared_types::APP_CLI_ADMIN_PORT),
+        Some(std::net::SocketAddr::new(NODE, 31010))
+    );
+    assert!(
+        resolve("sharedapp", 8080).is_none(),
+        "ports of the extra Service stay under its own responsibility"
+    );
+    shared_types::published::unregister(&shared_types::app_runtime_container_name("sharedapp"));
+}
+
 /// nodePort 整表：全部端口都分配了才有映射；缺一个、没有端口都不登记（绝不登记半张表）。
 #[test]
 fn node_port_map_requires_every_port_to_be_assigned() {

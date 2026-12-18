@@ -679,9 +679,16 @@ impl AppService {
             guard.finish().await?;
             return Ok(false);
         }
-        let Some(mut operation) =
+        let claimed = if matches!(
+            command,
+            Command::DeleteApplication | Command::DeleteResources { .. }
+        ) {
+            OwnedOperation::claim_pending_with_lease(self.metadata.store.clone(), current, &guard)
+                .await?
+        } else {
             OwnedOperation::claim_pending(self.metadata.store.clone(), current).await?
-        else {
+        };
+        let Some(mut operation) = claimed else {
             guard.finish().await?;
             return Ok(false);
         };

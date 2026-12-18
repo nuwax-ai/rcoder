@@ -111,6 +111,7 @@ async fn execute(root: &Path, store: &TursoUserAppStore) -> Result<()> {
             directories: None,
         },
         development: None,
+        resume: None,
     };
     running = store
         .advance(&progress(

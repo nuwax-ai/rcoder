@@ -294,6 +294,37 @@ pub(crate) async fn advance(
     Ok(operation)
 }
 
+/// Claim and bind the caller's physical lease in one transaction, so a claimed
+/// operation is never observable without the receipt that later proves its
+/// holder dead. Any failure rolls back the claim together with the binding.
+pub(crate) async fn claim_with_lease(
+    tx: &mut dyn Executor,
+    backend: Backend,
+    progress: &UserAppOperationProgress,
+    receipt: &UserAppOperationLeaseReceipt,
+) -> Result<UserAppOperationRecord, Error> {
+    if progress.state != UserAppOperationState::Running {
+        return Err(Error::VersionConflict);
+    }
+    receipt.validate().map_err(Error::InvalidOperation)?;
+    let operation = advance(tx, backend, progress).await?;
+    let context = UserAppExecutionContext {
+        app_id: operation.app_id.clone(),
+        lifecycle_id: operation.lifecycle_id.clone(),
+        operation_id: operation.operation_id.clone(),
+        executor_id: progress.executor_id.clone(),
+        request_fingerprint: operation.request_fingerprint.clone(),
+    };
+    if !owns(&context, &operation)
+        || (operation.scope == UserAppOperationScope::Dev)
+            != (*receipt.service_type() == ServiceType::UserappBuilder)
+    {
+        return Err(Error::VersionConflict);
+    }
+    write_operation_lease_binding(tx, backend, &context, receipt).await?;
+    Ok(operation)
+}
+
 fn lease_binding(row: models::OperationLease) -> Result<UserAppOperationLeaseBinding, Error> {
     if row.receipt_version != 1 {
         return Err(Error::InvalidOperation(

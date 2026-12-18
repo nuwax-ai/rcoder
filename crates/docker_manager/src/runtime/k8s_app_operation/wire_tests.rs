@@ -735,11 +735,11 @@ async fn deletion_retirement_preserves_replacements_and_recovers_lost_patch_repl
         UserAppExecutionContext,
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        for scenario in ["retire", "lost-reply", "replacement", "terminating", "foreign-life"] {
+        for scenario in ["retire", "already-retired", "lost-reply", "replacement", "terminating", "foreign-life"] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let address = listener.local_addr().expect("address");
             let server = tokio::spawn(async move {
-                let requests = if scenario == "lost-reply" { 7 } else if scenario == "retire" { 4 } else { 3 };
+                let requests = if scenario == "lost-reply" { 7 } else if scenario == "retire" || scenario == "already-retired" { 4 } else { 3 };
                 for step in 0..requests {
                     let (mut stream, _) = listener.accept().await.expect("request");
                     let (head, body) = read_request(&mut stream).await;
@@ -752,6 +752,7 @@ async fn deletion_retirement_preserves_replacements_and_recovers_lost_patch_repl
                     } else if phase == 2 {
                         assert!(first.starts_with("GET /api/v1/namespaces/lease-test/persistentvolumeclaims/original-volume"));
                         let mut metadata = serde_json::json!({"name":"original-volume", "uid": if scenario == "replacement" { "replacement-uid" } else { "original-uid" }, "resourceVersion": if step >= 4 { "43" } else { "42" }, "annotations":{"rcoder.io/lifecycle-id":if scenario == "foreign-life" { "different-life" } else { "life" }}});
+                        if scenario == "already-retired" { metadata["annotations"]["rcoder.io/deletion-retired-operation"] = "purge-old".into(); }
                         if scenario == "terminating" { metadata["deletionTimestamp"] = "2026-01-01T00:00:00Z".into(); }
                         write_reply(&mut stream, 200, &serde_json::json!({"kind":"PersistentVolumeClaim", "apiVersion":"v1", "metadata":metadata})).await;
                     } else {
@@ -760,6 +761,11 @@ async fn deletion_retirement_preserves_replacements_and_recovers_lost_patch_repl
                         assert_eq!(patch["metadata"]["uid"], "original-uid");
                         assert_eq!(patch["metadata"]["resourceVersion"], "42");
                         assert_eq!(patch["metadata"]["annotations"]["rcoder.io/deletion-retired-operation"], "purge-old");
+                        if scenario == "already-retired" {
+                            assert!(patch["metadata"]["annotations"]["rcoder.io/deletion-retired-nonce"].as_str().is_some_and(|nonce| !nonce.is_empty()), "a repeated retirement must still change the object");
+                        } else {
+                            assert!(patch["metadata"]["annotations"].get("rcoder.io/deletion-retired-nonce").is_none());
+                        }
                         assert!(patch.get("spec").is_none(), "retirement must not change replicas or volume data");
                         if scenario != "lost-reply" {
                             write_reply(&mut stream, 200, &serde_json::json!({"kind":"PersistentVolumeClaim", "apiVersion":"v1", "metadata":{"name":"original-volume", "uid":"original-uid", "resourceVersion":"43"}})).await;
