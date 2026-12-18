@@ -90,6 +90,11 @@ pub(crate) async fn reserve_interrupted_deletion(
     snapshot: &UserAppOperationRecord,
 ) -> Result<UserAppOperationRecord, Error> {
     let mut operation = deletion_snapshot(tx, backend, snapshot).await?;
+    if operation.state == UserAppOperationState::RecoveryRequired {
+        // Already fenced: reinspection must not rewrite the operation row (and
+        // its captured evidence) every scan tick.
+        return Ok(operation);
+    }
     operation.state = UserAppOperationState::RecoveryRequired;
     operation.revision = operation
         .revision

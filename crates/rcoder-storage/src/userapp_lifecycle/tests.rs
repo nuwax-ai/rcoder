@@ -122,6 +122,10 @@ async fn interrupted_deletion_recovery_contract(
         assert_eq!(reserved.executor_id, captured.executor_id);
         assert_eq!(reserved.operation_id, captured.operation_id);
         assert_eq!(reserved.revision, captured.revision + 1);
+        // A fenced operation is returned untouched on reinspection: no
+        // revision bump or row rewrite while the scanner keeps observing.
+        let reinforced = first.reserve_interrupted_deletion(&reserved).await.unwrap();
+        assert_eq!(reinforced, reserved);
         assert!(
             first.check_business_execution(&context).await.is_err(),
             "old executor cannot submit the next deletion stage"

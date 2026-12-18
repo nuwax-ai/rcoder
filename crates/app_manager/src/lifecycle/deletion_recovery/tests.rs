@@ -286,6 +286,22 @@ async fn interrupted_full_delete_is_requeued_then_resumed_by_pending_recovery() 
             .unwrap()
             .contains("still terminating")
     );
+    // Reinspecting the same problem leaves the fenced operation untouched:
+    // repeated scans must not rewrite its revision or captured evidence.
+    assert!(
+        service
+            .reconcile_interrupted_deletion(&fenced)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .get_operation(app_id, "full-delete-operation")
+            .await
+            .unwrap()
+            .unwrap(),
+        fenced
+    );
     // 原执行者已死且只读取证确认生产与开发写者都静止后，整删操作重新排成
     // Pending（清执行者/checkpoint/错误），Deleting 墓碑与 Application 槽不变。
     *runtime.deletion_inspection.lock().unwrap() = Some(DeletionInspection::ConfirmedQuiescent {
@@ -312,7 +328,7 @@ async fn interrupted_full_delete_is_requeued_then_resumed_by_pending_recovery() 
     assert_eq!(boundary.development, checkpoint.development);
     assert_eq!(requeued.error_code, None);
     assert_eq!(requeued.error_message, None);
-    assert_eq!(requeued.revision, fenced.revision + 2);
+    assert_eq!(requeued.revision, fenced.revision + 1);
     assert!(
         store
             .get_operation_lease(app_id, "full-delete-operation")
