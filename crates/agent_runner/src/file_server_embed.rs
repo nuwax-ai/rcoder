@@ -15,7 +15,7 @@
 //! 60000 proxy 策略由 env `FILE_SERVER_PROXY_POLICY` 控制（对齐主 pod
 //! config.yml `file_server_proxy.policy`）：`all_rust`（默认）/ `ts_first` /
 //! `all_ts`。容器内 TS nuwax-file-server（60001）由 start-up.sh 拉起；默认的
-//! `all_rust` 下它只是热备，`ts_first` 下 computer/git 请求交给它。
+//! `all_rust` 下它只是热备，`ts_first` 下 computer/git 与 `/api/sandbox-files` 请求交给它。
 //!
 //! agent_runner 是 per-agent 容器,workspace 在本地 (`/home/user`),直接用
 //! file-server 默认的 `LocalWorkspaceResolver`,不需要 Subvolume / cephfs 聚合解析。
@@ -59,9 +59,10 @@ pub fn merged_router() -> Result<Router, String> {
 
 /// 容器形态的代理配置：对外监听 `0.0.0.0:{listen_port}`，上游是本进程的 file-server 路由和 TS。
 ///
-/// 与主 pod 只有一处不同：`computer_domain_requires_rust` 固定为 false。主 pod 需要那条规则
-/// 是因为它的 TS 读不到 agent 容器里的卷；这里 TS 就在该用户的卷上，`ts_first` 下
-/// computer/git 请求按"其余 → TS"交给它，带 userApp 标记的仍走 Rust。
+/// 与主 pod 有两处不同：`computer_domain_requires_rust` 与 `sandbox_files_requires_rust`
+/// 固定为 false。主 pod 需要那两条规则，是因为它的 TS 读不到 agent 容器里的卷；这里 TS
+/// 就在该用户的卷上，`ts_first` 下 computer/git 与沙箱文件管理请求按"其余 → TS"交给它，
+/// 带 userApp 标记的仍走 Rust。
 ///
 /// 两个超时上限先取缺省值（等上游响应头 300 秒 / 响应体空闲 120 秒），env 覆盖
 /// 由 `file_server_proxy::init` 统一施加（见模块说明）。
@@ -77,6 +78,8 @@ fn container_proxy_config(
         ts_upstream_port: NUWAX_FILE_SERVER_INTERNAL_PORT,
         policy,
         computer_domain_requires_rust: false,
+        // 沙箱文件管理族（TS 实现、Rust 未实现）：容器里的 TS 就在该用户的卷上
+        sandbox_files_requires_rust: false,
         ..FileServerProxyConfig::default()
     }
 }
@@ -210,10 +213,12 @@ mod tests {
         let config = container_proxy_config(8086, AGENT_FILE_SERVER_PORT, RoutePolicy::TsFirst);
 
         assert!(!config.computer_domain_requires_rust);
+        assert!(!config.sandbox_files_requires_rust);
         for (path, header) in [
             ("/api/computer/get-file-list", Some("computer-agent-runner")),
             ("/api/computer/static/6/c1/f.txt", Some("normalProject")),
             ("/api/git/commit", Some("taskAgent")),
+            ("/api/sandbox-files/list", None),
             ("/health", None),
         ] {
             assert_eq!(routed_to(&config, path, header), "ts", "{path} {header:?}");

@@ -15,15 +15,21 @@
 //! 放行分支的语义：POST body 类路由无 header 时（Java 未集成的存量流量）
 //! 落回 rcoder 本地共享卷直读——共享用户正确；RBD 用户的此类请求在 Java
 //! 补 `x-user-id` header 前不被拦截（集成期已知的窗口，见 plan §5.1 协作时序）。
+//!
+//! 例外——沙箱文件管理族（`/api/sandbox-files/*`，TS 实现、Rust 未实现，主 pod 只
+//! 转发）：没有可定位的用户即 400，不放行本地。它没有 userId/cId 会话参数，目标容器
+//! 只能靠 `x-user-id` 定位；它在主 pod 的本地终点见 [`sandbox_files_local_routes`]。
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::HeaderMap;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use axum::routing::any;
 use shared_types::ServiceType;
 
 use crate::app_state::AppState;
@@ -72,6 +78,40 @@ fn decide(
     } else {
         InterceptDecision::PassThrough
     }
+}
+
+/// 无定位来源时必须拒绝、不能放行本地的请求：沙箱文件管理族。
+///
+/// 它没有 userId/cId 会话参数，主 pod 也不在本地服务它（Rust file-server 未实现，卷在
+/// 用户容器里）——放行只会从本地终点拿一个看不出缺什么的 404。其余路径的放行语义不变
+/// （共享用户本地直读）；Git JSON 写的拒绝在调用处另有写门禁含义，不归这里。
+fn rejects_unlocatable(path: &str) -> bool {
+    shared_types::file_entry_policy::is_sandbox_files_path(path)
+}
+
+/// 沙箱文件管理族的本地终点：主 pod 不服务它，只在本拦截层里转发。
+async fn not_served_on_this_instance() -> Response {
+    file_server::error::AppError::Resource(
+        "sandbox file manager is served in the user's agent container, not on this instance"
+            .to_string(),
+    )
+    .into_response()
+}
+
+/// 沙箱文件管理族在主 pod 的本地终点路由。
+///
+/// 主路由里必须有一条真实路由，请求才会进入 [`computer_rbd_intercept`]（axum 的层不
+/// 覆盖未注册的路径）。没被转发的请求——未开 per-agent RBD、Docker 形态、共享卷用户
+/// ——由这里以 file-server 的标准错误信封回答"本实例不服务"。路径前缀的单一事实源是
+/// [`shared_types::file_entry_policy::SANDBOX_FILES_PATH_PREFIX`]。
+pub fn sandbox_files_local_routes() -> Router {
+    Router::new().route(
+        &format!(
+            "{}/{{*rest}}",
+            shared_types::file_entry_policy::SANDBOX_FILES_PATH_PREFIX
+        ),
+        any(not_served_on_this_instance),
+    )
 }
 
 /// computer 域 RBD 转发拦截（axum middleware）。
@@ -161,6 +201,19 @@ pub async fn computer_rbd_intercept(
                 return (
                     axum::http::StatusCode::BAD_REQUEST,
                     "git write requires locatable user (x-user-id header or userId in body <=2MB)",
+                )
+                    .into_response();
+            }
+            if rejects_unlocatable(&path) {
+                // 沙箱文件管理族没有会话参数，主 pod 也不在本地服务它：定位不到目标
+                // 容器就无处可去。放行只会从本地终点拿一个看不出缺什么的 404。
+                tracing::warn!(
+                    path,
+                    "[COMPUTER_FORWARD] unlocatable sandbox file request, rejecting (send x-user-id header)"
+                );
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "sandbox file requests require a locatable user (x-user-id header)",
                 )
                     .into_response();
             }
@@ -621,6 +674,74 @@ mod tests {
         // 60000 = file-server-proxy 分流代理。不直连 :8086：Rust 还是 TS 来服务由它决定。
         assert_eq!(file_entry_addr("10.42.2.62"), "10.42.2.62:60000");
         assert_eq!(shared_types::AGENT_FILE_SERVER_PORT, 60_000);
+    }
+
+    /// 沙箱文件管理族没有可定位的用户时必须拒绝：它只能经转发到达用户容器，主 pod
+    /// 不在本地服务它。其余路径保持"无定位即放行本地"（共享用户本地直读）。
+    #[test]
+    fn sandbox_file_requests_cannot_fall_back_to_the_local_route() {
+        for path in [
+            "/api/sandbox-files",
+            "/api/sandbox-files/list",
+            "/api/sandbox-files/upload",
+        ] {
+            assert!(rejects_unlocatable(path), "{path}");
+        }
+        for path in [
+            "/api/computer/get-file-list",
+            "/api/git/status",
+            "/api/sandbox-files-other/list",
+        ] {
+            assert!(!rejects_unlocatable(path), "{path}");
+        }
+    }
+
+    /// 主 pod 为这一族登记的本地终点：任何方法都以 file-server 的标准错误信封回答
+    /// 404（本实例不服务），不会落成本地实现；族外路径不登记。
+    #[tokio::test]
+    async fn the_family_has_a_local_terminal_route_that_never_serves() {
+        use axum::http::{Method, StatusCode};
+        use tower::ServiceExt;
+
+        let router = sandbox_files_local_routes();
+        for (method, path) in [
+            (Method::GET, "/api/sandbox-files/list"),
+            (Method::POST, "/api/sandbox-files/upload"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["success"], false, "{path}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("agent container")),
+                "{path}: {body}"
+            );
+        }
+        let outside = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sandbox-files-other/list")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outside.status(), StatusCode::NOT_FOUND);
     }
 
     use std::sync::Mutex;

@@ -88,12 +88,17 @@ fn app_manager_routes(state: &Arc<AppState>) -> Router {
 /// 排除 /api/v1/userapp——由 rcoder 转发层接管。显式服务 key 与主接口同源；computer 域拦截层：
 /// header X-Service-Type=userapp 的请求短路转发到该 app 开发容器
 /// （反向代理转来的 TS 老路径，body 零解析）。
+/// 另含沙箱文件管理族（/api/sandbox-files/*）的本地终点：这个族 Rust 未实现、主 pod
+/// 只转发，没有这条路由请求就进不了 per-agent RBD 拦截层。
 fn file_server_routes_with_intercept(
     state: &Arc<AppState>,
     merged: crate::file_server_embed::MergedFileServer,
 ) -> Router {
     merged
         .router
+        // 沙箱文件管理族（/api/sandbox-files/*）只有转发、没有本地实现：先登记它的本地
+        // 终点，请求才会进入下面的 computer 拦截层（axum 的层不覆盖未注册的路径）。
+        .merge(crate::computer_forward::sandbox_files_local_routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::userapp_forward::computer_intercept,
@@ -226,6 +231,23 @@ mod assembly_guard {
                 "create_router 装配缺路由面: {family}（对照拆分前 router.rs merge 链）"
             );
         }
+    }
+
+    /// 沙箱文件管理族没有本地实现：它的本地终点必须先并入 file-server 入口路由、再挂
+    /// 拦截层，请求才会被 computer 转发层处理（axum 的层不覆盖未注册的路径）。
+    #[test]
+    fn sandbox_file_terminal_is_merged_before_the_intercept_layers() {
+        let src = include_str!("mod.rs");
+        let terminal = src
+            .find("computer_forward::sandbox_files_local_routes()")
+            .expect("file-server 入口路由缺少沙箱文件管理族的本地终点");
+        let intercept = src
+            .find("crate::computer_forward::computer_rbd_intercept")
+            .expect("file-server 入口路由缺少 computer 转发拦截层");
+        assert!(
+            terminal < intercept,
+            "本地终点必须先于拦截层并入，否则不会被层覆盖"
+        );
     }
 }
 

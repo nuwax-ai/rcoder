@@ -43,6 +43,21 @@ impl Route {
     }
 }
 
+/// 沙箱文件管理路由族的路径前缀（TS nuwax-file-server 的 `/api/sandbox-files/*`，
+/// 云电脑管理界面；1.6.7 起）。
+pub const SANDBOX_FILES_PATH_PREFIX: &str = "/api/sandbox-files";
+
+/// userApp 前缀判据同款的段边界形式（`/api/sandbox-files-other` 不误命中）。
+const SANDBOX_FILES_PATH_PREFIX_SLASH: &str = "/api/sandbox-files/";
+
+/// `/api/sandbox-files` 精确或 `/api/sandbox-files/*`。
+///
+/// 分流代理（ts_first 下主 pod 把这一族交给 Rust 转发层）与 computer 转发层
+/// （定位不到目标用户即拒绝）共用这一个判据。
+pub fn is_sandbox_files_path(path: &str) -> bool {
+    path == SANDBOX_FILES_PATH_PREFIX || path.starts_with(SANDBOX_FILES_PATH_PREFIX_SLASH)
+}
+
 /// Registered file-server/container routes, RCoder UserApp facade routes,
 /// documented UserApp proxy roots, and actual Swagger/static methods.
 /// Wildcard tails are limited to explicitly registered static/proxy families.
@@ -131,6 +146,21 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/project/upload-batch-files", Verb::Post),
     Route::new("/api/project/upload-project", Verb::Post),
     Route::new("/api/project/upload-single-file", Verb::Post),
+    // 沙箱文件管理族（TS nuwax-file-server 1.6.7 起，云电脑管理界面）。Rust
+    // file-server 未实现：登记是为了让 rcoder 主 pod 的入口放行——请求经 computer
+    // 转发层送到用户容器，由容器里的 TS 服务。
+    Route::new("/api/sandbox-files/config", Verb::Get),
+    Route::new("/api/sandbox-files/copy", Verb::Post),
+    Route::new("/api/sandbox-files/delete", Verb::Post),
+    Route::new("/api/sandbox-files/download", Verb::Get),
+    Route::new("/api/sandbox-files/download-multi", Verb::Post),
+    Route::new("/api/sandbox-files/list", Verb::Get),
+    Route::new("/api/sandbox-files/mkdir", Verb::Post),
+    Route::new("/api/sandbox-files/move", Verb::Post),
+    Route::new("/api/sandbox-files/rename", Verb::Post),
+    Route::new("/api/sandbox-files/search", Verb::Get),
+    Route::new("/api/sandbox-files/stat", Verb::Get),
+    Route::new("/api/sandbox-files/upload", Verb::Post),
     Route::new("/api/v1/userapp/app-files/clear", Verb::Post),
     Route::new("/api/v1/userapp/app-files/clear-target", Verb::Get),
     Route::new("/api/v1/userapp/app-files/delete", Verb::Post),
@@ -482,5 +512,46 @@ mod tests {
         ] {
             assert!(!contains_path(path), "unexpected public route {path}");
         }
+    }
+
+    /// 沙箱文件管理族：按 TS 实际保留的 12 条登记（method + path）；族内没有的路径和
+    /// 错配的方法不放行。
+    #[test]
+    fn sandbox_file_routes_are_registered_as_typescript_serves_them() {
+        for (method, path) in [
+            (Method::GET, "/api/sandbox-files/config"),
+            (Method::GET, "/api/sandbox-files/list"),
+            (Method::GET, "/api/sandbox-files/stat"),
+            (Method::GET, "/api/sandbox-files/search"),
+            (Method::GET, "/api/sandbox-files/download"),
+            (Method::POST, "/api/sandbox-files/mkdir"),
+            (Method::POST, "/api/sandbox-files/rename"),
+            (Method::POST, "/api/sandbox-files/move"),
+            (Method::POST, "/api/sandbox-files/copy"),
+            (Method::POST, "/api/sandbox-files/delete"),
+            (Method::POST, "/api/sandbox-files/upload"),
+            (Method::POST, "/api/sandbox-files/download-multi"),
+        ] {
+            assert!(allows(&method, path), "missing {method:?} {path}");
+            if method == Method::GET {
+                assert!(allows(&Method::HEAD, path), "GET keeps HEAD: {path}");
+            }
+        }
+        // TS 第二个提交去掉的接口；错配的方法
+        assert!(!contains_path("/api/sandbox-files/create-file"));
+        assert!(!contains_path("/api/sandbox-files/content"));
+        assert!(!allows(&Method::POST, "/api/sandbox-files/list"));
+        assert!(!allows(&Method::GET, "/api/sandbox-files/upload"));
+        assert!(!contains_path("/api/sandbox-files"));
+    }
+
+    /// 段边界：前缀判据只认这一族。
+    #[test]
+    fn sandbox_file_prefix_requires_a_segment_boundary() {
+        assert!(is_sandbox_files_path("/api/sandbox-files"));
+        assert!(is_sandbox_files_path("/api/sandbox-files/"));
+        assert!(is_sandbox_files_path("/api/sandbox-files/download-multi"));
+        assert!(!is_sandbox_files_path("/api/sandbox-files-other/list"));
+        assert!(!is_sandbox_files_path("/api/computer/get-file-list"));
     }
 }

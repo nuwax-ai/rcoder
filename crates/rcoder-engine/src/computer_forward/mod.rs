@@ -8,6 +8,7 @@
 //! 本模块提供转发前置的两项纯决策：
 //! - [`resolve_target`]：三级 fallback 定位目标用户（header > query > 路径段）
 //! - [`COMPUTER_PASS_THROUGH_PATHS`]：显式透传清单（守卫测试对齐容器路由文档）
+//! - [`sandbox_files_local_routes`]：只转发、没有本地实现的族在主 pod 的本地终点
 //!
 //! 转发内核（流式 + hop-by-hop 剥离）复用 `userapp_forward::upstream` 同款
 //! 语义；混住判据（per-agent PVC 存在性 + TTL 缓存）与 wake-on-forward
@@ -17,14 +18,17 @@ pub mod intercept;
 pub mod migration_gate;
 pub mod orchestrate;
 
-pub use intercept::computer_rbd_intercept;
+pub use intercept::{computer_rbd_intercept, sandbox_files_local_routes};
 
 /// computer 域转发透传清单（path 前缀/模板，method 透传不分类）。
 ///
 /// 与 userapp `CONTAINER_PASS_THROUGH_PATHS` 同治理模式：显式枚举。范围是
-/// file-server 已注册的 computer 路由全量 27 条路径（含 static 分享链路终点）和
-/// git 全族 19 条。与已注册路由双向对齐，由 `http-server` 的
-/// `computer_and_git_routes_close_over_the_rbd_forward_table` 守卫。
+/// file-server 已注册的 computer 路由全量 27 条路径（含 static 分享链路终点）、
+/// git 全族 19 条，以及只转发、没有本地实现的沙箱文件管理 12 条。前两族与已注册
+/// 路由双向对齐，由 `http-server` 的
+/// `computer_and_git_routes_close_over_the_rbd_forward_table` 守卫；沙箱族与 TS 的路由表
+/// 和入口白名单对齐，由
+/// `sandbox_file_routes_close_over_the_forward_table_and_the_entry_policy` 守卫。
 ///
 /// ⚠️ `/api/build/*` **暂不登记**：build 域需按会话维度分流（computer 会话
 /// 转发、web 会话留本地），而接线层当前只判 userapp 让行——web 会话一旦带
@@ -85,6 +89,22 @@ pub const COMPUTER_PASS_THROUGH_PATHS: &[&str] = &[
     "/api/git/branch-switch",
     "/api/git/tag-create",
     "/api/git/tag-delete",
+    // /api/sandbox-files 全族（TS nuwax-file-server 1.6.7 起，云电脑管理界面）。Rust
+    // file-server 未实现，主 pod 只转发：登记后请求经本层送到用户容器，由容器里的 TS
+    // 服务。这一族没有 userId/cId 会话参数，目标容器只能靠 x-user-id 定位——定位不到
+    // 即 400，不放行本地（见 intercept）。
+    "/api/sandbox-files/config",
+    "/api/sandbox-files/copy",
+    "/api/sandbox-files/delete",
+    "/api/sandbox-files/download",
+    "/api/sandbox-files/download-multi",
+    "/api/sandbox-files/list",
+    "/api/sandbox-files/mkdir",
+    "/api/sandbox-files/move",
+    "/api/sandbox-files/rename",
+    "/api/sandbox-files/search",
+    "/api/sandbox-files/stat",
+    "/api/sandbox-files/upload",
 ];
 
 /// 转发目标（per-agent RBD 用户的 agent 容器）。

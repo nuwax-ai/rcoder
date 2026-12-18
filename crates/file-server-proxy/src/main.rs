@@ -493,6 +493,9 @@ async fn run() {
         coordinated_dev_lifecycle: false,
         // computer 域交给 Rust 的规则照旧（独立形态没有"容器里的 TS"一说）。
         computer_domain_requires_rust: true,
+        // 沙箱文件管理族相反：内嵌的 Rust file-server 没有这个族，ts_first 下交给
+        // 同机的 TS（沙箱目录就在这台机器上）。
+        sandbox_files_requires_rust: false,
         ..FileServerProxyConfig::default()
     });
     match file_server_proxy::try_start().await {

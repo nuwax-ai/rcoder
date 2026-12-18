@@ -65,6 +65,14 @@ pub struct FileServerProxyConfig {
     /// 按"其余 → TS"走。旧 config.yml 无此字段 → true。
     #[serde(default = "default_computer_domain_requires_rust")]
     pub computer_domain_requires_rust: bool,
+    /// ts_first 下，`/api/sandbox-files/*`（沙箱文件管理，云电脑管理界面）是否交给 Rust。
+    /// 这个族由 TS nuwax-file-server 实现，Rust file-server 没有。**默认 true**：rcoder
+    /// 主 pod 的 TS 读不到用户容器里的卷，这类请求必须进 rcoder 的 computer 转发层
+    /// （按 `x-user-id` 定位并转发到用户容器，由容器里的 TS 服务）。agent 容器与 npm
+    /// 独立形态设为 false——那里的 TS 就在沙箱卷上，交给它服务；交给 Rust 只会 404。
+    /// 旧 config.yml 无此字段 → true。
+    #[serde(default = "default_sandbox_files_requires_rust")]
+    pub sandbox_files_requires_rust: bool,
     /// 等上游响应头的上限（秒）：从请求发出到收到上游响应头，**含请求体上传与上游
     /// 处理时间**；到点本次请求以 502 `file-server upstream timeout` 收尾。
     /// 默认 300。转发的接口里 `pg-command`（库表 apply 预算可到 7200 秒）/
@@ -100,6 +108,10 @@ impl std::fmt::Debug for FileServerProxyConfig {
                 &self.computer_domain_requires_rust,
             )
             .field(
+                "sandbox_files_requires_rust",
+                &self.sandbox_files_requires_rust,
+            )
+            .field(
                 "upstream_response_timeout_secs",
                 &self.upstream_response_timeout_secs,
             )
@@ -117,6 +129,10 @@ fn default_public_bind_declared() -> bool {
 }
 
 fn default_computer_domain_requires_rust() -> bool {
+    true
+}
+
+fn default_sandbox_files_requires_rust() -> bool {
     true
 }
 
@@ -173,6 +189,7 @@ impl Default for FileServerProxyConfig {
             public_bind_declared: default_public_bind_declared(),
             coordinated_dev_lifecycle: false,
             computer_domain_requires_rust: default_computer_domain_requires_rust(),
+            sandbox_files_requires_rust: default_sandbox_files_requires_rust(),
             upstream_response_timeout_secs: default_upstream_response_timeout_secs(),
             response_body_idle_secs: default_response_body_idle_secs(),
         }
@@ -187,6 +204,11 @@ pub enum RoutePolicy {
     /// 路径前缀 **或** `x-service-type: userapp` header）→ rust 上游（rcoder
     /// 拦截层转发 per-app 容器——per-app RBD 架构下只有容器读得到 app 工作区）；
     /// 其余（无 userApp 标记的存量流量）→ TS nuwax-file-server。
+    ///
+    /// 另有两条按形态生效、缺省只在 rcoder 主 pod 打开的规则：computer 域
+    /// `x-service-type`（开关 `computer_domain_requires_rust`）与 `/api/sandbox-files*`
+    /// 前缀（开关 `sandbox_files_requires_rust`）也进 Rust 上游，详见
+    /// [`FileServerProxyConfig::upstream_port_for`]。
     ///
     /// 历史：曾为「仅路径判据、header 失效」的过渡档（假设 TS 以 service_type
     /// 入参自载 userApp 业务）——共享卷时代 TS 可达 app 卷，per-app RBD 后 TS
@@ -261,6 +283,13 @@ fn is_userapp_service_type(header_value: Option<&str>) -> bool {
 /// [`FileServerProxyConfig::computer_domain_requires_rust`] 决定。
 fn is_computer_domain_service_type(header_value: Option<&str>) -> bool {
     header_value.is_some_and(shared_types::is_computer_domain_service_type_value)
+}
+
+/// 沙箱文件管理族判定的 path 判据（单一事实源
+/// [`shared_types::file_entry_policy::is_sandbox_files_path`]）。要不要因此进 Rust 由
+/// [`FileServerProxyConfig::sandbox_files_requires_rust`] 决定。
+fn is_sandbox_files_path(path: &str) -> bool {
+    shared_types::file_entry_policy::is_sandbox_files_path(path)
 }
 
 /// dev 生命周期精确端点集合（`/api/build/*` 下由预览协调器收口的子集；
@@ -404,6 +433,10 @@ impl FileServerProxyConfig {
     ///   rcoder 主 pod 需要它：per-agent RBD 下用户工作区只在 agent 容器里，主 pod 的
     ///   TS 读不到，这些请求必须进 rcoder 的转发层（[RBD 用户]→容器 / [共享用户]→本地
     ///   共享卷）。agent 容器里不成立：TS 就在自己那块卷上，交给它服务
+    ///   同理，[`Self::sandbox_files_requires_rust`] 为 true 时 `/api/sandbox-files*` →
+    ///   Rust：这个族由 TS 实现、Rust 没有，主 pod 只负责把它转发到用户容器；agent
+    ///   容器与 npm 独立形态不启用，交给就在沙箱卷上的 TS。该族按路径直接由这个开关
+    ///   决定，不受上面两条 header 规则影响
     /// - [`RoutePolicy::AllRust`]：一律 Rust 上游
     /// - [`RoutePolicy::AllTs`]：一律 TS 上游
     ///
@@ -416,10 +449,17 @@ impl FileServerProxyConfig {
         }
         let to_rust = match self.policy {
             RoutePolicy::TsFirst => {
-                is_userapp_path(path)
-                    || is_userapp_service_type(service_type_header)
-                    || (self.computer_domain_requires_rust
-                        && is_computer_domain_service_type(service_type_header))
+                // 沙箱文件管理族按路径确定性地归自己的开关：不能走后面的 OR——带
+                // computer 域头时会被 computer_domain_requires_rust 先送进没有这个族
+                // 实现的 Rust（npm 独立形态两个开关取值正好相反）。
+                if is_sandbox_files_path(path) {
+                    self.sandbox_files_requires_rust
+                } else {
+                    is_userapp_path(path)
+                        || is_userapp_service_type(service_type_header)
+                        || (self.computer_domain_requires_rust
+                            && is_computer_domain_service_type(service_type_header))
+                }
             }
             RoutePolicy::AllRust => true,
             RoutePolicy::AllTs => false,
@@ -782,5 +822,100 @@ mod token_configuration_tests {
         let debug = format!("{config:?}");
         assert!(debug.contains("[redacted]"));
         assert!(!debug.contains("secret-value"));
+    }
+}
+
+/// 沙箱文件管理族（TS 实现、Rust 未实现）在 ts_first 下的去向由形态决定：rcoder 主 pod
+/// 按路径进 Rust 转发层，agent 容器与 npm 独立形态交给就在沙箱卷上的 TS。
+#[cfg(test)]
+mod sandbox_files_route_tests {
+    use super::*;
+
+    const FAMILY: &str = "/api/sandbox-files/list";
+
+    fn config(sandbox_files_requires_rust: bool) -> FileServerProxyConfig {
+        FileServerProxyConfig {
+            sandbox_files_requires_rust,
+            ..FileServerProxyConfig::default()
+        }
+    }
+
+    /// 主 pod 形态：按路径进 Rust，不依赖 `x-service-type` 的取值。
+    #[test]
+    fn main_pod_routes_the_family_to_rust_by_path() {
+        let cfg = config(true);
+        for header in [None, Some("computer-agent-runner"), Some("taskAgent")] {
+            assert!(
+                matches!(cfg.upstream_port_for(FAMILY, header), Upstream::Rust(_)),
+                "header={header:?}"
+            );
+        }
+        assert!(matches!(
+            cfg.upstream_port_for("/api/sandbox-files", None),
+            Upstream::Rust(_)
+        ));
+    }
+
+    /// agent 容器 / npm 独立形态：按路径交给 TS（Rust 没有这个族），带什么 header 都一样；
+    /// userApp 标记在别的路径上仍进 Rust。
+    #[test]
+    fn forms_with_a_local_typescript_leave_the_family_to_it() {
+        let cfg = config(false);
+        for header in [
+            None,
+            Some("computer-agent-runner"),
+            Some("taskAgent"),
+            Some("userapp"),
+        ] {
+            assert!(
+                matches!(cfg.upstream_port_for(FAMILY, header), Upstream::Ts(_)),
+                "header={header:?}"
+            );
+        }
+        assert!(matches!(
+            cfg.upstream_port_for("/api/v1/userapp/dev/list", Some("userapp")),
+            Upstream::Rust(_)
+        ));
+    }
+
+    /// 段边界：前缀相同的不同族不受这条规则影响。
+    #[test]
+    fn lookalike_prefixes_keep_their_policy_result() {
+        assert!(matches!(
+            config(true).upstream_port_for("/api/sandbox-files-other/list", None),
+            Upstream::Ts(_)
+        ));
+    }
+
+    /// 开关只作用于 ts_first。
+    #[test]
+    fn the_switch_only_matters_for_ts_first() {
+        for (policy, to_rust) in [(RoutePolicy::AllRust, true), (RoutePolicy::AllTs, false)] {
+            let cfg = FileServerProxyConfig {
+                policy,
+                sandbox_files_requires_rust: !to_rust,
+                ..FileServerProxyConfig::default()
+            };
+            assert_eq!(
+                matches!(cfg.upstream_port_for(FAMILY, None), Upstream::Rust(_)),
+                to_rust,
+                "{policy:?} ignores the switch"
+            );
+        }
+    }
+
+    /// 加这个字段之前写下的 config.yml（主 pod）没有它：读出来必须是 true。
+    #[test]
+    fn a_config_without_the_field_routes_the_family_to_rust() {
+        let parsed: FileServerProxyConfig = serde_json::from_str(
+            r#"{"listen_port":60000,"rust_upstream_port":8086,"ts_upstream_port":60001,"policy":"ts_first"}"#,
+        )
+        .expect("a config written before the switch existed still parses");
+        assert!(parsed.sandbox_files_requires_rust);
+        assert!(matches!(
+            parsed.upstream_port_for(FAMILY, None),
+            Upstream::Rust(_)
+        ));
+        assert!(FileServerProxyConfig::default().sandbox_files_requires_rust);
     }
 }

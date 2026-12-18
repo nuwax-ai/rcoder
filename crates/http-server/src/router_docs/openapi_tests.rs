@@ -754,7 +754,13 @@ fn computer_and_git_routes_close_over_the_rbd_forward_table() {
         "file-server document lists no computer/git routes"
     );
 
-    for entry in COMPUTER_PASS_THROUGH_PATHS {
+    // 沙箱文件管理族（/api/sandbox-files/*）只转发、本地没有实现：不在 file-server
+    // 文档里，由 sandbox_file_routes_close_over_the_forward_table_and_the_entry_policy
+    // 按 TS 路由表守护；这份守卫只核对本地注册的 computer/git 两族。
+    for entry in COMPUTER_PASS_THROUGH_PATHS
+        .iter()
+        .filter(|entry| entry.starts_with("/api/computer/") || entry.starts_with("/api/git/"))
+    {
         let document_path = registered
             .keys()
             .copied()
@@ -781,6 +787,67 @@ fn computer_and_git_routes_close_over_the_rbd_forward_table() {
         unlisted.is_empty(),
         "registered computer/git route is missing from the forward table: {unlisted:?}"
     );
+}
+
+/// 沙箱文件管理族（`/api/sandbox-files/*`）由 TS 实现、主 pod 只转发：转发清单与入口
+/// 白名单必须与 TS 实际保留的路由逐条一致——少一条，Java 的请求到不了用户容器；
+/// 多一条，入口就放行了 TS 没有的路径。
+#[test]
+fn sandbox_file_routes_close_over_the_forward_table_and_the_entry_policy() {
+    use crate::computer_forward::{COMPUTER_PASS_THROUGH_PATHS, is_pass_through_path};
+    use shared_types::file_entry_policy;
+    use shared_types::file_entry_policy::Method;
+
+    // TS nuwax-file-server 1.6.7 `src/routes/sandboxFileRoutes.js`（去掉多余接口之后）
+    let typescript = [
+        ("GET", "/api/sandbox-files/config"),
+        ("POST", "/api/sandbox-files/copy"),
+        ("POST", "/api/sandbox-files/delete"),
+        ("GET", "/api/sandbox-files/download"),
+        ("POST", "/api/sandbox-files/download-multi"),
+        ("GET", "/api/sandbox-files/list"),
+        ("POST", "/api/sandbox-files/mkdir"),
+        ("POST", "/api/sandbox-files/move"),
+        ("POST", "/api/sandbox-files/rename"),
+        ("GET", "/api/sandbox-files/search"),
+        ("GET", "/api/sandbox-files/stat"),
+        ("POST", "/api/sandbox-files/upload"),
+    ];
+
+    let mut forwarded: Vec<&str> = COMPUTER_PASS_THROUGH_PATHS
+        .iter()
+        .copied()
+        .filter(|path| file_entry_policy::is_sandbox_files_path(path))
+        .collect();
+    forwarded.sort_unstable();
+    let mut allowed: Vec<&str> = file_entry_policy::ROUTES
+        .iter()
+        .filter(|route| file_entry_policy::is_sandbox_files_path(route.path))
+        .map(|route| route.path)
+        .collect();
+    allowed.sort_unstable();
+    let mut expected: Vec<&str> = typescript.iter().map(|(_, path)| *path).collect();
+    expected.sort_unstable();
+    assert_eq!(
+        forwarded, expected,
+        "forward table drifted from the TS routes"
+    );
+    assert_eq!(
+        allowed, expected,
+        "file entry policy drifted from the TS routes"
+    );
+
+    for (verb, path) in typescript {
+        let method = Method::from_bytes(verb.as_bytes()).expect("valid HTTP method");
+        assert!(
+            file_entry_policy::allows(&method, path),
+            "file entry rejects {verb} {path}"
+        );
+        assert!(
+            is_pass_through_path(path),
+            "forward table does not match itself: {path}"
+        );
+    }
 }
 
 #[test]

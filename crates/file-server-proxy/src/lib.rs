@@ -9,6 +9,11 @@
 //! - `all_rust`：一律 rust 上游（60000 白名单：`/api/*`、`/health`、`/`、`/api-docs*`）
 //! - `all_ts`：一律 TS 上游（Rust 故障回退/AB 对照档）
 //!
+//! `ts_first` 另有两条按形态生效的规则（开关见 [`FileServerProxyConfig`]）：computer 域
+//! `x-service-type` 与 `/api/sandbox-files*` 前缀。rcoder 主 pod 把它们交给 rust 上游
+//! （转发层）——主 pod 的 TS 读不到用户容器里的卷；agent 容器与本 crate 的 npm 独立
+//! 二进制不启用，交给 TS。
+//!
 //! rust 上游两种承载（编译期 feature + 运行时开关）：
 //! - **纯转发**（容器/rcoder 嵌入形态）：loopback 转发 `rust_upstream_port`
 //!   （8086=file-server 路由 merge 进宿主进程；EMBED 未设即此形态）
