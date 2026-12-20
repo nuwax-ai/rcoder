@@ -5,7 +5,7 @@ use axum::extract::State;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use shared_types::{
-    AgentIdentity, AppError, HttpResult, InstallType, RoutingParams, error_codes as ec,
+    AgentIdentity, AppError, HttpResult, InstallType, RoutingParams, ServiceType, error_codes as ec,
 };
 use std::sync::Arc;
 use tracing::{info, instrument};
@@ -284,7 +284,10 @@ pub async fn install_agent(
 /// 支持 `platforms` 多平台 URL 映射,根据容器系统架构自动选择。
 ///
 /// - **路径**:`POST /agent-mgmt/agents/install-from-url`
-/// - **转发**:rcoder → agent_runner gRPC `InstallAgent`(metadata only)
+/// - **执行通道**:共享卷模式 / Web 域在主容器安装到共享卷上的
+///   `{workspace}/{agent_id}/acp-agent`；Computer 族 per-agent 卷模式
+///   （K8s + `RCODER_PER_AGENT_PVC_ENABLED` / `RCODER_PER_AGENT_RBD_ENABLED`）
+///   转发给 agent 容器 gRPC `InstallAgent`，安装落在用户独占卷（要求容器存在）
 /// - **典型场景**:业务方每次使用 agent 前调用,幂等安装
 ///
 /// ## 请求体示例
@@ -322,7 +325,7 @@ pub async fn install_agent(
     path = "/agent-mgmt/agents/install-from-url",
     operation_id = "install_from_url",
     summary = "从 URL 安装 agent",
-    description = "支持 platforms 多平台 URL + version 版本号,agent-runner 自动判断是否需要下载安装(幂等)。",
+    description = "支持 platforms 多平台 URL + version 版本号,agent-runner 自动判断是否需要下载安装(幂等)。Computer 族 per-agent 卷模式转发给 agent 容器安装(安装落在用户独占卷,要求容器存在)。",
     request_body = shared_types::InstallFromUrlRequest,
     responses(
         (status = 200, description = "安装/更新/跳过", body = HttpResult<shared_types::InstallAgentResponse>),
@@ -351,6 +354,37 @@ pub async fn install_from_url(
     }
 
     let service_type = super::helpers::infer_service_type(&body.routing);
+
+    // per-agent 卷模式下的 Computer 族：agent 容器挂独占卷，主容器共享卷上的
+    // `{COMPUTER_WORKSPACE_ROOT}/{user_id}/acp-agent` 不是该用户的数据面——
+    // 经 gRPC 转发给 agent 容器安装（与 install-from-npm / uninstall 同通道），
+    // 安装落在容器卷内（`$HOME/acp-agent`）。
+    if url_install_route(
+        rcoder_engine::utils::is_per_agent_volume_mode(),
+        &service_type,
+        body.routing.pod_id.is_some(),
+    ) == UrlInstallRoute::ForwardToAgent
+    {
+        let project =
+            resolve_container_target(&state, body.routing.project_id.as_deref(), &body.routing)
+                .await?;
+        let ctx = build_ctx(&state);
+        let params = InstallAgentParams {
+            agent: body.agent.clone(),
+            install_type: InstallType::Url,
+            source_url: None,
+            npm_package: None,
+            sha256: None,
+            platforms: Some(body.platforms.clone()),
+            force: body.force,
+        };
+        let resp = fwd_install(&ctx, &project, params, Bytes::new()).await?;
+        info!(
+            "[agent_mgmt] install-from-url forwarded to agent container: agent_id={}, version={}",
+            body.agent.agent_id, version
+        );
+        return Ok(Json(HttpResult::success(resp)));
+    }
 
     let strategy = super::super::agent_install_strategy::create_strategy(&service_type)
         .ok_or_else(|| {
@@ -537,6 +571,31 @@ pub async fn uninstall_agent(
 
 // === 工具函数 ===
 
+/// install-from-url 的执行通道
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlInstallRoute {
+    /// 主容器侧共享卷安装（共享卷模式 / Web 域）
+    MainContainer,
+    /// 转发给 agent 容器 gRPC 安装（Computer 族 per-agent 卷模式）
+    ForwardToAgent,
+}
+
+fn url_install_route(
+    per_agent_volume_mode: bool,
+    service_type: &ServiceType,
+    pod_id_scoped: bool,
+) -> UrlInstallRoute {
+    if rcoder_engine::utils::shared_computer_workspace_is_live(
+        per_agent_volume_mode,
+        service_type,
+        pod_id_scoped,
+    ) {
+        UrlInstallRoute::MainContainer
+    } else {
+        UrlInstallRoute::ForwardToAgent
+    }
+}
+
 fn require_field<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, AppError> {
     // 返回校验后的非空值，调用方直接绑定使用（避免"先校验后 expect"的模式）
     value
@@ -576,8 +635,8 @@ fn parse_install_type(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_install_type;
-    use shared_types::InstallType;
+    use super::{UrlInstallRoute, parse_install_type, url_install_route};
+    use shared_types::{InstallType, ServiceType};
 
     #[test]
     fn parse_install_type_none_defaults_to_binary() {
@@ -664,5 +723,34 @@ mod tests {
         let err = parse_install_type(Some("NPM"), None, None).unwrap_err();
         let msg = format!("{err:?}");
         assert!(msg.contains("npm_package"), "got: {msg}");
+    }
+
+    #[test]
+    fn install_from_url_forwards_to_container_for_per_agent_computer_users() {
+        // 反例（修复前）：per-agent 卷模式下 install-from-url 仍往主容器共享卷写
+        for service_type in [
+            ServiceType::ComputerAgentRunner,
+            ServiceType::ComputerNormalProject,
+        ] {
+            assert_eq!(
+                url_install_route(true, &service_type, false),
+                UrlInstallRoute::ForwardToAgent,
+                "{service_type:?} per-agent volume install must go to the agent container"
+            );
+            // 共享卷模式 / pod_id 共享容器 → 主容器本地安装保持原行为
+            assert_eq!(
+                url_install_route(false, &service_type, false),
+                UrlInstallRoute::MainContainer
+            );
+            assert_eq!(
+                url_install_route(true, &service_type, true),
+                UrlInstallRoute::MainContainer
+            );
+        }
+        // Web 域不走 per-agent 卷 → 保持主容器安装
+        assert_eq!(
+            url_install_route(true, &ServiceType::WebAgentRunner, false),
+            UrlInstallRoute::MainContainer
+        );
     }
 }

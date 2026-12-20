@@ -185,6 +185,22 @@ pub fn create_strategy(service_type: &ServiceType) -> Option<Box<dyn AgentInstal
 // Chat 接口自动安装
 // =============================================================================
 
+/// 主容器侧安装目录是否仍是该用户 agent 容器的安装卷（共享卷模式 `true`；
+/// Computer 族 per-agent 卷模式 `false`）。
+///
+/// `false` 时 `{COMPUTER_WORKSPACE_ROOT}/{user_id}/acp-agent` 在主容器侧不是该用户的
+/// 数据面（agent 容器挂独占卷，安装根是容器内 `$HOME/acp-agent`）：主容器不得核对
+/// 或写入该共享路径——chat 自动安装跳过（容器内 prepare 兜底自装进容器卷），
+/// `install-from-url` 转发给 agent 容器 gRPC，`agents/list` 跳过本地注册表文件改走
+/// 容器 gRPC。Web 域（`RcoderStrategy`）、pod_id 共享容器与共享卷模式保持原行为。
+pub fn uses_shared_install_dir(service_type: &ServiceType, pod_id: Option<&str>) -> bool {
+    rcoder_engine::utils::shared_computer_workspace_is_live(
+        rcoder_engine::utils::is_per_agent_volume_mode(),
+        service_type,
+        pod_id.is_some(),
+    )
+}
+
 // 从 URL 安装 agent 的核心逻辑已下沉到共享 crate `agent_provisioning::install_agent`，
 // 供 rcoder（本文件 `ensure_agent_installed` + `agent_mgmt_handler` 的 install-from-url API）
 // 与 agent_runner（bundle 缺失兜底自装）复用。
@@ -193,6 +209,8 @@ pub fn create_strategy(service_type: &ServiceType) -> Option<Box<dyn AgentInstal
 ///
 /// 在 chat handler 启动 agent 前调用。如果 agent_id + version 已在缓存中，
 /// 直接跳过（零延迟）。否则下载 → 复制到安装目录 → 更新 registry。
+/// per-agent 卷模式下的 Computer 族由 agent 容器内 prepare 兜底自装（见
+/// [`uses_shared_install_dir`]），主容器直接跳过。
 pub async fn ensure_agent_installed(
     state: &Arc<crate::router::AppState>,
     project_id: &str,
@@ -228,6 +246,14 @@ pub async fn ensure_agent_installed(
     let install_ctx = strategy.resolve_install_context(&project, &routing)?;
     let install_dir = &install_ctx.install_dir;
     let identifier = &install_ctx.identifier;
+
+    if !uses_shared_install_dir(service_type, project.pod_id()) {
+        info!(
+            "📦 [CHAT] per-agent volume mode, skip main-container agent install (agent_runner installs into its container volume): identifier={}, agent_id={}, version={}",
+            identifier, agent_id, version
+        );
+        return Ok(());
+    }
 
     // 2. per-user/per-project 判定：以 (identifier, agent_id, version) 为 key
     //    ★ 不能用全局 is_cached：它只判 cache_dir/{agent_id}/{version}（下载缓存），与 user 无关，

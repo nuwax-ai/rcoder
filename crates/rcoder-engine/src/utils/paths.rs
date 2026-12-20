@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 
+use shared_types::ServiceType;
+
 // 路径常量已下沉到 shared_types::paths (单一事实源, 所有 crate 共用)。
 // 这里 re-export 保持本模块 API (paths::WORKSPACE_ROOT / paths::COMPUTER_WORKSPACE_ROOT) 不破坏。
 // 文档与目录结构见 crates/shared_types/src/paths.rs。
@@ -26,6 +28,57 @@ pub fn workspace_root_path(container_root: &str) -> PathBuf {
         return host;
     }
     PathBuf::from(container_root)
+}
+
+/// 是否处于 per-agent 卷模式：K8s 形态（编译期 feature 与运行时 `CONTAINER_RUNTIME`
+/// 双判定，与 `computer_forward::intercept` 同口径）+ per-agent PVC/RBD 开关任一开启。
+///
+/// 该模式下 computer 族的 agent 容器挂独占卷（挂载点 `/home/user`），主容器侧的
+/// 共享卷路径 `{COMPUTER_WORKSPACE_ROOT}/{user_id}` 不是该用户的数据面。
+/// 开关未设/未知值解析为 false（fail-open：保持共享卷旧行为）。
+pub fn is_per_agent_volume_mode() -> bool {
+    is_per_agent_volume_mode_for(
+        is_kubernetes_deployment(),
+        shared_types::per_agent_pvc_enabled(),
+        shared_types::per_agent_rbd_enabled(),
+    )
+}
+
+/// [`is_per_agent_volume_mode`] 的前半判据：K8s 部署形态（编译期 feature + 运行时
+/// `CONTAINER_RUNTIME` 都认 K8s；进程内只判定一次，避免每次调用重复读 env + 打日志）。
+pub fn is_kubernetes_deployment() -> bool {
+    crate::service::workspace_disk::deployment_form()
+        == crate::service::workspace_disk::DeploymentForm::Kubernetes
+}
+
+/// [`is_per_agent_volume_mode`] 的纯判定（K8s 形态与开关由调用方传入，便于单测）。
+pub fn is_per_agent_volume_mode_for(
+    kubernetes_deployment: bool,
+    per_agent_pvc: bool,
+    per_agent_rbd: bool,
+) -> bool {
+    kubernetes_deployment && (per_agent_pvc || per_agent_rbd)
+}
+
+/// 主容器侧共享卷 computer 用户路径（`{COMPUTER_WORKSPACE_ROOT}/{user_id}`）是否
+/// 仍是该用户 agent 的实际数据面（per-agent 卷模式收口判据，单一事实源）。
+///
+/// 返回 `false` 仅当同时满足：per-agent 卷模式 + Computer 族 `service_type` +
+/// 非 pod_id 共享容器（pod_id 容器恒挂共享卷）。此时 agent 容器挂独占卷，主容器
+/// 不得在共享卷用户路径下预创建、写入或读取（只会留孤儿目录、写进旧副本或读到
+/// 旧数据）：应跳过、转给 agent 容器（gRPC/转发层）或由容器内自理。
+/// `true` 时沿用共享卷旧行为。
+pub fn shared_computer_workspace_is_live(
+    per_agent_volume_mode: bool,
+    service_type: &ServiceType,
+    pod_id_scoped: bool,
+) -> bool {
+    !(per_agent_volume_mode
+        && !pod_id_scoped
+        && matches!(
+            service_type,
+            ServiceType::ComputerAgentRunner | ServiceType::ComputerNormalProject
+        ))
 }
 
 /// 路径标识符验证错误
@@ -502,5 +555,61 @@ mod tests {
             map_container_work_dir_to_host("/home/userspace/p1", "user_123").unwrap(),
             None
         );
+    }
+
+    // ── per-agent 卷模式收口判据 ──
+
+    #[test]
+    fn per_agent_volume_mode_requires_kubernetes_and_a_flag() {
+        assert!(is_per_agent_volume_mode_for(true, true, false));
+        assert!(is_per_agent_volume_mode_for(true, false, true));
+        // 开关未设/未知（false）或非 K8s 形态（Compose/Docker runtime）→ 关闭（fail-open）
+        for (kubernetes, pvc, rbd) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, true, true),
+        ] {
+            assert!(
+                !is_per_agent_volume_mode_for(kubernetes, pvc, rbd),
+                "kubernetes={kubernetes} pvc={pvc} rbd={rbd} must not be per-agent volume mode"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_computer_workspace_is_not_live_in_per_agent_volume_mode() {
+        // 反例（修复前）：per-agent 卷模式下主容器仍读写共享卷用户路径
+        for service_type in [
+            ServiceType::ComputerAgentRunner,
+            ServiceType::ComputerNormalProject,
+        ] {
+            assert!(
+                !shared_computer_workspace_is_live(true, &service_type, false),
+                "{service_type:?}: per-agent volume container must not use the shared user path"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_computer_workspace_stays_live_outside_per_agent_volume_mode() {
+        // 共享卷模式（开关关/非 K8s）→ 旧行为
+        assert!(shared_computer_workspace_is_live(
+            false,
+            &ServiceType::ComputerAgentRunner,
+            false
+        ));
+        // pod_id 共享容器恒挂共享卷
+        assert!(shared_computer_workspace_is_live(
+            true,
+            &ServiceType::ComputerAgentRunner,
+            true
+        ));
+        // Web 域不走 per-agent 卷
+        assert!(shared_computer_workspace_is_live(
+            true,
+            &ServiceType::WebAgentRunner,
+            false
+        ));
     }
 }

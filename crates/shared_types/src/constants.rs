@@ -68,7 +68,13 @@ static FEATURE_FLAGS: OnceLock<FeatureFlags> = OnceLock::new();
 
 /// 读 bool env (`true`/`1` → true, 其余含未设 → false)。
 fn env_flag(key: &str) -> bool {
-    matches!(std::env::var(key).ok().as_deref(), Some("true") | Some("1"))
+    parse_env_flag(std::env::var(key).ok().as_deref())
+}
+
+/// bool env 取值解析：仅 `true`/`1` 视为开启；未设或未知值一律 false
+/// （fail-open：开关判不出来时按未开启处理，保持旧行为）。
+fn parse_env_flag(value: Option<&str>) -> bool {
+    matches!(value, Some("true") | Some("1"))
 }
 
 /// 主线 per-agent PVC 开关 (便捷访问, 内部读 [`FeatureFlags`] 单例)。
@@ -715,6 +721,25 @@ mod migration_state_tests {
             WorkspaceMigrationState::from_annotation(Some("garbage")),
             WorkspaceMigrationState::NotMigrated
         );
+    }
+}
+
+#[cfg(test)]
+mod feature_flag_tests {
+    use super::*;
+
+    #[test]
+    fn unset_or_unknown_flag_value_stays_off() {
+        // fail-open：未设/未知值一律按未开启处理（保持旧行为），仅 true/1 开启
+        assert!(!parse_env_flag(None));
+        for unknown in ["", "false", "0", "yes", "TRUE", "on", "garbage"] {
+            assert!(
+                !parse_env_flag(Some(unknown)),
+                "{unknown:?} must be treated as disabled"
+            );
+        }
+        assert!(parse_env_flag(Some("true")));
+        assert!(parse_env_flag(Some("1")));
     }
 }
 

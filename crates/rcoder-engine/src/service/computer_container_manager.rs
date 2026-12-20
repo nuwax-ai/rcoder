@@ -14,7 +14,9 @@
 //! | Agent 实例 | 1 个 | 多个（按 project_id 区分） |
 
 use crate::AppError;
-use crate::utils::{COMPUTER_WORKSPACE_ROOT, user_dir};
+use crate::utils::{
+    COMPUTER_WORKSPACE_ROOT, is_per_agent_volume_mode, shared_computer_workspace_is_live, user_dir,
+};
 use container_runtime_api::{
     ContainerCreateParams, ContainerRuntime, ContainerRuntimeStatus, RuntimeErrorContext,
     runtime_app_error,
@@ -302,14 +304,27 @@ impl ComputerContainerManager {
             }
         };
 
-        // 1. 准备用户级工作目录（仍需在 rcoder 容器内创建）
-        // 在容器内创建目录，绑定挂载会自动同步到宿主机
-        Self::create_user_workspace(&options.user_id).await?;
-
-        info!(
-            "📁 [COMPUTER_CONTAINER] User workspace prepared: /app/computer-project-workspace/{}",
-            options.user_id
-        );
+        // 1. 准备用户级工作目录（共享卷模式）：在 rcoder 容器内创建，绑定挂载
+        //    会自动同步到宿主机。
+        //    per-agent 卷模式（K8s + PVC/RBD 开关）下 Computer 族 agent 容器挂独占卷，
+        //    主容器侧 `{COMPUTER_WORKSPACE_ROOT}/{user_id}` 不是该用户的数据面，预创建
+        //    只会留下共享卷上的空孤儿目录；pod_id 共享容器仍走共享卷，保持原样。
+        if shared_computer_workspace_is_live(
+            is_per_agent_volume_mode(),
+            &options.service_type,
+            options.pod_id.is_some(),
+        ) {
+            Self::create_user_workspace(&options.user_id).await?;
+            info!(
+                "📁 [COMPUTER_CONTAINER] User workspace prepared: /app/computer-project-workspace/{}",
+                options.user_id
+            );
+        } else {
+            debug!(
+                "[COMPUTER_CONTAINER] per-agent volume mode, skip shared user workspace pre-create: user_id={}",
+                options.user_id
+            );
+        }
 
         let params = Self::creation_params(options)?;
 

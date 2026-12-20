@@ -21,7 +21,8 @@ pub use container_runtime_api::DiagCtx;
 pub use grpc_addr::{container_identity_from_name, extract_grpc_addr, extract_grpc_addr_with_port};
 pub use paths::{
     COMPUTER_WORKSPACE_ROOT, build_computer_workspace_path, build_workspace_path,
-    map_container_work_dir_to_host, project_dir, user_dir,
+    is_kubernetes_deployment, is_per_agent_volume_mode, is_per_agent_volume_mode_for,
+    map_container_work_dir_to_host, project_dir, shared_computer_workspace_is_live, user_dir,
 };
 
 // 内部使用：路径验证（通过路径函数自动调用，无需外部直接使用）

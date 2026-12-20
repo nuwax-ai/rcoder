@@ -20,7 +20,7 @@ use utoipa::ToSchema;
 
 use crate::{AppError, HttpResult, router::AppState};
 use shared_types::current_request_locale;
-use shared_types::error_codes::ERR_VALIDATION;
+use shared_types::error_codes::{ERR_OPERATION_NOT_SUPPORTED, ERR_VALIDATION};
 
 use super::utils::{I18nJsonOrQuery, user_dir};
 
@@ -126,7 +126,8 @@ pub struct CacheCleanResponse {
     summary = "清理 user 的 .cache 缓存",
     description = "清空 /app/computer-project-workspace/{user_id}/.cache 下所有内容（可再生缓存），\
                    回收空间。只清 .cache，不动其他目录。computer-agent 的 workspace 固定按 user_id，\
-                   pod_id/tenant_id/space_id 等可选字段对齐接口惯例但不改变路径解析。支持 userApp 分派：service_type=userapp + app_id 清开发工作区 dev/{owner}/{app_id}/.cache（app 项目构建缓存，仅 dev 阶段）。"
+                   pod_id/tenant_id/space_id 等可选字段对齐接口惯例但不改变路径解析。支持 userApp 分派：service_type=userapp + app_id 清开发工作区 dev/{owner}/{app_id}/.cache（app 项目构建缓存，仅 dev 阶段）。\
+                   Computer 族 per-agent 卷模式（K8s + RCODER_PER_AGENT_PVC_ENABLED / RCODER_PER_AGENT_RBD_ENABLED）下 .cache 在用户独占卷内、主实例不可达，返回 ERR_OPERATION_NOT_SUPPORTED。"
 )]
 #[instrument(skip_all, fields(user_id = ?request.user_id.as_deref()))]
 pub async fn computer_cache_clean(
@@ -195,7 +196,26 @@ pub async fn computer_cache_clean(
     };
     let cache_dir = Path::new(&user_path).join(".cache");
 
-    // 4. 清空 .cache/*（保留 .cache 本身）
+    // 4. per-agent 卷模式（Computer 族独占容器）：.cache 在用户的独占卷里（只挂
+    //    agent 容器 /home/user），主容器访问不到；不去清共享卷上的旧副本，也不
+    //    虚报成功——显式拒绝，避免调用方误以为缓存已回收。
+    if cache_clean_target(
+        rcoder_engine::utils::is_per_agent_volume_mode(),
+        request.pod_id.is_some(),
+    ) == CacheCleanTarget::UnsupportedPerAgentVolume
+    {
+        warn!(
+            "[CACHE_CLEAN] rejected: per-agent volume .cache is not accessible from this instance, user_id={}",
+            user_id
+        );
+        return Ok(HttpResult::error_with_message(
+            ERR_OPERATION_NOT_SUPPORTED,
+            locale,
+            "per-agent workspace volumes are mounted only in the user's agent container; .cache cannot be cleaned from this instance",
+        ));
+    }
+
+    // 5. 清空 .cache/*（保留 .cache 本身）
     let deleted = clean_cache_dir(&cache_dir).await?;
 
     info!(
@@ -207,6 +227,27 @@ pub async fn computer_cache_clean(
         user_id: user_id.to_string(),
         deleted_entries: deleted,
     }))
+}
+
+/// `/computer/cache/clean`（computer 路径）的清理目标
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheCleanTarget {
+    /// 主容器共享卷上的 `{COMPUTER_WORKSPACE_ROOT}/{user_id}/.cache`
+    SharedWorkspace,
+    /// per-agent 卷模式（Computer 族独占容器）：`.cache` 在用户独占卷，主容器不可达
+    UnsupportedPerAgentVolume,
+}
+
+fn cache_clean_target(per_agent_volume_mode: bool, pod_id_scoped: bool) -> CacheCleanTarget {
+    if rcoder_engine::utils::shared_computer_workspace_is_live(
+        per_agent_volume_mode,
+        &shared_types::ServiceType::ComputerAgentRunner,
+        pod_id_scoped,
+    ) {
+        CacheCleanTarget::SharedWorkspace
+    } else {
+        CacheCleanTarget::UnsupportedPerAgentVolume
+    }
 }
 
 /// 清空指定目录下的所有直接子项（保留目录本身）。
@@ -359,6 +400,24 @@ mod tests {
         assert_eq!(
             fs::read(outside.join("keep").join("data")).await.unwrap(),
             b"precious"
+        );
+    }
+
+    #[test]
+    fn cache_clean_target_refuses_per_agent_volume_users() {
+        // 反例（修复前）：per-agent 卷模式下清的是共享卷上的旧副本（或删除后空跑）
+        assert_eq!(
+            cache_clean_target(true, false),
+            CacheCleanTarget::UnsupportedPerAgentVolume
+        );
+        // 共享卷模式 / pod_id 共享容器 → 保持原行为
+        assert_eq!(
+            cache_clean_target(false, false),
+            CacheCleanTarget::SharedWorkspace
+        );
+        assert_eq!(
+            cache_clean_target(true, true),
+            CacheCleanTarget::SharedWorkspace
         );
     }
 

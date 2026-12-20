@@ -72,18 +72,27 @@ pub async fn list_agents(
     // 根据参数动态判断 ServiceType
     let service_type = super::helpers::infer_service_type(&body.routing);
 
-    let strategy = super::super::agent_install_strategy::create_strategy(&service_type);
-    if let Some(strategy) = strategy {
-        // 构造最小化的 ProjectAndContainerInfo 用于解析安装目录
-        let project = super::helpers::minimal_install_project(&body.routing, service_type);
+    // 共享卷模式：优先从主容器共享卷上的注册表文件读取（支持 rcoder 直接安装的场景）。
+    // per-agent 卷模式下该文件不是用户卷里的注册表（容器挂独占卷），跳过本地读取，
+    // 直接走 gRPC 由 agent 容器内的注册表回答。
+    if rcoder_engine::utils::shared_computer_workspace_is_live(
+        rcoder_engine::utils::is_per_agent_volume_mode(),
+        &service_type,
+        body.routing.pod_id.is_some(),
+    ) {
+        let strategy = super::super::agent_install_strategy::create_strategy(&service_type);
+        if let Some(strategy) = strategy {
+            // 构造最小化的 ProjectAndContainerInfo 用于解析安装目录
+            let project = super::helpers::minimal_install_project(&body.routing, service_type);
 
-        if let Ok(install_ctx) = strategy.resolve_install_context(&project, &body.routing) {
-            let registry_path = install_ctx.install_dir.join("registry.json");
-            if tokio::fs::try_exists(&registry_path).await.unwrap_or(false) {
-                match read_registry_from_file(&registry_path).await {
-                    Ok(resp) => return Ok(Json(HttpResult::success(resp))),
-                    Err(e) => {
-                        warn!("[agent_mgmt] Failed to read registry from file: {}", e);
+            if let Ok(install_ctx) = strategy.resolve_install_context(&project, &body.routing) {
+                let registry_path = install_ctx.install_dir.join("registry.json");
+                if tokio::fs::try_exists(&registry_path).await.unwrap_or(false) {
+                    match read_registry_from_file(&registry_path).await {
+                        Ok(resp) => return Ok(Json(HttpResult::success(resp))),
+                        Err(e) => {
+                            warn!("[agent_mgmt] Failed to read registry from file: {}", e);
+                        }
                     }
                 }
             }
