@@ -102,13 +102,13 @@ pub static IDENTIFIER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLoc
     regex::Regex::new(r"\A[a-zA-Z0-9_-]{1,64}\z").expect("identifier whitelist regex")
 });
 
-/// 转发层唤醒 / 迁移编排重建的 Computer agent 合成项目号前缀。
+/// 旧版转发层唤醒 / 迁移编排重建的 Computer agent 合成项目号前缀。
 ///
-/// 这两条路径没有请求会话可作项目号（转发族的多数请求只带 user_id），容器就绪后
-/// 写入一条用户级合成项目登记，使其进入闲置回收；之后真实会话照常登记自己的项目。
+/// 仅用于识别历史记录；新代码不再写入这个命名空间（它与普通 chat 的
+/// `project_id` 共用白名单字符空间，用户可自行创建同名项目）。
 pub const FILE_WAKE_PROJECT_PREFIX: &str = "file-wake-";
 
-/// user_id 对应的用户级合成项目号。
+/// 旧版用户级合成项目号（历史记录读取/测试用；新登记不再使用）。
 ///
 /// 正常形态是 `file-wake-<user_id>`（不含会话号，避免与数字会话 id 撞号）。
 /// 超过标识符长度上限 64 或含非法字符时退回 `file-wake-<sha256 前 16 字节十六进制>`：
@@ -125,6 +125,29 @@ pub fn file_wake_project_id(user_id: &str) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     format!("{FILE_WAKE_PROJECT_PREFIX}{suffix}")
+}
+
+/// 内部文件唤醒登记的类型标记前缀（写入持久化的 request_id 槽位）。
+///
+/// 形如 `__rcoder_internal_file_wake__:<user_id>`，与普通 chat 请求 ID 区分；
+/// 只有同时满足“内部键 + 该类型标记 + 归属一致”的记录才被视为内部登记。
+pub const INTERNAL_WAKE_RECORD_PREFIX: &str = "__rcoder_internal_file_wake__:";
+
+/// 内部文件唤醒登记的 project 键前缀。
+///
+/// 使用公共 `validate_identifier` 白名单之外的字符 `:`，公共注册/查询不可能用
+/// 用户可写的 project_id 命中它；与旧 `file-wake-*` 历史键也不同名，旧记录按
+/// 普通项目保留。
+pub const INTERNAL_WAKE_PROJECT_PREFIX: &str = "internal-wake:";
+
+/// user_id 对应的内部文件唤醒登记键（不与任何合法公共 project_id 同名）。
+pub fn internal_wake_project_id(user_id: &str) -> String {
+    format!("{INTERNAL_WAKE_PROJECT_PREFIX}{user_id}")
+}
+
+/// 内部文件唤醒登记的类型标记值（持久化在 request_id 槽位）。
+pub fn internal_wake_record_marker(user_id: &str) -> String {
+    format!("{INTERNAL_WAKE_RECORD_PREFIX}{user_id}")
 }
 
 /// 迁移 Job 名里留给 `user_id` 的长度。Job 名是
@@ -509,6 +532,24 @@ mod tests {
             file_wake_project_id("a-b"),
             "非法字符不能与合法字符撞号"
         );
+    }
+
+    #[test]
+    fn internal_wake_registration_identity_is_outside_public_project_namespace() {
+        for user in ["u_p2test", "6", &"u".repeat(64)] {
+            let key = internal_wake_project_id(user);
+            assert!(key.starts_with(INTERNAL_WAKE_PROJECT_PREFIX));
+            // 公共 project_id 白名单不接受 ':'，用户无法注册同名项目
+            assert!(
+                validate_identifier(&key, "projectId").is_err(),
+                "internal key must not be a valid public project id: {key}"
+            );
+            assert_ne!(key, file_wake_project_id(user));
+            assert_eq!(
+                internal_wake_record_marker(user),
+                format!("{INTERNAL_WAKE_RECORD_PREFIX}{user}")
+            );
+        }
     }
 
     #[test]

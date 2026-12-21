@@ -259,6 +259,43 @@ impl ProjectStore for PgStore {
         result
     }
 
+    fn update_activity_if_container_current(
+        &self,
+        project_id: &str,
+        container_id: &str,
+        workload_uid: Option<&str>,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        let _registration = self.registration.lock().unwrap_or_else(|p| p.into_inner());
+        if self.closing.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let result =
+            self.inner
+                .update_activity_if_container_current(project_id, container_id, workload_uid);
+        if let (Some(at), Some(info)) = (result, self.inner.get(project_id)) {
+            self.enqueue_throttled(
+                &format!("p:{project_id}"),
+                PersistOp::TouchProject {
+                    project_id: project_id.to_string(),
+                    generation: info.persistence_identity().generation.clone(),
+                    last_activity: at,
+                },
+            );
+            if let Some(container) = &info.persistence_identity().container {
+                let name = container_entry_key(&info);
+                self.enqueue_throttled(
+                    &format!("c:{name}"),
+                    PersistOp::TouchContainer {
+                        container_name: name,
+                        generation: container.generation.clone(),
+                        last_activity: at,
+                    },
+                );
+            }
+        }
+        result
+    }
+
     fn update_session_activity(&self, session_id: &str) -> bool {
         let _registration = self.registration.lock().unwrap_or_else(|p| p.into_inner());
         if self.closing.load(std::sync::atomic::Ordering::Acquire) {

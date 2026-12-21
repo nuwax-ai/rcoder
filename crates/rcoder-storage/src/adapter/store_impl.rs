@@ -107,6 +107,15 @@ impl shared_types::ProjectStore for ProjectAdapter {
         self.update_activity(project_id)
     }
 
+    fn update_activity_if_container_current(
+        &self,
+        project_id: &str,
+        container_id: &str,
+        workload_uid: Option<&str>,
+    ) -> Option<DateTime<Utc>> {
+        self.update_activity_if_container_current(project_id, container_id, workload_uid)
+    }
+
     fn update_session_activity(&self, session_id: &str) -> bool {
         self.update_session_activity(session_id)
     }

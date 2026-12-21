@@ -709,7 +709,13 @@ async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Resp
                 return response;
             }
             let response = stream_to_addr(&ready_addr, req).await;
-            touch_woken_agent_after_forward(state, user_id, &response);
+            touch_woken_agent_after_forward(
+                state,
+                user_id,
+                &info.container_id,
+                info.workload_uid.as_deref(),
+                &response,
+            );
             return response;
         }
     }
@@ -732,7 +738,13 @@ async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Resp
     match wait_file_server_ready(&addr, WAKE_PROBE).await {
         Some(ready_addr) => {
             let response = stream_to_addr(&ready_addr, req).await;
-            touch_woken_agent_after_forward(state, user_id, &response);
+            touch_woken_agent_after_forward(
+                state,
+                user_id,
+                &info.container_id,
+                info.workload_uid.as_deref(),
+                &response,
+            );
             response
         }
         None => service_unavailable("agent container is starting, retry shortly"),
@@ -843,26 +855,21 @@ async fn register_agent_for_idle_reclamation(
     Ok(())
 }
 
-/// 用户级合成登记是否已覆盖该容器。
+/// 用户级内部唤醒登记是否已覆盖该容器（类型/归属/物理代次均匹配）。
 ///
-/// 文件访问的活跃刷新只作用于合成登记（`file-wake-<user>`）：即使已有真实会话登记，
-/// 快路径也要保证合成登记存在，否则持续文件访问不会刷新任何活跃时间，容器仍会在
-/// 最后一次会话后按原阈值被回收。
+/// 文件访问的活跃刷新只作用于内部唤醒登记：即使已有真实会话登记，快路径也要保证
+/// 内部登记存在，否则持续文件访问不会刷新任何活跃时间，容器仍会在最后一次会话后
+/// 按原阈值被回收。
 fn file_wake_registration_covers(
     state: &AppState,
     user_id: &str,
     container: &shared_types::ContainerBasicInfo,
 ) -> bool {
-    let synthetic_id = shared_types::file_wake_project_id(user_id);
-    state.get_project(&synthetic_id).is_some_and(|project| {
-        project
-            .service_type()
-            .is_some_and(|kind| kind.same_container_family(ServiceType::ComputerAgentRunner))
-            && project.container_info().is_some_and(|basic| {
-                basic.container_id == container.container_id
-                    && basic.workload_uid == container.workload_uid
-            })
-    })
+    state.internal_wake_registration_covers(
+        user_id,
+        &container.container_id,
+        container.workload_uid.as_deref(),
+    )
 }
 
 /// 快路径补登记：合成登记缺失/指向旧容器时写入（与真实会话登记并存，幂等）。
@@ -892,12 +899,12 @@ struct FileWakeTouchThrottle {
 }
 
 impl FileWakeTouchThrottle {
-    fn allow(&self, user_id: &str, now: std::time::Instant) -> bool {
+    fn allow(&self, key: &str, now: std::time::Instant) -> bool {
         let mut last = self
             .last
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(previous) = last.get(user_id)
+        if let Some(previous) = last.get(key)
             && now.duration_since(*previous) < FILE_WAKE_TOUCH_INTERVAL
         {
             return false;
@@ -905,7 +912,7 @@ impl FileWakeTouchThrottle {
         if last.len() >= 16_384 {
             last.retain(|_, at| now.duration_since(*at) < FILE_WAKE_TOUCH_INTERVAL);
         }
-        last.insert(user_id.to_string(), now);
+        last.insert(key.to_string(), now);
         true
     }
 }
@@ -915,21 +922,28 @@ static FILE_WAKE_TOUCH_THROTTLE: std::sync::LazyLock<FileWakeTouchThrottle> =
         last: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
 
-/// 转发得到响应后刷新合成登记的活跃时间（5xx 不刷新——入口故障不能延长容器寿命）。
-/// 没有合成登记（容器由 ensure/chat 直建）时 update_activity 返回 None，是空操作。
-fn touch_woken_agent_after_forward(state: &AppState, user_id: &str, response: &Response) {
+/// 转发得到响应后按实际转发使用的工作负载代次刷新内部唤醒登记活跃时间
+/// （5xx 不刷新——入口故障不能延长容器寿命）。旧容器迟到响应因代次不匹配不会
+/// 续命接替者；节流按 (user, container_id, workload_uid) 计键。
+fn touch_woken_agent_after_forward(
+    state: &AppState,
+    user_id: &str,
+    container_id: &str,
+    workload_uid: Option<&str>,
+    response: &Response,
+) {
     if response.status().is_server_error() {
         return;
     }
-    if !FILE_WAKE_TOUCH_THROTTLE.allow(user_id, std::time::Instant::now()) {
+    let key = format!("{user_id}\0{container_id}\0{workload_uid:?}");
+    if !FILE_WAKE_TOUCH_THROTTLE.allow(&key, std::time::Instant::now()) {
         return;
     }
-    let project_id = shared_types::file_wake_project_id(user_id);
-    if state.update_activity(&project_id).is_none() {
+    if !state.touch_internal_wake_registration(user_id, container_id, workload_uid) {
         tracing::debug!(
             user_id,
-            %project_id,
-            "[COMPUTER_FORWARD] no file-wake registration to refresh"
+            container_id,
+            "[COMPUTER_FORWARD] no matching internal wake registration to refresh"
         );
     }
 }
@@ -1468,13 +1482,14 @@ mod tests {
             .expect("唤醒 + 登记应该成功");
         assert_eq!(info.container_id, "stub");
 
-        let project_id = shared_types::file_wake_project_id("wake-u1");
+        let project_id = shared_types::internal_wake_project_id("wake-u1");
         let registered = harness
             .state
             .projects
             .get(&project_id)
             .expect("唤醒的容器必须有合成登记, 闲置回收才看得见它");
         assert_eq!(registered.user_id(), Some("wake-u1"));
+        assert_eq!(registered.internal_wake_user_id(), Some("wake-u1"));
         assert_eq!(
             registered.service_type(),
             Some(ServiceType::ComputerAgentRunner)
@@ -1503,27 +1518,66 @@ mod tests {
         );
     }
 
+    /// 旧合成键（`file-wake-*`）上的普通/历史项目不再阻挡内部唤醒登记：
+    /// 内部登记写入独立类型化键，旧记录按普通项目原样保留（不迁移/不认领/不覆盖）。
     #[tokio::test]
-    async fn registration_failure_returns_503_and_keeps_the_woken_container() {
+    async fn legacy_same_name_project_does_not_block_internal_wake_registration() {
         let harness = harness_of(&Scenario {
             migrated: true,
             ..Default::default()
         })
         .await;
-        // 预置一条同项目号、属于别的用户的登记 → 本次登记触发 owner 冲突。
-        let project_id = shared_types::file_wake_project_id("wake-conflict");
-        let mut conflicting = shared_types::ProjectAndContainerInfo::new(project_id.clone());
-        conflicting.set_user_id(Some("other-user".to_string()));
+        let legacy_id = shared_types::file_wake_project_id("wake-conflict");
+        let mut legacy = shared_types::ProjectAndContainerInfo::new(legacy_id.clone());
+        legacy.set_user_id(Some("other-user".to_string()));
+        legacy.set_service_type(Some(ServiceType::ComputerAgentRunner));
+        harness
+            .state
+            .projects
+            .insert(legacy_id.clone(), Arc::new(legacy))
+            .expect("预置旧键上的普通项目");
+
+        ensure_woken_agent(&harness.state, "wake-conflict")
+            .await
+            .expect("旧同名项目不得让内部唤醒登记永久 503");
+
+        let internal_id = shared_types::internal_wake_project_id("wake-conflict");
+        let internal = harness
+            .state
+            .projects
+            .get(&internal_id)
+            .expect("内部唤醒登记必须写入独立键");
+        assert_eq!(internal.internal_wake_user_id(), Some("wake-conflict"));
+        let legacy = harness
+            .state
+            .projects
+            .get(&legacy_id)
+            .expect("旧记录按普通项目保留");
+        assert_eq!(legacy.internal_wake_user_id(), None);
+        assert_eq!(legacy.user_id(), Some("other-user"));
+    }
+
+    /// 内部键若被非本类型/归属的记录占用（异常数据），拒绝登记且不覆盖、不停容器。
+    #[tokio::test]
+    async fn internal_wake_identity_conflict_returns_503_and_keeps_the_container() {
+        let harness = harness_of(&Scenario {
+            migrated: true,
+            ..Default::default()
+        })
+        .await;
+        let internal_id = shared_types::internal_wake_project_id("wake-conflict-b");
+        let mut conflicting = shared_types::ProjectAndContainerInfo::new(internal_id.clone());
+        conflicting.set_user_id(Some("wake-conflict-b".to_string()));
         conflicting.set_service_type(Some(ServiceType::ComputerAgentRunner));
         harness
             .state
             .projects
-            .insert(project_id.clone(), Arc::new(conflicting))
-            .expect("预置冲突登记");
+            .insert(internal_id.clone(), Arc::new(conflicting))
+            .expect("预置占位记录");
 
-        let response = ensure_woken_agent(&harness.state, "wake-conflict")
+        let response = ensure_woken_agent(&harness.state, "wake-conflict-b")
             .await
-            .expect_err("登记失败必须拒绝本次请求");
+            .expect_err("被非内部记录占用时必须拒绝");
         assert_eq!(
             response.status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
@@ -1532,22 +1586,78 @@ mod tests {
             harness
                 .probe
                 .agent_present
-                .load(std::sync::atomic::Ordering::SeqCst),
-            "登记失败不得停止已创建的容器"
+                .load(std::sync::atomic::Ordering::SeqCst)
         );
-        assert!(
-            harness.probe.calls().iter().all(|call| call != "stop"),
-            "登记失败路径不能调用停止: {:?}",
-            harness.probe.calls()
+        assert!(harness.probe.calls().iter().all(|call| call != "stop"));
+        assert_eq!(
+            harness
+                .state
+                .projects
+                .get(&internal_id)
+                .and_then(|project| project.internal_wake_user_id().map(str::to_owned)),
+            None,
+            "占位记录不得被覆盖成内部登记"
         );
+    }
+
+    /// 迟到响应按实际转发使用的物理代次条件刷新；换代后旧容器响应不得续命新登记。
+    #[tokio::test]
+    async fn delayed_old_generation_response_does_not_refresh_the_successor() {
+        let harness = harness_of(&Scenario {
+            migrated: true,
+            ..Default::default()
+        })
+        .await;
+        ensure_woken_agent(&harness.state, "wake-gen-u")
+            .await
+            .expect("唤醒");
+        let project_id = shared_types::internal_wake_project_id("wake-gen-u");
+        let old = harness.state.projects.get(&project_id).expect("内部登记");
+        let mut takeover = (*old).clone();
+        let mut container = takeover.container_info().expect("container");
+        container.container_id = "new-pod-uid".to_string();
+        container.workload_uid = Some("new-workload-uid".to_string());
+        takeover.set_container(Some(container));
+        harness
+            .state
+            .projects
+            .insert(project_id.clone(), Arc::new(takeover))
+            .expect("模拟新代次接管");
+        let before = harness
+            .state
+            .projects
+            .get(&project_id)
+            .expect("内部登记")
+            .last_activity();
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let ok = Response::builder().status(200).body(Body::empty()).unwrap();
+        touch_woken_agent_after_forward(&harness.state, "wake-gen-u", "stub", None, &ok);
         assert_eq!(
             harness
                 .state
                 .projects
                 .get(&project_id)
-                .and_then(|project| project.user_id().map(str::to_owned)),
-            Some("other-user".to_string()),
-            "冲突的既有登记不能被覆盖"
+                .expect("内部登记")
+                .last_activity(),
+            before,
+            "旧代次的迟到响应不得续命新工作负载"
+        );
+        touch_woken_agent_after_forward(
+            &harness.state,
+            "wake-gen-u",
+            "new-pod-uid",
+            Some("new-workload-uid"),
+            &ok,
+        );
+        assert!(
+            harness
+                .state
+                .projects
+                .get(&project_id)
+                .expect("内部登记")
+                .last_activity()
+                > before
         );
     }
 
@@ -1573,7 +1683,7 @@ mod tests {
         ensure_woken_agent(&harness.state, "wake-touch-1")
             .await
             .expect("唤醒");
-        let project_id = shared_types::file_wake_project_id("wake-touch-1");
+        let project_id = shared_types::internal_wake_project_id("wake-touch-1");
         let before = harness
             .state
             .projects
@@ -1583,7 +1693,7 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(10)).await;
         let ok = Response::builder().status(200).body(Body::empty()).unwrap();
-        touch_woken_agent_after_forward(&harness.state, "wake-touch-1", &ok);
+        touch_woken_agent_after_forward(&harness.state, "wake-touch-1", "stub", None, &ok);
         let after = harness
             .state
             .projects
@@ -1594,7 +1704,7 @@ mod tests {
 
         // 60 秒窗口内第二次访问不再写入。
         tokio::time::sleep(Duration::from_millis(10)).await;
-        touch_woken_agent_after_forward(&harness.state, "wake-touch-1", &ok);
+        touch_woken_agent_after_forward(&harness.state, "wake-touch-1", "stub", None, &ok);
         assert_eq!(
             harness
                 .state
@@ -1610,7 +1720,7 @@ mod tests {
         ensure_woken_agent(&harness.state, "wake-touch-2")
             .await
             .expect("唤醒");
-        let other_id = shared_types::file_wake_project_id("wake-touch-2");
+        let other_id = shared_types::internal_wake_project_id("wake-touch-2");
         let before_error = harness
             .state
             .projects
@@ -1619,7 +1729,7 @@ mod tests {
             .last_activity();
         tokio::time::sleep(Duration::from_millis(10)).await;
         let failed = Response::builder().status(502).body(Body::empty()).unwrap();
-        touch_woken_agent_after_forward(&harness.state, "wake-touch-2", &failed);
+        touch_woken_agent_after_forward(&harness.state, "wake-touch-2", "stub", None, &failed);
         assert_eq!(
             harness
                 .state
@@ -1656,13 +1766,14 @@ mod tests {
         ensure_running_agent_registered(&harness.state, "legacy-u", &info)
             .await
             .expect("快路径应补写合成登记");
-        let project_id = shared_types::file_wake_project_id("legacy-u");
+        let project_id = shared_types::internal_wake_project_id("legacy-u");
         let registered = harness
             .state
             .projects
             .get(&project_id)
             .expect("补登记后必须有合成项目");
         assert_eq!(registered.user_id(), Some("legacy-u"));
+        assert_eq!(registered.internal_wake_user_id(), Some("legacy-u"));
         assert_eq!(
             registered
                 .container_info()
@@ -1714,7 +1825,7 @@ mod tests {
         ensure_running_agent_registered(&harness.state, "chat-u", &info)
             .await
             .expect("快路径补合成登记");
-        let synthetic_id = shared_types::file_wake_project_id("chat-u");
+        let synthetic_id = shared_types::internal_wake_project_id("chat-u");
         let synthetic = harness
             .state
             .get_project(&synthetic_id)
@@ -1734,7 +1845,7 @@ mod tests {
         let before = synthetic.last_activity();
         tokio::time::sleep(Duration::from_millis(10)).await;
         let ok = Response::builder().status(200).body(Body::empty()).unwrap();
-        touch_woken_agent_after_forward(&harness.state, "chat-u", &ok);
+        touch_woken_agent_after_forward(&harness.state, "chat-u", "stub", None, &ok);
         assert!(
             harness
                 .state

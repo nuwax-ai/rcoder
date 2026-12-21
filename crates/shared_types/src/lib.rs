@@ -226,9 +226,11 @@ pub mod sandbox;
 pub mod validation;
 pub use validation::{
     ABSOLUTE_DIR_MAX_LEN, AGENT_WORK_DIR_MAX_SEGMENTS, FILE_WAKE_PROJECT_PREFIX, IDENTIFIER_RE,
-    MIGRATION_USER_ID_MAX_LEN, USERAPP_APP_ID_MAX_LEN, file_wake_project_id,
-    garde_err_to_app_error, is_absolute_path_like, normalize_absolute_dir, validate_agent_work_dir,
-    validate_agent_work_dir_for_service, validate_identifier, validate_migration_user_id,
+    INTERNAL_WAKE_PROJECT_PREFIX, INTERNAL_WAKE_RECORD_PREFIX, MIGRATION_USER_ID_MAX_LEN,
+    USERAPP_APP_ID_MAX_LEN, file_wake_project_id, garde_err_to_app_error, internal_wake_project_id,
+    internal_wake_record_marker, is_absolute_path_like, normalize_absolute_dir,
+    validate_agent_work_dir, validate_agent_work_dir_for_service, validate_identifier,
+    validate_migration_user_id,
 };
 
 pub use userapp::builder_instance::legacy_composite_app_segment;

@@ -754,6 +754,23 @@ impl ProjectStore for ProjectStoreBackend {
         }
     }
 
+    fn update_activity_if_container_current(
+        &self,
+        project_id: &str,
+        container_id: &str,
+        workload_uid: Option<&str>,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        match self {
+            Self::Memory(inner) => {
+                inner.update_activity_if_container_current(project_id, container_id, workload_uid)
+            }
+            #[cfg(feature = "pg")]
+            Self::Postgres(inner) => {
+                inner.update_activity_if_container_current(project_id, container_id, workload_uid)
+            }
+        }
+    }
+
     fn update_session_activity(&self, session_id: &str) -> bool {
         match self {
             Self::Memory(inner) => inner.update_session_activity(session_id),

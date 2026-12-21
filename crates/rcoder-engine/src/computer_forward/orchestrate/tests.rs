@@ -300,6 +300,21 @@ pub(crate) mod backfill_orchestration {
 
     #[async_trait]
     impl AgentContainerRuntime for ProbeRuntime {
+        fn agent_workload_namespace(&self) -> String {
+            "test-ns".into()
+        }
+
+        fn agent_workload_name(
+            &self,
+            identifier: &str,
+            service_type: &ServiceType,
+        ) -> ContainerRuntimeResult<String> {
+            Ok(format!(
+                "{}-{identifier}",
+                service_type.container_family_key()
+            ))
+        }
+
         async fn create_container(
             &self,
             _: ContainerCreateParams,
@@ -828,13 +843,14 @@ pub(crate) mod backfill_orchestration {
         backfill(&harness.state, USER, "shared", &request(&[], &[]))
             .await
             .expect("补迁应该成功");
-        let project_id = shared_types::file_wake_project_id(USER);
+        let project_id = shared_types::internal_wake_project_id(USER);
         let registered = harness
             .state
             .projects
             .get(&project_id)
-            .expect("重建的 agent 必须有合成登记, 否则闲置回收看不见它");
+            .expect("重建的 agent 必须有内部登记, 否则闲置回收看不见它");
         assert_eq!(registered.user_id(), Some(USER));
+        assert_eq!(registered.internal_wake_user_id(), Some(USER));
         assert_eq!(
             registered.service_type(),
             Some(ServiceType::ComputerAgentRunner)

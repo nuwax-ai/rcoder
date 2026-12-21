@@ -569,6 +569,33 @@ impl ProjectAdapter {
         result
     }
 
+    /// 仅当登记当前容器物理代次（container_id + workload_uid）匹配时刷新活跃时间；
+    /// 判定与更新在同一 entry 写锁内完成，迟到响应不能续命接替者。
+    pub fn update_activity_if_container_current(
+        &self,
+        project_id: &str,
+        container_id: &str,
+        workload_uid: Option<&str>,
+    ) -> Option<DateTime<Utc>> {
+        let mut result = None;
+        let mut container_key = None;
+        if let Entry::Occupied(mut e) = self.projects.entry(project_id.to_string()) {
+            let matches = e.get().container_info().is_some_and(|basic| {
+                basic.container_id == container_id && basic.workload_uid.as_deref() == workload_uid
+            });
+            if matches {
+                let info = Arc::make_mut(e.get_mut());
+                info.update_activity();
+                result = Some(info.last_activity());
+                container_key = Some(container_entry_key(info));
+            }
+        }
+        if let Some(ck) = container_key {
+            self.containers.view(&ck, |_, ce| ce.update_activity());
+        }
+        result
+    }
+
     /// 更新 session 活动时间
     pub fn update_session_activity(&self, session_id: &str) -> bool {
         let Some((ck, pid)) = self.session_index.view(session_id, |_, v| v.clone()) else {

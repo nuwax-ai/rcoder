@@ -90,6 +90,7 @@ pub(super) async fn resolve_container_target(
     if let Some(pid) = project_id.filter(|s| !s.is_empty()) {
         return state
             .get_project(pid)
+            .filter(|project| !project.is_internal_wake_registration())
             .ok_or_else(|| {
                 AppError::with_i18n_key(ec::ERR_PROJECT_NOT_FOUND, "error.project_not_found")
             });
@@ -180,6 +181,7 @@ pub(super) fn effective_routing(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         && let Some(project) = state.get_project(project_id)
+        && !project.is_internal_wake_registration()
     {
         if let Some(actual) = project.service_type() {
             service_type = actual;

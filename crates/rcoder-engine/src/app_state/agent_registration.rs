@@ -468,15 +468,18 @@ impl AppState {
             .await
     }
 
-    /// 转发层唤醒 / 迁移编排重建后的 Computer agent 补登记。
+    /// 转发层唤醒 / 迁移编排重建后的 Computer agent 内部登记。
     ///
     /// 这两条路径创建容器时没有可登记的真实会话；不为它们写登记时，闲置回收
-    /// （只遍历登记表）永远看不见该容器，它会一直运行到人工处理。这里写入一条
-    /// 用户级合成项目（[`shared_types::file_wake_project_id`]），复用 ensure/chat
-    /// 同一套登记与容器换代恢复；之后真实会话照常登记自己的项目，二者并存指向
-    /// 同一容器（闲置回收按该用户全部项目的最晚活跃时间判定）。
+    /// （只遍历登记表）永远看不见该容器，它会一直运行到人工处理。这里写入一条带类型
+    /// 的内部登记（键为 [`shared_types::internal_wake_project_id`]，类型标记持久化在
+    /// request_id；与公共 `project_id` 命名空间和旧 `file-wake-*` 历史键都隔离），
+    /// 复用 ensure/chat 同一套登记与容器换代恢复；之后真实会话照常登记自己的项目，
+    /// 二者并存指向同一容器（闲置回收按该用户全部登记的最晚活跃时间判定）。
     ///
-    /// 幂等：同一容器重复调用不新增项目；登记失败向外传播（调用方不停止容器）。
+    /// 持久写在现有工作负载准入内完成；已有同键记录时必须核对类型/归属，且容器
+    /// 名称与 Pod/container UID 以实际观察为准（换代由 `ensure_computer_project_mapping`
+    /// 经运行时校验后接管）。幂等：同一容器重复调用不新增记录。
     pub async fn register_woken_computer_agent(
         &self,
         user_id: &str,
@@ -486,7 +489,16 @@ impl AppState {
     ) -> Result<Arc<ProjectAndContainerInfo>> {
         shared_types::validate_identifier(user_id, "userId")
             .map_err(|message| AppError::validation_error(&message))?;
-        let project_id = shared_types::file_wake_project_id(user_id);
+        let project_id = shared_types::internal_wake_project_id(user_id);
+        if let Some(existing) = self.projects.get(&project_id)
+            && existing.internal_wake_user_id() != Some(user_id)
+        {
+            // 内部键被非本类型的记录占用（不应发生；防御性拒绝，绝不覆盖/认领）。
+            return Err(AppError::conflict(
+                "internal wake registration identity is occupied by a different record",
+            )
+            .into());
+        }
         let options = crate::service::computer_container_manager::ContainerCreateOptions {
             user_id: user_id.to_string(),
             project_id: user_id.to_string(),
@@ -506,13 +518,76 @@ impl AppState {
         incoming.set_pod_id(None);
         incoming.set_service_type(Some(service_type));
         incoming.set_scope(None, None, None);
+        incoming.mark_internal_wake_registration(user_id);
         incoming.set_container(Some(container.clone()));
-        self.ensure_computer_project_mapping(
-            &params,
-            Arc::new(incoming),
-            RegistrationMetadata::PreserveChatMetadata,
-        )
-        .await
+        // 创建/换代与持久写在现有工作负载准入内完成，避免与回收/换代交错。
+        let _admission = self
+            .acquire_agent_workload(
+                user_id,
+                &service_type,
+                rcoder_storage::WorkloadAdmissionMode::Shared,
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("internal wake registration workload admission failed: {error}")
+            })?;
+        let registered = self
+            .ensure_computer_project_mapping(
+                &params,
+                Arc::new(incoming),
+                RegistrationMetadata::PreserveChatMetadata,
+            )
+            .await?;
+        ensure!(
+            registered.internal_wake_user_id() == Some(user_id),
+            "internal wake registration lost its typed identity for '{user_id}'"
+        );
+        ensure!(
+            registered.container_info().is_some_and(|basic| {
+                basic.container_id == container.container_id
+                    && basic.workload_uid == container.workload_uid
+                    && basic.container_name == container.container_name
+            }),
+            "internal wake registration does not point at the observed agent workload for '{user_id}'"
+        );
+        Ok(registered)
+    }
+
+    /// 内部唤醒登记是否已覆盖该用户的同一物理工作负载（类型/归属/容器代次均匹配）。
+    pub fn internal_wake_registration_covers(
+        &self,
+        user_id: &str,
+        container_id: &str,
+        workload_uid: Option<&str>,
+    ) -> bool {
+        let project_id = shared_types::internal_wake_project_id(user_id);
+        self.projects.get(&project_id).is_some_and(|project| {
+            project.internal_wake_user_id() == Some(user_id)
+                && project.container_info().is_some_and(|basic| {
+                    basic.container_id == container_id
+                        && basic.workload_uid.as_deref() == workload_uid
+                })
+        })
+    }
+
+    /// 按实际转发使用的工作负载代次条件刷新内部唤醒登记活跃时间。
+    /// 迟到响应（旧 container_id/workload_uid）返回 false，不续命接替者。
+    pub fn touch_internal_wake_registration(
+        &self,
+        user_id: &str,
+        container_id: &str,
+        workload_uid: Option<&str>,
+    ) -> bool {
+        let project_id = shared_types::internal_wake_project_id(user_id);
+        let Some(project) = self.projects.get(&project_id) else {
+            return false;
+        };
+        if project.internal_wake_user_id() != Some(user_id) {
+            return false;
+        }
+        self.projects
+            .update_activity_if_container_current(&project_id, container_id, workload_uid)
+            .is_some()
     }
 }
 
