@@ -126,6 +126,7 @@ struct Runtime {
     unconfirmed_paths: std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
     /// 清单查询直接失败，模拟 Docker 暂时不可用
     inventory_failing: AtomicBool,
+    image_drifted: AtomicBool,
 }
 
 impl Default for Runtime {
@@ -149,6 +150,7 @@ impl Default for Runtime {
             mounted_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
             unconfirmed_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
             inventory_failing: AtomicBool::new(false),
+            image_drifted: AtomicBool::new(false),
         }
     }
 }
@@ -211,6 +213,13 @@ impl AgentContainerRuntime for Runtime {
         let count = self.absence_checks.fetch_add(1, Ordering::SeqCst) + 1;
         let present_at = self.presence_at_check.load(Ordering::SeqCst);
         Ok(self.missing.load(Ordering::SeqCst) && (present_at == 0 || count < present_at))
+    }
+    async fn is_agent_image_drifted(
+        &self,
+        _: &str,
+        _: &ServiceType,
+    ) -> ContainerRuntimeResult<bool> {
+        Ok(self.image_drifted.load(Ordering::SeqCst))
     }
     async fn stop_captured_agent(
         &self,
@@ -773,4 +782,122 @@ async fn sweep_keeps_mounted_expired_log_dir_and_reclaims_unmounted() {
         "log directory no container mounts must be reclaimed"
     );
     fixture.close().await;
+}
+
+/// 最终权威引用检查必须按实际采用的阈值：普通闲置用 long_idle_timeout，
+/// 而不是旧实现的短 idle_timeout（否则跨副本/本副本某引用 70min 会误停）。
+#[tokio::test]
+async fn authoritative_references_use_the_long_threshold_for_normal_idle() {
+    let f = Fixture::new(2).await;
+    f.set_project_idle_secs("idle-project-0", 300).await;
+    f.set_project_idle_secs("idle-project-1", 70).await;
+    let state = &f.cleaner.state;
+    let container = state
+        .get_project("idle-project-0")
+        .unwrap()
+        .container_info()
+        .unwrap();
+    let admission = state
+        .acquire_agent_workload(
+            "idle-owner",
+            &ServiceType::ComputerAgentRunner,
+            rcoder_storage::WorkloadAdmissionMode::Exclusive,
+        )
+        .await
+        .unwrap();
+    let frame = state
+        .projects
+        .capture_workload_registration(&admission, admission.key().logical_name())
+        .await
+        .unwrap();
+    let long = f.cleaner.config.long_idle_timeout.as_secs() as i64;
+    let short = f.cleaner.config.idle_timeout.as_secs() as i64;
+    assert!(
+        70 >= short,
+        "fixture must straddle short and long thresholds"
+    );
+    assert!(
+        !f.cleaner
+            .canonical_workload_references_idle(&frame, &container, long)
+            .await,
+        "70min reference is below 120s long threshold and must block retirement"
+    );
+    f.set_project_idle_secs("idle-project-1", 200).await;
+    assert!(
+        f.cleaner
+            .canonical_workload_references_idle(&frame, &container, long)
+            .await,
+        "all same-generation refs past long threshold may retire"
+    );
+    f.close().await;
+}
+
+/// 同用户但独立 pod_id 的共享容器是另一个工作负载，不能阻挡用户级容器的回收判定。
+#[tokio::test]
+async fn same_user_independent_pod_id_container_does_not_block_user_level_strategy() {
+    let f = Fixture::new(1).await;
+    let now = Utc::now();
+    let container = ContainerBasicInfo {
+        container_id: "pod-physical".into(),
+        container_name: "pod-workload".into(),
+        container_ip: "127.0.0.1".into(),
+        internal_port: 50051,
+        external_port: 0,
+        project_id: "pod-shared-project".into(),
+        status: "running".into(),
+        created_at: now - chrono::Duration::hours(2),
+        service_url: "http://127.0.0.1:50051".into(),
+        workload_uid: None,
+    };
+    let pod_project = ProjectAndContainerInfo::from_parts(
+        "pod-shared-project".into(),
+        Some("idle-owner".into()),
+        Some("pod-1".into()),
+        None,
+        Some(container),
+        ProjectExtendedFields {
+            service_type: Some(ServiceType::ComputerAgentRunner),
+            created_at: Some(now - chrono::Duration::hours(2)),
+            last_activity: Some(now),
+            ..Default::default()
+        },
+    );
+    f.cleaner
+        .state
+        .projects
+        .insert_project_registration_durable("pod-shared-project".into(), Arc::new(pod_project))
+        .await
+        .unwrap();
+    let strategy = crate::cleanup_task::strategies::computer_runner::ComputerRunnerStrategy;
+    let context = crate::cleanup_task::strategies::CleanupContext {
+        state: f.cleaner.state.clone(),
+        config: f.cleaner.config.clone(),
+    };
+    use crate::cleanup_task::strategies::CleanupStrategy as _;
+    let reason = strategy
+        .should_destroy_container("idle-project-0", &context)
+        .await
+        .unwrap();
+    assert!(
+        reason.is_some(),
+        "same-user pod_id container with recent activity must not block the user-level container"
+    );
+    f.close().await;
+}
+
+/// 显式确认镜像漂移时保留短阈值（idle_timeout）滚动换代；短闲置即可进入确认链。
+#[tokio::test]
+async fn image_drift_retires_on_short_idle_threshold() {
+    let mut f = Fixture::new(1).await;
+    f.runtime.image_drifted.store(true, Ordering::SeqCst);
+    f.set_project_idle_secs("idle-project-0", 90).await;
+    f.cleaner.cleanup_once().await.unwrap();
+    assert_eq!(f.runtime.stops.load(Ordering::SeqCst), 0);
+    f.cleaner.cleanup_once().await.unwrap();
+    assert_eq!(
+        f.runtime.stops.load(Ordering::SeqCst),
+        1,
+        "image drift refresh uses idle_timeout, not long_idle_timeout"
+    );
+    f.close().await;
 }

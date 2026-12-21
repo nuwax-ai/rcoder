@@ -71,6 +71,63 @@ impl AgentCleaner {
         }
     }
 
+    /// 权威注册集合中的同一物理工作负载引用是否全部达到要求的闲置阈值。
+    ///
+    /// 读取每个 canonical 引用（包括未同步到本副本镜像的行）：缺行、活动读取失败、
+    /// 物理身份与本次候选不一致一律跳过（返回 false，绝不据此停止容器）。普通闲置
+    /// 要求所有同代引用都超过 `long_idle_timeout`；显式确认镜像漂移的刷新用
+    /// `idle_timeout` 短阈值。`required_idle_secs` 由调用方按实际采用的阈值传入。
+    async fn canonical_workload_references_idle(
+        &self,
+        frame: &rcoder_storage::WorkloadRegistrationFrame,
+        container_info: &shared_types::ContainerBasicInfo,
+        required_idle_secs: i64,
+    ) -> bool {
+        for id in frame.project_ids() {
+            let current = match self.state.projects.refresh_project_registration(id).await {
+                Ok(Some(current)) => current,
+                Ok(None) => {
+                    warn!(
+                        project_id = id,
+                        "[cleaner] canonical reference is missing; skip idle retirement"
+                    );
+                    return false;
+                }
+                Err(error) => {
+                    warn!(
+                        project_id = id,
+                        %error,
+                        "[cleaner] canonical reference activity read failed; skip idle retirement"
+                    );
+                    return false;
+                }
+            };
+            let identity_matches = current.container_info().is_some_and(|actual| {
+                actual.container_id == container_info.container_id
+                    && actual.workload_uid == container_info.workload_uid
+            });
+            if !identity_matches {
+                warn!(
+                    project_id = id,
+                    container_id = %container_info.container_id,
+                    "[cleaner] canonical reference physical generation differs; skip idle retirement"
+                );
+                return false;
+            }
+            let idle_secs = (Utc::now() - current.last_activity()).num_seconds();
+            if idle_secs < required_idle_secs {
+                info!(
+                    project_id = id,
+                    idle_secs,
+                    required_idle_secs,
+                    "[cleaner] canonical reference has not reached the required idle threshold; skip"
+                );
+                return false;
+            }
+        }
+        true
+    }
+
     /// 执行一次清理
     pub async fn cleanup_once(&mut self) -> Result<super::config::CleanupStats> {
         let start_time = std::time::Instant::now();
@@ -257,6 +314,13 @@ impl AgentCleaner {
         if destroy_reason.is_none() {
             return Ok(false);
         }
+        // 实际采用的阈值随销毁路径传入最终权威检查：普通闲置用 long_idle_timeout，
+        // 显式确认镜像漂移的刷新用 idle_timeout（短阈值）。
+        let required_idle_secs = if rollout_ready {
+            self.config.idle_timeout.as_secs() as i64
+        } else {
+            self.config.long_idle_timeout.as_secs() as i64
+        };
         // A strategy declining destruction is not permission to erase a
         // current registration. Retain it for shared-workload reuse/read APIs.
         let (Some(reason), Some(container_info)) = (destroy_reason, captured_container.as_ref())
@@ -299,19 +363,11 @@ impl AgentCleaner {
         // Read every canonical reference, including rows not yet in this
         // replica's mirror. Unknown or recently refreshed activity skips this
         // round; it is not evidence that compute has become idle.
-        for id in frame.project_ids() {
-            let Some(current) = self.state.projects.refresh_project_registration(id).await? else {
-                return Ok(false);
-            };
-            if (Utc::now() - current.last_activity()).num_seconds()
-                < self.config.idle_timeout.as_secs() as i64
-                || current.container_info().as_ref().is_none_or(|actual| {
-                    actual.container_id != container_info.container_id
-                        || actual.workload_uid != container_info.workload_uid
-                })
-            {
-                return Ok(false);
-            }
+        if !self
+            .canonical_workload_references_idle(&frame, container_info, required_idle_secs)
+            .await
+        {
+            return Ok(false);
         }
         let address = match crate::utils::extract_grpc_addr_with_port(
             &container_info.service_url,
@@ -360,6 +416,14 @@ impl AgentCleaner {
             }
         }
         admission.verify_current().await?;
+        // 最终观察期间项目活动可能被刷新（活动更新不受独占准入约束）；停止前
+        // 再按同一阈值复核权威引用，防止并发刷新被误杀。
+        if !self
+            .canonical_workload_references_idle(&frame, container_info, required_idle_secs)
+            .await
+        {
+            return Ok(false);
+        }
         info!(project_id, identifier = %identifier, container_name = %container_info.container_name,
             container_id = %container_info.container_id, reason = reason.as_str(), reason_detail = %reason.description(),
             "Retiring idle compute after current activity and canonical reference checks");
