@@ -1,0 +1,124 @@
+//! 容器资源限额的统一解析（单一真源）。
+//!
+//! 所有创建 agent 容器的入口（`/chat`、`/computer/chat`、`/pod/ensure`、
+//! `/pod/restart`，以及文件转发层的唤醒 ensure）都必须经这里取最终生效的限额，
+//! 避免"同一用户两条创建路径拿到不同 limits"（OOM 行为分裂 + 双真源）。
+
+use docker_manager::runtime_selection::RuntimeType;
+use shared_types::{AppError, ServiceResourceLimits, ServiceType};
+use tracing::{error, info, warn};
+
+use crate::app_state::AppState;
+
+/// 解析最终生效的资源限制：API 入参优先，缺失字段回退到 configmap 中
+/// 该 service_type 的默认配置。
+///
+/// 背景：Backend 调用容器创建相关接口（`/chat`、`/computer/chat`、`/pod/ensure`、
+/// `/pod/restart`）时通常不传 `resource_limits`，直接用 `None` 创建 Pod 会得到
+/// 无 requests/limits 的容器（K8s 下 resources 全空）。这里以
+/// 默认资源限制的来源按运行时分家（docker/k8s 完全分家 + Fail Fast）:
+/// - **K8s 模式**:`kubernetes_config.services[].resource_limits` 是 agent 容器**唯一真源**;
+///   service 未配置 → 直接报错(拒绝降级 docker_config,避免"改了 k8s 配置却不生效"的双份真源困惑)。
+/// - **Docker 模式**:读 `docker_config.multi_image_config`（K8s 段对 docker 无意义）。
+///
+/// 无论来源，最终都与 API 显式传入的 `api_limits` 经 `merge_with` 做字段级合并——
+/// API 字段优先，未传字段回退默认值。
+///
+/// 公共核心：直接接受 `ServiceResourceLimits`，所有入口（`/chat`、`/computer/chat`、
+/// `/pod/ensure`、`/pod/restart`）统一用 `ServiceResourceLimits`，直接复用本函数。
+pub fn resolve_resource_limits_from_config(
+    state: &AppState,
+    service_type: &ServiceType,
+    api_limits: Option<ServiceResourceLimits>,
+) -> Result<Option<ServiceResourceLimits>, AppError> {
+    // docker/k8s 完全分家 + Fail Fast:
+    // - K8s 模式:kubernetes_config.resource_limits 是 agent 容器唯一真源。service 未配置 =
+    //   配置错误,直接报错(拒绝降级 docker_config,避免双份真源困惑)。
+    // - Docker 模式:读 docker_config(K8s 段对 docker 无意义)。
+    let (default_limits, default_source) = if RuntimeType::from_env().is_kubernetes() {
+        let k8s_limits = state
+            .config
+            .kubernetes_config
+            .as_ref()
+            .and_then(|kc| kc.get_service_config(service_type))
+            .map(|sc| sc.resource_limits.clone());
+        match k8s_limits {
+            Some(l) => (Some(l), "k8s_config"),
+            None => {
+                error!(
+                    "[RESOURCE_LIMITS] K8s 模式下 kubernetes_config 未配置 service {:?} 的 \
+                     resource_limits,拒绝降级到 docker_config(完全分家)。请在 config.yml 的 \
+                     kubernetes_config.services 段补全该 service。",
+                    service_type
+                );
+                return Err(AppError::with_message(
+                    shared_types::error_codes::ERR_VALIDATION,
+                    format!(
+                        "K8s mode requires resource_limits for service {service_type:?} in kubernetes_config.services"
+                    ),
+                ));
+            }
+        }
+    } else {
+        // 注意：get_multi_image_config 返回 owned MultiImageConfig，需先绑定再借用，
+        // clone 出 owned ServiceResourceLimits，避免悬垂引用。
+        let docker_limits = state.config.docker_config.as_ref().and_then(|dc| {
+            let multi_config = dc.get_multi_image_config();
+            multi_config
+                .get_service_config(service_type)
+                .map(|c| c.resource_limits.clone())
+        });
+        (docker_limits, "docker_config")
+    };
+
+    // 来源标记，便于排查“资源限制静默丢失”问题（none=Pod 将无 resources，需警惕）
+    let source = match (&default_limits, &api_limits) {
+        (Some(_), Some(_)) => format!("merged(api+{default_source})"),
+        (Some(_), None) => default_source.to_string(),
+        (None, Some(_)) => "api".to_string(),
+        (None, None) => "none".to_string(),
+    };
+
+    // 字段级合并：API 字段优先，None 回退默认值
+    let result = match (default_limits, api_limits) {
+        (Some(default), Some(api)) => Some(default.merge_with(&api)),
+        (Some(default), None) => Some(default),
+        (None, api) => api,
+    };
+
+    // swap 规整:swap < memory 时自动上调到 memory × 2(上游误传兜底,见
+    // ServiceResourceLimits::normalize_swap)。在 merge 之后做,基于最终生效值判断。
+    let (result, swap_fixed) = match result {
+        Some(rl) => {
+            let (fixed, changed) = rl.normalize_swap();
+            (Some(fixed), changed)
+        }
+        None => (None, false),
+    };
+    if swap_fixed && let Some(ref r) = result {
+        warn!(
+            "[RESOURCE_LIMITS] service_type={:?}: swap < memory,自动修正 swap = memory × 2 \
+             (memory={:.1}Gi → swap={:.1}Gi)",
+            service_type,
+            r.memory.unwrap_or(0.0) / 1024.0 / 1024.0 / 1024.0,
+            r.swap.unwrap_or(0.0) / 1024.0 / 1024.0 / 1024.0,
+        );
+    }
+
+    // 记录最终生效的 memory/cpu（仅这两个字段进 K8s container resources；
+    // swap_limit/storage_size 不进 container resources，故不在此记录）
+    let mem = result
+        .as_ref()
+        .and_then(|l| l.memory)
+        .map(|b| format!("{:.1}Gi", b / 1024.0 / 1024.0 / 1024.0));
+    let cpu = result.as_ref().and_then(|l| l.cpu);
+    info!(
+        "[RESOURCE_LIMITS] service_type={:?}, source={}, memory={}, cpu={}",
+        service_type,
+        source,
+        mem.as_deref().unwrap_or("none"),
+        cpu.map(|c| c.to_string()).as_deref().unwrap_or("none"),
+    );
+
+    Ok(result)
+}

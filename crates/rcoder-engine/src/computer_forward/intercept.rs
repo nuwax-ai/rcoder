@@ -766,9 +766,11 @@ async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Resp
 
 /// 唤醒路径的 ensure + 补合成登记。
 ///
-/// limits 必须从 kubernetes_config 解析（与 /computer/chat、/pod/ensure
-/// 同一真源）——传 None 会让 k8s_agent_create 回落 DEFAULT_AGENT_* 常量,
-/// 同一用户两条创建路径拿到不同 limits（OOM 行为分裂 + 双真源）。
+/// limits 经统一解析取得（[`crate::service::resource_limits::resolve_resource_limits_from_config`]，
+/// 与 /computer/chat、/pod/ensure 同一真源）：K8s 下 `kubernetes_config` 未配置即拒绝
+/// （传 None 会让 k8s_agent_create 回落 DEFAULT_AGENT_* 常量，同一用户两条创建路径拿到
+/// 不同 limits）；Docker 形态读 `docker_config`——此前只认 `kubernetes_config`，Compose
+/// 下唤醒一律 503。
 ///
 /// ensure 成功后立即写入用户级合成项目登记（[`AppState::register_woken_computer_agent`]），
 /// 否则容器不在闲置回收（只扫描登记表）的视野里，会一直运行。登记失败返回 503 且
@@ -780,23 +782,26 @@ async fn ensure_woken_agent(
     state: &AppState,
     user_id: &str,
 ) -> Result<shared_types::ContainerBasicInfo, Response> {
-    let resource_limits = configured_agent_resource_limits(state);
-    let Some(resource_limits) = resource_limits else {
+    let resource_limits = crate::service::resource_limits::resolve_resource_limits_from_config(
+        state,
+        &ServiceType::ComputerAgentRunner,
+        None,
+    )
+    .map_err(|error| {
         tracing::error!(
             user_id,
-            "[COMPUTER_FORWARD] kubernetes_config 未配置 computer-agent-runner 的 \
-             resource_limits, 拒绝 wake（与 pod_handler 同口径 fail-fast）"
+            %error,
+            "[COMPUTER_FORWARD] computer-agent-runner 的 resource_limits 未配置, \
+             拒绝 wake（与 pod_handler 同口径 fail-fast）"
         );
-        return Err(service_unavailable(
-            "agent container resource limits not configured",
-        ));
-    };
+        service_unavailable("agent container resource limits not configured")
+    })?;
     let options = ContainerCreateOptions {
         user_id: user_id.to_string(),
         // ComputerAgentRunner 的容器标识只取 user_id（container_identifier）；
         // project_id 在此族无消费者，占位同值防御空串校验。
         project_id: user_id.to_string(),
-        resource_limits: Some(resource_limits.clone()),
+        resource_limits: resource_limits.clone(),
         pod_id: None,
         isolation_type: None,
         tenant_id: None,
@@ -824,19 +829,8 @@ async fn ensure_woken_agent(
             ));
         }
     };
-    register_agent_for_idle_reclamation(state, user_id, &info, Some(resource_limits)).await?;
+    register_agent_for_idle_reclamation(state, user_id, &info, resource_limits).await?;
     Ok(info)
-}
-
-fn configured_agent_resource_limits(
-    state: &AppState,
-) -> Option<shared_types::ServiceResourceLimits> {
-    state
-        .config
-        .kubernetes_config
-        .as_ref()
-        .and_then(|kc| kc.get_service_config(&ServiceType::ComputerAgentRunner))
-        .map(|sc| sc.resource_limits.clone())
 }
 
 /// 登记失败返回 503 且不停止容器（调用方重试：慢路径再次 ensure + 登记，快路径补登记）。
@@ -886,6 +880,9 @@ fn file_wake_registration_covers(
 }
 
 /// 快路径补登记：合成登记缺失/指向旧容器时写入（与真实会话登记并存，幂等）。
+///
+/// 这里不创建容器，但登记经创建参数做身份映射，限额仍与唤醒/`/pod/ensure` 同一真源
+/// （配置缺失时同样 fail-fast，不按猜测的限额登记）。
 #[allow(clippy::result_large_err)]
 async fn ensure_running_agent_registered(
     state: &AppState,
@@ -895,13 +892,20 @@ async fn ensure_running_agent_registered(
     if file_wake_registration_covers(state, user_id, info) {
         return Ok(());
     }
-    register_agent_for_idle_reclamation(
+    let resource_limits = crate::service::resource_limits::resolve_resource_limits_from_config(
         state,
-        user_id,
-        info,
-        configured_agent_resource_limits(state),
+        &ServiceType::ComputerAgentRunner,
+        None,
     )
-    .await
+    .map_err(|error| {
+        tracing::error!(
+            user_id,
+            %error,
+            "[COMPUTER_FORWARD] computer-agent-runner 的 resource_limits 未配置, 拒绝补登记"
+        );
+        service_unavailable("agent container resource limits not configured")
+    })?;
+    register_agent_for_idle_reclamation(state, user_id, info, resource_limits).await
 }
 
 /// 文件访问刷新合成登记的活跃时间：每个用户 60 秒最多一次（本副本进程内）。
@@ -961,6 +965,16 @@ fn touch_woken_agent_after_forward(
     }
 }
 
+/// 容器是否在运行（按状态类型归一）。
+///
+/// `ContainerBasicInfo.status` 是各运行时自己的字符串：Docker 给 Docker 原生的小写
+/// `running`，K8s 经 `From<ContainerRuntimeStatus> for String` 也是小写。比较字面量
+/// `"Running"` 会让快路径在两种运行时都永远不命中（每个请求都多走一次 ensure；在
+/// Docker 形态下还会落到只认 `kubernetes_config` 的唤醒分支）。
+fn is_running_status(status: &str) -> bool {
+    docker_manager::types::ContainerStatus::from(status.to_string()).is_running()
+}
+
 /// 容器 Running 时的容器信息（None = 不在跑/查询失败, 走 wake 慢路径）。
 async fn running_agent_info(
     state: &AppState,
@@ -971,7 +985,7 @@ async fn running_agent_info(
         .get_container_info_by_identifier(user_id, &ServiceType::ComputerAgentRunner)
         .await
         .ok()??;
-    (info.status == "Running").then_some(info)
+    is_running_status(&info.status).then_some(info)
 }
 
 /// 探活 agent 容器的文件入口 :60000（file-server-proxy）：经它问一次 `GET /health`，
@@ -1947,7 +1961,7 @@ mod tests {
                 .await
                 .expect("唤醒并复核目标 agent");
             assert_eq!(target.user_id, "sandbox-u1");
-            assert_eq!(target.addr, "127.0.0.1:60000");
+            assert_eq!(target.addr, "192.0.2.1:60000");
             assert_eq!(
                 target.migration_state,
                 if migrated {
@@ -2049,5 +2063,87 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(passthrough.status(), StatusCode::OK);
+    }
+
+    /// `ContainerBasicInfo.status` 是各运行时自己的字符串：Docker 给 Docker 原生的小写
+    /// `running`，K8s 经 `From<ContainerRuntimeStatus> for String` 也是小写。按字面量
+    /// `"Running"` 比较会让快路径在两种运行时都永远不命中（Compose 实测：每个请求都
+    /// 落到只认 kubernetes_config 的唤醒分支并返回 503）。
+    #[test]
+    fn running_status_matches_every_runtime_spelling() {
+        for running in ["running", "Running", "RUNNING"] {
+            assert!(is_running_status(running), "{running}");
+        }
+        for not_running in ["exited", "created", "paused", "restarting", "dead", ""] {
+            assert!(!is_running_status(not_running), "{not_running}");
+        }
+    }
+
+    /// 容器在跑时快路径必须能取到容器信息（不再因状态字面量误判而落到慢路径）。
+    #[tokio::test]
+    async fn running_agent_info_takes_the_fast_path_for_a_running_container() {
+        let running = harness_of(&Scenario {
+            agent_running: true,
+            ..Default::default()
+        })
+        .await;
+        let info = running_agent_info(&running.state, "fast-u")
+            .await
+            .expect("running stub container must be visible to the fast path");
+        assert_eq!(info.container_id, "stub");
+
+        let stopped = harness_of(&Scenario {
+            agent_running: false,
+            ..Default::default()
+        })
+        .await;
+        assert!(
+            running_agent_info(&stopped.state, "fast-u").await.is_none(),
+            "a stopped container must fall back to the wake path"
+        );
+    }
+
+    /// 唤醒 ensure 的资源限额经统一解析取得（与 /pod/ensure 同一真源）：Docker 形态
+    /// 读 docker_config，不读 K8s 段——此前只认 kubernetes_config，Compose 下唤醒一律
+    /// 503 "resource limits not configured"。两种运行时形态下断言都确定，不依赖本机环境。
+    #[tokio::test]
+    async fn wake_uses_the_runtime_aware_limit_source() {
+        let harness = harness_of(&Scenario::default()).await;
+        let limits = crate::service::resource_limits::resolve_resource_limits_from_config(
+            &harness.state,
+            &ServiceType::ComputerAgentRunner,
+            None,
+        )
+        .expect("limit resolution must follow the runtime, never a K8s-only lookup");
+        let summarize = |limits: &Option<shared_types::ServiceResourceLimits>| {
+            limits.as_ref().map(|l| (l.memory, l.cpu))
+        };
+        // 夹具的 K8s 段给了专属限额（512MiB / 1 核），Docker 段是 AppConfig 默认值——两段
+        // 取值不同，才能分辨限额到底来自哪一段。
+        let k8s_section = summarize(
+            &harness
+                .state
+                .config
+                .kubernetes_config
+                .as_ref()
+                .and_then(|kc| kc.get_service_config(&ServiceType::ComputerAgentRunner))
+                .map(|sc| sc.resource_limits.clone()),
+        );
+        if docker_manager::runtime_selection::RuntimeType::from_env().is_kubernetes() {
+            assert_eq!(
+                summarize(&limits),
+                k8s_section,
+                "K8s 形态应取 kubernetes_config 段的限额"
+            );
+        } else {
+            assert_ne!(
+                summarize(&limits),
+                k8s_section,
+                "Docker 形态只读 docker_config，不得回退到 kubernetes_config: {limits:?}"
+            );
+        }
+        ensure_woken_agent(&harness.state, "limits-u")
+            .await
+            .expect("资源限额来源必须与当前运行时形态一致，唤醒不得被阻断");
     }
 }

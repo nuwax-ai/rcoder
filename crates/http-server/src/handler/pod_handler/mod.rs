@@ -19,7 +19,6 @@ use super::utils::{I18nJsonOrQuery, I18nQuery, container_identity_from_name};
 use crate::router::AppState;
 use crate::service::ComputerContainerManager;
 use crate::service::computer_container_manager::ContainerCreateOptions;
-use docker_manager::runtime_selection::RuntimeType;
 // sync_single_vnc_backend 已移除，使用 ContainerLookupService 统一数据源
 use crate::{AppError, HttpResult};
 use shared_types::{

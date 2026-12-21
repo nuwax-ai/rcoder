@@ -7,12 +7,14 @@
 //! - `computer_container_manager`: ComputerAgentRunner 模式的容器管理（user_id -> 容器）
 //! - `container_status_checker`: 容器状态检查器（定期查询容器状态，防止误杀）
 //! - `container_sync`: 容器状态同步任务（定期同步 Docker 容器状态到内存缓存）
+//! - `resource_limits`: 容器资源限额的统一解析（所有创建入口与转发层唤醒共用的单一真源）
 //! - `workspace_disk`: 资源接口里工作区磁盘字段（`disk`）的来源与分派
 
 pub mod computer_container_manager;
 pub mod container_manager;
 pub mod container_status_checker;
 pub mod container_sync;
+pub mod resource_limits;
 #[cfg(feature = "kubernetes")]
 mod warm_backoff;
 pub mod workspace_disk;

@@ -266,11 +266,16 @@ pub(crate) mod backfill_orchestration {
         state: Arc<ProbeState>,
     }
 
+    /// 桩容器地址固定用不可路由的文档网段（RFC 5737 TEST-NET-1）：快路径会向它发
+    /// 探活，绝不能误连开发机上的真实服务（`127.0.0.1:60000` 正是本地 Compose 的
+    /// 分流代理），测试结果不得依赖本机环境。
+    const STUB_CONTAINER_IP: &str = "192.0.2.1";
+
     fn running_info() -> shared_types::ContainerBasicInfo {
         shared_types::ContainerBasicInfo {
             container_id: "stub".to_string(),
             container_name: "stub".to_string(),
-            container_ip: "127.0.0.1".to_string(),
+            container_ip: STUB_CONTAINER_IP.to_string(),
             internal_port: 0,
             external_port: 0,
             project_id: String::new(),
@@ -285,7 +290,7 @@ pub(crate) mod backfill_orchestration {
         RuntimeContainerInfo {
             container_id: "stub".to_string(),
             container_name: "stub".to_string(),
-            container_ip: "127.0.0.1".to_string(),
+            container_ip: STUB_CONTAINER_IP.to_string(),
             status: ContainerRuntimeStatus::Running,
             created_at: Utc::now(),
             env_vars: None,
