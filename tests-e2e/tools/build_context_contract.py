@@ -111,6 +111,24 @@ def artifact_stage(source):
     return source[match.start():]
 
 
+def artifact_sources(stage):
+    """Source paths of the stage's `COPY --from=builder <src> <dst>` lines.
+
+    The synthetic build stages its payloads at exactly these paths, so the fixture
+    cannot drift from the production Dockerfile again (app-cli moved to the root
+    target directory when it joined the workspace). Paths are returned relative to
+    the builder root because the fixture copies its tree to `/` in the builder stage.
+    """
+    sources = []
+    for line in stage.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[:2] == ['COPY', '--from=builder']:
+            sources.append(parts[2].lstrip('/'))
+    if not sources:
+        raise ValueError('artifacts stage copies nothing from the named builder')
+    return sources
+
+
 def run(directory, run_id, case_id, ignore=None, artifacts=None):
     directory.mkdir(parents=True, exist_ok=True)
     token = uuid.uuid4().hex
@@ -140,7 +158,7 @@ def run(directory, run_id, case_id, ignore=None, artifacts=None):
                 (directory / 'production-dockerfile-sha256.txt').write_text(hashlib.sha256(artifacts.encode()).hexdigest())
                 (context / 'Dockerfile').write_text('FROM scratch AS builder\nCOPY fixture/ /\n' + stage)
                 paths = ['fixture/build/crates/private-source.rs', 'fixture/root/.cargo/registry/cache/probe', 'fixture/root/.rustup/toolchains/probe']
-                for path in ['build/target/release/agent_runner', 'build/crates/app-cli/target/release/app-cli']:
+                for path in artifact_sources(stage):
                     payloads[path] = '#!/bin/sh\n# synthetic executable ' + path + ' ' + token + '\n'
                     target = context / 'fixture' / path
                     target.parent.mkdir(parents=True, exist_ok=True)
