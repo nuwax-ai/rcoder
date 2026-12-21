@@ -1557,6 +1557,44 @@ mod tests {
         assert_eq!(legacy.user_id(), Some("other-user"));
     }
 
+    /// 公共登记入口不得占住内部键：pod 保活/状态自愈等不经 chat 白名单的路径都经
+    /// `AppState::insert_project`，未带类型标记的记录写入保留键必须在这里被拒绝，
+    /// 否则该用户的文件唤醒登记会一直冲突（可重试 503 永不收敛）。
+    #[tokio::test]
+    async fn public_registration_cannot_occupy_the_internal_wake_key() {
+        let harness = harness_of(&Scenario::default()).await;
+        let key = shared_types::internal_wake_project_id("wake-squat");
+        let mut squatter = shared_types::ProjectAndContainerInfo::new(key.clone());
+        squatter.set_user_id(Some("wake-squat".to_string()));
+        squatter.set_service_type(Some(ServiceType::ComputerAgentRunner));
+        let error = harness
+            .state
+            .insert_project(key.clone(), Arc::new(squatter))
+            .expect_err("untyped record must not occupy the reserved internal key");
+        assert!(
+            format!("{error:#}").contains("reserved internal wake key"),
+            "{error:#}"
+        );
+        assert!(
+            harness.state.get_project(&key).is_none(),
+            "rejected registration must not be stored"
+        );
+
+        // 带类型标记的内部记录不受影响（含 clear_project_container_field 的读-改-写）。
+        ensure_woken_agent(&harness.state, "wake-squat")
+            .await
+            .expect("wake + typed registration");
+        let registered = harness
+            .state
+            .get_project(&key)
+            .expect("typed internal record is stored");
+        assert_eq!(registered.internal_wake_user_id(), Some("wake-squat"));
+        harness
+            .state
+            .insert_project(key.clone(), registered.clone())
+            .expect("rewriting the typed internal record stays allowed");
+    }
+
     /// 内部键若被非本类型/归属的记录占用（异常数据），拒绝登记且不覆盖、不停容器。
     #[tokio::test]
     async fn internal_wake_identity_conflict_returns_503_and_keeps_the_container() {

@@ -295,14 +295,24 @@ impl AppState {
 
     /// 插入项目信息（替代 project_and_agent_map.insert）
     ///
+    /// 内部文件唤醒登记的保留键（[`shared_types::is_internal_wake_key`]）
+    /// 只接受带类型标记的内部记录：公共登记若占住该键，该用户的文件唤醒登记会一直
+    /// 冲突（可重试 503 永不收敛），在这里统一拒绝。
+    ///
     /// # Errors
-    /// 如果 `service_type` 未设置，透传错误。
+    /// 如果 `service_type` 未设置，透传错误；保留键上写入非内部记录时返回错误。
     #[inline]
     pub fn insert_project(
         &self,
         project_id: String,
         info: Arc<ProjectAndContainerInfo>,
     ) -> anyhow::Result<()> {
+        if shared_types::is_internal_wake_key(&project_id) && info.internal_wake_user_id().is_none()
+        {
+            anyhow::bail!(
+                "refusing to register an untyped project under the reserved internal wake key: {project_id}"
+            );
+        }
         self.projects.insert(project_id.clone(), info)
     }
 

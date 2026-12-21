@@ -135,14 +135,24 @@ pub const INTERNAL_WAKE_RECORD_PREFIX: &str = "__rcoder_internal_file_wake__:";
 
 /// 内部文件唤醒登记的 project 键前缀。
 ///
-/// 使用公共 `validate_identifier` 白名单之外的字符 `:`，公共注册/查询不可能用
-/// 用户可写的 project_id 命中它；与旧 `file-wake-*` 历史键也不同名，旧记录按
+/// 使用公共 `validate_identifier` 白名单之外的字符 `:`，chat 等经白名单的公共注册
+/// 不可能用用户可写的 project_id 命中它；未经白名单的登记入口由
+/// [`is_internal_wake_key`] 显式拒绝。与旧 `file-wake-*` 历史键也不同名，旧记录按
 /// 普通项目保留。
 pub const INTERNAL_WAKE_PROJECT_PREFIX: &str = "internal-wake:";
 
 /// user_id 对应的内部文件唤醒登记键（不与任何合法公共 project_id 同名）。
 pub fn internal_wake_project_id(user_id: &str) -> String {
     format!("{INTERNAL_WAKE_PROJECT_PREFIX}{user_id}")
+}
+
+/// project 键是否落在内部登记的保留命名空间。
+///
+/// 公共 `project_id` 白名单不接受 `:`，正常无法命中；但公共登记入口未必都经过
+/// 白名单（如 pod 保活只校验非空），必须显式拒绝——否则一条未带类型标记的记录
+/// 占住内部键后，该用户的文件唤醒登记会一直冲突。
+pub fn is_internal_wake_key(project_id: &str) -> bool {
+    project_id.starts_with(INTERNAL_WAKE_PROJECT_PREFIX)
 }
 
 /// 内部文件唤醒登记的类型标记值（持久化在 request_id 槽位）。
@@ -549,6 +559,17 @@ mod tests {
                 internal_wake_record_marker(user),
                 format!("{INTERNAL_WAKE_RECORD_PREFIX}{user}")
             );
+            assert!(is_internal_wake_key(&key), "{key}");
+        }
+        // 公共项目与旧 file-wake-* 历史键都不在保留命名空间内
+        for public in [
+            "proj-1",
+            "file-wake-u1",
+            "internal-wake",
+            "internal-wake-u1",
+            "",
+        ] {
+            assert!(!is_internal_wake_key(public), "{public}");
         }
     }
 

@@ -666,6 +666,18 @@ pub(crate) fn validate_pod_ids<T>(
             "project_id is required and cannot be empty",
         ));
     }
+    // 内部文件唤醒登记的保留键不是公共项目：pod 族入口不经 chat 的标识符白名单，
+    // 保活/自愈登记若占住该键，该用户的文件唤醒登记会一直冲突（可重试 503 不收敛）。
+    if shared_types::is_internal_wake_key(project_id) {
+        error!(
+            "[{log_tag}] rejected: project_id uses the reserved internal registration namespace"
+        );
+        return Some(HttpResult::error_with_message(
+            shared_types::error_codes::ERR_VALIDATION,
+            locale,
+            "project_id is reserved for internal registrations",
+        ));
+    }
     None
 }
 
