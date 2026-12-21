@@ -149,7 +149,8 @@ export 源需带 `app_id` 且两源环境一致），生成把 current 变成 ta
 检查/外键/排他约束、索引（含部分索引、表达式、INCLUDE、WITH）、序列、枚举、域、扩展、schema。
 破坏性语句（DROP 等）照常生成并以 `risk=destructive` 标出；PG 无法原地完成的差异（枚举标签删除/
 重排、分区键变更等）列为 `manual_reason` 且不生成 SQL。`plan_hash` 用于 apply 时确认执行的就是本次
-看过的计划。二期对象（视图/函数/触发器/RLS/注释/权限）只警告，不保证一致。
+看过的计划。视图/函数/触发器/行级安全/注释同样参与对比；物化视图、权限/属主、规则、操作符、FDW 等不参与，
+列在 `current_ignored`/`target_ignored` 并告警，不保证一致。
 "#,
 )]
 pub(crate) async fn diff_schema(

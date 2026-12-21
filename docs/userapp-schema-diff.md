@@ -20,7 +20,7 @@
 - 同一结构的不同写法会归一：`serial` ↔ 展开的序列 + `nextval` 默认值、内联主键/外键 ↔ `ALTER TABLE ADD CONSTRAINT`、类型别名（`int`/`integer`/`int4`、`timestamptz`）、`'x'` ↔ `'x'::text`、`IN (...)` ↔ `= ANY (ARRAY[...])`、`NOT IN` ↔ `<> ALL (...)`、`ILIKE` ↔ `~~*`、`BETWEEN` ↔ `>= AND <=`、`CURRENT_TIMESTAMP` ↔ `now()`、varchar/text 列比较时分析器补的 `(col)::text`、域列强制成基类型的 `(col)::numeric`、`ARRAY[...]::T[]` ↔ 元素带 cast 的 `ARRAY[...::T]`、identity 列的 `GENERATED ... AS IDENTITY` ↔ pg_dump 的 `ALTER COLUMN ... ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ... START WITH ...)`、`INHERITS`/`PARTITION OF` 子表只列本地列 ↔ pg_dump 的 `CREATE TABLE ... INHERITS/ATTACH PARTITION` 形态、`NOT VALID`/`NO INHERIT`、排序规则名大小写（`"C"`）。因此手写快照与 pg_dump 导出可以直接对比。
 - 未命名的约束按 PG 的默认名规则取名（`t_pkey`、`t_a_b_key`、`t_a_b_fkey`、`t_check`、`t_col_check`），用于删除时的 `DROP CONSTRAINT`。
 - 同一对象在快照里定义两次（重复列、约束名、索引名、枚举标签）视为无效快照。
-- 二期对象（视图/物化视图/函数/过程/触发器/RLS 策略/注释/权限/属主/操作符/聚合/FDW 等）不参与对比，列在响应的 `current_ignored`/`target_ignored` 中并给出告警；**这些对象不保证一致**。
+- 视图、函数/存储过程、触发器、行级安全（启用状态与策略）、注释**参与对比与对齐**（规则见下文专节）。不参与对比的对象——物化视图、权限/属主/安全标签（角色是集群级对象）、规则、组合/范围类型、操作符/转换/操作符类、文本搜索对象、FDW、发布/订阅、事件触发器等——列在响应的 `current_ignored`/`target_ignored` 中并给出告警；**这些对象不保证一致**。
 
 ## 执行计划
 
@@ -47,7 +47,7 @@
 
 - 事务组写入容器临时文件，由 `psql -1 -v ON_ERROR_STOP=1` 单事务执行；任一语句失败即整体回滚，响应 `applied=false`、`failure` 指向失败语句并带 PG 错误与 psql 行号。
 - concurrent 组在事务提交后逐条执行，失败即停：`concurrent_executed` 列出已生效的语句，`concurrent_failure` 指出停止位置；此时 `applied=false` 但前面的事务组已经提交。
-- 执行后自动重新导出并与目标快照核对：`verification.converged=true` 表示一期范围内已一致；`false` 时 `remaining_changes` 列出未对齐项。核对本身失败（如容器临时不可达）时 `verification` 为空，已提交的执行不受影响，调用方重新导出核对即可。
+- 执行后自动重新导出并与目标快照核对：`verification.converged=true` 表示对齐范围内已一致；`false` 时 `remaining_changes` 列出未对齐项（含无法自动执行的人工项）。核对本身失败（如容器临时不可达）时 `verification` 为空，已提交的执行不受影响，调用方重新导出核对即可。
 - `expected_plan_hash` 与本次重算的 `plan_hash` 不一致返回 `ERR_CONFLICT`，防止"看过的"与"执行的"不是同一份计划；提供 `lifecycle_id` 时拒绝已换代的应用。
 - 执行超时（`RCODER_USERAPP_SCHEMA_APPLY_TIMEOUT_SECONDS`，默认 600 秒）或通道断连按 `ERR_OPERATION_OUTCOME_UNKNOWN` 返回：psql 可能仍在容器内运行，不要直接重试，先重新导出再 diff 对账。
 
@@ -63,9 +63,9 @@
 }
 ```
 
-流程：**prod 容器内** `curl` 下载该 URL 到临时文件（初始请求与重定向均仅 http/https、限 `RCODER_USERAPP_SCHEMA_MAX_BYTES`（已知长度超限中途终止）、限时 `RCODER_USERAPP_SCHEMA_DOWNLOAD_TIMEOUT_SECONDS`）→ rcoder 经 exec 读取 → 先校验 dev 快照可解析 → 等 PG 就绪 → 导出 prod 当前快照 → diff → 执行 → 重新导出核对。rcoder 服务端不访问该 URL。URL 可用 `POST /api/v1/userapp/db/dev/schema/export` 的 `data.sql` 落文件后托管到任意容器可达的 http(s) 地址得到。
+流程：**prod 容器内** `curl` 下载该 URL 到临时文件（初始请求与重定向均仅 http/https、限 `RCODER_USERAPP_SCHEMA_MAX_BYTES`（已知长度超限中途终止）、限时 `RCODER_USERAPP_SCHEMA_DOWNLOAD_TIMEOUT_SECONDS`）→ rcoder 先校验 dev 快照可解析 → 等 PG 就绪 → 导出 prod 当前快照 → diff → 执行 → 重新导出核对。rcoder 服务端不访问该 URL。下载、导出、执行全部经运行容器内常驻 file-server 的类型化 `pg-command` 接口下发（只传结构化参数，容器侧直接起进程、不经 shell，也不经 exec）。URL 可用 `POST /api/v1/userapp/db/dev/schema/export` 的 `data.sql` 落文件后托管到任意容器可达的 http(s) 地址得到。
 
-执行通道：**dev** 阶段的导出/执行/建库由 rcoder 调开发容器内 file-server 的类型化 PG 命令接口（只传结构化的 `psql`/`pg_dump` 参数，容器侧直接起进程、不经 shell；原 `execute-command` 已下线）；**prod** 阶段走容器 exec。两条通道由同一份命令定义渲染，行为一致。
+执行通道：**dev** 与 **prod** 阶段都由 rcoder 调对应容器内 file-server 的类型化 `pg-command` 接口（只传结构化的 `psql`/`pg_dump`/下载/等待参数，容器侧直接起进程、不经 shell；容器内 `execute-command` 与 prod 侧 exec 通道均已下线）。两个阶段由同一份命令定义渲染，行为一致。
 
 响应新增 `schema_sync` 报告（`None` = 未请求）：
 
