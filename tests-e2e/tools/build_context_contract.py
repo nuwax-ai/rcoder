@@ -121,9 +121,13 @@ def artifact_sources(stage):
     """
     sources = []
     for line in stage.splitlines():
-        parts = line.split()
-        if len(parts) >= 4 and parts[:2] == ['COPY', '--from=builder']:
-            sources.append(parts[2].lstrip('/'))
+        tokens = line.split()
+        if len(tokens) < 4 or tokens[0] != 'COPY' or '--from=builder' not in tokens[1:]:
+            continue
+        # Flags such as --chown may precede or follow --from; the last operand is
+        # the destination, every operand before it is a path inside the builder.
+        operands = [token for token in tokens[1:] if not token.startswith('--')]
+        sources.extend(path.lstrip('/') for path in operands[:-1])
     if not sources:
         raise ValueError('artifacts stage copies nothing from the named builder')
     return sources

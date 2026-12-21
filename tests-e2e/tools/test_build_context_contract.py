@@ -24,6 +24,9 @@ class BuildContextOwnership(unittest.TestCase):
         stage = artifact_stage((Path(__file__).resolve().parents[2] / 'docker/rcoder-agent-runner/Dockerfile.build').read_text())
         self.assertEqual(artifact_sources(stage), ['build/target/release/agent_runner', 'build/target/release/app-cli'])
         self.assertEqual(artifact_sources('FROM scratch AS artifacts\nCOPY --from=builder /a /a\nCOPY --from=builder /b /b\nCMD ["/a"]\n'), ['a', 'b'])
+        for line in ('COPY --chown=0:0 --from=builder /a /a', 'COPY --from=builder --chmod=755 /a /a', 'COPY --from=builder /a /b /dst/'):
+            with self.subTest(line=line):
+                self.assertEqual(artifact_sources('FROM scratch AS artifacts\n' + line + '\n'), ['a'] if '/b /dst' not in line else ['a', 'b'])
         with self.assertRaisesRegex(ValueError, 'copies nothing'):
             artifact_sources('FROM scratch AS artifacts\nCOPY . /\nCMD ["/a"]\n')
 
