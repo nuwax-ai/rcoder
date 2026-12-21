@@ -190,6 +190,26 @@ pub fn computer_volume_ownership_for(
     ComputerVolumeOwnership::Shared
 }
 
+/// 共享卷归属的用户是否需要主容器侧预创建用户目录。
+///
+/// 存量共享卷用户（目录已存在，`create_dir_all` 幂等）与 pod_id 共享容器沿用旧行为。
+/// RBD 模式下"归属为共享但目录尚不存在"只可能是还没做首次启动决策的全新用户——
+/// 运行时会直接把它初始化到独占卷，此时在共享卷上建目录只会留下孤儿空目录，跳过
+/// （空目录本就不改变 fresh-init 判定，不建更干净）。非 RBD 形态保持原有的预创建。
+pub fn should_precreate_shared_user_dir(
+    ownership: ComputerVolumeOwnership,
+    per_agent_rbd_enabled: bool,
+    pod_id_scoped: bool,
+    user_dir_exists: bool,
+) -> bool {
+    match ownership {
+        ComputerVolumeOwnership::Shared => {
+            user_dir_exists || pod_id_scoped || !per_agent_rbd_enabled
+        }
+        ComputerVolumeOwnership::PerAgent | ComputerVolumeOwnership::Unknown => false,
+    }
+}
+
 /// 读取实际卷归属：需要时向运行时查询该用户的迁移状态（真实运行时对象，不读
 /// 只供观察的布局 hint）。运行时读失败原样返回错误，调用方映射为有上下文的可重试
 /// 错误；缺 user_id 而仍需要迁移状态时返回 `Unknown`。
@@ -848,6 +868,33 @@ mod tests {
             ),
             ComputerVolumeOwnership::Shared
         );
+    }
+
+    /// K8s fresh-init 实测：RBD 开启后全新用户会被直接初始化到独占卷，此前主容器仍按
+    /// "NotMigrated=共享"为其在共享卷上预创建了一个空的孤儿目录。目录尚不存在的用户
+    /// 不再预创建；存量共享用户与 pod_id 共享容器不受影响。
+    #[test]
+    fn shared_dir_precreate_skips_brand_new_users_under_rbd() {
+        use ComputerVolumeOwnership::{PerAgent, Shared, Unknown};
+        // RBD 关闭：沿用旧的预创建（目录是否存在都幂等）
+        assert!(should_precreate_shared_user_dir(
+            Shared, false, false, false
+        ));
+        assert!(should_precreate_shared_user_dir(Shared, false, false, true));
+        // RBD 开启：目录尚不存在的用户即将 fresh-init 到独占卷，不在共享卷留孤儿目录
+        assert!(!should_precreate_shared_user_dir(
+            Shared, true, false, false
+        ));
+        // RBD 开启：存量共享用户（目录已存在）与 pod_id 共享容器照旧
+        assert!(should_precreate_shared_user_dir(Shared, true, false, true));
+        assert!(should_precreate_shared_user_dir(Shared, true, true, false));
+        // 独占/未知归属从不预创建
+        assert!(!should_precreate_shared_user_dir(
+            PerAgent, true, false, true
+        ));
+        assert!(!should_precreate_shared_user_dir(
+            Unknown, true, false, true
+        ));
     }
 
     #[test]

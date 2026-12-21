@@ -24,7 +24,8 @@ pub use paths::{
     build_computer_workspace_path, build_workspace_path, computer_volume_ownership_for,
     computer_volume_ownership_needs_migration_state, is_kubernetes_deployment,
     is_per_agent_volume_mode, is_per_agent_volume_mode_for, map_container_work_dir_to_host,
-    project_dir, resolve_computer_volume_ownership, shared_computer_workspace_is_live, user_dir,
+    project_dir, resolve_computer_volume_ownership, shared_computer_workspace_is_live,
+    should_precreate_shared_user_dir, user_dir,
 };
 
 // 内部使用：路径验证（通过路径函数自动调用，无需外部直接使用）
