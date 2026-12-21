@@ -127,7 +127,7 @@ pub struct CacheCleanResponse {
     description = "清空 /app/computer-project-workspace/{user_id}/.cache 下所有内容（可再生缓存），\
                    回收空间。只清 .cache，不动其他目录。computer-agent 的 workspace 固定按 user_id，\
                    pod_id/tenant_id/space_id 等可选字段对齐接口惯例但不改变路径解析。支持 userApp 分派：service_type=userapp + app_id 清开发工作区 dev/{owner}/{app_id}/.cache（app 项目构建缓存，仅 dev 阶段）。\
-                   Computer 族 per-agent 卷模式（K8s + RCODER_PER_AGENT_PVC_ENABLED / RCODER_PER_AGENT_RBD_ENABLED）下 .cache 在用户独占卷内、主实例不可达，返回 ERR_OPERATION_NOT_SUPPORTED。"
+                   Computer 族实际卷归属为独占（per-agent PVC 或已迁移 RBD）的用户 .cache 在用户独占卷内、主实例不可达，返回 ERR_OPERATION_NOT_SUPPORTED；共享卷用户（含未迁移/预同步/已回滚）保留主容器清理；归属无法确认返回可重试错误。"
 )]
 #[instrument(skip_all, fields(user_id = ?request.user_id.as_deref()))]
 pub async fn computer_cache_clean(
@@ -196,14 +196,21 @@ pub async fn computer_cache_clean(
     };
     let cache_dir = Path::new(&user_path).join(".cache");
 
-    // 4. per-agent 卷模式（Computer 族独占容器）：.cache 在用户的独占卷里（只挂
-    //    agent 容器 /home/user），主容器访问不到；不去清共享卷上的旧副本，也不
-    //    虚报成功——显式拒绝，避免调用方误以为缓存已回收。
-    if cache_clean_target(
-        rcoder_engine::utils::is_per_agent_volume_mode(),
+    // 4. 实际卷归属（运行时迁移判据，不把全局开关当作用户归属）：
+    //    - PerAgent：`.cache` 在用户的独占卷里（只挂 agent 容器 /home/user），主容器
+    //      访问不到；不虚报成功，按既定不支持回复。
+    //    - Unknown：无法确认归属，返回带上下文的可重试错误（不按共享卷清理）。
+    //    - Shared：主容器共享卷上的 .cache，沿用原清理行为；写前取写准入并复核归属
+    //      仍为共享（与切卷/回滚排空对齐）。
+    let ownership = crate::handler::utils::resolve_request_volume_ownership(
+        &state,
+        Some(user_id),
+        &shared_types::ServiceType::ComputerAgentRunner,
         request.pod_id.is_some(),
-    ) == CacheCleanTarget::UnsupportedPerAgentVolume
-    {
+        &format!("cache clean user_id={user_id}"),
+    )
+    .await?;
+    if cache_clean_target(ownership) == CacheCleanTarget::UnsupportedPerAgentVolume {
         warn!(
             "[CACHE_CLEAN] rejected: per-agent volume .cache is not accessible from this instance, user_id={}",
             user_id
@@ -214,6 +221,16 @@ pub async fn computer_cache_clean(
             "per-agent workspace volumes are mounted only in the user's agent container; .cache cannot be cleaned from this instance",
         ));
     }
+    let _shared_write_guard =
+        crate::handler::utils::admit_shared_workspace_write(user_id, "cache clean")?;
+    crate::handler::utils::confirm_shared_ownership_after_admission(
+        &state,
+        user_id,
+        &shared_types::ServiceType::ComputerAgentRunner,
+        request.pod_id.is_some(),
+        "cache clean",
+    )
+    .await?;
 
     // 5. 清空 .cache/*（保留 .cache 本身）
     let deleted = clean_cache_dir(&cache_dir).await?;
@@ -238,15 +255,18 @@ enum CacheCleanTarget {
     UnsupportedPerAgentVolume,
 }
 
-fn cache_clean_target(per_agent_volume_mode: bool, pod_id_scoped: bool) -> CacheCleanTarget {
-    if rcoder_engine::utils::shared_computer_workspace_is_live(
-        per_agent_volume_mode,
-        &shared_types::ServiceType::ComputerAgentRunner,
-        pod_id_scoped,
-    ) {
-        CacheCleanTarget::SharedWorkspace
-    } else {
-        CacheCleanTarget::UnsupportedPerAgentVolume
+fn cache_clean_target(
+    ownership: rcoder_engine::utils::ComputerVolumeOwnership,
+) -> CacheCleanTarget {
+    match ownership {
+        rcoder_engine::utils::ComputerVolumeOwnership::Shared => CacheCleanTarget::SharedWorkspace,
+        rcoder_engine::utils::ComputerVolumeOwnership::PerAgent => {
+            CacheCleanTarget::UnsupportedPerAgentVolume
+        }
+        // 调用方已把 Unknown 映射为可重试错误；防御性归入不支持，绝不清理共享卷。
+        rcoder_engine::utils::ComputerVolumeOwnership::Unknown => {
+            CacheCleanTarget::UnsupportedPerAgentVolume
+        }
     }
 }
 
@@ -405,19 +425,20 @@ mod tests {
 
     #[test]
     fn cache_clean_target_refuses_per_agent_volume_users() {
-        // 反例（修复前）：per-agent 卷模式下清的是共享卷上的旧副本（或删除后空跑）
+        use rcoder_engine::utils::ComputerVolumeOwnership;
+        // 仅确定的独占卷用户返回既定不支持；共享卷用户保留主容器清理
         assert_eq!(
-            cache_clean_target(true, false),
+            cache_clean_target(ComputerVolumeOwnership::PerAgent),
             CacheCleanTarget::UnsupportedPerAgentVolume
         );
-        // 共享卷模式 / pod_id 共享容器 → 保持原行为
         assert_eq!(
-            cache_clean_target(false, false),
+            cache_clean_target(ComputerVolumeOwnership::Shared),
             CacheCleanTarget::SharedWorkspace
         );
+        // Unknown 由调用方先映射为可重试错误；这里兜底也绝不清理共享卷
         assert_eq!(
-            cache_clean_target(true, true),
-            CacheCleanTarget::SharedWorkspace
+            cache_clean_target(ComputerVolumeOwnership::Unknown),
+            CacheCleanTarget::UnsupportedPerAgentVolume
         );
     }
 

@@ -86,11 +86,13 @@ pub(super) async fn resolve_container_target(
     project_id: Option<&str>,
     routing: &RoutingParams,
 ) -> Result<Arc<ProjectAndContainerInfo>, AppError> {
-    // Path A: project_id 优先（向后兼容）
+    // Path A: project_id 优先（向后兼容）；内部文件唤醒登记不是公共项目，不能经它查询
     if let Some(pid) = project_id.filter(|s| !s.is_empty()) {
-        return state.get_project(pid).ok_or_else(|| {
-            AppError::with_i18n_key(ec::ERR_PROJECT_NOT_FOUND, "error.project_not_found")
-        });
+        return state
+            .get_project(pid)
+            .ok_or_else(|| {
+                AppError::with_i18n_key(ec::ERR_PROJECT_NOT_FOUND, "error.project_not_found")
+            });
     }
 
     // Path B: user_id 或 pod_id 路由
@@ -147,15 +149,70 @@ pub(super) fn infer_service_type(routing: &RoutingParams) -> ServiceType {
     }
 }
 
-/// 构造最小化 ProjectAndContainerInfo（安装目录解析只需 user/pod/service_type）。
+/// 实际生效的路由身份：补上 project_id-only 请求在存储里的真实登记
+/// （service_type / user_id / pod_id），避免只按路由占位推断卷归属或安装通道。
+#[derive(Debug, Clone)]
+pub(super) struct EffectiveRouting {
+    pub service_type: ServiceType,
+    pub user_id: Option<String>,
+    pub pod_id: Option<String>,
+}
+
+pub(super) fn effective_routing(
+    state: &Arc<AppState>,
+    routing: &RoutingParams,
+) -> EffectiveRouting {
+    let mut service_type = infer_service_type(routing);
+    let mut user_id = routing
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut pod_id = routing
+        .pod_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(project_id) = routing
+        .project_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        && let Some(project) = state.get_project(project_id)
+    {
+        if let Some(actual) = project.service_type() {
+            service_type = actual;
+        }
+        if user_id.is_none() {
+            user_id = project.user_id().map(str::to_owned);
+        }
+        if pod_id.is_none() {
+            pod_id = project.pod_id().map(str::to_owned);
+        }
+    }
+    EffectiveRouting {
+        service_type,
+        user_id,
+        pod_id,
+    }
+}
+
+/// 构造最小化 ProjectAndContainerInfo（安装目录解析只需 project_id/user/pod/service_type）。
 pub(super) fn minimal_install_project(
     routing: &RoutingParams,
-    service_type: ServiceType,
+    effective: &EffectiveRouting,
 ) -> ProjectAndContainerInfo {
-    let mut project = ProjectAndContainerInfo::new(String::new());
-    project.set_user_id(routing.user_id.clone());
-    project.set_pod_id(routing.pod_id.clone());
-    project.set_service_type(Some(service_type));
+    let mut project = ProjectAndContainerInfo::new(
+        routing
+            .project_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_default(),
+    );
+    project.set_user_id(effective.user_id.clone());
+    project.set_pod_id(effective.pod_id.clone());
+    project.set_service_type(Some(effective.service_type));
     project
 }
 

@@ -15,7 +15,7 @@
 
 use crate::AppError;
 use crate::utils::{
-    COMPUTER_WORKSPACE_ROOT, is_per_agent_volume_mode, shared_computer_workspace_is_live, user_dir,
+    COMPUTER_WORKSPACE_ROOT, ComputerVolumeOwnership, resolve_computer_volume_ownership, user_dir,
 };
 use container_runtime_api::{
     ContainerCreateParams, ContainerRuntime, ContainerRuntimeStatus, RuntimeErrorContext,
@@ -304,16 +304,34 @@ impl ComputerContainerManager {
             }
         };
 
-        // 1. 准备用户级工作目录（共享卷模式）：在 rcoder 容器内创建，绑定挂载
+        // 1. 准备用户级工作目录（仅实际共享卷用户）：在 rcoder 容器内创建，绑定挂载
         //    会自动同步到宿主机。
-        //    per-agent 卷模式（K8s + PVC/RBD 开关）下 Computer 族 agent 容器挂独占卷，
-        //    主容器侧 `{COMPUTER_WORKSPACE_ROOT}/{user_id}` 不是该用户的数据面，预创建
-        //    只会留下共享卷上的空孤儿目录；pod_id 共享容器仍走共享卷，保持原样。
-        if shared_computer_workspace_is_live(
-            is_per_agent_volume_mode(),
+        //    实际卷归属按运行时迁移判据（见 `ComputerVolumeOwnership`）：独占卷用户
+        //    （per-agent PVC / 已迁移 RBD）的主容器路径不是其数据面，跳过；归属无法确认
+        //    也按写端保护跳过预创建（后续 create 会按真实运行时决策/报错）。pod_id 共享
+        //    容器恒为共享卷，保持原样。
+        //
+        //    注意：RBD fresh-init 新用户此刻迁移状态为 NotMigrated（决策尚未发生），
+        //    这里只创建空的用户目录；`probe_shared_dir` 只把非空目录视为存量数据，
+        //    空目录仍判 Absent，不改变首次启动的 fresh-init 判定。
+        let ownership = match resolve_computer_volume_ownership(
+            runtime.as_ref(),
+            Some(&options.user_id),
             &options.service_type,
             options.pod_id.is_some(),
-        ) {
+        )
+        .await
+        {
+            Ok(ownership) => ownership,
+            Err(error) => {
+                return Err(runtime_app_error(
+                    &error,
+                    "workspace.ownership",
+                    RuntimeErrorContext::ReadOnly,
+                ));
+            }
+        };
+        if ownership == ComputerVolumeOwnership::Shared {
             Self::create_user_workspace(&options.user_id).await?;
             info!(
                 "📁 [COMPUTER_CONTAINER] User workspace prepared: /app/computer-project-workspace/{}",
@@ -321,7 +339,7 @@ impl ComputerContainerManager {
             );
         } else {
             debug!(
-                "[COMPUTER_CONTAINER] per-agent volume mode, skip shared user workspace pre-create: user_id={}",
+                "[COMPUTER_CONTAINER] non-shared workspace ownership ({ownership:?}), skip shared user workspace pre-create: user_id={}",
                 options.user_id
             );
         }

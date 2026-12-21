@@ -1,43 +1,6 @@
 use super::*;
 use rcoder_engine::utils::PathValidationError;
 
-/// 主容器侧预创建工作目录的模式判据。
-///
-/// 运行期判据（K8s 部署形态 / per-agent 开关）由调用方传入，纯数据便于单测覆盖
-/// 各模式组合（全局 `FeatureFlags` 为 `OnceLock` 单例，测试内无法安全改 env）。
-#[derive(Debug, Clone, Copy)]
-struct HostPrecreateMode {
-    /// K8s 部署形态（编译期 feature 与运行时 `CONTAINER_RUNTIME` 双判定，见
-    /// `rcoder_engine::utils::is_kubernetes_deployment`）
-    kubernetes_deployment: bool,
-    /// per-agent PVC (subvolume) 开关
-    per_agent_pvc: bool,
-    /// per-agent RBD 开关
-    per_agent_rbd: bool,
-}
-
-impl HostPrecreateMode {
-    /// 当前进程生效的模式
-    fn current() -> Self {
-        Self {
-            kubernetes_deployment: rcoder_engine::utils::is_kubernetes_deployment(),
-            per_agent_pvc: shared_types::per_agent_pvc_enabled(),
-            per_agent_rbd: shared_types::per_agent_rbd_enabled(),
-        }
-    }
-
-    /// per-agent 卷模式（subvolume/RBD 同）：主容器不挂 agent 卷，预创建只会产生
-    /// 主视角孤儿目录，目录应由 agent_runner 在容器内创建。
-    /// 开关未设/未知值解析为 false（fail-open：保持旧行为，照常预创建）。
-    fn is_per_agent_volume(self) -> bool {
-        rcoder_engine::utils::is_per_agent_volume_mode_for(
-            self.kubernetes_deployment,
-            self.per_agent_pvc,
-            self.per_agent_rbd,
-        )
-    }
-}
-
 /// 主容器侧预创建决策
 #[derive(Debug, PartialEq, Eq)]
 enum HostPrecreatePlan {
@@ -45,6 +8,8 @@ enum HostPrecreatePlan {
     Create(std::path::PathBuf),
     /// per-agent 卷模式：跳过主容器侧预创建（agent_runner 容器内创建）
     SkipPerAgentVolume,
+    /// 卷归属无法确认：保持写端保护，不预创建
+    SkipUnknownOwnership,
     /// 非 `/home/user` 前缀的绝对路径：主容器无对应挂载点，跳过预创建
     SkipUnmappedAbsolute,
 }
@@ -52,14 +17,14 @@ enum HostPrecreatePlan {
 /// 解析主容器侧应预创建的工作目录（纯函数）。
 ///
 /// - 绝对路径 work_dir_id（常规项目场景，子容器视角 `/home/user/{projectType}/{projectId}`）：
-///   per-agent 卷模式跳过；`/home/user` 前缀映射回主容器挂载卷创建；其余前缀跳过
-///   （agent_runner 容器内 create_dir_all 兜底）。
-/// - 单段 work_dir_id（普通 chat，缺省 = project_id）：per-agent 卷模式跳过（主容器
-///   不挂 agent 卷，预创建只会留下共享卷上的空孤儿目录）；共享卷模式保持
-///   `/app/computer-project-workspace/{user_id}/{work_dir_id}`（tenant/space 隔离时为
-///   `{tenant}/{space}/{work_dir_id}`）。跳过前仍完成标识符校验，非法输入照旧报错。
+///   仅确定的共享卷用户映射回主容器挂载卷创建；per-agent 卷模式跳过；归属无法确认
+///   也跳过；其余前缀跳过（agent_runner 容器内 create_dir_all 兜底）。
+/// - 单段 work_dir_id（普通 chat，缺省 = project_id）：仅确定的共享卷用户在主容器侧
+///   预创建（`/app/computer-project-workspace/{user_id}/{work_dir_id}`，tenant/space
+///   隔离时为 `{tenant}/{space}/{work_dir_id}`）；per-agent 与无法确认的归属跳过。
+///   跳过前仍完成标识符校验，非法输入照旧报错。
 fn resolve_host_precreate_plan(
-    mode: HostPrecreateMode,
+    ownership: rcoder_engine::utils::ComputerVolumeOwnership,
     isolation_type: Option<&str>,
     tenant_id: Option<&str>,
     space_id: Option<&str>,
@@ -67,8 +32,11 @@ fn resolve_host_precreate_plan(
     work_dir_id: &str,
 ) -> Result<HostPrecreatePlan, PathValidationError> {
     if shared_types::is_absolute_path_like(work_dir_id) {
-        if mode.is_per_agent_volume() {
+        if ownership.is_per_agent() {
             return Ok(HostPrecreatePlan::SkipPerAgentVolume);
+        }
+        if ownership.is_unknown() {
+            return Ok(HostPrecreatePlan::SkipUnknownOwnership);
         }
         return Ok(
             match map_container_work_dir_to_host(work_dir_id, user_id)? {
@@ -77,11 +45,14 @@ fn resolve_host_precreate_plan(
             },
         );
     }
-    // 单段 id：先校验并构造共享卷路径（per-agent 模式也校验，非法输入不因跳过而放行）
+    // 单段 id：先校验并构造共享卷路径（非共享归属也校验，非法输入不因跳过而放行）
     let path =
         build_computer_workspace_path(isolation_type, tenant_id, space_id, user_id, work_dir_id)?;
-    if mode.is_per_agent_volume() {
+    if ownership.is_per_agent() {
         return Ok(HostPrecreatePlan::SkipPerAgentVolume);
+    }
+    if ownership.is_unknown() {
+        return Ok(HostPrecreatePlan::SkipUnknownOwnership);
     }
     Ok(HostPrecreatePlan::Create(std::path::PathBuf::from(path)))
 }
@@ -93,31 +64,49 @@ fn resolve_host_precreate_plan(
 ///
 /// 绝对路径 work_dir_id（常规项目场景，子容器视角 /home/user/{projectType}/{projectId}）：
 /// /home/user 前缀映射回主容器挂载卷路径创建；其余前缀跳过预创建（agent_runner
-/// 容器内 create_dir_all 兜底）；per-agent PVC/RBD 模式主容器不挂 agent PVC，同样跳过。
+/// 容器内 create_dir_all 兜底）；独占卷/无法确认归属同样跳过。
 ///
-/// 单段 work_dir_id 在 per-agent PVC/RBD 模式（K8s）下同样跳过主容器预创建——主容器
-/// 不挂 agent 卷，预创建只会留下共享卷上的空孤儿目录；agent_runner 容器内 dispatch
-/// 有 create_dir_all 兜底，卷由容器挂载决定。共享卷模式保持原行为。
+/// 卷归属按该用户的实际运行时迁移状态判定（见
+/// `rcoder_engine::utils::resolve_computer_volume_ownership`），不再用全局开关代替。
+/// 本函数在容器 ensure 完成后调用，首次启动（fresh-init）的卷归属已由运行时决定并
+/// 反映到迁移状态，目录准备不会改变该判定。仅确定的共享卷用户在主容器侧创建；写前
+/// 取得写准入并复核归属仍为共享（与切卷/回滚排空边界对齐）。归属无法确认时返回
+/// 带上下文的可重试错误。
 ///
 /// 注意：这个目录已经在 docker-compose.yml 中挂载，可以直接在 rcoder 容器内创建
 ///
 /// # 参数
+/// - `state`: 应用状态（取运行时）
+/// - `service_type`: Computer 族服务类型
+/// - `pod_id`: 共享容器标识（pod_id 容器恒共享卷）
 /// - `isolation_type`: 隔离类型（可选；绝对路径形态仅默认用户维度，入口已校验）
 /// - `tenant_id`: 租户 ID（可选）
 /// - `space_id`: 空间 ID（可选）
-/// - `user_id`: 用户 ID（当 isolation_type 为 project 时使用）
+/// - `user_id`: 用户 ID
 /// - `work_dir_id`: 工作目录标识符（单段目录名，或绝对路径形态）
+#[allow(clippy::too_many_arguments)]
 #[instrument(skip_all, fields(user_id = %user_id, work_dir_id = %work_dir_id))]
 pub(super) async fn ensure_project_workspace_exists(
+    state: &Arc<AppState>,
+    service_type: &shared_types::ServiceType,
+    pod_id: Option<&str>,
     isolation_type: Option<&str>,
     tenant_id: Option<&str>,
     space_id: Option<&str>,
     user_id: &str,
     work_dir_id: &str,
 ) -> Result<(), AppError> {
+    let ownership = crate::handler::utils::resolve_request_volume_ownership(
+        state,
+        Some(user_id),
+        service_type,
+        pod_id.is_some(),
+        &format!("computer chat workspace precreate user_id={user_id}"),
+    )
+    .await?;
     // 解析主容器侧应创建的路径（Skip = 跳过预创建）
     let project_workspace_path = match resolve_host_precreate_plan(
-        HostPrecreateMode::current(),
+        ownership,
         isolation_type,
         tenant_id,
         space_id,
@@ -129,7 +118,13 @@ pub(super) async fn ensure_project_workspace_exists(
         HostPrecreatePlan::Create(path) => path,
         HostPrecreatePlan::SkipPerAgentVolume => {
             debug!(
-                "📁 [COMPUTER_CHAT] per-agent volume mode, skip host-side pre-create (agent_runner will create): work_dir_id={work_dir_id}"
+                "📁 [COMPUTER_CHAT] per-agent volume ownership, skip host-side pre-create (agent_runner will create): work_dir_id={work_dir_id}"
+            );
+            return Ok(());
+        }
+        HostPrecreatePlan::SkipUnknownOwnership => {
+            debug!(
+                "📁 [COMPUTER_CHAT] unknown volume ownership, skip host-side pre-create: work_dir_id={work_dir_id}"
             );
             return Ok(());
         }
@@ -139,6 +134,31 @@ pub(super) async fn ensure_project_workspace_exists(
             );
             return Ok(());
         }
+    };
+
+    // 共享卷写入：取写准入后复核归属仍为共享（防止与切卷/回滚交错）。Web / pod_id
+    // 共享容器保持原有分派；Computer 非 pod_id 共享用户走同一门禁。
+    let _shared_write_guard = if matches!(
+        service_type,
+        shared_types::ServiceType::ComputerAgentRunner
+            | shared_types::ServiceType::ComputerNormalProject
+    ) && pod_id.is_none()
+    {
+        let guard = crate::handler::utils::admit_shared_workspace_write(
+            user_id,
+            "computer chat workspace precreate",
+        )?;
+        crate::handler::utils::confirm_shared_ownership_after_admission(
+            state,
+            user_id,
+            service_type,
+            false,
+            "computer chat workspace precreate",
+        )
+        .await?;
+        Some(guard)
+    } else {
+        None
     };
 
     debug!(

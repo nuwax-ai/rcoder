@@ -248,6 +248,9 @@ async fn run_computer_chat_flow(
     // Computer Agent Runner 需要在用户工作区内为 work_dir_id 创建子目录
     // 使用 ? 传播 AppError：验证错误 → HTTP 400，I/O 错误 → HTTP 500
     helpers::ensure_project_workspace_exists(
+        &state,
+        &service_type,
+        request.pod_id.as_deref(),
         request.isolation_type.as_deref(),
         request.tenant_id.as_deref(),
         request.space_id.as_deref(),

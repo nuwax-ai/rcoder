@@ -1,13 +1,5 @@
 use super::*;
-
-/// `kubernetes` = K8s 部署形态（feature 与 `CONTAINER_RUNTIME` 双判定）
-fn mode(kubernetes: bool, per_agent_pvc: bool, per_agent_rbd: bool) -> HostPrecreateMode {
-    HostPrecreateMode {
-        kubernetes_deployment: kubernetes,
-        per_agent_pvc,
-        per_agent_rbd,
-    }
-}
+use rcoder_engine::utils::ComputerVolumeOwnership;
 
 /// 共享卷根（部署形态分叉与生产出口同源：deploy-host 下经映射，其余为容器常量）
 fn shared_root() -> std::path::PathBuf {
@@ -15,39 +7,41 @@ fn shared_root() -> std::path::PathBuf {
 }
 
 #[test]
-fn single_segment_skips_host_precreate_in_per_agent_volume_mode() {
-    // 反例（修复前）：K8s + per-agent PVC/RBD 开关下，单段 work_dir_id（普通 chat，
-    // 缺省 = project_id）仍会落到 Create({root}/{user_id}/{project_id})，在共享卷上
-    // 留下空孤儿目录
-    for (pvc, rbd) in [(true, false), (false, true)] {
-        let plan =
-            resolve_host_precreate_plan(mode(true, pvc, rbd), None, None, None, "user_1", "proj_1")
-                .expect("valid identifiers");
-        assert_eq!(
-            plan,
-            HostPrecreatePlan::SkipPerAgentVolume,
-            "kubernetes + per_agent_pvc={pvc} per_agent_rbd={rbd} must skip single-segment pre-create"
-        );
-    }
-}
-
-#[test]
-fn single_segment_keeps_host_precreate_in_shared_volume_mode() {
-    let expected = HostPrecreatePlan::Create(shared_root().join("user_1").join("proj_1"));
-    // 开关未设/未知（false）或非 K8s（Compose/Docker）→ 保持旧行为：主容器侧预创建
-    for m in [
-        mode(false, false, false),
-        mode(true, false, false),
-        mode(false, true, false),
-        mode(false, false, true),
+fn single_segment_skips_host_precreate_for_per_agent_or_unknown_ownership() {
+    // 反例（修复前）：per-agent 卷模式下单段 work_dir_id（普通 chat，缺省 =
+    // project_id）仍会落到 Create({root}/{user_id}/{project_id})，在共享卷上留下空孤儿目录
+    for ownership in [
+        ComputerVolumeOwnership::PerAgent,
+        ComputerVolumeOwnership::Unknown,
     ] {
-        let plan = resolve_host_precreate_plan(m, None, None, None, "user_1", "proj_1").unwrap();
-        assert_eq!(plan, expected, "{m:?}");
+        let plan = resolve_host_precreate_plan(ownership, None, None, None, "user_1", "proj_1")
+            .expect("valid identifiers");
+        let expected = if ownership.is_per_agent() {
+            HostPrecreatePlan::SkipPerAgentVolume
+        } else {
+            HostPrecreatePlan::SkipUnknownOwnership
+        };
+        assert_eq!(plan, expected, "{ownership:?}");
     }
 }
 
 #[test]
-fn tenant_space_isolation_follows_same_mode_decision() {
+fn single_segment_keeps_host_precreate_for_shared_volume_users() {
+    let expected = HostPrecreatePlan::Create(shared_root().join("user_1").join("proj_1"));
+    let plan = resolve_host_precreate_plan(
+        ComputerVolumeOwnership::Shared,
+        None,
+        None,
+        None,
+        "user_1",
+        "proj_1",
+    )
+    .expect("valid identifiers");
+    assert_eq!(plan, expected);
+}
+
+#[test]
+fn tenant_space_isolation_follows_same_ownership_decision() {
     let shared = HostPrecreatePlan::Create(
         shared_root()
             .join("tenant_1")
@@ -55,7 +49,7 @@ fn tenant_space_isolation_follows_same_mode_decision() {
             .join("proj_1"),
     );
     let plan = resolve_host_precreate_plan(
-        mode(true, false, false),
+        ComputerVolumeOwnership::Shared,
         Some("tenant"),
         Some("tenant_1"),
         Some("space_1"),
@@ -65,9 +59,12 @@ fn tenant_space_isolation_follows_same_mode_decision() {
     .unwrap();
     assert_eq!(plan, shared);
 
-    for (pvc, rbd) in [(true, false), (false, true)] {
+    for ownership in [
+        ComputerVolumeOwnership::PerAgent,
+        ComputerVolumeOwnership::Unknown,
+    ] {
         let plan = resolve_host_precreate_plan(
-            mode(true, pvc, rbd),
+            ownership,
             Some("tenant"),
             Some("tenant_1"),
             Some("space_1"),
@@ -75,54 +72,57 @@ fn tenant_space_isolation_follows_same_mode_decision() {
             "proj_1",
         )
         .unwrap();
-        assert_eq!(plan, HostPrecreatePlan::SkipPerAgentVolume);
+        assert!(
+            !matches!(plan, HostPrecreatePlan::Create(_)),
+            "{ownership:?} must not create shared directories"
+        );
     }
 }
 
 #[test]
-fn per_agent_volume_still_rejects_invalid_single_segment_identifiers() {
+fn non_shared_ownership_still_rejects_invalid_single_segment_identifiers() {
     // 跳过创建不等于跳过校验：非法标识符照旧返回验证错误
-    assert!(
-        resolve_host_precreate_plan(
-            mode(true, false, true),
-            None,
-            None,
-            None,
-            "../bad",
-            "proj_1",
-        )
-        .is_err()
-    );
-    assert!(
-        resolve_host_precreate_plan(
-            mode(true, true, false),
-            None,
-            None,
-            None,
-            "user_1",
-            "../bad"
-        )
-        .is_err()
-    );
+    for ownership in [
+        ComputerVolumeOwnership::Shared,
+        ComputerVolumeOwnership::PerAgent,
+        ComputerVolumeOwnership::Unknown,
+    ] {
+        assert!(
+            resolve_host_precreate_plan(ownership, None, None, None, "../bad", "proj_1").is_err(),
+            "{ownership:?}"
+        );
+        assert!(
+            resolve_host_precreate_plan(ownership, None, None, None, "user_1", "../bad").is_err(),
+            "{ownership:?}"
+        );
+    }
 }
 
 #[test]
 fn absolute_work_dir_plan_preserves_existing_mapping_and_skips() {
-    // per-agent 卷模式：绝对路径同样跳过（既有行为）
-    let plan = resolve_host_precreate_plan(
-        mode(true, false, true),
-        None,
-        None,
-        None,
-        "user_1",
-        "/home/user/web/proj_1",
-    )
-    .unwrap();
-    assert_eq!(plan, HostPrecreatePlan::SkipPerAgentVolume);
+    // per-agent / unknown：绝对路径同样跳过（不向共享卷写入）
+    for ownership in [
+        ComputerVolumeOwnership::PerAgent,
+        ComputerVolumeOwnership::Unknown,
+    ] {
+        let plan = resolve_host_precreate_plan(
+            ownership,
+            None,
+            None,
+            None,
+            "user_1",
+            "/home/user/web/proj_1",
+        )
+        .unwrap();
+        assert!(
+            !matches!(plan, HostPrecreatePlan::Create(_)),
+            "{ownership:?}"
+        );
+    }
 
-    // 共享卷模式：/home/user 前缀映射回主容器挂载卷
+    // 共享卷用户：/home/user 前缀映射回主容器挂载卷
     let plan = resolve_host_precreate_plan(
-        mode(false, false, false),
+        ComputerVolumeOwnership::Shared,
         None,
         None,
         None,
@@ -137,7 +137,7 @@ fn absolute_work_dir_plan_preserves_existing_mapping_and_skips() {
 
     // 非 /home/user 前缀：主容器无可映射挂载点，跳过
     let plan = resolve_host_precreate_plan(
-        mode(false, false, false),
+        ComputerVolumeOwnership::Shared,
         None,
         None,
         None,
