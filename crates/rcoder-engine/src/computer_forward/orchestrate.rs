@@ -144,11 +144,27 @@ async fn rebuild_agent_on_current_volume(
         space_id: None,
         service_type: ServiceType::ComputerAgentRunner,
     };
-    ComputerContainerManager::ensure_container_for_user_with_type(&options, state.runtime())
+    let (info, _created) =
+        ComputerContainerManager::ensure_container_for_user_with_type(&options, state.runtime())
+            .await
+            .map_err(|e| wrap("ensure_agent", runtime_error_from_app(e)))?;
+    // 编排重建出的容器同样要进回收视野：不登记的话它只能靠下一条真实会话补登记，
+    // 否则闲置 1 小时后也不会被回收。
+    state
+        .register_woken_computer_agent(
+            user_id,
+            ServiceType::ComputerAgentRunner,
+            options.resource_limits.clone(),
+            &info,
+        )
         .await
-        // 返回的 (容器信息, 是否新建) 这里用不到：ensure 幂等，重建成功即可。
-        .map(|_| ())
-        .map_err(|e| wrap("ensure_agent", runtime_error_from_app(e)))
+        .map_err(|error| {
+            wrap(
+                "register_agent",
+                runtime_error_from_app(shared_types::computer_registration_app_error(error)),
+            )
+        })?;
+    Ok(())
 }
 
 /// 切换收尾对 agent 的处置（纯决策，便于单测）。
@@ -863,4 +879,4 @@ fn runtime_error_from_app(error: crate::AppError) -> ContainerRuntimeError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

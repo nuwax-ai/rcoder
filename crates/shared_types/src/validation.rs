@@ -102,6 +102,31 @@ pub static IDENTIFIER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLoc
     regex::Regex::new(r"\A[a-zA-Z0-9_-]{1,64}\z").expect("identifier whitelist regex")
 });
 
+/// 转发层唤醒 / 迁移编排重建的 Computer agent 合成项目号前缀。
+///
+/// 这两条路径没有请求会话可作项目号（转发族的多数请求只带 user_id），容器就绪后
+/// 写入一条用户级合成项目登记，使其进入闲置回收；之后真实会话照常登记自己的项目。
+pub const FILE_WAKE_PROJECT_PREFIX: &str = "file-wake-";
+
+/// user_id 对应的用户级合成项目号。
+///
+/// 正常形态是 `file-wake-<user_id>`（不含会话号，避免与数字会话 id 撞号）。
+/// 超过标识符长度上限 64 或含非法字符时退回 `file-wake-<sha256 前 16 字节十六进制>`：
+/// 仍满足标识符白名单，且跨副本、跨进程稳定（同一用户永远映射到同一个项目号）。
+pub fn file_wake_project_id(user_id: &str) -> String {
+    let direct = format!("{FILE_WAKE_PROJECT_PREFIX}{user_id}");
+    if validate_identifier(&direct, "projectId").is_ok() {
+        return direct;
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(user_id.as_bytes());
+    let suffix: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{FILE_WAKE_PROJECT_PREFIX}{suffix}")
+}
+
 /// 迁移 Job 名里留给 `user_id` 的长度。Job 名是
 /// `migrate-{user_id 下划线→连字符}-{full|incremental}`，必须是一个 DNS-1123
 /// label（≤63 位）；前后缀最长共占 20 位。
@@ -458,6 +483,32 @@ mod tests {
         for bad in ["../etc", "foo/bar", "", "a b", "abc\n", too_long.as_str()] {
             assert!(!IDENTIFIER_RE.is_match(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn file_wake_project_id_is_a_valid_stable_identifier() {
+        assert_eq!(file_wake_project_id("u_p2test"), "file-wake-u_p2test");
+        assert_eq!(file_wake_project_id("6"), "file-wake-6");
+        // 直接拼出 > 64 位 / 含非法字符：回退为稳定摘要，仍满足白名单，且不同用户不撞。
+        let long = "u".repeat(64);
+        let long_id = file_wake_project_id(&long);
+        assert!(
+            validate_identifier(&long_id, "projectId").is_ok(),
+            "{long_id}"
+        );
+        assert!(long_id.starts_with(FILE_WAKE_PROJECT_PREFIX));
+        assert_ne!(long_id, file_wake_project_id(&"u".repeat(63)));
+        assert_eq!(long_id, file_wake_project_id(&long), "同输入必须稳定");
+        let illegal = file_wake_project_id("a/b");
+        assert!(
+            validate_identifier(&illegal, "projectId").is_ok(),
+            "{illegal}"
+        );
+        assert_ne!(
+            illegal,
+            file_wake_project_id("a-b"),
+            "非法字符不能与合法字符撞号"
+        );
     }
 
     #[test]

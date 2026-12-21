@@ -467,6 +467,53 @@ impl AppState {
             .is_session_registration_committed(expected, session_id)
             .await
     }
+
+    /// 转发层唤醒 / 迁移编排重建后的 Computer agent 补登记。
+    ///
+    /// 这两条路径创建容器时没有可登记的真实会话；不为它们写登记时，闲置回收
+    /// （只遍历登记表）永远看不见该容器，它会一直运行到人工处理。这里写入一条
+    /// 用户级合成项目（[`shared_types::file_wake_project_id`]），复用 ensure/chat
+    /// 同一套登记与容器换代恢复；之后真实会话照常登记自己的项目，二者并存指向
+    /// 同一容器（闲置回收按该用户全部项目的最晚活跃时间判定）。
+    ///
+    /// 幂等：同一容器重复调用不新增项目；登记失败向外传播（调用方不停止容器）。
+    pub async fn register_woken_computer_agent(
+        &self,
+        user_id: &str,
+        service_type: ServiceType,
+        resource_limits: Option<shared_types::ServiceResourceLimits>,
+        container: &ContainerBasicInfo,
+    ) -> Result<Arc<ProjectAndContainerInfo>> {
+        shared_types::validate_identifier(user_id, "userId")
+            .map_err(|message| AppError::validation_error(&message))?;
+        let project_id = shared_types::file_wake_project_id(user_id);
+        let options = crate::service::computer_container_manager::ContainerCreateOptions {
+            user_id: user_id.to_string(),
+            project_id: user_id.to_string(),
+            resource_limits,
+            pod_id: None,
+            isolation_type: None,
+            tenant_id: None,
+            space_id: None,
+            service_type,
+        };
+        let params =
+            crate::service::computer_container_manager::ComputerContainerManager::creation_params(
+                &options,
+            )?;
+        let mut incoming = ProjectAndContainerInfo::new(project_id);
+        incoming.set_user_id(Some(user_id.to_string()));
+        incoming.set_pod_id(None);
+        incoming.set_service_type(Some(service_type));
+        incoming.set_scope(None, None, None);
+        incoming.set_container(Some(container.clone()));
+        self.ensure_computer_project_mapping(
+            &params,
+            Arc::new(incoming),
+            RegistrationMetadata::PreserveChatMetadata,
+        )
+        .await
+    }
 }
 
 /// Keep transport/configuration failures intact. A runtime rejection of an

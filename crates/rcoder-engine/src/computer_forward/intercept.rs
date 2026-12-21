@@ -334,36 +334,85 @@ async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Resp
     // 毫秒级; 跳过 ensure——ensure 即使命中 pod_cache 也要走锁与状态比对）。
     // 探活兜 readiness 尾窗（phase Running ≠ 入口可答, 实测差 ~200ms）;
     // 失败自然落入慢路径 wake。
-    if let Some(addr) = running_agent_addr(state, user_id).await
-        && let Some(ready_addr) = wait_file_server_ready(&addr, FAST_PATH_PROBE).await
+    if let Some(info) = running_agent_info(state, user_id).await
+        && let Some(ip) = info
+            .container_ip
+            .split(':')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
-        return stream_to_addr(&ready_addr, req).await;
+        let addr = file_entry_addr(ip);
+        if let Some(ready_addr) = wait_file_server_ready(&addr, FAST_PATH_PROBE).await {
+            // 已运行但没有任何登记（修复前遗留的无登记容器，或上次唤醒登记失败后
+            // 重试直接命中快路径）：补写合成登记，否则它永远不进闲置回收。
+            if let Err(response) = ensure_running_agent_registered(state, user_id, &info).await {
+                return response;
+            }
+            let response = stream_to_addr(&ready_addr, req).await;
+            touch_woken_agent_after_forward(state, user_id, &response);
+            return response;
+        }
     }
-    // ② 慢路径: wake（幂等 ensure, ≤WAKE_BUDGET）。
-    //
-    // limits 必须从 kubernetes_config 解析（与 /computer/chat、/pod/ensure
-    // 同一真源）——传 None 会让 k8s_agent_create 回落 DEFAULT_AGENT_* 常量,
-    // 同一用户两条创建路径拿到不同 limits（OOM 行为分裂 + 双真源）。
-    let resource_limits = state
-        .config
-        .kubernetes_config
-        .as_ref()
-        .and_then(|kc| kc.get_service_config(&ServiceType::ComputerAgentRunner))
-        .map(|sc| sc.resource_limits.clone());
-    if resource_limits.is_none() {
+    // ② 慢路径: wake（幂等 ensure + 补合成登记, ≤WAKE_BUDGET）。
+    let info = match ensure_woken_agent(state, user_id).await {
+        Ok(info) => info,
+        Err(response) => return response,
+    };
+    let Some(ip) = info
+        .container_ip
+        .split(':')
+        .next()
+        .filter(|s| !s.is_empty())
+    else {
+        return service_unavailable("agent container address not ready");
+    };
+    let addr = file_entry_addr(ip);
+    // ensure 等的是 phase Running; 入口可答晚 ~200ms-2s（readinessProbe
+    // period=1s），预上线集群上实测晚 4.2s。预算内探活, 探不到按 503 降级（预览页重试吸收）。
+    match wait_file_server_ready(&addr, WAKE_PROBE).await {
+        Some(ready_addr) => {
+            let response = stream_to_addr(&ready_addr, req).await;
+            touch_woken_agent_after_forward(state, user_id, &response);
+            response
+        }
+        None => service_unavailable("agent container is starting, retry shortly"),
+    }
+}
+
+/// 唤醒路径的 ensure + 补合成登记。
+///
+/// limits 必须从 kubernetes_config 解析（与 /computer/chat、/pod/ensure
+/// 同一真源）——传 None 会让 k8s_agent_create 回落 DEFAULT_AGENT_* 常量,
+/// 同一用户两条创建路径拿到不同 limits（OOM 行为分裂 + 双真源）。
+///
+/// ensure 成功后立即写入用户级合成项目登记（[`AppState::register_woken_computer_agent`]），
+/// 否则容器不在闲置回收（只扫描登记表）的视野里，会一直运行。登记失败返回 503 且
+/// **不停止容器**：容器已经拉起，停掉只会多一个中断并发请求的分支并可能与重试竞争；
+/// 下一次请求幂等复用容器后再次登记。
+// Err 是直接可回给客户端的 axum Response（≥128 字节）；同文 extract_git_json_user 的写法。
+#[allow(clippy::result_large_err)]
+async fn ensure_woken_agent(
+    state: &AppState,
+    user_id: &str,
+) -> Result<shared_types::ContainerBasicInfo, Response> {
+    let resource_limits = configured_agent_resource_limits(state);
+    let Some(resource_limits) = resource_limits else {
         tracing::error!(
             user_id,
             "[COMPUTER_FORWARD] kubernetes_config 未配置 computer-agent-runner 的 \
              resource_limits, 拒绝 wake（与 pod_handler 同口径 fail-fast）"
         );
-        return service_unavailable("agent container resource limits not configured");
-    }
+        return Err(service_unavailable(
+            "agent container resource limits not configured",
+        ));
+    };
     let options = ContainerCreateOptions {
         user_id: user_id.to_string(),
         // ComputerAgentRunner 的容器标识只取 user_id（container_identifier）；
         // project_id 在此族无消费者，占位同值防御空串校验。
         project_id: user_id.to_string(),
-        resource_limits,
+        resource_limits: Some(resource_limits.clone()),
         pod_id: None,
         isolation_type: None,
         tenant_id: None,
@@ -379,45 +428,164 @@ async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Resp
         Ok(Ok((info, _created))) => info,
         Ok(Err(error)) => {
             tracing::warn!(user_id, %error, "[COMPUTER_FORWARD] wake ensure failed");
-            return service_unavailable("agent container unavailable");
+            return Err(service_unavailable("agent container unavailable"));
         }
         Err(_) => {
             tracing::info!(
                 user_id,
                 "[COMPUTER_FORWARD] wake budget exceeded, 503+retry"
             );
-            return service_unavailable("agent container is starting, retry shortly");
+            return Err(service_unavailable(
+                "agent container is starting, retry shortly",
+            ));
         }
     };
-    let Some(ip) = info
-        .container_ip
-        .split(':')
-        .next()
-        .filter(|s| !s.is_empty())
-    else {
-        return service_unavailable("agent container address not ready");
-    };
-    let addr = file_entry_addr(ip);
-    // ensure 等的是 phase Running; 入口可答晚 ~200ms-2s（readinessProbe
-    // period=1s），预上线集群上实测晚 4.2s。预算内探活, 探不到按 503 降级（预览页重试吸收）。
-    match wait_file_server_ready(&addr, WAKE_PROBE).await {
-        Some(ready_addr) => stream_to_addr(&ready_addr, req).await,
-        None => service_unavailable("agent container is starting, retry shortly"),
+    register_agent_for_idle_reclamation(state, user_id, &info, Some(resource_limits)).await?;
+    Ok(info)
+}
+
+fn configured_agent_resource_limits(
+    state: &AppState,
+) -> Option<shared_types::ServiceResourceLimits> {
+    state
+        .config
+        .kubernetes_config
+        .as_ref()
+        .and_then(|kc| kc.get_service_config(&ServiceType::ComputerAgentRunner))
+        .map(|sc| sc.resource_limits.clone())
+}
+
+/// 登记失败返回 503 且不停止容器（调用方重试：慢路径再次 ensure + 登记，快路径补登记）。
+#[allow(clippy::result_large_err)]
+async fn register_agent_for_idle_reclamation(
+    state: &AppState,
+    user_id: &str,
+    info: &shared_types::ContainerBasicInfo,
+    resource_limits: Option<shared_types::ServiceResourceLimits>,
+) -> Result<(), Response> {
+    if let Err(error) = state
+        .register_woken_computer_agent(
+            user_id,
+            ServiceType::ComputerAgentRunner,
+            resource_limits,
+            info,
+        )
+        .await
+    {
+        tracing::error!(
+            user_id,
+            error = %format!("{error:#}"),
+            "[COMPUTER_FORWARD] agent registration failed, 503 (container kept)"
+        );
+        return Err(service_unavailable(
+            "agent container registration unavailable, retry shortly",
+        ));
+    }
+    Ok(())
+}
+
+/// 用户级合成登记是否已覆盖该容器。
+///
+/// 文件访问的活跃刷新只作用于合成登记（`file-wake-<user>`）：即使已有真实会话登记，
+/// 快路径也要保证合成登记存在，否则持续文件访问不会刷新任何活跃时间，容器仍会在
+/// 最后一次会话后按原阈值被回收。
+fn file_wake_registration_covers(
+    state: &AppState,
+    user_id: &str,
+    container: &shared_types::ContainerBasicInfo,
+) -> bool {
+    let synthetic_id = shared_types::file_wake_project_id(user_id);
+    state.get_project(&synthetic_id).is_some_and(|project| {
+        project
+            .service_type()
+            .is_some_and(|kind| kind.same_container_family(ServiceType::ComputerAgentRunner))
+            && project.container_info().is_some_and(|basic| {
+                basic.container_id == container.container_id
+                    && basic.workload_uid == container.workload_uid
+            })
+    })
+}
+
+/// 快路径补登记：合成登记缺失/指向旧容器时写入（与真实会话登记并存，幂等）。
+#[allow(clippy::result_large_err)]
+async fn ensure_running_agent_registered(
+    state: &AppState,
+    user_id: &str,
+    info: &shared_types::ContainerBasicInfo,
+) -> Result<(), Response> {
+    if file_wake_registration_covers(state, user_id, info) {
+        return Ok(());
+    }
+    register_agent_for_idle_reclamation(
+        state,
+        user_id,
+        info,
+        configured_agent_resource_limits(state),
+    )
+    .await
+}
+
+/// 文件访问刷新合成登记的活跃时间：每个用户 60 秒最多一次（本副本进程内）。
+const FILE_WAKE_TOUCH_INTERVAL: Duration = Duration::from_secs(60);
+
+struct FileWakeTouchThrottle {
+    last: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+impl FileWakeTouchThrottle {
+    fn allow(&self, user_id: &str, now: std::time::Instant) -> bool {
+        let mut last = self
+            .last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(previous) = last.get(user_id)
+            && now.duration_since(*previous) < FILE_WAKE_TOUCH_INTERVAL
+        {
+            return false;
+        }
+        if last.len() >= 16_384 {
+            last.retain(|_, at| now.duration_since(*at) < FILE_WAKE_TOUCH_INTERVAL);
+        }
+        last.insert(user_id.to_string(), now);
+        true
     }
 }
 
-/// 容器 Running 时的转发地址（None = 不在跑/查询失败, 走 wake 慢路径）。
-async fn running_agent_addr(state: &AppState, user_id: &str) -> Option<String> {
+static FILE_WAKE_TOUCH_THROTTLE: std::sync::LazyLock<FileWakeTouchThrottle> =
+    std::sync::LazyLock::new(|| FileWakeTouchThrottle {
+        last: std::sync::Mutex::new(std::collections::HashMap::new()),
+    });
+
+/// 转发得到响应后刷新合成登记的活跃时间（5xx 不刷新——入口故障不能延长容器寿命）。
+/// 没有合成登记（容器由 ensure/chat 直建）时 update_activity 返回 None，是空操作。
+fn touch_woken_agent_after_forward(state: &AppState, user_id: &str, response: &Response) {
+    if response.status().is_server_error() {
+        return;
+    }
+    if !FILE_WAKE_TOUCH_THROTTLE.allow(user_id, std::time::Instant::now()) {
+        return;
+    }
+    let project_id = shared_types::file_wake_project_id(user_id);
+    if state.update_activity(&project_id).is_none() {
+        tracing::debug!(
+            user_id,
+            %project_id,
+            "[COMPUTER_FORWARD] no file-wake registration to refresh"
+        );
+    }
+}
+
+/// 容器 Running 时的容器信息（None = 不在跑/查询失败, 走 wake 慢路径）。
+async fn running_agent_info(
+    state: &AppState,
+    user_id: &str,
+) -> Option<shared_types::ContainerBasicInfo> {
     let info = state
         .runtime()
         .get_container_info_by_identifier(user_id, &ServiceType::ComputerAgentRunner)
         .await
         .ok()??;
-    if info.status != "Running" {
-        return None;
-    }
-    let ip = info.container_ip.split(':').next()?.trim();
-    (!ip.is_empty()).then(|| file_entry_addr(ip))
+    (info.status == "Running").then_some(info)
 }
 
 /// 探活 agent 容器的文件入口 :60000（file-server-proxy）：经它问一次 `GET /health`，
@@ -845,5 +1013,302 @@ mod tests {
         .await;
 
         assert_eq!(probed, Ok(None));
+    }
+
+    // ── 回收缺口回归：转发层唤醒必须补合成登记（否则闲置回收只扫登记表、看不见它） ──
+
+    use crate::computer_forward::orchestrate::tests::backfill_orchestration::{
+        Scenario, harness_of,
+    };
+    use shared_types::ProjectStore as _;
+
+    #[tokio::test]
+    async fn wake_registers_a_user_synthetic_project_for_idle_reclamation() {
+        let harness = harness_of(&Scenario {
+            migrated: true,
+            ..Default::default()
+        })
+        .await;
+        let info = ensure_woken_agent(&harness.state, "wake-u1")
+            .await
+            .expect("唤醒 + 登记应该成功");
+        assert_eq!(info.container_id, "stub");
+
+        let project_id = shared_types::file_wake_project_id("wake-u1");
+        let registered = harness
+            .state
+            .projects
+            .get(&project_id)
+            .expect("唤醒的容器必须有合成登记, 闲置回收才看得见它");
+        assert_eq!(registered.user_id(), Some("wake-u1"));
+        assert_eq!(
+            registered.service_type(),
+            Some(ServiceType::ComputerAgentRunner)
+        );
+        assert_eq!(
+            registered
+                .container_info()
+                .map(|container| container.container_id)
+                .as_deref(),
+            Some("stub"),
+            "登记必须指向刚唤醒的容器"
+        );
+
+        // 再次唤醒（容器已在跑）幂等：不新增第二条登记。
+        ensure_woken_agent(&harness.state, "wake-u1")
+            .await
+            .expect("再次唤醒应该成功");
+        assert_eq!(
+            harness
+                .state
+                .projects
+                .find_projects_by_user_id("wake-u1", &ServiceType::ComputerAgentRunner)
+                .len(),
+            1,
+            "同一用户同一容器只有一条合成登记"
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_failure_returns_503_and_keeps_the_woken_container() {
+        let harness = harness_of(&Scenario {
+            migrated: true,
+            ..Default::default()
+        })
+        .await;
+        // 预置一条同项目号、属于别的用户的登记 → 本次登记触发 owner 冲突。
+        let project_id = shared_types::file_wake_project_id("wake-conflict");
+        let mut conflicting = shared_types::ProjectAndContainerInfo::new(project_id.clone());
+        conflicting.set_user_id(Some("other-user".to_string()));
+        conflicting.set_service_type(Some(ServiceType::ComputerAgentRunner));
+        harness
+            .state
+            .projects
+            .insert(project_id.clone(), Arc::new(conflicting))
+            .expect("预置冲突登记");
+
+        let response = ensure_woken_agent(&harness.state, "wake-conflict")
+            .await
+            .expect_err("登记失败必须拒绝本次请求");
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            harness
+                .probe
+                .agent_present
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "登记失败不得停止已创建的容器"
+        );
+        assert!(
+            harness.probe.calls().iter().all(|call| call != "stop"),
+            "登记失败路径不能调用停止: {:?}",
+            harness.probe.calls()
+        );
+        assert_eq!(
+            harness
+                .state
+                .projects
+                .get(&project_id)
+                .and_then(|project| project.user_id().map(str::to_owned)),
+            Some("other-user".to_string()),
+            "冲突的既有登记不能被覆盖"
+        );
+    }
+
+    #[test]
+    fn file_wake_touch_throttle_allows_once_per_user_per_window() {
+        let throttle = FileWakeTouchThrottle {
+            last: Mutex::new(Default::default()),
+        };
+        let t0 = std::time::Instant::now();
+        assert!(throttle.allow("u-throttle-a", t0));
+        assert!(!throttle.allow("u-throttle-a", t0 + Duration::from_secs(59)));
+        assert!(throttle.allow("u-throttle-b", t0));
+        assert!(throttle.allow("u-throttle-a", t0 + Duration::from_secs(60)));
+    }
+
+    #[tokio::test]
+    async fn forwarded_file_access_refreshes_the_wake_registration_activity() {
+        let harness = harness_of(&Scenario {
+            migrated: true,
+            ..Default::default()
+        })
+        .await;
+        ensure_woken_agent(&harness.state, "wake-touch-1")
+            .await
+            .expect("唤醒");
+        let project_id = shared_types::file_wake_project_id("wake-touch-1");
+        let before = harness
+            .state
+            .projects
+            .get(&project_id)
+            .expect("合成登记")
+            .last_activity();
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let ok = Response::builder().status(200).body(Body::empty()).unwrap();
+        touch_woken_agent_after_forward(&harness.state, "wake-touch-1", &ok);
+        let after = harness
+            .state
+            .projects
+            .get(&project_id)
+            .expect("合成登记")
+            .last_activity();
+        assert!(after > before, "成功的文件访问必须刷新合成登记活跃时间");
+
+        // 60 秒窗口内第二次访问不再写入。
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        touch_woken_agent_after_forward(&harness.state, "wake-touch-1", &ok);
+        assert_eq!(
+            harness
+                .state
+                .projects
+                .get(&project_id)
+                .expect("合成登记")
+                .last_activity(),
+            after,
+            "节流窗口内不得重复刷新"
+        );
+
+        // 5xx 响应不刷新活跃时间（入口故障不能延长容器寿命）。
+        ensure_woken_agent(&harness.state, "wake-touch-2")
+            .await
+            .expect("唤醒");
+        let other_id = shared_types::file_wake_project_id("wake-touch-2");
+        let before_error = harness
+            .state
+            .projects
+            .get(&other_id)
+            .expect("合成登记")
+            .last_activity();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let failed = Response::builder().status(502).body(Body::empty()).unwrap();
+        touch_woken_agent_after_forward(&harness.state, "wake-touch-2", &failed);
+        assert_eq!(
+            harness
+                .state
+                .projects
+                .get(&other_id)
+                .expect("合成登记")
+                .last_activity(),
+            before_error,
+            "5xx 响应不得刷新活跃时间"
+        );
+    }
+
+    /// 反例（评审发现）：修复前遗留的无登记运行中容器 / 上次唤醒登记失败后重试走快路径，
+    /// 都必须补上合成登记（快路径不能直接转发就不管登记）。
+    #[tokio::test]
+    async fn fast_path_backfills_registration_for_an_unregistered_running_agent() {
+        let harness = harness_of(&Scenario {
+            migrated: true,
+            agent_running: true,
+            ..Default::default()
+        })
+        .await;
+        let info = harness
+            .state
+            .runtime()
+            .get_container_info_by_identifier("legacy-u", &ServiceType::ComputerAgentRunner)
+            .await
+            .expect("查容器")
+            .expect("运行中的桩容器");
+        assert!(
+            !file_wake_registration_covers(&harness.state, "legacy-u", &info),
+            "初始没有合成登记（模拟修复前的遗留容器）"
+        );
+        ensure_running_agent_registered(&harness.state, "legacy-u", &info)
+            .await
+            .expect("快路径应补写合成登记");
+        let project_id = shared_types::file_wake_project_id("legacy-u");
+        let registered = harness
+            .state
+            .projects
+            .get(&project_id)
+            .expect("补登记后必须有合成项目");
+        assert_eq!(registered.user_id(), Some("legacy-u"));
+        assert_eq!(
+            registered
+                .container_info()
+                .map(|container| container.container_id)
+                .as_deref(),
+            Some("stub")
+        );
+        // 已覆盖后再调一次不重复写（幂等）。
+        ensure_running_agent_registered(&harness.state, "legacy-u", &info)
+            .await
+            .expect("重复快路径");
+        assert_eq!(
+            harness
+                .state
+                .projects
+                .find_projects_by_user_id("legacy-u", &ServiceType::ComputerAgentRunner)
+                .len(),
+            1
+        );
+    }
+
+    /// 已有真实会话登记时，快路径仍要补合成登记（与真实登记并存）：文件访问的活跃刷新
+    /// 只作用于合成登记，否则持续分享不会刷新任何活跃时间。
+    #[tokio::test]
+    async fn fast_path_registers_synthetic_even_when_a_real_registration_exists() {
+        let harness = harness_of(&Scenario {
+            migrated: true,
+            agent_running: true,
+            ..Default::default()
+        })
+        .await;
+        let info = harness
+            .state
+            .runtime()
+            .get_container_info_by_identifier("chat-u", &ServiceType::ComputerAgentRunner)
+            .await
+            .expect("查容器")
+            .expect("运行中的桩容器");
+        let mut real = shared_types::ProjectAndContainerInfo::new("chat-project".to_string());
+        real.set_user_id(Some("chat-u".to_string()));
+        real.set_service_type(Some(ServiceType::ComputerAgentRunner));
+        real.set_container(Some(info.clone()));
+        harness
+            .state
+            .projects
+            .insert("chat-project".to_string(), Arc::new(real))
+            .expect("预置真实会话登记");
+
+        ensure_running_agent_registered(&harness.state, "chat-u", &info)
+            .await
+            .expect("快路径补合成登记");
+        let synthetic_id = shared_types::file_wake_project_id("chat-u");
+        let synthetic = harness
+            .state
+            .get_project(&synthetic_id)
+            .expect("已有真实会话登记时也必须补合成登记");
+        assert_eq!(
+            synthetic
+                .container_info()
+                .map(|container| container.container_id)
+                .as_deref(),
+            Some("stub")
+        );
+        assert!(
+            harness.state.get_project("chat-project").is_some(),
+            "真实会话登记必须保留"
+        );
+        // 文件访问刷新合成登记活跃时间。
+        let before = synthetic.last_activity();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let ok = Response::builder().status(200).body(Body::empty()).unwrap();
+        touch_woken_agent_after_forward(&harness.state, "chat-u", &ok);
+        assert!(
+            harness
+                .state
+                .get_project(&synthetic_id)
+                .expect("合成登记")
+                .last_activity()
+                > before,
+            "文件访问必须刷新合成登记活跃时间"
+        );
     }
 }

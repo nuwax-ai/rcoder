@@ -518,6 +518,26 @@ impl Fixture {
             .unwrap();
     }
 
+    async fn set_project_idle_secs(&self, project_id: &str, idle_secs: i64) {
+        let current = self
+            .cleaner
+            .state
+            .get_project(project_id)
+            .expect("fixture project");
+        let mut updated = (*current).clone();
+        let created_at = updated.created_at();
+        updated.set_timestamps(
+            created_at,
+            Utc::now() - chrono::Duration::seconds(idle_secs),
+        );
+        self.cleaner
+            .state
+            .projects
+            .insert_project_registration_durable(project_id.to_string(), Arc::new(updated))
+            .await
+            .unwrap();
+    }
+
     async fn replace_physical(&self, new_id: &str) {
         *self.runtime.physical.lock().unwrap() = new_id.into();
         for (id, current) in self.cleaner.state.projects.iter() {
@@ -555,6 +575,38 @@ async fn shared_projects_require_two_distinct_cleanup_sweeps() {
     assert_eq!(second.containers_destroyed, 1);
     assert_eq!(fixture.cleaner.state.projects.iter().len(), 0);
     fixture.close().await;
+}
+
+/// 回归（file-wake 合成项目与真实会话项目并存）：一个项目已超过长期闲置阈值、
+/// 另一个项目只在短期闲置窗口（> idle_timeout 但 < long_idle_timeout）时，不得销毁容器。
+#[tokio::test]
+async fn old_shared_project_does_not_destroy_container_with_a_less_idle_project() {
+    let mut f = Fixture::new(2).await;
+    // Fixture 配置：idle_timeout=60s, long_idle_timeout=120s。
+    f.set_project_idle_secs("idle-project-0", 300).await;
+    f.set_project_idle_secs("idle-project-1", 70).await;
+    f.cleaner.cleanup_once().await.unwrap();
+    assert_eq!(
+        f.runtime.stops.load(Ordering::SeqCst),
+        0,
+        "另一个关联项目尚未长期闲置，不能销毁容器"
+    );
+    f.cleaner.cleanup_once().await.unwrap();
+    assert_eq!(f.runtime.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(f.cleaner.state.projects.iter().len(), 2);
+
+    // 两个项目都超过长期阈值后，仍需两轮确认才销毁（保持既有二次确认）。
+    f.set_project_idle_secs("idle-project-0", 300).await;
+    f.set_project_idle_secs("idle-project-1", 200).await;
+    f.cleaner.cleanup_once().await.unwrap();
+    assert_eq!(
+        f.runtime.stops.load(Ordering::SeqCst),
+        0,
+        "首次看到长期闲置只确认、不销毁"
+    );
+    f.cleaner.cleanup_once().await.unwrap();
+    assert_eq!(f.runtime.stops.load(Ordering::SeqCst), 1);
+    f.close().await;
 }
 
 #[tokio::test]

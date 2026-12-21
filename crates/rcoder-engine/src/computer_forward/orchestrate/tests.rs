@@ -200,7 +200,7 @@ fn agent_woken_during_cutover_is_replaced() {
 }
 
 /// 补迁编排：运行时桩的迁移相关行为由测试预设, 每次调用都记进轨迹。
-mod backfill_orchestration {
+pub(crate) mod backfill_orchestration {
     use super::*;
     use crate::app_state::AppState;
     use crate::computer_forward::orchestrate::backfill;
@@ -230,23 +230,23 @@ mod backfill_orchestration {
 
     /// 场景 knobs（测试按需打开）。
     #[derive(Default)]
-    struct Scenario {
-        migrated: bool,
-        pvc_exists: bool,
+    pub(crate) struct Scenario {
+        pub(crate) migrated: bool,
+        pub(crate) pvc_exists: bool,
         /// 停之前 agent 在跑（卷被它挂着）。
-        agent_running: bool,
-        backfill_fails: bool,
+        pub(crate) agent_running: bool,
+        pub(crate) backfill_fails: bool,
     }
 
     #[derive(Default)]
-    struct ProbeState {
-        migrated: AtomicBool,
-        pvc_exists: AtomicBool,
-        attached: AtomicBool,
-        agent_present: AtomicBool,
-        backfill_fails: AtomicBool,
+    pub(crate) struct ProbeState {
+        pub(crate) migrated: AtomicBool,
+        pub(crate) pvc_exists: AtomicBool,
+        pub(crate) attached: AtomicBool,
+        pub(crate) agent_present: AtomicBool,
+        pub(crate) backfill_fails: AtomicBool,
         /// 运行时被调用的轨迹。
-        calls: Mutex<Vec<String>>,
+        pub(crate) calls: Mutex<Vec<String>>,
     }
 
     impl ProbeState {
@@ -254,7 +254,7 @@ mod backfill_orchestration {
             self.calls.lock().unwrap().push(call);
         }
 
-        fn calls(&self) -> Vec<String> {
+        pub(crate) fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
         }
     }
@@ -442,14 +442,14 @@ mod backfill_orchestration {
 
     /// 轻量 AppState 字面量构造（绕过 AppState::new 的 AppService 装配副作用；做法同
     /// container_status_checker 的用例）。限额配置必须给：收尾重建 agent 时要用。
-    struct Harness {
-        state: Arc<AppState>,
-        probe: Arc<ProbeState>,
+    pub(crate) struct Harness {
+        pub(crate) state: Arc<AppState>,
+        pub(crate) probe: Arc<ProbeState>,
         /// 库文件、下载目录都在这两个临时目录里：得比 AppState 活得久
         _dirs: (tempfile::TempDir, tempfile::TempDir),
     }
 
-    async fn harness_of(scenario: &Scenario) -> Harness {
+    pub(crate) async fn harness_of(scenario: &Scenario) -> Harness {
         let state = Arc::new(ProbeState::default());
         state.migrated.store(scenario.migrated, Ordering::SeqCst);
         state
@@ -784,6 +784,65 @@ mod backfill_orchestration {
         assert!(
             !shared_types::migration_gate::is_migrating(USER),
             "写门禁必须已经解除"
+        );
+    }
+
+    /// 回归（回收缺口第一步）：编排重建出的 agent 容器必须留下用户级合成登记，
+    /// 否则只扫描登记表的闲置回收永远看不见它。重复重建不新增登记。
+    #[tokio::test]
+    async fn a_rebuilt_agent_gets_a_synthetic_registration_for_idle_reclamation() {
+        use shared_types::ProjectStore as _;
+        let harness = harness_of(&Scenario {
+            migrated: true,
+            pvc_exists: true,
+            agent_running: true,
+            ..Default::default()
+        })
+        .await;
+        backfill(&harness.state, USER, "shared", &request(&[], &[]))
+            .await
+            .expect("补迁应该成功");
+        let project_id = shared_types::file_wake_project_id(USER);
+        let registered = harness
+            .state
+            .projects
+            .get(&project_id)
+            .expect("重建的 agent 必须有合成登记, 否则闲置回收看不见它");
+        assert_eq!(registered.user_id(), Some(USER));
+        assert_eq!(
+            registered.service_type(),
+            Some(ServiceType::ComputerAgentRunner)
+        );
+        assert_eq!(
+            registered
+                .container_info()
+                .map(|container| container.container_id)
+                .as_deref(),
+            Some("stub"),
+            "登记必须指向刚重建的容器"
+        );
+        assert_eq!(
+            harness
+                .state
+                .projects
+                .find_projects_by_user_id(USER, &ServiceType::ComputerAgentRunner)
+                .len(),
+            1,
+            "一个用户一条合成登记"
+        );
+
+        // 同一容器再重建一次：登记幂等，不新增条目。
+        backfill(&harness.state, USER, "shared", &request(&[], &[]))
+            .await
+            .expect("重跑补迁应该成功");
+        assert_eq!(
+            harness
+                .state
+                .projects
+                .find_projects_by_user_id(USER, &ServiceType::ComputerAgentRunner)
+                .len(),
+            1,
+            "重复重建不新增登记"
         );
     }
 }
