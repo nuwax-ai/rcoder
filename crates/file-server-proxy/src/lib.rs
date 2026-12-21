@@ -61,8 +61,8 @@ pub const GRACEFUL_STOP_BUDGET: std::time::Duration = std::time::Duration::from_
 pub use config::{
     AGENT_FILE_SERVER_PORT, DEFAULT_RESPONSE_BODY_IDLE_SECS,
     DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS, FileServerProxyConfig, NUWAX_FILE_SERVER_INTERNAL_PORT,
-    RoutePolicy, SERVICE_TYPE_HEADER, SERVICE_TYPE_USERAPP, USERAPP_PATH_PREFIX, Upstream,
-    parse_route_policy,
+    ProxyRole, RoutePolicy, SERVICE_TYPE_HEADER, SERVICE_TYPE_USERAPP, USERAPP_PATH_PREFIX,
+    Upstream, parse_route_policy,
 };
 pub use instance::{init, init_result, status, stop, try_start};
 

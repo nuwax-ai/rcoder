@@ -114,12 +114,382 @@ pub fn sandbox_files_local_routes() -> Router {
     )
 }
 
+/// 沙箱文件管理族在主实例转发时用来验证 agent 容器内 TS 实际接流能力的探针
+/// （`/health` 只能证明被路由策略选中的普通服务可达；该端点只在 TS 支持沙箱
+/// 文件管理时返回 2xx）。
+const SANDBOX_FILES_CAPABILITY_PROBE_PATH: &str = "/api/sandbox-files/config";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SandboxFilesReadiness {
+    /// TS 沙箱文件管理能力已就绪（探针 2xx）。
+    Ready,
+    /// 上游可达但没有这个能力（4xx，典型是 TS 版本过旧或不是 TS 上游）。
+    Unsupported,
+    /// 上游暂不可达/5xx（启动中或瞬时故障），预算内重试。
+    NotReady,
+}
+
+/// 主实例侧定位并验证过的目标 agent 容器。
+struct SandboxAgentTarget {
+    user_id: String,
+    addr: String,
+    container_id: String,
+    workload_uid: Option<String>,
+    migration_state: shared_types::WorkspaceMigrationState,
+}
+
+/// 沙箱文件管理族没有可定位的用户时返回的错误（与旧终端 404 区分：请求本身不完整）。
+fn sandbox_files_missing_user() -> Response {
+    (
+        axum::http::StatusCode::BAD_REQUEST,
+        "sandbox file requests require a locatable user (x-user-id header)",
+    )
+        .into_response()
+}
+
+/// TS 沙箱文件能力缺失/过旧时返回明确的上游错误（不是笼统的 503 “启动中”）。
+fn sandbox_files_unsupported_upstream() -> Response {
+    Response::builder()
+        .status(axum::http::StatusCode::BAD_GATEWAY)
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            "{\"success\":false,\"code\":\"ERR_BACKEND_ERROR\",\"message\":\"agent container does not provide sandbox file service (TS missing or too old)\"}",
+        ))
+        .unwrap_or_else(|_| axum::http::StatusCode::BAD_GATEWAY.into_response())
+}
+
+fn retryable_agent_changed() -> Response {
+    service_unavailable("agent container changed before dispatch, retry shortly")
+}
+
+/// 观察到的容器身份是否仍是同一个、且属于该用户的用户级 Computer agent。
+///
+/// `pod_id` 容器挂的是共享容器视图而非用户根（`/home/user` 下没有用户根挂载），
+/// 沙箱文件族不能投递到那里。
+fn sandbox_workload_matches(
+    user_id: &str,
+    observed: &container_runtime_api::RuntimeContainerInfo,
+    container_id: &str,
+    workload_uid: Option<&str>,
+    container_ip: &str,
+) -> bool {
+    observed.status == container_runtime_api::ContainerRuntimeStatus::Running
+        && observed.container_id == container_id
+        && observed.container_ip == container_ip
+        && observed.workload_uid.as_deref() == workload_uid
+        && observed.service_type.is_none_or(|service_type| {
+            service_type.same_container_family(ServiceType::ComputerAgentRunner)
+        })
+        && observed
+            .user_id
+            .as_deref()
+            .is_none_or(|owner| owner == user_id)
+        && observed.pod_id.is_none()
+}
+
+/// 已运行/唤醒得到的 agent 信息 → 经未缓存观察复核实际工作负载身份与当前卷状态。
+///
+/// 返回 `Ok(None)` 表示观察到的已不是同一个运行中工作负载（刚换代/消失），调用方
+/// 按可重试错误或慢路径唤醒处理；运行时读失败按 503 fail-closed（不能把旧容器
+/// 地址当成目标用户的卷）。
+#[allow(clippy::result_large_err)]
+async fn verified_sandbox_target(
+    state: &AppState,
+    user_id: &str,
+    info: &shared_types::ContainerBasicInfo,
+) -> Result<Option<SandboxAgentTarget>, Response> {
+    let observed = state
+        .runtime()
+        .find_container_for_ensure(user_id, &ServiceType::ComputerAgentRunner)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                user_id,
+                %error,
+                "[COMPUTER_FORWARD] sandbox target observation failed, 503"
+            );
+            service_unavailable("agent container unavailable, retry shortly")
+        })?;
+    let Some(observed) = observed else {
+        return Ok(None);
+    };
+    if !sandbox_workload_matches(
+        user_id,
+        &observed,
+        &info.container_id,
+        info.workload_uid.as_deref(),
+        &info.container_ip,
+    ) {
+        return Ok(None);
+    }
+    // 卷状态在派发期间必须可确认（fail-closed，和原有 RBD 拦截一致）：共享卷用户
+    // 与已迁移独占卷用户都允许转发，但运行时读失败不能靠旧信息猜测挂载归属。
+    let migration_state = state
+        .runtime()
+        .workspace_migration_state(user_id, &ServiceType::ComputerAgentRunner)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                user_id,
+                %error,
+                "[COMPUTER_FORWARD] sandbox workspace state check failed, 503 fail-closed"
+            );
+            service_unavailable("workspace state temporarily unavailable")
+        })?;
+    let Some(ip) = info
+        .container_ip
+        .split(':')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(SandboxAgentTarget {
+        user_id: user_id.to_string(),
+        addr: file_entry_addr(ip),
+        container_id: info.container_id.clone(),
+        workload_uid: info.workload_uid.clone(),
+        migration_state,
+    }))
+}
+
+/// 慢路径：唤醒/复用 agent 并立即复核实际工作负载身份。不持有写准入（fresh-init
+/// 需要先关写门禁并排空在途写，见 `k8s_agent_create`；这里尚未登记本次写）。
+#[allow(clippy::result_large_err)]
+async fn wake_and_verify_sandbox_agent(
+    state: &AppState,
+    user_id: &str,
+) -> Result<SandboxAgentTarget, Response> {
+    let info = ensure_woken_agent(state, user_id).await?;
+    verified_sandbox_target(state, user_id, &info)
+        .await?
+        .ok_or_else(retryable_agent_changed)
+}
+
+/// 沙箱文件请求的写准入。仅在目标已定位/唤醒且卷决策完成后调用（不得在 ensure
+/// 之前持有，否则 fresh-init 排空会等请求自身）。门禁中返回可重试 503。
+#[allow(clippy::result_large_err)]
+fn admit_sandbox_write(
+    user_id: &str,
+) -> Result<Option<super::migration_gate::WriteAdmissionGuard>, Response> {
+    match super::migration_gate::admit_write(user_id) {
+        super::migration_gate::WriteAdmission::Admitted(guard) => Ok(Some(guard)),
+        super::migration_gate::WriteAdmission::Gated => {
+            tracing::info!(
+                user_id,
+                "[COMPUTER_FORWARD] sandbox write gated during migration, 503"
+            );
+            Err(service_unavailable(
+                "workspace migration in progress, retry shortly",
+            ))
+        }
+    }
+}
+
+/// 取得写准入后再次复核目标仍指向同一物理工作负载且卷状态未变化。迁移一旦开始
+/// 会持有写门禁直到排空，因此这里挡住的是准入前已发生、尚未被门禁覆盖的换代。
+#[allow(clippy::result_large_err)]
+async fn verify_sandbox_target_after_admission(
+    state: &AppState,
+    target: &SandboxAgentTarget,
+) -> Result<(), Response> {
+    let observed = state
+        .runtime()
+        .find_container_for_ensure(&target.user_id, &ServiceType::ComputerAgentRunner)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                user_id = %target.user_id,
+                %error,
+                "[COMPUTER_FORWARD] sandbox re-check observation failed, 503"
+            );
+            service_unavailable("agent container unavailable, retry shortly")
+        })?;
+    let Some(observed) = observed else {
+        return Err(retryable_agent_changed());
+    };
+    let ip = target
+        .addr
+        .split(':')
+        .next()
+        .map(str::trim)
+        .unwrap_or_default();
+    if !sandbox_workload_matches(
+        &target.user_id,
+        &observed,
+        &target.container_id,
+        target.workload_uid.as_deref(),
+        ip,
+    ) {
+        return Err(retryable_agent_changed());
+    }
+    let migration_state = state
+        .runtime()
+        .workspace_migration_state(&target.user_id, &ServiceType::ComputerAgentRunner)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                user_id = %target.user_id,
+                %error,
+                "[COMPUTER_FORWARD] sandbox re-check workspace state failed, 503"
+            );
+            service_unavailable("workspace state temporarily unavailable")
+        })?;
+    if migration_state != target.migration_state {
+        return Err(retryable_agent_changed());
+    }
+    Ok(())
+}
+
+/// 探活 agent 容器的 TS 沙箱文件能力（经 60000 代理问 `GET /api/sandbox-files/config`）。
+///
+/// 普通 `/health` 只能证明该策略选中的普通入口可达；`/api/sandbox-files/config` 只在
+/// TS 支持这组端点时返回 2xx，能验证实际接流的 TS 能力。
+async fn wait_sandbox_files_ready(addr: &str, budget: Duration) -> SandboxFilesReadiness {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return SandboxFilesReadiness::NotReady;
+        }
+        let response = crate::http_client::probe_client()
+            .get(format!(
+                "http://{addr}{SANDBOX_FILES_CAPABILITY_PROBE_PATH}"
+            ))
+            .timeout(remaining)
+            .send()
+            .await;
+        match response {
+            Ok(response) if response.status().is_success() => {
+                return SandboxFilesReadiness::Ready;
+            }
+            Ok(response) if response.status().is_client_error() => {
+                return SandboxFilesReadiness::Unsupported;
+            }
+            Ok(_) | Err(_) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return SandboxFilesReadiness::NotReady;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// 沙箱文件族目标就绪：先走已运行快路径（并复核身份）；探活失败或未运行则走唤醒
+/// 慢路径。无论共享卷还是独占卷，目标都是该用户自己的用户级 agent 容器（容器内
+/// `/home/user` 挂的就是该用户根，TS 从这里解析）。
+#[allow(clippy::result_large_err)]
+async fn ready_sandbox_agent(
+    state: &AppState,
+    user_id: &str,
+) -> Result<SandboxAgentTarget, Response> {
+    if let Some(info) = running_agent_info(state, user_id).await
+        && let Some(target) = verified_sandbox_target(state, user_id, &info).await?
+    {
+        match wait_sandbox_files_ready(&target.addr, FAST_PATH_PROBE).await {
+            SandboxFilesReadiness::Ready => {
+                ensure_running_agent_registered(state, user_id, &info).await?;
+                return Ok(target);
+            }
+            SandboxFilesReadiness::Unsupported => {
+                return Err(sandbox_files_unsupported_upstream());
+            }
+            SandboxFilesReadiness::NotReady => {}
+        }
+    }
+    let target = wake_and_verify_sandbox_agent(state, user_id).await?;
+    match wait_sandbox_files_ready(&target.addr, WAKE_PROBE).await {
+        SandboxFilesReadiness::Ready => Ok(target),
+        SandboxFilesReadiness::Unsupported => Err(sandbox_files_unsupported_upstream()),
+        SandboxFilesReadiness::NotReady => Err(service_unavailable(
+            "agent container is starting, retry shortly",
+        )),
+    }
+}
+
+/// 主实例的沙箱文件管理族转发（RBD-only 拦截之外独立入口：共享卷、已迁移独占卷、
+/// PVC-only、RBD 关闭的用户都要按用户定位到自己的 agent 容器）。不回落主实例本地
+/// TS/共享目录，不把用户根猜成主实例路径。
+async fn handle_sandbox_files_request(state: Arc<AppState>, req: Request) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let header_snapshot = req
+        .headers()
+        .get(shared_types::USER_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let (user_id, source) =
+        match resolve_target(header_snapshot.as_deref(), req.uri().query(), &path) {
+            TargetResolution::Found(target) => (target.user_id, target.source),
+            TargetResolution::Absent => return sandbox_files_missing_user(),
+            TargetResolution::Invalid => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "invalid user identifier",
+                )
+                    .into_response();
+            }
+        };
+    let target = match ready_sandbox_agent(&state, &user_id).await {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let write_admission = if super::migration_gate::is_write_method(&method) {
+        match admit_sandbox_write(&user_id) {
+            Ok(guard) => guard,
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
+    if write_admission.is_some()
+        && let Err(response) = verify_sandbox_target_after_admission(&state, &target).await
+    {
+        return response;
+    }
+    tracing::info!(
+        user_id,
+        source = ?source,
+        "[COMPUTER_FORWARD] sandbox {} -> agent container",
+        req.uri().path()
+    );
+    let response = stream_to_addr(&target.addr, req).await;
+    touch_woken_agent_after_forward(
+        &state,
+        &user_id,
+        &target.container_id,
+        target.workload_uid.as_deref(),
+        &response,
+    );
+    finish_with_guard(response, write_admission)
+}
+
 /// computer 域 RBD 转发拦截（axum middleware）。
+///
+/// 沙箱文件管理的 12 个登记端点在 RBD/K8s 闸门之前独立处理：它们始终经用户自己的
+/// agent 容器内 TS 服务，不受 RBD 开关或普通 Computer/Git 的迁移判据影响。其余路径
+/// 保持原有 RBD 行为。
 pub async fn computer_rbd_intercept(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
+    // userapp 标记请求让行（userapp 转发层优先——同用户可能同时存在 computer
+    // agent 与 userapp 容器, PVC 名前缀不同但判据链不该被交叉触发）。
+    // 这段判定先于 RBD 闸门，保证 RBD 关闭时行为也不变。
+    if req
+        .headers()
+        .get(shared_types::SERVICE_TYPE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(shared_types::is_userapp_service_type_value)
+    {
+        return next.run(req).await;
+    }
+    let path = req.uri().path().to_string();
+    if shared_types::file_entry_policy::is_registered_sandbox_files_route(req.method(), &path) {
+        return handle_sandbox_files_request(state, req).await;
+    }
     if !shared_types::per_agent_rbd_enabled() {
         return next.run(req).await;
     }
@@ -133,17 +503,6 @@ pub async fn computer_rbd_intercept(
     {
         return next.run(req).await;
     }
-    // userapp 标记请求让行（userapp 转发层优先——同用户可能同时存在 computer
-    // agent 与 userapp 容器, PVC 名前缀不同但判据链不该被交叉触发）
-    if req
-        .headers()
-        .get(shared_types::SERVICE_TYPE_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(shared_types::is_userapp_service_type_value)
-    {
-        return next.run(req).await;
-    }
-    let path = req.uri().path().to_string();
     if !is_pass_through_path(&path) {
         return next.run(req).await;
     }
@@ -918,6 +1277,8 @@ mod tests {
     const HEALTH_OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
     const BAD_GATEWAY: &str =
         "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const NOT_FOUND: &str =
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
     /// 起一个 HTTP 服务：读完请求头后按 `reply` 应答，并记下第一条请求行；
     /// `reply = None` 表示接受连接后挂着不应答。返回地址和记录请求行的地方。
@@ -997,6 +1358,79 @@ mod tests {
         assert_eq!(
             wait_file_server_ready(&addr, Duration::from_millis(300)).await,
             None
+        );
+    }
+
+    /// 沙箱能力探针：只有 TS 在 `/api/sandbox-files/config` 返回 2xx 才算就绪；
+    /// 4xx 立即判 Unsupported（版本过旧/不是 TS），502/挂起按预算判 NotReady。
+    #[tokio::test]
+    async fn sandbox_probe_checks_the_ts_sandbox_capability_not_plain_health() {
+        let (addr, request_line) = serve(Some(HEALTH_OK)).await;
+        assert_eq!(
+            wait_sandbox_files_ready(&addr, Duration::from_secs(5)).await,
+            SandboxFilesReadiness::Ready
+        );
+        assert_eq!(
+            request_line.lock().unwrap().as_deref(),
+            Some("GET /api/sandbox-files/config HTTP/1.1")
+        );
+
+        let (missing, _) = serve(Some(NOT_FOUND)).await;
+        assert_eq!(
+            wait_sandbox_files_ready(&missing, Duration::from_secs(5)).await,
+            SandboxFilesReadiness::Unsupported
+        );
+
+        let (bad, _) = serve(Some(BAD_GATEWAY)).await;
+        assert_eq!(
+            wait_sandbox_files_ready(&bad, Duration::from_millis(350)).await,
+            SandboxFilesReadiness::NotReady
+        );
+    }
+
+    #[test]
+    fn sandbox_workload_identity_requires_the_same_user_level_running_container() {
+        use container_runtime_api::{ContainerRuntimeStatus, RuntimeContainerInfo};
+        let observed = RuntimeContainerInfo {
+            container_id: "c1".to_string(),
+            container_name: "computer-agent-runner-u1".to_string(),
+            container_ip: "10.0.0.5".to_string(),
+            status: ContainerRuntimeStatus::Running,
+            created_at: chrono::Utc::now(),
+            env_vars: None,
+            service_type: Some(ServiceType::ComputerAgentRunner),
+            project_id: None,
+            user_id: Some("u1".to_string()),
+            pod_id: None,
+            app_id: None,
+            workload_uid: Some("w1".to_string()),
+        };
+        assert!(sandbox_workload_matches(
+            "u1",
+            &observed,
+            "c1",
+            Some("w1"),
+            "10.0.0.5"
+        ));
+        assert!(
+            !sandbox_workload_matches("u2", &observed, "c1", Some("w1"), "10.0.0.5"),
+            "other user's workload must not be used"
+        );
+        assert!(
+            !sandbox_workload_matches("u1", &observed, "c2", Some("w1"), "10.0.0.5"),
+            "replaced pod is not the same workload generation"
+        );
+        assert!(
+            !sandbox_workload_matches("u1", &observed, "c1", Some("w2"), "10.0.0.5"),
+            "different workload object is a mismatch"
+        );
+        let pod_scoped = RuntimeContainerInfo {
+            pod_id: Some("pod-1".to_string()),
+            ..observed.clone()
+        };
+        assert!(
+            !sandbox_workload_matches("u1", &pod_scoped, "c1", Some("w1"), "10.0.0.5"),
+            "pod_id shared container does not mount the user root"
         );
     }
 
@@ -1310,5 +1744,123 @@ mod tests {
                 > before,
             "文件访问必须刷新合成登记活跃时间"
         );
+    }
+
+    /// 共享卷用户与已迁移独占卷用户（含唤醒的冷启动）都定位到该用户自己的用户级
+    /// agent 容器；不依赖 RBD 开关（本用例直接覆盖两种卷状态下的定位/唤醒）。
+    #[tokio::test]
+    async fn sandbox_shared_and_migrated_users_wake_their_own_user_level_agent() {
+        for migrated in [false, true] {
+            let harness = harness_of(&Scenario {
+                migrated,
+                ..Default::default()
+            })
+            .await;
+            let target = wake_and_verify_sandbox_agent(&harness.state, "sandbox-u1")
+                .await
+                .expect("唤醒并复核目标 agent");
+            assert_eq!(target.user_id, "sandbox-u1");
+            assert_eq!(target.addr, "127.0.0.1:60000");
+            assert_eq!(
+                target.migration_state,
+                if migrated {
+                    shared_types::WorkspaceMigrationState::Migrated
+                } else {
+                    shared_types::WorkspaceMigrationState::NotMigrated
+                }
+            );
+            assert!(
+                harness.probe.calls().iter().any(|call| call == "ensure"),
+                "冷启动应经 ensure 拉起/复用用户级 agent: {:?}",
+                harness.probe.calls()
+            );
+        }
+    }
+
+    /// 首个写请求冷唤醒时，fresh-init 的写门禁排空必须先于本请求的写准入完成
+    /// （否则 ensure 会等待请求自身持有的写登记直到超时）。
+    #[tokio::test]
+    async fn fresh_init_ensure_drains_before_the_sandbox_write_admission() {
+        let harness = harness_of(&Scenario {
+            ensure_checks_write_gate: true,
+            ..Default::default()
+        })
+        .await;
+        wake_and_verify_sandbox_agent(&harness.state, "fresh-write-u")
+            .await
+            .expect("ensure 不应被请求自身写登记阻塞");
+        let guard = admit_sandbox_write("fresh-write-u").expect("ensure 完成后取得写准入");
+        assert!(guard.is_some());
+    }
+
+    /// 迁移门禁进行中：沙箱写请求返回可重试 503；门禁解除后可正常取得写准入。
+    #[test]
+    fn sandbox_write_admission_is_gated_during_migration() {
+        let token = shared_types::migration_gate::begin_guarded("sandbox-gate-u")
+            .expect("take migration gate");
+        let refused = admit_sandbox_write("sandbox-gate-u")
+            .expect_err("migration gate must reject the sandbox write");
+        assert_eq!(
+            refused.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(token);
+        let guard = admit_sandbox_write("sandbox-gate-u").expect("gate released");
+        assert!(guard.is_some());
+    }
+
+    /// 主实例接入点：沙箱登记端点在 RBD/K8s 闸门之前处理；缺失用户标识直接 400，
+    /// 其他路径仍按原逻辑交给后续处理（RBD 关闭时不进转发）。
+    #[tokio::test]
+    async fn sandbox_routes_are_handled_before_the_rbd_gate() {
+        use axum::Router;
+        use axum::http::{Request as AxumRequest, StatusCode};
+        use tower::ServiceExt;
+
+        let harness = harness_of(&Scenario::default()).await;
+        let app = Router::new()
+            .route(
+                "/api/sandbox-files/list",
+                axum::routing::get(|| async { "local terminal" }),
+            )
+            .route(
+                "/api/computer/fs/roots",
+                axum::routing::get(|| async { "next handler" }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                harness.state.clone(),
+                computer_rbd_intercept,
+            ));
+
+        let response = app
+            .clone()
+            .oneshot(
+                AxumRequest::builder()
+                    .uri("/api/sandbox-files/list")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            body.contains("sandbox file requests require a locatable user"),
+            "{body}"
+        );
+
+        let passthrough = app
+            .oneshot(
+                AxumRequest::builder()
+                    .uri("/api/computer/fs/roots")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(passthrough.status(), StatusCode::OK);
     }
 }

@@ -58,6 +58,15 @@ pub fn is_sandbox_files_path(path: &str) -> bool {
     path == SANDBOX_FILES_PATH_PREFIX || path.starts_with(SANDBOX_FILES_PATH_PREFIX_SLASH)
 }
 
+/// 是否是官方路由清单里登记的沙箱文件端点（method + path 精确匹配，不含
+/// 未登记路径或错配方法）。分流代理的受管 agent 角色据此在全局策略之前把这 12 个
+/// 端点定向到 TS；GET 端点按官方路由语义接受 HEAD。
+pub fn is_registered_sandbox_files_route(method: &Method, path: &str) -> bool {
+    ROUTES.iter().any(|route| {
+        is_sandbox_files_path(route.path) && route.path == path && route.verb.allows(method)
+    })
+}
+
 /// Registered file-server/container routes, RCoder UserApp facade routes,
 /// documented UserApp proxy roots, and actual Swagger/static methods.
 /// Wildcard tails are limited to explicitly registered static/proxy families.
@@ -553,5 +562,46 @@ mod tests {
         assert!(is_sandbox_files_path("/api/sandbox-files/download-multi"));
         assert!(!is_sandbox_files_path("/api/sandbox-files-other/list"));
         assert!(!is_sandbox_files_path("/api/computer/get-file-list"));
+    }
+
+    /// 受管 agent 的强制 TS 判定只认官方清单里的 12 条 method+path。
+    #[test]
+    fn registered_sandbox_file_routes_match_method_and_path_exactly() {
+        assert!(is_registered_sandbox_files_route(
+            &Method::GET,
+            "/api/sandbox-files/list"
+        ));
+        assert!(is_registered_sandbox_files_route(
+            &Method::HEAD,
+            "/api/sandbox-files/config"
+        ));
+        assert!(is_registered_sandbox_files_route(
+            &Method::POST,
+            "/api/sandbox-files/upload"
+        ));
+        assert!(!is_registered_sandbox_files_route(
+            &Method::POST,
+            "/api/sandbox-files/list"
+        ));
+        assert!(!is_registered_sandbox_files_route(
+            &Method::GET,
+            "/api/sandbox-files/upload"
+        ));
+        assert!(!is_registered_sandbox_files_route(
+            &Method::GET,
+            "/api/sandbox-files/create-file"
+        ));
+        assert!(!is_registered_sandbox_files_route(
+            &Method::GET,
+            "/api/sandbox-files"
+        ));
+        assert!(!is_registered_sandbox_files_route(
+            &Method::GET,
+            "/api/sandbox-files-other/list"
+        ));
+        assert!(!is_registered_sandbox_files_route(
+            &Method::GET,
+            "/api/computer/fs/roots"
+        ));
     }
 }

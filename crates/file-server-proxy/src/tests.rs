@@ -111,7 +111,7 @@ fn all_rust_policy_routes_everything_to_rust() {
         policy: RoutePolicy::AllRust,
         coordinated_dev_lifecycle: false,
         computer_domain_requires_rust: true,
-        sandbox_files_requires_rust: true,
+        role: ProxyRole::MainInstance,
         upstream_response_timeout_secs: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
         response_body_idle_secs: DEFAULT_RESPONSE_BODY_IDLE_SECS,
     };
@@ -145,7 +145,7 @@ fn all_ts_policy_routes_everything_to_ts() {
         policy: RoutePolicy::AllTs,
         coordinated_dev_lifecycle: false,
         computer_domain_requires_rust: true,
-        sandbox_files_requires_rust: true,
+        role: ProxyRole::MainInstance,
         upstream_response_timeout_secs: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
         response_body_idle_secs: DEFAULT_RESPONSE_BODY_IDLE_SECS,
     };
@@ -217,7 +217,7 @@ fn custom_ports_respected() {
         policy: RoutePolicy::TsFirst,
         coordinated_dev_lifecycle: false,
         computer_domain_requires_rust: true,
-        sandbox_files_requires_rust: true,
+        role: ProxyRole::MainInstance,
         upstream_response_timeout_secs: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
         response_body_idle_secs: DEFAULT_RESPONSE_BODY_IDLE_SECS,
     };

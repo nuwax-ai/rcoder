@@ -236,6 +236,8 @@ pub(crate) mod backfill_orchestration {
         /// 停之前 agent 在跑（卷被它挂着）。
         pub(crate) agent_running: bool,
         pub(crate) backfill_fails: bool,
+        /// ensure 的观察点执行一次 fresh-init 写门禁排空（验证请求未先持有写准入）。
+        pub(crate) ensure_checks_write_gate: bool,
     }
 
     #[derive(Default)]
@@ -245,6 +247,7 @@ pub(crate) mod backfill_orchestration {
         pub(crate) attached: AtomicBool,
         pub(crate) agent_present: AtomicBool,
         pub(crate) backfill_fails: AtomicBool,
+        pub(crate) ensure_checks_write_gate: AtomicBool,
         /// 运行时被调用的轨迹。
         pub(crate) calls: Mutex<Vec<String>>,
     }
@@ -340,9 +343,28 @@ pub(crate) mod backfill_orchestration {
         /// ensure 的观察点：桩在这里模拟"agent 被拉起来了"。
         async fn find_container_for_ensure(
             &self,
-            _: &str,
+            identifier: &str,
             _: &ServiceType,
         ) -> ContainerRuntimeResult<Option<RuntimeContainerInfo>> {
+            if self.state.ensure_checks_write_gate.load(Ordering::SeqCst) {
+                // 模拟 k8s_agent_create 的 fresh-init：先关该用户新写并排空在途写。
+                // 若调用方在 ensure 之前已持有本请求的写准入，这里会等到超时并留下非零。
+                let gate = shared_types::migration_gate::begin_guarded(identifier);
+                let left = if gate.is_some() {
+                    shared_types::migration_gate::drain_user_writes(
+                        identifier,
+                        Duration::from_millis(200),
+                    )
+                    .await
+                } else {
+                    usize::MAX
+                };
+                assert_eq!(
+                    left, 0,
+                    "fresh-init drain must not wait on the request's own write admission"
+                );
+                drop(gate);
+            }
             self.state.record("ensure".to_string());
             self.state.agent_present.store(true, Ordering::SeqCst);
             self.state.attached.store(true, Ordering::SeqCst);
@@ -464,6 +486,9 @@ pub(crate) mod backfill_orchestration {
         state
             .backfill_fails
             .store(scenario.backfill_fails, Ordering::SeqCst);
+        state
+            .ensure_checks_write_gate
+            .store(scenario.ensure_checks_write_gate, Ordering::SeqCst);
         let runtime: Arc<dyn container_runtime_api::ContainerRuntime> = Arc::new(ProbeRuntime {
             state: state.clone(),
         });
@@ -707,6 +732,7 @@ pub(crate) mod backfill_orchestration {
             pvc_exists: true,
             agent_running: true,
             backfill_fails: true,
+            ..Default::default()
         })
         .await;
         let error = backfill(&harness.state, USER, "shared", &request(&[".local"], &[]))

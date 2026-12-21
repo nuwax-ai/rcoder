@@ -25,7 +25,7 @@
 //!
 //! 失败即退出非零（bind 冲突/非法配置等）——supervisord/守护 CLI 重试可见。
 
-use file_server_proxy::{FileServerProxyConfig, RoutePolicy};
+use file_server_proxy::{FileServerProxyConfig, ProxyRole, RoutePolicy};
 use shared_types::{AGENT_FILE_SERVER_PORT, NUWAX_FILE_SERVER_INTERNAL_PORT};
 mod native_control;
 mod native_supervisor;
@@ -493,9 +493,8 @@ async fn run() {
         coordinated_dev_lifecycle: false,
         // computer 域交给 Rust 的规则照旧（独立形态没有"容器里的 TS"一说）。
         computer_domain_requires_rust: true,
-        // 沙箱文件管理族相反：内嵌的 Rust file-server 没有这个族，ts_first 下交给
-        // 同机的 TS（沙箱目录就在这台机器上）。
-        sandbox_files_requires_rust: false,
+        // 独立 npm 二进制：沙箱文件管理 12 个端点交给本地 TS（内嵌 Rust 没有这个族）。
+        role: ProxyRole::Standalone,
         ..FileServerProxyConfig::default()
     });
     match file_server_proxy::try_start().await {

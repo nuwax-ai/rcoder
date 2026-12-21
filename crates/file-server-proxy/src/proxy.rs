@@ -190,7 +190,7 @@ async fn proxy_request(
         .and_then(|v| v.to_str().ok());
     let upstream_timeout = std::time::Duration::from_secs(config.upstream_response_timeout_secs);
     let body_idle_budget = std::time::Duration::from_secs(config.response_body_idle_secs);
-    let port = match config.upstream_port_for(path, service_type) {
+    let port = match config.upstream_port_for_method(&parts.method, path, service_type) {
         Upstream::Rust(port) => {
             // PX-02: Rust 入口的路径边界独立于策略与 header——任何方式选中 Rust
             //（AllRust 全量、TsFirst 的 userapp 前缀或 x-service-type header）都过

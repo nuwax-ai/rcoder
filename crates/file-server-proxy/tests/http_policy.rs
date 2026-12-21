@@ -111,7 +111,7 @@ async fn embed_and_forward_preserve_duplicate_headers_without_hop_credentials() 
         public_bind_declared: false,
         coordinated_dev_lifecycle: false,
         computer_domain_requires_rust: true,
-        sandbox_files_requires_rust: true,
+        role: file_server_proxy::ProxyRole::MainInstance,
         upstream_response_timeout_secs: file_server_proxy::DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
         response_body_idle_secs: file_server_proxy::DEFAULT_RESPONSE_BODY_IDLE_SECS,
     });

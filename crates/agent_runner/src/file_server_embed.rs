@@ -59,10 +59,12 @@ pub fn merged_router() -> Result<Router, String> {
 
 /// 容器形态的代理配置：对外监听 `0.0.0.0:{listen_port}`，上游是本进程的 file-server 路由和 TS。
 ///
-/// 与主 pod 有两处不同：`computer_domain_requires_rust` 与 `sandbox_files_requires_rust`
-/// 固定为 false。主 pod 需要那两条规则，是因为它的 TS 读不到 agent 容器里的卷；这里 TS
-/// 就在该用户的卷上，`ts_first` 下 computer/git 与沙箱文件管理请求按"其余 → TS"交给它，
-/// 带 userApp 标记的仍走 Rust。
+/// 与主 pod 有一处不同：`computer_domain_requires_rust` 固定为 false。主 pod 需要那条规则
+/// 是因为它的 TS 读不到 agent 容器里的卷；这里 TS 就在该用户的卷上，`ts_first` 下
+/// computer/git 请求按"其余 → TS"交给它，带 userApp 标记的仍走 Rust。
+///
+/// 角色固定为 [`file_server_proxy::ProxyRole::ManagedAgent`]：沙箱文件管理 12 个
+/// 端点按官方路由清单在全局策略之前定向到 TS，`all_rust` 下也一样（Rust 没有这个族）。
 ///
 /// 两个超时上限先取缺省值（等上游响应头 300 秒 / 响应体空闲 120 秒），env 覆盖
 /// 由 `file_server_proxy::init` 统一施加（见模块说明）。
@@ -78,8 +80,9 @@ fn container_proxy_config(
         ts_upstream_port: NUWAX_FILE_SERVER_INTERNAL_PORT,
         policy,
         computer_domain_requires_rust: false,
-        // 沙箱文件管理族（TS 实现、Rust 未实现）：容器里的 TS 就在该用户的卷上
-        sandbox_files_requires_rust: false,
+        // 受管 agent 容器：沙箱文件管理 12 个端点固定交给容器内 TS（即使全局
+        // 策略是 all_rust），容器里的 TS 就在该用户的卷上。
+        role: file_server_proxy::ProxyRole::ManagedAgent,
         ..FileServerProxyConfig::default()
     }
 }
@@ -206,6 +209,17 @@ mod tests {
         }
     }
 
+    fn routed_to_method(
+        config: &FileServerProxyConfig,
+        method: &shared_types::file_entry_policy::Method,
+        path: &str,
+    ) -> &'static str {
+        match config.upstream_port_for_method(method, path, None) {
+            Upstream::Rust(_) => "rust",
+            Upstream::Ts(_) => "ts",
+        }
+    }
+
     /// 容器形态下 `ts_first` 把 computer/git 交给 TS：这里 TS 就在该用户的卷上，
     /// 主 pod 那条"computer 域交给 Rust"的规则不成立。
     #[test]
@@ -213,7 +227,7 @@ mod tests {
         let config = container_proxy_config(8086, AGENT_FILE_SERVER_PORT, RoutePolicy::TsFirst);
 
         assert!(!config.computer_domain_requires_rust);
-        assert!(!config.sandbox_files_requires_rust);
+        assert_eq!(config.role, file_server_proxy::ProxyRole::ManagedAgent);
         for (path, header) in [
             ("/api/computer/get-file-list", Some("computer-agent-runner")),
             ("/api/computer/static/6/c1/f.txt", Some("normalProject")),
@@ -224,6 +238,75 @@ mod tests {
             assert_eq!(routed_to(&config, path, header), "ts", "{path} {header:?}");
         }
         assert_eq!(routed_to(&config, "/api/v1/userapp/dev/list", None), "rust");
+        assert_eq!(
+            routed_to_method(
+                &config,
+                &shared_types::file_entry_policy::Method::POST,
+                "/api/sandbox-files/upload"
+            ),
+            "ts"
+        );
+    }
+
+    /// 容器形态在全局 `all_rust` 下仍把沙箱文件 12 个端点交给 TS；其他路径照旧走
+    /// 全局策略（Rust）。
+    #[test]
+    fn container_form_routes_sandbox_files_to_ts_under_all_rust() {
+        let config = container_proxy_config(8086, AGENT_FILE_SERVER_PORT, RoutePolicy::AllRust);
+
+        for (method, path) in [
+            (
+                shared_types::file_entry_policy::Method::GET,
+                "/api/sandbox-files/list",
+            ),
+            (
+                shared_types::file_entry_policy::Method::GET,
+                "/api/sandbox-files/config",
+            ),
+            (
+                shared_types::file_entry_policy::Method::GET,
+                "/api/sandbox-files/download",
+            ),
+            (
+                shared_types::file_entry_policy::Method::POST,
+                "/api/sandbox-files/mkdir",
+            ),
+            (
+                shared_types::file_entry_policy::Method::POST,
+                "/api/sandbox-files/upload",
+            ),
+            (
+                shared_types::file_entry_policy::Method::POST,
+                "/api/sandbox-files/download-multi",
+            ),
+        ] {
+            assert_eq!(
+                routed_to_method(&config, &method, path),
+                "ts",
+                "{method} {path}"
+            );
+        }
+        // 未登记路径/错配方法跟全局策略走
+        assert_eq!(
+            routed_to_method(
+                &config,
+                &shared_types::file_entry_policy::Method::POST,
+                "/api/sandbox-files/list"
+            ),
+            "rust"
+        );
+        assert_eq!(
+            routed_to(
+                &config,
+                "/api/computer/fs/roots",
+                Some("computer-agent-runner")
+            ),
+            "rust"
+        );
+        assert_eq!(
+            routed_to(&config, "/api/git/commit", Some("taskAgent")),
+            "rust"
+        );
     }
 
     #[test]
