@@ -104,7 +104,14 @@ fi
 scope_rules() {
   local rel="$1" cat
   if [ "${#only[@]}" -eq 0 ]; then
-    if [ "$rel" = "." ]; then printf '+ **\n'; else printf '+ %s/**\n' "$rel"; fi
+    if [ "$rel" = "." ]; then
+      printf '+ **\n'
+    else
+      # 范围可以是目录，也可以是单个文件：`<范围>/**` 只放行该名字目录**内部**的条目，
+      # 不放行文件本身——少了第一条，文件范围叠加兜底的 `- *` 后什么都不会拷，而 rclone
+      # 仍以 0 退出，脚本就会把一个没拷的范围报成 copied（K8s 实机复现）。
+      printf '+ %s\n+ %s/**\n' "$rel" "$rel"
+    fi
     return 0
   fi
   for cat in "${only[@]}"; do

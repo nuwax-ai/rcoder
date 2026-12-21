@@ -198,6 +198,8 @@ fn job_script_runs_backfill_then_verifies_the_copied_scope() {
             // 不带 `--only`：范围之下整个都要，源上的空目录也建
             "--create-empty-src-dirs",
             "--filter",
+            "+ .local",
+            "--filter",
             "+ .local/**",
             "--filter",
             "- *",
@@ -213,6 +215,31 @@ fn job_script_runs_backfill_then_verifies_the_copied_scope() {
     // `rclone version` 一次（Job 开头）+ 拷贝一次；校验不再碰 rclone
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(parse_backfill_report(&stdout).copied, [".local"]);
+}
+
+/// 反例（K8s 实机）：显式传入的相对路径是**单个文件**时，放行规则曾只有 `<范围>/**`——
+/// 它只匹配该名字目录内部的条目，不匹配文件本身；叠加兜底的 `- *` 后 rclone 什么都没拷
+/// 却以 0 退出，脚本把这个范围报成 `[backfill] copied:`，独占卷上并没有这个文件。文件范围
+/// 必须把文件本身也放行（目录范围同时放行自身与内部，对目录而言 `+ <范围>` 是冗余但
+/// 无害的）。
+#[test]
+fn a_file_scope_admits_the_file_itself() {
+    let Some(fixture) = Fixture::new() else {
+        eprintln!("skipping: bash not found");
+        return;
+    };
+    std::fs::create_dir_all(&fixture.dst).unwrap();
+    fixture.file(&fixture.src, "straggler.txt");
+    let (code, stdout, calls) = fixture.run(&plan_at(&fixture, &["straggler.txt"], &[]), 0);
+    assert_eq!(code, 0, "{stdout}");
+    let rules = rules_of(copy_call(&calls));
+    let scope = &rules[rules.len().saturating_sub(3)..];
+    assert_eq!(
+        scope,
+        ["+ straggler.txt", "+ straggler.txt/**", "- *"],
+        "{rules:?}"
+    );
+    assert_eq!(parse_backfill_report(&stdout).copied, ["straggler.txt"]);
 }
 
 /// 补完之后软链是通的：Job 成功, 校验只看刚拷过的范围。
