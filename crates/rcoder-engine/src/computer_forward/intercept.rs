@@ -123,7 +123,9 @@ const SANDBOX_FILES_CAPABILITY_PROBE_PATH: &str = "/api/sandbox-files/config";
 enum SandboxFilesReadiness {
     /// TS 沙箱文件管理能力已就绪（探针 2xx）。
     Ready,
-    /// 上游可达但没有这个能力（4xx，典型是 TS 版本过旧或不是 TS 上游）。
+    /// 上游可达但没有这个端点（404/405：TS 版本过旧，或被策略送进了没有该族的
+    /// Rust）。其余 4xx（400/401/403 等）说明该路径上有处理器应答——能力在，
+    /// 不按“不支持”处理。
     Unsupported,
     /// 上游暂不可达/5xx（启动中或瞬时故障），预算内重试。
     NotReady,
@@ -344,8 +346,9 @@ async fn verify_sandbox_target_after_admission(
 
 /// 探活 agent 容器的 TS 沙箱文件能力（经 60000 代理问 `GET /api/sandbox-files/config`）。
 ///
-/// 普通 `/health` 只能证明该策略选中的普通入口可达；`/api/sandbox-files/config` 只在
-/// TS 支持这组端点时返回 2xx，能验证实际接流的 TS 能力。
+/// 普通 `/health` 只能证明该策略选中的普通入口可达；`/api/sandbox-files/config` 在
+/// nuwax-file-server（1.6.8）中无参数、无鉴权且固定返回 200，能验证实际接流的 TS
+/// 能力。端点不存在（404/405）判不支持；连接失败与 5xx 在预算内重试。
 async fn wait_sandbox_files_ready(addr: &str, budget: Duration) -> SandboxFilesReadiness {
     let deadline = tokio::time::Instant::now() + budget;
     loop {
@@ -361,13 +364,23 @@ async fn wait_sandbox_files_ready(addr: &str, budget: Duration) -> SandboxFilesR
             .send()
             .await;
         match response {
-            Ok(response) if response.status().is_success() => {
-                return SandboxFilesReadiness::Ready;
+            Ok(response) if response.status().is_server_error() => {}
+            Ok(response) => {
+                // 只有“端点不存在”（404/405：TS 版本过旧，或被策略送进了没有该族的
+                // Rust）才证明上游没有这组接口。其余非 5xx——2xx，以及 400/401/403
+                // 这类来自该路径上处理器的应答——都说明能力在：真实请求带着自己的
+                // 参数与请求头由上游如实回答，不按“不支持”拒绝。
+                return if matches!(
+                    response.status(),
+                    axum::http::StatusCode::NOT_FOUND | axum::http::StatusCode::METHOD_NOT_ALLOWED
+                ) {
+                    SandboxFilesReadiness::Unsupported
+                } else {
+                    SandboxFilesReadiness::Ready
+                };
             }
-            Ok(response) if response.status().is_client_error() => {
-                return SandboxFilesReadiness::Unsupported;
-            }
-            Ok(_) | Err(_) => {}
+            // 连接失败/超时：启动中或瞬时故障，预算内重试。
+            Err(_) => {}
         }
         if tokio::time::Instant::now() >= deadline {
             return SandboxFilesReadiness::NotReady;
@@ -1294,6 +1307,13 @@ mod tests {
     const NOT_FOUND: &str =
         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+    const METHOD_NOT_ALLOWED: &str =
+        "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const BAD_REQUEST: &str =
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const UNAUTHORIZED: &str =
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
     /// 起一个 HTTP 服务：读完请求头后按 `reply` 应答，并记下第一条请求行；
     /// `reply = None` 表示接受连接后挂着不应答。返回地址和记录请求行的地方。
     async fn serve(reply: Option<&'static str>) -> (String, Arc<Mutex<Option<String>>>) {
@@ -1375,8 +1395,9 @@ mod tests {
         );
     }
 
-    /// 沙箱能力探针：只有 TS 在 `/api/sandbox-files/config` 返回 2xx 才算就绪；
-    /// 4xx 立即判 Unsupported（版本过旧/不是 TS），502/挂起按预算判 NotReady。
+    /// 沙箱能力探针：TS 在 `/api/sandbox-files/config` 返回 2xx 才算就绪；端点不存在
+    /// （404/405：版本过旧/不是 TS）立即判 Unsupported；其余 4xx 说明该路径上有
+    /// 处理器应答（能力在，不误判为不支持）；502/挂起按预算判 NotReady。
     #[tokio::test]
     async fn sandbox_probe_checks_the_ts_sandbox_capability_not_plain_health() {
         let (addr, request_line) = serve(Some(HEALTH_OK)).await;
@@ -1394,6 +1415,23 @@ mod tests {
             wait_sandbox_files_ready(&missing, Duration::from_secs(5)).await,
             SandboxFilesReadiness::Unsupported
         );
+
+        let (wrong_method, _) = serve(Some(METHOD_NOT_ALLOWED)).await;
+        assert_eq!(
+            wait_sandbox_files_ready(&wrong_method, Duration::from_secs(5)).await,
+            SandboxFilesReadiness::Unsupported,
+            "端点不接受 GET 同样说明这组接口不在"
+        );
+
+        // 反例：处理器应答的 400（如缺参）/401（如入口令牌）不代表 TS 没有这组端点。
+        for answered in [BAD_REQUEST, UNAUTHORIZED] {
+            let (addr, _) = serve(Some(answered)).await;
+            assert_eq!(
+                wait_sandbox_files_ready(&addr, Duration::from_secs(5)).await,
+                SandboxFilesReadiness::Ready,
+                "{answered:?} 来自该路径上的处理器，必须转发真实请求而不是判 502"
+            );
+        }
 
         let (bad, _) = serve(Some(BAD_GATEWAY)).await;
         assert_eq!(

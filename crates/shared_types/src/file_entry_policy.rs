@@ -58,10 +58,17 @@ pub fn is_sandbox_files_path(path: &str) -> bool {
     path == SANDBOX_FILES_PATH_PREFIX || path.starts_with(SANDBOX_FILES_PATH_PREFIX_SLASH)
 }
 
-/// 是否是官方路由清单里登记的沙箱文件端点（method + path 精确匹配，不含
-/// 未登记路径或错配方法）。分流代理的受管 agent 角色据此在全局策略之前把这 12 个
-/// 端点定向到 TS；GET 端点按官方路由语义接受 HEAD。
+/// 是否是官方路由清单里登记的沙箱文件端点（method + path 匹配，不含未登记路径
+/// 或错配方法）。分流代理的受管 agent 角色据此在全局策略之前把这 12 个端点定向到
+/// TS；GET 端点按官方路由语义接受 HEAD。
+///
+/// 路径容忍一个尾斜杠：TS 的 Express 路由默认非 strict（`/list/` 与 `/list` 是同一条
+/// 路由），按前缀转发时期这种形态可以到达 TS；精确匹配不应把它降级为“未登记”。
 pub fn is_registered_sandbox_files_route(method: &Method, path: &str) -> bool {
+    let path = path
+        .strip_suffix('/')
+        .filter(|trimmed| !trimmed.is_empty())
+        .unwrap_or(path);
     ROUTES.iter().any(|route| {
         is_sandbox_files_path(route.path) && route.path == path && route.verb.allows(method)
     })
@@ -602,6 +609,41 @@ mod tests {
         assert!(!is_registered_sandbox_files_route(
             &Method::GET,
             "/api/computer/fs/roots"
+        ));
+    }
+
+    /// TS 的 Express 路由默认非 strict：尾斜杠形态与无尾斜杠是同一条登记路由
+    /// （按前缀转发时期可达 TS）；错配方法与未登记路径不因尾斜杠变成已登记。
+    #[test]
+    fn registered_sandbox_file_routes_tolerate_one_trailing_slash() {
+        assert!(is_registered_sandbox_files_route(
+            &Method::GET,
+            "/api/sandbox-files/list/"
+        ));
+        assert!(is_registered_sandbox_files_route(
+            &Method::POST,
+            "/api/sandbox-files/upload/"
+        ));
+        assert!(is_registered_sandbox_files_route(
+            &Method::HEAD,
+            "/api/sandbox-files/config/"
+        ));
+        assert!(!is_registered_sandbox_files_route(
+            &Method::POST,
+            "/api/sandbox-files/list/"
+        ));
+        assert!(!is_registered_sandbox_files_route(
+            &Method::GET,
+            "/api/sandbox-files/create-file/"
+        ));
+        // 裸前缀（带不带尾斜杠）与多个尾斜杠都不是登记端点
+        assert!(!is_registered_sandbox_files_route(
+            &Method::GET,
+            "/api/sandbox-files/"
+        ));
+        assert!(!is_registered_sandbox_files_route(
+            &Method::GET,
+            "/api/sandbox-files/list//"
         ));
     }
 }
