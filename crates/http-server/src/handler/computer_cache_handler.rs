@@ -119,7 +119,8 @@ pub struct CacheCleanResponse {
         (status = 200, description = "清理完成", body = HttpResult<CacheCleanResponse>),
         (status = 400, description = "请求参数无效", body = HttpResult<String>),
         (status = 401, description = "API Key 鉴权失败", body = HttpResult<String>),
-        (status = 500, description = "服务器内部错误", body = HttpResult<String>)
+        (status = 500, description = "服务器内部错误", body = HttpResult<String>),
+        (status = 503, description = "卷归属无法确认（运行时迁移状态不可读）或该用户工作区迁移进行中；可重试", body = HttpResult<String>)
     ),
     tag = "computer",
     operation_id = "computer_cache_clean",
@@ -221,16 +222,22 @@ pub async fn computer_cache_clean(
             "per-agent workspace volumes are mounted only in the user's agent container; .cache cannot be cleaned from this instance",
         ));
     }
-    let _shared_write_guard =
-        crate::handler::utils::admit_shared_workspace_write(user_id, "cache clean")?;
-    crate::handler::utils::confirm_shared_ownership_after_admission(
-        &state,
-        user_id,
-        &shared_types::ServiceType::ComputerAgentRunner,
-        request.pod_id.is_some(),
-        "cache clean",
-    )
-    .await?;
+    // pod_id 共享容器恒挂共享卷、不参与该用户的卷迁移/回滚：沿用原行为，不进用户
+    // 迁移写门禁（否则用户切卷期间无关的 pod 容器清理会被误拒）。
+    let _shared_write_guard = if request.pod_id.is_some() {
+        None
+    } else {
+        let guard = crate::handler::utils::admit_shared_workspace_write(user_id, "cache clean")?;
+        crate::handler::utils::confirm_shared_ownership_after_admission(
+            &state,
+            user_id,
+            &shared_types::ServiceType::ComputerAgentRunner,
+            false,
+            "cache clean",
+        )
+        .await?;
+        Some(guard)
+    };
 
     // 5. 清空 .cache/*（保留 .cache 本身）
     let deleted = clean_cache_dir(&cache_dir).await?;
