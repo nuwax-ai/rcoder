@@ -70,7 +70,7 @@ pub enum SchemaSyncStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SchemaSyncSkipped {
-    /// prod 与 dev 快照在一期范围内已一致。
+    /// prod 与 dev 快照在对齐范围内已一致。
     NoChanges,
     /// 计划含破坏性变更且 `allow_destructive=false`。
     DestructiveRefused,
@@ -80,7 +80,7 @@ pub enum SchemaSyncSkipped {
 /// 是否一致看 `converged`。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SchemaSyncReport {
-    /// 未执行的原因：`no_changes` = 一期范围内已一致；`destructive_refused` = 计划含破坏性
+    /// 未执行的原因：`no_changes` = 对齐范围内已一致；`destructive_refused` = 计划含破坏性
     /// 变更且 `allow_destructive=false`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<SchemaSyncSkipped>,
@@ -97,7 +97,7 @@ pub struct SchemaSyncReport {
     pub plan_hash: Option<String>,
     /// 计划是否全部执行成功（并发组中途失败为 false）。
     pub applied: bool,
-    /// 执行后核对：true=一期范围内一致；false=仍有差异（见 `remaining_changes`）；
+    /// 执行后核对：true=对齐范围内一致；false=仍有差异（见 `remaining_changes`）；
     /// None=未执行或核对导出失败。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub converged: Option<bool>,
