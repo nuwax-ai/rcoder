@@ -95,16 +95,20 @@ def render(c, images, password, registry_auth=None, pingap_identity=None):
     services = {}
     for service, image, path in [('web-agent-runner', images['rcoder'], '/app/project_workspace'),
                                   ('computer-agent-runner', images['computer'], '/app/computer-project-workspace')]:
+        limits = {'memory_limit': 2147483648, 'cpu_limit': 2.0, 'storage_size': '10Gi'}
+        if service == 'computer-agent-runner':
+            limits.update({'storage_size': '100Gi', 'ephemeral_storage_limit': '50Gi'})
         value = {'service_type': service, 'image': image, 'enabled': True, 'workspace_resolution_path': path,
             'environment': {'SERVICE_MODE': 'full' if service.startswith('web') else 'agent-only',
                             'PROJECT_WORKSPACE_BASE': '/app/project_workspace' if service.startswith('web') else '/home/user',
                             'API_PORT': '8086', 'AGENT_PORT': '8086', 'RUST_LOG': 'info'},
-            'resource_limits': {'memory_limit': 2147483648, 'cpu_limit': 2.0, 'storage_size': '10Gi'}}
+            'resource_limits': limits}
         if service.startswith('web'):
             value['command'] = ['/bin/bash', '/app/agent-runner-start.sh', '/app/bin/agent_runner', '--port', '8086']
         services[service] = value
     services['user-app-builder'] = {
         **services['computer-agent-runner'], 'service_type': 'user-app-builder',
+        'resource_limits': {'memory_limit': 2147483648, 'cpu_limit': 2.0, 'storage_size': '10Gi'},
         'environment': {**services['computer-agent-runner']['environment'], 'SERVICE_MODE': 'full'},
     }
     services['user-app'] = {'service_type': 'user-app', 'image': images['runtime'], 'enabled': True}

@@ -277,7 +277,7 @@ where
 
     // 1.1 验证资源限制
     if let Some(ref limits) = request.resource_limits
-        && let Err(e) = validate_resource_limits(limits)
+        && let Err(e) = rcoder_engine::service::resource_limits::validate_resource_limits(limits)
     {
         error!("[POD_RESTART] resources update failed: {}", e);
         return Ok(HttpResult::error_with_message(

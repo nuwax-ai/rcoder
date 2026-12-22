@@ -64,6 +64,9 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(dep['spec']['template']['metadata']['labels']['app.kubernetes.io/component'], 'rcoder-main')
             self.assertEqual(dep['spec']['template']['spec']['containers'][0]['image'], images['rcoder'])
             config = json.loads(next(r for r in rows if r['kind'] == 'ConfigMap')['data']['config.yml'])
+            computer_limits = config['kubernetes_config']['services']['computer-agent-runner']['resource_limits']
+            self.assertEqual(computer_limits['storage_size'], '100Gi')
+            self.assertEqual(computer_limits['ephemeral_storage_limit'], '50Gi')
             self.assertEqual(config['docker_config']['multi_image_config']['services'], config['kubernetes_config']['services'])
             self.assertEqual(config['kubernetes_config']['services']['user-app-builder']['image'], images['computer'])
             self.assertEqual(config['kubernetes_config']['services']['user-app']['image'], images['runtime'])

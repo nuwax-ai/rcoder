@@ -198,7 +198,9 @@ data:
             memory_limit: 4294967296
             cpu_limit: 2.0
             swap_limit: 8589934592
-            storage_size: "10Gi"
+            storage_size: "100Gi"
+            # 可写层 + emptyDir 上限与 PVC 尺寸分开，避免 100Gi 被隐式当成可写层上限
+            ephemeral_storage_limit: "50Gi"
           volumes:
             - name: "container-logs"
               volume_type: "emptyDir"

@@ -10,15 +10,15 @@
 #[cfg(feature = "kubernetes")]
 mod lifecycle;
 
-/// 默认 PVC 存储大小（当请求未指定 storage_size 时使用）
+/// 默认 PVC 存储大小（当请求未指定 storage_size 时使用）：统一 100Gi。
 ///
 /// agent/computer 域的 CephFS 卷是共享数据目录，**不构成业务容量约束**
-/// （真实上限是 CephFS 池容量）——此 50Gi 仅是 PVC 对象 spec 必填的惯性
-/// 兜底值，作为「接口入参 resource_limits.storage_size」与「config.yml
+/// （真实上限是 CephFS 池容量）——此 100Gi 仅是 PVC 对象 spec 必填的兜底值，
+/// 作为「接口入参 resource_limits.storage_size」与「config.yml
 /// resource_limits.storage_size」均未指定时的最终兜底。磁盘空间限制语义
 /// 仅存在于 Userapp 域独立 RBD 卷（见 [`DEFAULT_USERAPP_PVC_STORAGE_SIZE`]）。
 #[cfg(feature = "kubernetes")]
-const DEFAULT_PVC_STORAGE_SIZE: &str = "50Gi";
+const DEFAULT_PVC_STORAGE_SIZE: &str = "100Gi";
 
 /// Userapp 域（生产运行卷 + builder 开发卷）的默认容量兜底——per-app RBD
 /// 块设备独占，是唯一有真实磁盘空间限制语义的卷型（RBD image size 即硬
@@ -31,7 +31,7 @@ const DEFAULT_USERAPP_PVC_STORAGE_SIZE: &str = "100Gi";
 ///
 /// 与 [`DEFAULT_USERAPP_PVC_STORAGE_SIZE`] 同语义：RBD image size 是硬上限，
 /// 100Gi 是「无显式 storage_size 时」的兜底（chart kubernetes_config 通常显式
-/// 传入, 此值仅兜底 chart 未配置的场景）。取 100Gi 而非 CephFS 兜底的 50Gi：
+/// 传入, 此值仅兜底 chart 未配置的场景），并与共享域默认值保持一致：
 /// 存量迁移用户的净数据（排除 node_modules 等可重建数据后）可能达几十 GB，
 /// 兜底过小会在迁移/使用期直接 ENOSPC（RBD 硬上限不可越）。SC 须
 /// allowVolumeExpansion=true 以支持在线扩容逃生。
@@ -203,7 +203,7 @@ pub(crate) fn per_agent_rbd_storage_class() -> String {
 /// workspace PVC 卷型选择（`ensure_workspace_pvc` 决策核心, 纯函数供单测）。
 ///
 /// 三臂: ① Userapp 域恒 RWO+RBD(env 可覆盖, 由调用方解析传入) ② 主线 agent 域 +
-/// per-agent RBD 开关 → RWO + 块盘 SC + 100Gi 兜底(RBD image size 硬上限, 50Gi
+/// per-agent RBD 开关 → RWO + 块盘 SC + 100Gi 兜底(RBD image size 硬上限, 过小
 /// 兜底会在存量迁移场景直接 ENOSPC) ③ 主线 agent 域默认(全局 SC/access_mode,
 /// 共享语义——CephFS 卷不构成业务容量约束)。② 仅在 RCODER_PER_AGENT_RBD_ENABLED=true
 /// 生效, 关闭时与现状逐字节一致。env 读取全部在调用方完成——本函数不触 env,
@@ -757,6 +757,7 @@ mod tests {
         assert_eq!(am, "ReadWriteMany");
         assert_eq!(sc.as_deref(), Some("cephfs"));
         assert_eq!(size, DEFAULT_PVC_STORAGE_SIZE);
+        assert_eq!(DEFAULT_PVC_STORAGE_SIZE, "100Gi");
     }
 
     #[test]

@@ -104,51 +104,6 @@ pub(super) fn stop_error_to_app_error(
     }
 }
 
-/// 验证 Pod 资源限制配置
-///
-/// # 参数
-/// * `limits` - 资源限制配置
-///
-/// # 返回
-/// Ok(()) 验证通过，Err(String) 返回错误信息
-pub(super) fn validate_resource_limits(limits: &ServiceResourceLimits) -> Result<(), String> {
-    // 验证 CPU 限制
-    if let Some(cpu) = limits.cpu {
-        if cpu <= 0.0 {
-            return Err("cpu must be greater than 0".to_string());
-        }
-        if cpu > 128.0 {
-            return Err("cpu cannot exceed 128 cores".to_string());
-        }
-    }
-
-    // 验证内存限制
-    if let Some(memory) = limits.memory {
-        if memory < 512_000_000.0 {
-            return Err("memory must be at least 512MB".to_string());
-        }
-        if memory > 128_000_000_000.0 {
-            return Err("memory cannot exceed 128GB".to_string());
-        }
-    }
-
-    // 验证 swap 下限。
-    // 注:swap 与 memory 的关系不再校验——改为 resolve 阶段 normalize_swap 自动规整
-    // (swap < memory 时上调到 memory × 2),避免上游误传 swap<memory 直接阻塞业务。
-    if let Some(swap) = limits.swap
-        && swap < 512_000_000.0
-    {
-        return Err("swap must be at least 512MB".to_string());
-    }
-
-    // 验证 storage_size 格式（K8s 资源格式）
-    if let Some(ref storage_size) = limits.storage_size {
-        container_runtime_api::validate_k8s_storage_size(storage_size)?;
-    }
-
-    Ok(())
-}
-
 /// 容器创建/复用成功后注册 VNC backend 到 pingora 的 `vnc_backends`(显式注册)。
 ///
 /// 背景:pingora `handle_vnc_upstream` 优先走 ContainerLookupService 动态查项目存储

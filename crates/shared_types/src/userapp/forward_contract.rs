@@ -132,6 +132,79 @@ pub const APP_STAGE_DEV: &str = "dev";
 /// [`APP_STAGE_HEADER`] 的值：生产阶段（Userapp 运行容器）。
 pub const APP_STAGE_PROD: &str = "prod";
 
+/// 文件服务请求携带的容器规格 header：内存上限（字节，十进制数字，可带小数）。
+/// computer 域转发层在容器不存在时用它与 `/computer/pod/ensure` 请求体同一套合并语义
+/// 唤醒容器；不带或空串等同没带，回落 `kubernetes_config` 配置默认。
+pub const RESOURCE_MEMORY_HEADER: &str = "x-resource-memory";
+
+/// 文件服务请求携带的容器规格 header：CPU 核心数（可小数）。
+pub const RESOURCE_CPU_HEADER: &str = "x-resource-cpu";
+
+/// 文件服务请求携带的容器规格 header：磁盘空间（per-agent RBD 卷 / PVC 容量，
+/// `<数字><单位>` 格式；取值与 `/computer/pod/ensure` 请求体 `storage_size` 一致）。
+pub const RESOURCE_STORAGE_HEADER: &str = "x-resource-storage";
+
+/// 文件服务请求携带的容器规格 header：交换空间上限（字节，格式同 memory）。
+pub const RESOURCE_SWAP_HEADER: &str = "x-resource-swap";
+
+/// 从请求头解析文件服务携带的容器规格。
+///
+/// 返回 `Ok(None)` 表示四个规格头全部缺失或值为空白（走配置默认）；只做格式解析，
+/// 范围校验由调用方用与 `/pod/ensure` 同一套 `validate_resource_limits` 完成。
+/// 头名大小写不敏感（`HeaderMap` 查找本身归一）；数字字段要求有限且非负；
+/// `storage_size` 保留 trim 后的原始 quantity 字符串，交给范围校验判断格式。
+pub fn parse_resource_limit_headers(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<crate::ServiceResourceLimits>, String> {
+    fn header_text<'a>(
+        headers: &'a axum::http::HeaderMap,
+        name: &str,
+    ) -> Result<Option<&'a str>, String> {
+        let Some(value) = headers.get(name) else {
+            return Ok(None);
+        };
+        let text = value
+            .to_str()
+            .map_err(|_| format!("header {name} must be visible ASCII"))?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(trimmed))
+    }
+
+    fn header_number(headers: &axum::http::HeaderMap, name: &str) -> Result<Option<f64>, String> {
+        let Some(text) = header_text(headers, name)? else {
+            return Ok(None);
+        };
+        let number = text
+            .parse::<f64>()
+            .map_err(|_| format!("header {name} must be a finite non-negative number"))?;
+        if !number.is_finite() || number < 0.0 {
+            return Err(format!(
+                "header {name} must be a finite non-negative number"
+            ));
+        }
+        Ok(Some(number))
+    }
+
+    let memory = header_number(headers, RESOURCE_MEMORY_HEADER)?;
+    let cpu = header_number(headers, RESOURCE_CPU_HEADER)?;
+    let swap = header_number(headers, RESOURCE_SWAP_HEADER)?;
+    let storage_size = header_text(headers, RESOURCE_STORAGE_HEADER)?.map(str::to_string);
+
+    if memory.is_none() && cpu.is_none() && swap.is_none() && storage_size.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(crate::ServiceResourceLimits {
+        memory,
+        cpu,
+        swap,
+        storage_size,
+        ephemeral_storage_limit: None,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +316,98 @@ mod tests {
     #[test]
     fn workspace_path_header_matches_ts_contract() {
         assert_eq!(WORKSPACE_PATH_HEADER, "x-workspace-path");
+    }
+
+    fn resource_headers(pairs: &[(&str, &str)]) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn parses_all_resource_limit_headers_and_trims_values() {
+        let headers = resource_headers(&[
+            ("X-Resource-Memory", " 6442450944 "),
+            ("x-resource-cpu", "4.5"),
+            ("x-resource-swap", "12884901888"),
+            ("x-resource-storage", " 100Gi "),
+        ]);
+        let limits = parse_resource_limit_headers(&headers)
+            .expect("valid headers")
+            .expect("some limits");
+        assert_eq!(limits.memory, Some(6442450944.0));
+        assert_eq!(limits.cpu, Some(4.5));
+        assert_eq!(limits.swap, Some(12884901888.0));
+        assert_eq!(limits.storage_size.as_deref(), Some("100Gi"));
+        assert_eq!(limits.ephemeral_storage_limit, None);
+    }
+
+    #[test]
+    fn parses_partial_and_empty_resource_limit_headers() {
+        let partial = resource_headers(&[("x-resource-memory", "6442450944")]);
+        let limits = parse_resource_limit_headers(&partial)
+            .expect("partial headers")
+            .expect("some limits");
+        assert_eq!(limits.memory, Some(6442450944.0));
+        assert_eq!(limits.cpu, None);
+        assert_eq!(limits.swap, None);
+        assert_eq!(limits.storage_size, None);
+
+        for pairs in [
+            vec![],
+            vec![("x-resource-memory", "   ")],
+            vec![
+                ("x-resource-memory", ""),
+                ("x-resource-cpu", " "),
+                ("x-resource-swap", ""),
+                ("x-resource-storage", "\t"),
+            ],
+        ] {
+            assert!(
+                parse_resource_limit_headers(&resource_headers(&pairs))
+                    .expect("empty headers are valid")
+                    .is_none(),
+                "{pairs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_resource_limit_numbers() {
+        for (header, value) in [
+            (RESOURCE_MEMORY_HEADER, "abc"),
+            (RESOURCE_CPU_HEADER, "-1"),
+            (RESOURCE_SWAP_HEADER, "NaN"),
+            (RESOURCE_MEMORY_HEADER, "inf"),
+        ] {
+            let headers = resource_headers(&[(header, value)]);
+            let error = parse_resource_limit_headers(&headers)
+                .expect_err("malformed number must be rejected");
+            assert!(error.contains(header), "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_non_ascii_resource_limit_header_value() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            RESOURCE_CPU_HEADER,
+            axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert!(parse_resource_limit_headers(&headers).is_err());
+    }
+
+    #[test]
+    fn storage_quantity_format_is_left_to_range_validation() {
+        let headers = resource_headers(&[(RESOURCE_STORAGE_HEADER, "bad")]);
+        let limits = parse_resource_limit_headers(&headers)
+            .expect("parser only checks header syntax")
+            .expect("some limits");
+        assert_eq!(limits.storage_size.as_deref(), Some("bad"));
     }
 }

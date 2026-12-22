@@ -122,3 +122,118 @@ pub fn resolve_resource_limits_from_config(
 
     Ok(result)
 }
+
+/// 验证入口传入的资源限制（`/pod/ensure`、`/pod/restart` 与文件转发层 header 共用）。
+///
+/// 边界与 `/pod/ensure` 历史行为一致：CPU >0 且 ≤128 核、内存 512MB–128GB、
+/// swap ≥512MB、storage 走 `validate_k8s_storage_size`（1Gi–100Ti）。范围外的值
+/// 必须由调用方 fail-fast 拒绝，不能落成建容器阶段的通用失败。
+///
+/// # 返回
+/// Ok(()) 验证通过，Err(String) 返回错误信息
+pub fn validate_resource_limits(limits: &ServiceResourceLimits) -> Result<(), String> {
+    // 验证 CPU 限制
+    if let Some(cpu) = limits.cpu {
+        if cpu <= 0.0 {
+            return Err("cpu must be greater than 0".to_string());
+        }
+        if cpu > 128.0 {
+            return Err("cpu cannot exceed 128 cores".to_string());
+        }
+    }
+
+    // 验证内存限制
+    if let Some(memory) = limits.memory {
+        if memory < 512_000_000.0 {
+            return Err("memory must be at least 512MB".to_string());
+        }
+        if memory > 128_000_000_000.0 {
+            return Err("memory cannot exceed 128GB".to_string());
+        }
+    }
+
+    // 验证 swap 下限。
+    // 注:swap 与 memory 的关系不再校验——改为 resolve 阶段 normalize_swap 自动规整
+    // (swap < memory 时上调到 memory × 2),避免上游误传 swap<memory 直接阻塞业务。
+    if let Some(swap) = limits.swap
+        && swap < 512_000_000.0
+    {
+        return Err("swap must be at least 512MB".to_string());
+    }
+
+    // 验证 storage_size 格式（K8s 资源格式）
+    if let Some(ref storage_size) = limits.storage_size {
+        container_runtime_api::validate_k8s_storage_size(storage_size)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_accepts_in_bounds_limits_and_none() {
+        assert!(validate_resource_limits(&ServiceResourceLimits::default()).is_ok());
+        let limits = ServiceResourceLimits {
+            memory: Some(4_294_967_296.0),
+            cpu: Some(2.0),
+            swap: Some(6_442_450_944.0),
+            storage_size: Some("100Gi".to_string()),
+            ephemeral_storage_limit: None,
+        };
+        assert!(validate_resource_limits(&limits).is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_or_malformed_limits() {
+        for (limits, expected) in [
+            (
+                ServiceResourceLimits {
+                    cpu: Some(0.0),
+                    ..Default::default()
+                },
+                "cpu must be greater than 0",
+            ),
+            (
+                ServiceResourceLimits {
+                    cpu: Some(129.0),
+                    ..Default::default()
+                },
+                "cpu cannot exceed 128 cores",
+            ),
+            (
+                ServiceResourceLimits {
+                    memory: Some(511_000_000.0),
+                    ..Default::default()
+                },
+                "memory must be at least 512MB",
+            ),
+            (
+                ServiceResourceLimits {
+                    memory: Some(128_000_000_001.0),
+                    ..Default::default()
+                },
+                "memory cannot exceed 128GB",
+            ),
+            (
+                ServiceResourceLimits {
+                    swap: Some(511_000_000.0),
+                    ..Default::default()
+                },
+                "swap must be at least 512MB",
+            ),
+            (
+                ServiceResourceLimits {
+                    storage_size: Some("bad".to_string()),
+                    ..Default::default()
+                },
+                "invalid storage_size",
+            ),
+        ] {
+            let error = validate_resource_limits(&limits).expect_err("must reject");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+}

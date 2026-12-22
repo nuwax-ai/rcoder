@@ -1,6 +1,7 @@
 use super::helpers::*;
 use super::types::*;
 use super::*;
+use rcoder_engine::service::resource_limits::validate_resource_limits;
 
 #[test]
 fn test_pod_count_by_service_type_default() {

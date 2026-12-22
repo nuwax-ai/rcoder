@@ -149,6 +149,36 @@ fn sandbox_files_missing_user() -> Response {
         .into_response()
 }
 
+/// 解析并校验文件服务请求携带的容器规格 header。
+///
+/// 解析（格式）在 `shared_types`，范围校验与 `/pod/ensure` 共用
+/// [`crate::service::resource_limits::validate_resource_limits`]；任一失败 fail-fast
+/// 400，不进入快路径/唤醒，避免静默回落配置建成错误规格的容器。
+#[allow(clippy::result_large_err)]
+fn parse_and_validate_resource_limit_headers(
+    headers: &HeaderMap,
+) -> Result<Option<shared_types::ServiceResourceLimits>, Response> {
+    let limits = shared_types::parse_resource_limit_headers(headers)
+        .map_err(|message| invalid_resource_limit_headers(&message))?;
+    if let Some(ref limits) = limits {
+        crate::service::resource_limits::validate_resource_limits(limits)
+            .map_err(|message| invalid_resource_limit_headers(&message))?;
+    }
+    Ok(limits)
+}
+
+fn invalid_resource_limit_headers(message: &str) -> Response {
+    tracing::warn!(
+        message,
+        "[COMPUTER_FORWARD] invalid resource limit header, rejecting"
+    );
+    (
+        axum::http::StatusCode::BAD_REQUEST,
+        format!("invalid resource limit header: {message}"),
+    )
+        .into_response()
+}
+
 /// TS 沙箱文件能力缺失/过旧时返回明确的上游错误（不是笼统的 503 “启动中”）。
 fn sandbox_files_unsupported_upstream() -> Response {
     Response::builder()
@@ -262,8 +292,9 @@ async fn verified_sandbox_target(
 async fn wake_and_verify_sandbox_agent(
     state: &AppState,
     user_id: &str,
+    api_limits: Option<shared_types::ServiceResourceLimits>,
 ) -> Result<SandboxAgentTarget, Response> {
-    let info = ensure_woken_agent(state, user_id).await?;
+    let info = ensure_woken_agent(state, user_id, api_limits).await?;
     verified_sandbox_target(state, user_id, &info)
         .await?
         .ok_or_else(retryable_agent_changed)
@@ -396,6 +427,7 @@ async fn wait_sandbox_files_ready(addr: &str, budget: Duration) -> SandboxFilesR
 async fn ready_sandbox_agent(
     state: &AppState,
     user_id: &str,
+    api_limits: Option<shared_types::ServiceResourceLimits>,
 ) -> Result<SandboxAgentTarget, Response> {
     if let Some(info) = running_agent_info(state, user_id).await
         && let Some(target) = verified_sandbox_target(state, user_id, &info).await?
@@ -411,7 +443,7 @@ async fn ready_sandbox_agent(
             SandboxFilesReadiness::NotReady => {}
         }
     }
-    let target = wake_and_verify_sandbox_agent(state, user_id).await?;
+    let target = wake_and_verify_sandbox_agent(state, user_id, api_limits).await?;
     match wait_sandbox_files_ready(&target.addr, WAKE_PROBE).await {
         SandboxFilesReadiness::Ready => Ok(target),
         SandboxFilesReadiness::Unsupported => Err(sandbox_files_unsupported_upstream()),
@@ -444,7 +476,11 @@ async fn handle_sandbox_files_request(state: Arc<AppState>, req: Request) -> Res
                     .into_response();
             }
         };
-    let target = match ready_sandbox_agent(&state, &user_id).await {
+    let api_limits = match parse_and_validate_resource_limit_headers(req.headers()) {
+        Ok(limits) => limits,
+        Err(response) => return response,
+    };
+    let target = match ready_sandbox_agent(&state, &user_id, api_limits).await {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -702,6 +738,10 @@ fn finish_with_guard(
 
 /// wake（幂等 ensure agent 容器, ≤WAKE_BUDGET）+ 全流式转发到其文件入口 :60000。
 async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Response {
+    let api_limits = match parse_and_validate_resource_limit_headers(req.headers()) {
+        Ok(limits) => limits,
+        Err(response) => return response,
+    };
     // ① 快路径: 容器 Running 且文件入口探活成功 → 直接转发（稳态分享请求
     // 毫秒级; 跳过 ensure——ensure 即使命中 pod_cache 也要走锁与状态比对）。
     // 探活兜 readiness 尾窗（phase Running ≠ 入口可答, 实测差 ~200ms）;
@@ -733,7 +773,7 @@ async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Resp
         }
     }
     // ② 慢路径: wake（幂等 ensure + 补合成登记, ≤WAKE_BUDGET）。
-    let info = match ensure_woken_agent(state, user_id).await {
+    let info = match ensure_woken_agent(state, user_id, api_limits).await {
         Ok(info) => info,
         Err(response) => return response,
     };
@@ -764,6 +804,29 @@ async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Resp
     }
 }
 
+/// 唤醒路径统一解析最终限额：请求 header 规格作为 `api_limits` 传入，缺失字段回落配置。
+#[allow(clippy::result_large_err)]
+fn resolve_wake_resource_limits(
+    state: &AppState,
+    user_id: &str,
+    api_limits: Option<shared_types::ServiceResourceLimits>,
+) -> Result<Option<shared_types::ServiceResourceLimits>, Response> {
+    crate::service::resource_limits::resolve_resource_limits_from_config(
+        state,
+        &ServiceType::ComputerAgentRunner,
+        api_limits,
+    )
+    .map_err(|error| {
+        tracing::error!(
+            user_id,
+            %error,
+            "[COMPUTER_FORWARD] computer-agent-runner 的 resource_limits 未配置, \
+             拒绝 wake（与 pod_handler 同口径 fail-fast）"
+        );
+        service_unavailable("agent container resource limits not configured")
+    })
+}
+
 /// 唤醒路径的 ensure + 补合成登记。
 ///
 /// limits 经统一解析取得（[`crate::service::resource_limits::resolve_resource_limits_from_config`]，
@@ -781,21 +844,9 @@ async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Resp
 async fn ensure_woken_agent(
     state: &AppState,
     user_id: &str,
+    api_limits: Option<shared_types::ServiceResourceLimits>,
 ) -> Result<shared_types::ContainerBasicInfo, Response> {
-    let resource_limits = crate::service::resource_limits::resolve_resource_limits_from_config(
-        state,
-        &ServiceType::ComputerAgentRunner,
-        None,
-    )
-    .map_err(|error| {
-        tracing::error!(
-            user_id,
-            %error,
-            "[COMPUTER_FORWARD] computer-agent-runner 的 resource_limits 未配置, \
-             拒绝 wake（与 pod_handler 同口径 fail-fast）"
-        );
-        service_unavailable("agent container resource limits not configured")
-    })?;
+    let resource_limits = resolve_wake_resource_limits(state, user_id, api_limits)?;
     let options = ContainerCreateOptions {
         user_id: user_id.to_string(),
         // ComputerAgentRunner 的容器标识只取 user_id（container_identifier）；
@@ -1529,7 +1580,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let info = ensure_woken_agent(&harness.state, "wake-u1")
+        let info = ensure_woken_agent(&harness.state, "wake-u1", None)
             .await
             .expect("唤醒 + 登记应该成功");
         assert_eq!(info.container_id, "stub");
@@ -1556,7 +1607,7 @@ mod tests {
         );
 
         // 再次唤醒（容器已在跑）幂等：不新增第二条登记。
-        ensure_woken_agent(&harness.state, "wake-u1")
+        ensure_woken_agent(&harness.state, "wake-u1", None)
             .await
             .expect("再次唤醒应该成功");
         assert_eq!(
@@ -1589,7 +1640,7 @@ mod tests {
             .insert(legacy_id.clone(), Arc::new(legacy))
             .expect("预置旧键上的普通项目");
 
-        ensure_woken_agent(&harness.state, "wake-conflict")
+        ensure_woken_agent(&harness.state, "wake-conflict", None)
             .await
             .expect("旧同名项目不得让内部唤醒登记永久 503");
 
@@ -1633,7 +1684,7 @@ mod tests {
         );
 
         // 带类型标记的内部记录不受影响（含 clear_project_container_field 的读-改-写）。
-        ensure_woken_agent(&harness.state, "wake-squat")
+        ensure_woken_agent(&harness.state, "wake-squat", None)
             .await
             .expect("wake + typed registration");
         let registered = harness
@@ -1665,7 +1716,7 @@ mod tests {
             .insert(internal_id.clone(), Arc::new(conflicting))
             .expect("预置占位记录");
 
-        let response = ensure_woken_agent(&harness.state, "wake-conflict-b")
+        let response = ensure_woken_agent(&harness.state, "wake-conflict-b", None)
             .await
             .expect_err("被非内部记录占用时必须拒绝");
         assert_eq!(
@@ -1698,7 +1749,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        ensure_woken_agent(&harness.state, "wake-gen-u")
+        ensure_woken_agent(&harness.state, "wake-gen-u", None)
             .await
             .expect("唤醒");
         let project_id = shared_types::internal_wake_project_id("wake-gen-u");
@@ -1770,7 +1821,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        ensure_woken_agent(&harness.state, "wake-touch-1")
+        ensure_woken_agent(&harness.state, "wake-touch-1", None)
             .await
             .expect("唤醒");
         let project_id = shared_types::internal_wake_project_id("wake-touch-1");
@@ -1807,7 +1858,7 @@ mod tests {
         );
 
         // 5xx 响应不刷新活跃时间（入口故障不能延长容器寿命）。
-        ensure_woken_agent(&harness.state, "wake-touch-2")
+        ensure_woken_agent(&harness.state, "wake-touch-2", None)
             .await
             .expect("唤醒");
         let other_id = shared_types::internal_wake_project_id("wake-touch-2");
@@ -1957,7 +2008,7 @@ mod tests {
                 ..Default::default()
             })
             .await;
-            let target = wake_and_verify_sandbox_agent(&harness.state, "sandbox-u1")
+            let target = wake_and_verify_sandbox_agent(&harness.state, "sandbox-u1", None)
                 .await
                 .expect("唤醒并复核目标 agent");
             assert_eq!(target.user_id, "sandbox-u1");
@@ -1987,7 +2038,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        wake_and_verify_sandbox_agent(&harness.state, "fresh-write-u")
+        wake_and_verify_sandbox_agent(&harness.state, "fresh-write-u", None)
             .await
             .expect("ensure 不应被请求自身写登记阻塞");
         let guard = admit_sandbox_write("fresh-write-u").expect("ensure 完成后取得写准入");
@@ -2142,8 +2193,201 @@ mod tests {
                 "Docker 形态只读 docker_config，不得回退到 kubernetes_config: {limits:?}"
             );
         }
-        ensure_woken_agent(&harness.state, "limits-u")
+        ensure_woken_agent(&harness.state, "limits-u", None)
             .await
             .expect("资源限额来源必须与当前运行时形态一致，唤醒不得被阻断");
+    }
+
+    fn header_request(uri: &str, headers: &[(&str, &str)]) -> Request {
+        let mut builder = Request::builder().method("GET").uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    /// header 规格进入 wake 的统一解析：字段优先、没带的回落配置，并经过 swap 规整。
+    #[tokio::test]
+    async fn wake_merges_header_resource_limits_with_config() {
+        let harness = harness_of(&Scenario {
+            migrated: true,
+            ..Default::default()
+        })
+        .await;
+        let baseline = crate::service::resource_limits::resolve_resource_limits_from_config(
+            &harness.state,
+            &ServiceType::ComputerAgentRunner,
+            None,
+        )
+        .expect("config limits")
+        .expect("fixture configures limits");
+
+        let header_limits = shared_types::ServiceResourceLimits {
+            memory: Some(8_589_934_592.0),
+            cpu: Some(4.0),
+            swap: Some(4_294_967_296.0),
+            storage_size: Some("50Gi".to_string()),
+            ephemeral_storage_limit: None,
+        };
+        let merged = resolve_wake_resource_limits(&harness.state, "header-u", Some(header_limits))
+            .expect("merged limits")
+            .expect("some limits");
+        assert_eq!(merged.memory, Some(8_589_934_592.0));
+        assert_eq!(merged.cpu, Some(4.0));
+        assert_eq!(merged.storage_size.as_deref(), Some("50Gi"));
+        assert_eq!(
+            merged.swap,
+            Some(17_179_869_184.0),
+            "swap < memory 应规整为 memory × 2"
+        );
+        assert_eq!(
+            merged.ephemeral_storage_limit,
+            baseline.ephemeral_storage_limit
+        );
+
+        let without_header = resolve_wake_resource_limits(&harness.state, "header-u", None)
+            .expect("config limits")
+            .expect("some limits");
+        assert_eq!(without_header.memory, baseline.memory);
+        assert_eq!(without_header.cpu, baseline.cpu);
+        assert_eq!(without_header.storage_size, baseline.storage_size);
+    }
+
+    #[tokio::test]
+    async fn valid_header_reaches_wake_on_both_file_entry_paths() {
+        for sandbox in [false, true] {
+            let harness = harness_of(&Scenario {
+                migrated: true,
+                ..Default::default()
+            })
+            .await;
+            let request = if sandbox {
+                header_request(
+                    "/api/sandbox-files/list",
+                    &[
+                        (shared_types::USER_ID_HEADER, "valid-header-u"),
+                        (shared_types::RESOURCE_MEMORY_HEADER, "6442450944"),
+                        (shared_types::RESOURCE_STORAGE_HEADER, "50Gi"),
+                    ],
+                )
+            } else {
+                header_request(
+                    "/api/computer/get-file-list",
+                    &[
+                        (shared_types::RESOURCE_MEMORY_HEADER, "6442450944"),
+                        (shared_types::RESOURCE_STORAGE_HEADER, "50Gi"),
+                    ],
+                )
+            };
+            let _outcome = tokio::time::timeout(Duration::from_secs(1), async {
+                if sandbox {
+                    handle_sandbox_files_request(harness.state.clone(), request).await
+                } else {
+                    forward_to_agent(&harness.state, "valid-header-u", request).await
+                }
+            })
+            .await;
+            assert!(
+                harness.probe.calls().iter().any(|call| call == "ensure"),
+                "sandbox={sandbox}: valid header must reach wake, calls={:?}",
+                harness.probe.calls()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn parse_and_validate_resource_limit_headers_accepts_valid_and_rejects_out_of_range() {
+        let valid = header_request(
+            "/api/computer/get-file-list",
+            &[
+                ("X-Resource-Memory", "6442450944"),
+                ("x-resource-cpu", "4.5"),
+                ("x-resource-storage", " 100Gi "),
+            ],
+        );
+        let limits = parse_and_validate_resource_limit_headers(valid.headers())
+            .expect("valid headers")
+            .expect("some limits");
+        assert_eq!(limits.memory, Some(6_442_450_944.0));
+        assert_eq!(limits.cpu, Some(4.5));
+        assert_eq!(limits.storage_size.as_deref(), Some("100Gi"));
+
+        for (header, value, expected) in [
+            (
+                shared_types::RESOURCE_MEMORY_HEADER,
+                "abc",
+                "must be a finite",
+            ),
+            (
+                shared_types::RESOURCE_MEMORY_HEADER,
+                "100000000",
+                "at least 512MB",
+            ),
+            (
+                shared_types::RESOURCE_CPU_HEADER,
+                "129",
+                "cannot exceed 128",
+            ),
+            (shared_types::RESOURCE_CPU_HEADER, "0", "greater than 0"),
+            (shared_types::RESOURCE_SWAP_HEADER, "100", "at least 512MB"),
+            (
+                shared_types::RESOURCE_STORAGE_HEADER,
+                "50Mi",
+                "at least 1Gi",
+            ),
+        ] {
+            let request = header_request("/api/computer/get-file-list", &[(header, value)]);
+            let response = parse_and_validate_resource_limit_headers(request.headers())
+                .expect_err("invalid header must be rejected");
+            assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains(expected), "{header}={value}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn forward_to_agent_rejects_invalid_header_before_wake() {
+        let harness = harness_of(&Scenario {
+            migrated: true,
+            ..Default::default()
+        })
+        .await;
+        let request = header_request(
+            "/api/computer/get-file-list",
+            &[(shared_types::RESOURCE_MEMORY_HEADER, "bad")],
+        );
+        let response = forward_to_agent(&harness.state, "bad-header-u", request).await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            harness.probe.calls().is_empty(),
+            "{:?}",
+            harness.probe.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_files_rejects_invalid_header_before_wake() {
+        let harness = harness_of(&Scenario {
+            migrated: true,
+            ..Default::default()
+        })
+        .await;
+        let request = header_request(
+            "/api/sandbox-files/list",
+            &[
+                (shared_types::USER_ID_HEADER, "bad-sandbox-header-u"),
+                (shared_types::RESOURCE_CPU_HEADER, "-1"),
+            ],
+        );
+        let response = handle_sandbox_files_request(harness.state.clone(), request).await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            harness.probe.calls().is_empty(),
+            "{:?}",
+            harness.probe.calls()
+        );
     }
 }
