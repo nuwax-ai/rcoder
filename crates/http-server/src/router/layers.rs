@@ -20,6 +20,19 @@ async fn locale_context_middleware(mut req: Request<axum::body::Body>, next: Nex
     shared_types::scope_request_locale(locale, async move { next.run(req).await }).await
 }
 
+/// 统一解析 `x-resource-*` 容器规格 header 并写入 request extensions：
+/// handler / 转发层直接读取解析结果，不再各自重复解析；格式或范围错误保留到
+/// 各入口按自身响应契约返回（避免无关接口因未知 header 改变行为）。
+async fn resource_limit_headers_middleware(
+    mut req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let parsed =
+        rcoder_engine::service::resource_limits::ResourceLimitHeaders::parse(req.headers());
+    req.extensions_mut().insert(parsed);
+    next.run(req).await
+}
+
 /// 业务面全局中间件链：body 限制 → Trace（traceparent 贯通）→
 /// API Key 鉴权（支持热更新）→ locale 注入。
 /// HTTP 指标在所有路由合并后统一挂载。
@@ -49,6 +62,7 @@ pub(super) fn apply_global_middleware(
             )
         }))
         .layer(axum::middleware::from_fn(locale_context_middleware))
+        .layer(axum::middleware::from_fn(resource_limit_headers_middleware))
 }
 
 /// Axum 安全响应头（包括 internal / file-server，不作用于独立 Pingora 入口）。
@@ -72,4 +86,75 @@ pub(super) fn apply_security_headers(router: Router) -> Router {
             axum::http::header::HeaderName::from_static("x-xss-protection"),
             axum::http::HeaderValue::from_static("0"),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request as AxumRequest, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    async fn echo_headers(
+        resource_limits: rcoder_engine::service::resource_limits::ResourceLimitHeaders,
+    ) -> Response {
+        match resource_limits.merged_with(None) {
+            Ok(Some(limits)) => format!("memory={:?}", limits.memory).into_response(),
+            Ok(None) => "none".into_response(),
+            Err(error) => (StatusCode::BAD_REQUEST, error).into_response(),
+        }
+    }
+
+    #[tokio::test]
+    async fn middleware_parses_headers_once_into_extensions() {
+        let app = Router::new()
+            .route("/echo", get(echo_headers))
+            .route("/plain", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(resource_limit_headers_middleware));
+
+        let response = app
+            .clone()
+            .oneshot(
+                AxumRequest::builder()
+                    .uri("/echo")
+                    .header("x-resource-memory", "6442450944")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(String::from_utf8_lossy(&body), "memory=Some(6442450944.0)");
+
+        let invalid = app
+            .clone()
+            .oneshot(
+                AxumRequest::builder()
+                    .uri("/echo")
+                    .header("x-resource-memory", "bad")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        // 中间件只负责统一解析并写入 extensions；不消费该结果的接口不受影响。
+        let unrelated = app
+            .oneshot(
+                AxumRequest::builder()
+                    .uri("/plain")
+                    .header("x-resource-memory", "bad")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(unrelated.status(), StatusCode::OK);
+    }
 }

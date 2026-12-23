@@ -156,15 +156,18 @@ fn sandbox_files_missing_user() -> Response {
 /// 400，不进入快路径/唤醒，避免静默回落配置建成错误规格的容器。
 #[allow(clippy::result_large_err)]
 fn parse_and_validate_resource_limit_headers(
-    headers: &HeaderMap,
+    req: &Request,
 ) -> Result<Option<shared_types::ServiceResourceLimits>, Response> {
-    let limits = shared_types::parse_resource_limit_headers(headers)
-        .map_err(|message| invalid_resource_limit_headers(&message))?;
-    if let Some(ref limits) = limits {
-        crate::service::resource_limits::validate_resource_limits(limits)
-            .map_err(|message| invalid_resource_limit_headers(&message))?;
-    }
-    Ok(limits)
+    let parsed = req
+        .extensions()
+        .get::<crate::service::resource_limits::ResourceLimitHeaders>()
+        .cloned()
+        .unwrap_or_else(|| {
+            crate::service::resource_limits::ResourceLimitHeaders::parse(req.headers())
+        });
+    parsed
+        .merged_with(None)
+        .map_err(|message| invalid_resource_limit_headers(&message))
 }
 
 fn invalid_resource_limit_headers(message: &str) -> Response {
@@ -476,7 +479,7 @@ async fn handle_sandbox_files_request(state: Arc<AppState>, req: Request) -> Res
                     .into_response();
             }
         };
-    let api_limits = match parse_and_validate_resource_limit_headers(req.headers()) {
+    let api_limits = match parse_and_validate_resource_limit_headers(&req) {
         Ok(limits) => limits,
         Err(response) => return response,
     };
@@ -738,7 +741,7 @@ fn finish_with_guard(
 
 /// wake（幂等 ensure agent 容器, ≤WAKE_BUDGET）+ 全流式转发到其文件入口 :60000。
 async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Response {
-    let api_limits = match parse_and_validate_resource_limit_headers(req.headers()) {
+    let api_limits = match parse_and_validate_resource_limit_headers(&req) {
         Ok(limits) => limits,
         Err(response) => return response,
     };
@@ -2305,7 +2308,7 @@ mod tests {
                 ("x-resource-storage", " 100Gi "),
             ],
         );
-        let limits = parse_and_validate_resource_limit_headers(valid.headers())
+        let limits = parse_and_validate_resource_limit_headers(&valid)
             .expect("valid headers")
             .expect("some limits");
         assert_eq!(limits.memory, Some(6_442_450_944.0));
@@ -2337,7 +2340,7 @@ mod tests {
             ),
         ] {
             let request = header_request("/api/computer/get-file-list", &[(header, value)]);
-            let response = parse_and_validate_resource_limit_headers(request.headers())
+            let response = parse_and_validate_resource_limit_headers(&request)
                 .expect_err("invalid header must be rejected");
             assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)

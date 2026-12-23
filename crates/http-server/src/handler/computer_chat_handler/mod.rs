@@ -64,6 +64,12 @@ use super::utils::{
         description = "Computer Agent 聊天请求，包含 user_id 和 prompt",
         content_type = "application/json"
     ),
+    params(
+        ("x-resource-memory" = Option<String>, Header, description = "可选：容器内存上限（字节）；请求体 agent_config.resource_limits 字段优先"),
+        ("x-resource-cpu" = Option<String>, Header, description = "可选：CPU 核心数；请求体 agent_config.resource_limits 字段优先"),
+        ("x-resource-storage" = Option<String>, Header, description = "可选：PVC 容量（如 100Gi）；请求体 agent_config.resource_limits 字段优先"),
+        ("x-resource-swap" = Option<String>, Header, description = "可选：Swap 上限（字节）；请求体 agent_config.resource_limits 字段优先")
+    ),
     responses(
         (
             status = 200,
@@ -115,9 +121,17 @@ use super::utils::{
 pub async fn handle_computer_chat(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    resource_limits: crate::service::resource_limits::ResourceLimitHeaders,
     I18nJsonOrQuery(request): I18nJsonOrQuery<ComputerChatRequest>,
 ) -> Result<HttpResult<ChatResponse>, AppError> {
-    handle_computer_chat_internal(State(state), headers, I18nJsonOrQuery(request), false).await
+    handle_computer_chat_internal(
+        State(state),
+        headers,
+        resource_limits,
+        I18nJsonOrQuery(request),
+        false,
+    )
+    .await
 }
 
 /// Computer Chat 内部处理函数
@@ -126,6 +140,7 @@ pub async fn handle_computer_chat(
 pub(crate) async fn handle_computer_chat_internal(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    resource_limits: crate::service::resource_limits::ResourceLimitHeaders,
     I18nJsonOrQuery(request): I18nJsonOrQuery<ComputerChatRequest>,
     is_devcomputer: bool,
 ) -> Result<HttpResult<ChatResponse>, AppError> {
@@ -133,7 +148,7 @@ pub(crate) async fn handle_computer_chat_internal(
     // its workload guard before the task/session registration has settled.
     let flight = crate::handler::utils::owned_operation_flight(&state)?;
     let outcome = crate::handler::utils::spawn_owned_operation(flight, async move {
-        run_computer_chat_flow(state, headers, request, is_devcomputer).await
+        run_computer_chat_flow(state, headers, resource_limits, request, is_devcomputer).await
     })
     .await
     .map_err(|error| AppError::internal_server_error(&format!("Chat task failed: {error}")))?;
@@ -148,6 +163,7 @@ pub(crate) async fn handle_computer_chat_internal(
 async fn run_computer_chat_flow(
     state: Arc<AppState>,
     headers: HeaderMap,
+    resource_limits: crate::service::resource_limits::ResourceLimitHeaders,
     mut request: ComputerChatRequest,
     is_devcomputer: bool,
 ) -> Result<HttpResult<ChatResponse>, ChatFlowExit> {
@@ -229,8 +245,15 @@ async fn run_computer_chat_flow(
         })?;
 
     // 4~5. 容器就绪/唤醒（并发等待、按需创建、空 IP 修复、映射写入、活动时间更新）
-    let registered =
-        container::ensure_container_ready(&state, &request, &user_id, &project_id, locale).await?;
+    let registered = container::ensure_container_ready(
+        &state,
+        &resource_limits,
+        &request,
+        &user_id,
+        &project_id,
+        locale,
+    )
+    .await?;
     crate::handler::utils::refresh_workload_fence(&state, &admission, identifier, &service_type)
         .await?;
     // Project clones normally share ContainerEntry. Detach the exact physical

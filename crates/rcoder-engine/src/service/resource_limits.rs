@@ -169,9 +169,135 @@ pub fn validate_resource_limits(limits: &ServiceResourceLimits) -> Result<(), St
     Ok(())
 }
 
+/// 已统一解析并校验的请求级资源规格 header（中间件写入 request extensions，
+/// handler / 转发层直接复用，避免各入口重复解析）。
+#[derive(Debug, Clone)]
+pub struct ResourceLimitHeaders(Result<Option<ServiceResourceLimits>, String>);
+
+impl ResourceLimitHeaders {
+    /// 解析并校验当前请求的 `x-resource-*` header；无 header 时得到 `Ok(None)`。
+    pub fn parse(headers: &axum::http::HeaderMap) -> Self {
+        let parsed = shared_types::parse_resource_limit_headers(headers).and_then(|limits| {
+            if let Some(ref limits) = limits {
+                validate_resource_limits(limits)?;
+            }
+            Ok(limits)
+        });
+        Self(parsed)
+    }
+
+    /// 与接口显式传入的 `request_limits` 按字段合并：请求显式字段 > header 字段。
+    /// 返回值再由调用方交给 [`resolve_resource_limits_from_config`] 回落配置。
+    pub fn merged_with(
+        &self,
+        request_limits: Option<ServiceResourceLimits>,
+    ) -> Result<Option<ServiceResourceLimits>, String> {
+        let header_limits = self.0.clone()?;
+        Ok(match (header_limits, request_limits) {
+            (Some(header_limits), Some(request_limits)) => {
+                Some(header_limits.merge_with(&request_limits))
+            }
+            (Some(header_limits), None) => Some(header_limits),
+            (None, request_limits) => request_limits,
+        })
+    }
+}
+
+impl<S> axum::extract::FromRequestParts<S> for ResourceLimitHeaders
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(parts
+            .extensions
+            .get::<Self>()
+            .cloned()
+            .unwrap_or_else(|| Self::parse(&parts.headers)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod header_merge_tests {
+        use super::*;
+        use axum::http::{HeaderMap, HeaderValue};
+
+        fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+            let mut map = HeaderMap::new();
+            for (name, value) in pairs {
+                map.insert(
+                    axum::http::HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                    HeaderValue::from_str(value).expect("header value"),
+                );
+            }
+            map
+        }
+
+        #[test]
+        fn explicit_request_fields_override_header_fields() {
+            let request = ServiceResourceLimits {
+                memory: Some(8_589_934_592.0),
+                cpu: Some(8.0),
+                ..Default::default()
+            };
+            let merged = ResourceLimitHeaders::parse(&headers(&[
+                ("x-resource-memory", "6442450944"),
+                ("x-resource-cpu", "4"),
+                ("x-resource-swap", "17179869184"),
+                ("x-resource-storage", "50Gi"),
+            ]))
+            .merged_with(Some(request))
+            .expect("valid headers")
+            .expect("some limits");
+            assert_eq!(merged.memory, Some(8_589_934_592.0), "request memory wins");
+            assert_eq!(merged.cpu, Some(8.0), "request cpu wins");
+            assert_eq!(merged.swap, Some(17_179_869_184.0), "header fills missing");
+            assert_eq!(merged.storage_size.as_deref(), Some("50Gi"));
+            assert_eq!(merged.ephemeral_storage_limit, None);
+        }
+
+        #[test]
+        fn no_request_limits_uses_headers_and_absent_headers_stay_none() {
+            let from_headers =
+                ResourceLimitHeaders::parse(&headers(&[("x-resource-memory", "6442450944")]))
+                    .merged_with(None)
+                    .expect("valid")
+                    .expect("some");
+            assert_eq!(from_headers.memory, Some(6_442_450_944.0));
+
+            assert!(
+                ResourceLimitHeaders::parse(&HeaderMap::new())
+                    .merged_with(None)
+                    .expect("empty")
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn invalid_header_fails_fast_even_when_request_field_would_override_it() {
+            let request = ServiceResourceLimits {
+                memory: Some(8_589_934_592.0),
+                ..Default::default()
+            };
+            let error =
+                ResourceLimitHeaders::parse(&headers(&[("x-resource-memory", "not-a-number")]))
+                    .merged_with(Some(request))
+                    .expect_err("malformed header must be rejected");
+            assert!(error.contains("must be a finite"), "{error}");
+
+            let error = ResourceLimitHeaders::parse(&headers(&[("x-resource-cpu", "200")]))
+                .merged_with(None)
+                .expect_err("out of range header must be rejected");
+            assert!(error.contains("cannot exceed 128"), "{error}");
+        }
+    }
 
     #[test]
     fn validate_accepts_in_bounds_limits_and_none() {

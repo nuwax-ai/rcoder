@@ -9,6 +9,12 @@ use super::*;
     post,
     path = "/computer/pod/restart",
     request_body(content = RestartPodRequest, description = "重启容器请求"),
+    params(
+        ("x-resource-memory" = Option<String>, Header, description = "可选：容器内存上限（字节）；请求体 resource_limits 字段优先"),
+        ("x-resource-cpu" = Option<String>, Header, description = "可选：CPU 核心数；请求体 resource_limits 字段优先"),
+        ("x-resource-storage" = Option<String>, Header, description = "可选：PVC 容量（如 100Gi）；请求体 resource_limits 字段优先"),
+        ("x-resource-swap" = Option<String>, Header, description = "可选：Swap 上限（字节）；请求体 resource_limits 字段优先")
+    ),
     responses(
         (status = 202, description = "UserApp compute intent accepted; poll status_url. No internal request queue.", body = HttpResult<crate::userapp_builder::compute_control::ComputeOperationView>),
         (status = 200, description = "成功重启容器", body = HttpResult<RestartPodResponse>),
@@ -25,7 +31,8 @@ use super::*;
 #[instrument(skip(state), fields(user_id = %request.user_id, project_id = %request.project_id))]
 pub async fn pod_restart(
     State(state): State<Arc<AppState>>,
-    I18nJsonOrQuery(request): I18nJsonOrQuery<RestartPodRequest>,
+    resource_limits: crate::service::resource_limits::ResourceLimitHeaders,
+    I18nJsonOrQuery(mut request): I18nJsonOrQuery<RestartPodRequest>,
 ) -> Result<axum::response::Response, AppError> {
     use axum::response::IntoResponse;
     let target = parse_app_target(
@@ -37,6 +44,20 @@ pub async fn pod_restart(
         Ok(AppTarget::Dev(id)) => (id, shared_types::UserAppOperationScope::Dev),
         Ok(AppTarget::Prod(id)) => (id, shared_types::UserAppOperationScope::Prod),
         Ok(AppTarget::NotApp) => {
+            let locale = shared_types::current_request_locale();
+            request.resource_limits =
+                match resource_limits.merged_with(request.resource_limits.clone()) {
+                    Ok(limits) => limits,
+                    Err(e) => {
+                        error!("[POD_RESTART] resource limits header invalid: {}", e);
+                        return Ok(HttpResult::<RestartPodResponse>::error_with_message(
+                            shared_types::error_codes::ERR_INVALID_RESOURCE_LIMITS,
+                            locale,
+                            &e,
+                        )
+                        .into_response());
+                    }
+                };
             return legacy_pod_restart(State(state), I18nJsonOrQuery(request))
                 .await
                 .map(IntoResponse::into_response);

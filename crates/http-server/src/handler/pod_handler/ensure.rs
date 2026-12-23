@@ -11,6 +11,12 @@ use axum::response::IntoResponse;
     post,
     path = "/computer/pod/ensure",
     request_body(content = EnsurePodRequest, description = "启动容器请求"),
+    params(
+        ("x-resource-memory" = Option<String>, Header, description = "可选：容器内存上限（字节）；请求体 resource_limits 字段优先"),
+        ("x-resource-cpu" = Option<String>, Header, description = "可选：CPU 核心数；请求体 resource_limits 字段优先"),
+        ("x-resource-storage" = Option<String>, Header, description = "可选：PVC 容量（如 100Gi）；请求体 resource_limits 字段优先"),
+        ("x-resource-swap" = Option<String>, Header, description = "可选：Swap 上限（字节）；请求体 resource_limits 字段优先")
+    ),
     responses(
         (status = 200, description = "容器已存在或普通容器已同步创建；UserApp 只表示计算资源已请求运行，不代表业务 Ready", body = HttpResult<EnsurePodResponse>),
         (status = 202, description = "已有 UserApp 计算资源需要物理启动；返回持久操作 ID 和查询地址，不等待业务服务 Ready。受理后有界等待（≤15s）物理工作负载对象出现：creation_observed=true 表示创建已观察；false 表示仍在创建中（已受理，非失败），凭 operation_id 查询/重试", body = HttpResult<crate::userapp_builder::compute_control::ComputeOperationView>),
@@ -28,7 +34,8 @@ use axum::response::IntoResponse;
 #[instrument(skip(state), fields(user_id = %request.user_id, project_id = %request.project_id))]
 pub async fn pod_ensure(
     State(state): State<Arc<AppState>>,
-    I18nJsonOrQuery(request): I18nJsonOrQuery<EnsurePodRequest>,
+    resource_limits: crate::service::resource_limits::ResourceLimitHeaders,
+    I18nJsonOrQuery(mut request): I18nJsonOrQuery<EnsurePodRequest>,
 ) -> Result<axum::response::Response, AppError> {
     let locale = shared_types::current_request_locale();
 
@@ -50,6 +57,19 @@ pub async fn pod_ensure(
             return Ok(invalid_app_target_response::<EnsurePodResponse>(locale, &e).into_response());
         }
     }
+
+    request.resource_limits = match resource_limits.merged_with(request.resource_limits.clone()) {
+        Ok(limits) => limits,
+        Err(e) => {
+            error!("[POD_ENSURE] resource limits header invalid: {}", e);
+            return Ok(HttpResult::<EnsurePodResponse>::error_with_message(
+                shared_types::error_codes::ERR_INVALID_RESOURCE_LIMITS,
+                locale,
+                &e,
+            )
+            .into_response());
+        }
+    };
 
     ensure_ordinary_pod(&state, &request, locale)
         .await
