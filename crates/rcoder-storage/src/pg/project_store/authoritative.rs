@@ -4,8 +4,9 @@
 //! 背景（多副本事故）：peer 副本 cleaner/stop 删除容器（PG 行 + tombstone）
 //! 只清自己的内存镜像；本副本镜像残留旧 workload UID，曾把"本系统已退役的
 //! 自我换代"误判为外部替换，导致 `/computer/chat` 永久 500。durable 注册
-//! 入口采用惰性验证（[`GateAuthority`]）：常规路径零额外 DB 读，仅当镜像
-//! 判定 workload 替换或绑定游标缺少镜像时读取权威快照；本地游标在读取期间
+//! 入口采用惰性验证（[`GateAuthority`]）：本地已有容器游标且无换代迹象时
+//! 零额外 DB 读；仅当镜像判定 workload 替换或本地缺少该容器的注册游标（新增
+//! 容器首次注册、闲置退休清掉游标等）时读取权威快照；本地游标在读取期间
 //! 改变则在原 deadline 内重读。ProjectStore 同步 trait 入口
 //! （write-behind）无法 await，沿用镜像比对并由 [`super::sync`] 的容器
 //! 删除对账在同步周期内收敛。
@@ -432,7 +433,9 @@ impl PgStore {
                     // authoritative row exists. Rebuild the local cursor from the
                     // row identity so prepare_info decides same-physical update vs
                     // replacement through the existing gate; a missing row means a
-                    // brand-new container and needs nothing here.
+                    // brand-new container and needs nothing here. The container
+                    // mirror entry is rebuilt by the project insertion that
+                    // follows, so only the cursor is restored here.
                     let mut registrations = self
                         .container_registration
                         .lock()
@@ -441,16 +444,6 @@ impl PgStore {
                         return Err(anyhow::Error::new(AuthoritativeVerificationRequired {
                             name: read.name.clone(),
                         }));
-                    }
-                    let service_type = row
-                        .service_type
-                        .parse::<shared_types::ServiceType>()
-                        .map_err(anyhow::Error::msg)?;
-                    if self.inner.registered_container_by_key(&read.name).is_none() {
-                        self.inner.restore_unreferenced_container(
-                            super::load::container_row_to_basic(row),
-                            service_type,
-                        )?;
                     }
                     registrations.insert(read.name.clone(), row.persistence_identity());
                 }

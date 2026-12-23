@@ -391,9 +391,10 @@ async fn missing_local_cursor_does_not_adopt_a_different_physical_container() {
             info_for(&fresh, Some(f.replacement.clone())),
         )
         .await;
+    let error = outcome.expect_err("a different physical container must not be adopted");
     assert!(
-        !matches!(outcome, Ok(PersistenceWriteOutcome::Committed)),
-        "a different physical container must not be adopted: {outcome:?}"
+        format!("{error:#}").contains("same second as the current binding"),
+        "unexpected refusal: {error:#}"
     );
     let persisted = f
         .peer

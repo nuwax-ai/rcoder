@@ -217,9 +217,10 @@ impl crate::pg::PgStore {
     /// Adopt the authoritative container identity after a rejected registration
     /// when the DB row names the same physical container as `observed`.
     ///
-    /// Only a row with the same `container_id` + `workload_uid` of the same
-    /// container family is adopted; a missing row or a different workload
-    /// returns `false` so callers keep refusing instead of guessing.
+    /// Only a live row (not tombstoned) with the same `container_id` +
+    /// `workload_uid` of the same container family is adopted, and only while
+    /// the local cursor has not moved since the read; anything else returns
+    /// `false` so callers keep refusing instead of guessing.
     pub async fn refresh_container_registration_authoritative(
         &self,
         name: &str,
@@ -227,20 +228,50 @@ impl crate::pg::PgStore {
         service_type: &ServiceType,
     ) -> anyhow::Result<bool> {
         let deadline = tokio::time::Instant::now() + self.durable_commit_budget();
+        // Baseline cursor before the read: a concurrent accepted registration
+        // may advance it meanwhile, and this fallback must not roll it back.
+        let baseline = {
+            let _registration = self.registration.lock().unwrap_or_else(|p| p.into_inner());
+            self.container_registration
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(name)
+                .cloned()
+        };
         let key = name.to_owned();
         let row = tokio::time::timeout_at(
             deadline,
             super::database::read(&self.database, move |tx| {
-                Box::pin(async move { repo::fetch_container_registration(tx, &key).await })
+                Box::pin(async move {
+                    let Some(row) = repo::fetch_container_registration(tx, &key).await? else {
+                        return Ok(None);
+                    };
+                    let retired = match row.container_id.as_deref() {
+                        Some(uid) if !uid.is_empty() => {
+                            repo::container_generation_is_retired(
+                                tx,
+                                &key,
+                                &row.container_generation,
+                                uid,
+                            )
+                            .await?
+                        }
+                        _ => false,
+                    };
+                    Ok(Some((row, retired)))
+                })
             }),
         )
         .await
         .map_err(|_| {
             anyhow::anyhow!("Container registration refresh exceeded the durable deadline")
         })??;
-        let Some(row) = row else {
+        let Some((row, retired)) = row else {
             return Ok(false);
         };
+        if retired {
+            return Ok(false);
+        }
         let row_service_type = row
             .service_type
             .parse::<ServiceType>()
@@ -260,9 +291,10 @@ impl crate::pg::PgStore {
         if registrations.get(name) == Some(&target) {
             return Ok(true);
         }
-        if self.inner.registered_container_by_key(name).is_none() {
-            self.inner
-                .restore_unreferenced_container(container_row_to_basic(&row), row_service_type)?;
+        if registrations.get(name) != baseline.as_ref() {
+            // The cursor moved after the read (concurrent registration); leave
+            // the newer intent in place and let the caller retry or refuse.
+            return Ok(false);
         }
         registrations.insert(name.to_owned(), target);
         Ok(true)

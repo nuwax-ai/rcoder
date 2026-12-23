@@ -82,10 +82,11 @@ impl PgStore {
             }
             Ok(Err(error)) => return Err(error),
         }
-        // 门禁惰性权威验证：常规路径零额外 DB 读（挂起点与既有语义不变）；
-        // 仅当镜像判定同名 workload 被替换时，出锁读权威快照（DB 行 +
-        // tombstone）裁决一次——peer 已退役则先失效本地旧代次镜像、以全新
-        // 身份重试，保证事故路径（peer 删除 + 本副本镜像残留）首次注册即可
+        // 门禁惰性权威验证：本地已有容器游标且无换代迹象时零额外 DB 读；
+        // 镜像判定同名 workload 被替换、或本地缺少该容器的注册游标（新增容器
+        // 首次注册、闲置退休清掉游标等）时，出锁读权威快照（DB 行 + tombstone）
+        // 裁决一次——同物理沿用其代次；peer 已退役则先失效本地旧代次镜像、以
+        // 全新身份重试，保证事故路径（peer 删除 + 本副本镜像残留）首次注册即可
         // 落库。准入（prepare/op/镜像写入/op 登记）与权威读严格分段持锁。
         let mut authority = super::authoritative::GateAuthority::Deferred;
         let (pending, captured) = 'admission: {
