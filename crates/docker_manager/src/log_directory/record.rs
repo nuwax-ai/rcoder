@@ -13,10 +13,17 @@
 //! 新建的日志挂载"和"升级之前建的、没有这份记录"区分开。只有后者重启时才退回去看创建时写的
 //! 那两个环境变量，见 `runtime::docker_builder_restart::log_directory`。
 
+use std::collections::HashMap;
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 /// 容器 label：RCoder 为这个容器独占新建目录的日志挂载
 pub(crate) const LOG_MOUNTS_LABEL: &str = "rcoder.io/log-mounts";
+/// 创建容器时写进环境变量的日志挂载点
+pub(crate) const CONTAINER_LOGS_DIR_ENV: &str = "CONTAINER_LOGS_DIR";
+/// 创建容器时写进环境变量的日志目录名
+pub(crate) const CONTAINER_LOG_NAME_ENV: &str = "CONTAINER_LOG_NAME";
 
 /// 一条日志挂载：RCoder 为这个容器在 `source` 独占新建了目录，把它挂在容器的 `target`
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -36,6 +43,51 @@ pub(crate) fn encode_log_mounts(records: &[LogMountRecord]) -> String {
 /// 从 label 读回记录。读不出来（不是这个格式）是 `None`
 pub(crate) fn decode_log_mounts(label: &str) -> Option<Vec<LogMountRecord>> {
     serde_json::from_str(label).ok()
+}
+
+/// 容器创建时记下的日志挂载记录。升级之前建的容器没有这个 label，读不出来的也按没有处理。
+pub(crate) fn recorded_log_mounts(
+    labels: Option<&HashMap<String, String>>,
+) -> Option<Vec<LogMountRecord>> {
+    decode_log_mounts(labels?.get(LOG_MOUNTS_LABEL)?)
+}
+
+/// 这条挂载是不是 RCoder 为这个容器独占新建目录的日志挂载。重建容器时它会换一个新目录，
+/// 所以它不是数据：核对"重建后数据还在原来的地方"时跳过它，builder 重启也只给它换源。
+///
+/// 判据只有一个，两处共用：
+/// - 容器带着创建时写下的记录：挂载点和源都对得上才算。源和记录不一样，说明记录之外有人
+///   动过这条 bind，不算。
+/// - 没有记录（升级之前建的容器）：创建时写进环境变量的两个值要一起对上这一条 bind——
+///   `logs_dir_env` 就是这个挂载点，并且 `log_name_env` 就是这个源目录的名字。两个值说的是
+///   同一个日志目录，谁都不能单独作证。
+/// - 挂载点落在 builder 持久数据目录（`/home/user`）下的永远不是。
+///
+/// 目录名的格式、挂载点的拼写都不是证据：带数据的目录也可以叫 `<什么>-<时间戳>`。
+pub(crate) fn is_log_mount(
+    target: &str,
+    source: &str,
+    records: Option<&[LogMountRecord]>,
+    logs_dir_env: Option<&str>,
+    log_name_env: Option<&str>,
+) -> bool {
+    if shared_types::is_builder_persistent_data_mount(target) {
+        return false;
+    }
+    match records {
+        Some(records) => records
+            .iter()
+            .any(|mount| mount.target == target && mount.source == source),
+        None => {
+            logs_dir_env == Some(target)
+                && log_name_env.is_some_and(|name| {
+                    !name.is_empty()
+                        && Path::new(source)
+                            .file_name()
+                            .is_some_and(|file| file == name)
+                })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -76,5 +128,110 @@ mod tests {
         assert_eq!(decode_log_mounts(""), None);
         assert_eq!(decode_log_mounts("runner-a"), None);
         assert_eq!(decode_log_mounts("{\"target\":42}"), None);
+    }
+
+    #[test]
+    fn a_recorded_mount_needs_both_its_target_and_its_source() {
+        let records = [record(
+            "/app/container-logs",
+            "/srv/logs/container/runner-a-1",
+        )];
+        let recorded = Some(&records[..]);
+        assert!(is_log_mount(
+            "/app/container-logs",
+            "/srv/logs/container/runner-a-1",
+            recorded,
+            None,
+            None
+        ));
+        // 记录之外有人动过这条 bind：挂载点或源对不上都不算。
+        assert!(!is_log_mount(
+            "/app/container-logs",
+            "/srv/data/moved",
+            recorded,
+            Some("/app/container-logs"),
+            Some("moved")
+        ));
+        assert!(!is_log_mount(
+            "/app/other",
+            "/srv/logs/container/runner-a-1",
+            recorded,
+            Some("/app/other"),
+            Some("runner-a-1")
+        ));
+    }
+
+    #[test]
+    fn without_a_record_both_environment_values_must_agree() {
+        let (target, source) = ("/app/container-logs", "runner-a-1");
+        assert!(is_log_mount(
+            target,
+            source,
+            None,
+            Some("/app/container-logs"),
+            Some("runner-a-1")
+        ));
+        // 挂载点对得上但目录名对不上：别的父目录下的数据目录可以和日志目录同名，反过来也一样。
+        assert!(!is_log_mount(
+            target,
+            source,
+            None,
+            Some("/app/container-logs"),
+            Some("runner-a-2")
+        ));
+        assert!(!is_log_mount(
+            target,
+            source,
+            None,
+            Some("/app/logs"),
+            Some("runner-a-1")
+        ));
+        assert!(!is_log_mount(
+            target,
+            source,
+            None,
+            None,
+            Some("runner-a-1")
+        ));
+        assert!(!is_log_mount(
+            target,
+            source,
+            None,
+            Some("/app/container-logs"),
+            Some("")
+        ));
+    }
+
+    #[test]
+    fn builder_persistent_data_is_never_a_log_mount() {
+        let records = [record(
+            "/home/user/app/data",
+            "/srv/logs/container/runner-a-1",
+        )];
+        assert!(!is_log_mount(
+            "/home/user/app/data",
+            "/srv/logs/container/runner-a-1",
+            Some(&records[..]),
+            Some("/home/user/app/data"),
+            Some("runner-a-1")
+        ));
+        assert!(!is_log_mount(
+            "/home/user",
+            "/srv/logs/container/runner-a-1",
+            None,
+            Some("/home/user"),
+            Some("runner-a-1")
+        ));
+    }
+
+    #[test]
+    fn records_are_read_from_the_container_labels() {
+        let labels = HashMap::from([(LOG_MOUNTS_LABEL.to_string(), encode_log_mounts(&[]))]);
+        // 空记录也算带着：这个版本建的，一条日志挂载都没有。
+        assert_eq!(recorded_log_mounts(Some(&labels)), Some(Vec::new()));
+        assert_eq!(recorded_log_mounts(Some(&HashMap::new())), None);
+        assert_eq!(recorded_log_mounts(None), None);
+        let broken = HashMap::from([(LOG_MOUNTS_LABEL.to_string(), "not a record".to_string())]);
+        assert_eq!(recorded_log_mounts(Some(&broken)), None);
     }
 }

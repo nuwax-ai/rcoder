@@ -36,6 +36,36 @@ pub fn image_repository(reference: &str) -> &str {
     }
 }
 
+/// 现有镜像相对平台当前引用的归属分类。
+///
+/// 漂移台账（spec sandbox-image-version-drift R3）和镜像追平共用；判定口径与
+/// 启动对齐的归属守卫（[`image_repository`]）同一语义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriftClass {
+    /// 与平台当前引用一致。
+    Aligned,
+    /// 同仓库不同 tag：平台管理的旧版本。
+    DriftedPlatform,
+    /// 不同仓库：外部或显式钉住的镜像，启动对齐会保留。
+    Foreign,
+    /// 平台当前引用缺失，无法判定。
+    UnknownTarget,
+}
+
+pub fn classify_drift(image: &str, target: Option<&str>) -> DriftClass {
+    let Some(target) = target else {
+        return DriftClass::UnknownTarget;
+    };
+    if image == target {
+        return DriftClass::Aligned;
+    }
+    if image_repository(image) == image_repository(target) {
+        DriftClass::DriftedPlatform
+    } else {
+        DriftClass::Foreign
+    }
+}
+
 /// 这次请求在不在"computer 工作区磁盘"的范围内：标识符合法，并且是 computer 族。
 ///
 /// K8s 的申请空间和 Docker Compose 的宿主机文件系统统计共用这一个判断，两边不会一个认、

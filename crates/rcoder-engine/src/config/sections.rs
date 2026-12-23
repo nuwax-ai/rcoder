@@ -274,6 +274,26 @@ impl Default for UserAppImageDriftConfig {
     }
 }
 
+/// 沙箱镜像追平（`/computer/pod/restart-all`，spec sandbox-reconcile-20261223）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SandboxReconcileConfig {
+    /// 追平一个沙箱后等它就绪的时限（秒），默认 180。超过记为失败。
+    #[serde(default = "default_reconcile_readiness_timeout_seconds")]
+    pub readiness_timeout_seconds: u64,
+}
+
+fn default_reconcile_readiness_timeout_seconds() -> u64 {
+    180
+}
+
+impl Default for SandboxReconcileConfig {
+    fn default() -> Self {
+        Self {
+            readiness_timeout_seconds: default_reconcile_readiness_timeout_seconds(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserAppRecycleConfig {
     /// 是否启用定时闲置回收（默认 true；不关闭显式启动或流量唤醒）

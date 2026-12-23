@@ -18,6 +18,8 @@ mod log_domain;
 mod templates;
 mod workspace;
 
+pub(crate) use log_domain::is_per_creation_log_mount;
+
 #[cfg(test)]
 mod tests;
 

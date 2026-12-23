@@ -27,6 +27,7 @@ pub mod http_client;
 pub mod orphan_reconciliation;
 pub mod preview_assembly;
 pub mod proxy_init;
+pub mod sandbox_reconcile;
 pub mod service;
 pub mod shutdown;
 pub mod skill_sync_reconciler;

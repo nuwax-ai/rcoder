@@ -385,6 +385,38 @@ REQUIRED['host_agent_lifecycle_no_llm'] = {
     'host_owned_cleanup_reclaims_container',
 }
 
+# Sandboxes on old image tags are reconciled onto new ones by a recreated isolated rcoder.
+REQUIRED['sandbox_image_reconcile_contract'] = {
+    'Reconcile contract process completed',
+    'build receipt matches the frozen source',
+    'isolated rcoder image binary matches the receipt',
+    'old and new image tags resolve to the same image IDs',
+    'isolated rcoder healthy on the previous configuration',
+    'computer agent 0 created', 'computer agent 1 created', 'web agent created',
+    'userapp builder created', 'userapp production instance created',
+    'every sandbox runs on the previous image',
+    'marker files are visible inside every sandbox through its data mounts',
+    'dry run before the upgrade reports every sandbox current',
+    'isolated rcoder healthy on the new configuration',
+    'dry run after the upgrade reports every sandbox stale and idle',
+    'the in-memory record of the previous rcoder process is gone',
+    'execution is accepted with an operation id',
+    'execution succeeds and reports every sandbox restarted',
+    'no sandbox is left with a second container',
+    'marker files survived every restart',
+    'dry run after the reconcile reports every sandbox current',
+    'every agent answers its task-state query after the restart',
+    'userapp sandboxes are running with no operation in flight after their restarts',
+    'limit restarts one named sandbox and leaves the other pending',
+    'a later run reconciles the sandbox the limit left pending and nothing already current',
+    'every sandbox is back on the configured image',
+    'owned cleanup',
+} | {
+    label + ' is a new container on the new image over the same data mounts'
+    for label in ('computer agent 0', 'computer agent 1', 'web agent', 'userapp builder',
+                  'userapp production instance')
+}
+
 
 REQUIRED['host_agent_direct_lifecycle_no_llm'] = {
     'host_direct_pod_ensure_created',

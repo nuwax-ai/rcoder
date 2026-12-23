@@ -756,6 +756,28 @@ impl AgentContainerRuntime for KubernetesRuntime {
         self.verify_preserved_limits_inner(workload, resolved)
     }
 
+    async fn get_agent_workload(
+        &self,
+        name: &str,
+    ) -> ContainerRuntimeResult<Option<container_runtime_api::ManagedWorkload>> {
+        self.get_agent_workload_inner(name).await
+    }
+
+    async fn persistent_volume_claim_identity(
+        &self,
+        claim: &str,
+    ) -> ContainerRuntimeResult<Option<container_runtime_api::VolumeIdentity>> {
+        self.persistent_volume_claim_identity_inner(claim).await
+    }
+
+    async fn agent_env_drift(
+        &self,
+        workload: &container_runtime_api::ManagedWorkload,
+        params: &ContainerCreateParams,
+    ) -> ContainerRuntimeResult<Option<container_runtime_api::EnvDrift>> {
+        self.agent_env_drift_inner(workload, params)
+    }
+
     async fn is_container_running(&self, project_id: &str) -> ContainerRuntimeResult<bool> {
         Ok(self
             .find_container(project_id, &ServiceType::WebAgentRunner)

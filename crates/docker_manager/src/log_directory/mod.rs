@@ -56,7 +56,10 @@ pub use pending::{DirectoryBeingReclaimed, PendingBinds};
 pub(crate) use pending::{
     mark_reclaim, reclaim_marks, reclaim_released, registry_view, unresolved_sources,
 };
-pub(crate) use record::{LOG_MOUNTS_LABEL, LogMountRecord, decode_log_mounts, encode_log_mounts};
+pub(crate) use record::{
+    CONTAINER_LOG_NAME_ENV, CONTAINER_LOGS_DIR_ENV, LOG_MOUNTS_LABEL, LogMountRecord,
+    decode_log_mounts, encode_log_mounts, is_log_mount, recorded_log_mounts,
+};
 
 /// 仅供其它 crate 的测试使用：登记一条正在准备挂载的宿主机路径，守卫 drop 时注销。需要启用
 /// `test-support` feature，生产构建里不存在。

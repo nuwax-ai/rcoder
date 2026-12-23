@@ -15,6 +15,9 @@
 // - project_store/  主服务域(ProjectStore 契约的 PG 后端实现全部)
 // - userapp/        Userapp 业务域(activity/metadata)
 mod project_store;
+mod reconcile;
+#[cfg(all(test, feature = "pg"))]
+mod reconcile_tests;
 mod session_lock;
 
 pub(crate) use session_lock::PgSessionLock;

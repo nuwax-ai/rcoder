@@ -37,6 +37,13 @@ pub(super) fn sets_log_env(mount_config: &ServiceMountConfig) -> bool {
     mount_config.container_path.contains("container-logs")
 }
 
+/// 这条挂载的宿主机路径带 `{log_dir_name}`：每个容器建出来都是一个新目录，重建之后不可能
+/// 还是原来那个。它是不是可回收日志域里的目录另说；对"重建后数据还在原来的地方"的核对
+/// 来说，它不是数据。
+pub fn is_per_creation_log_mount(mount_config: &ServiceMountConfig) -> bool {
+    mount_config.host_path.contains(LOG_DIR_NAME_VARIABLE)
+}
+
 /// 这条挂载指向可回收日志域里的一个目录：给本容器独占新建它，返回最终用上的日志目录名。
 ///
 /// 建不出来就报错。只读的挂载也报错：RCoder 不给它建目录，它绑到的只能是已有的目录。

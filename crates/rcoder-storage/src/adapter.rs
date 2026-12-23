@@ -102,6 +102,8 @@ pub struct ProjectAdapter {
     container_locks: Arc<LockMap<String, ()>>,
     pub(crate) userapp_agents: Arc<std::sync::Mutex<crate::userapp_agent::MemoryBindings>>,
     pub(crate) workload_admission: Arc<crate::workload_admission::memory::AdmissionMap>,
+    /// 沙箱镜像追平的操作记录。和项目数据一样只在本进程里。
+    pub(crate) reconcile: Arc<crate::memory_reconcile::MemoryReconcileStore>,
 }
 
 impl ProjectAdapter {
@@ -122,6 +124,7 @@ impl ProjectAdapter {
             container_locks: Arc::new(LockMap::new()),
             userapp_agents: Arc::new(std::sync::Mutex::new(Default::default())),
             workload_admission: Arc::new(Default::default()),
+            reconcile: Arc::new(crate::memory_reconcile::MemoryReconcileStore::new()),
         };
         info!("[STORAGE] ProjectAdapter initialized (DashMap, metadata-only retirement)");
         adapter

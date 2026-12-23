@@ -30,47 +30,10 @@ async fn fixture(service_type: ServiceType, replies: Vec<(u16, Value)>) -> Fixtu
 async fn fixture_with_hook(
     service_type: ServiceType,
     replies: Vec<(u16, Value)>,
-    mut after_reply: Option<Box<dyn FnMut(usize) + Send + 'static>>,
+    after_reply: Option<Box<dyn FnMut(usize) + Send + 'static>>,
 ) -> Fixture {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let recorded = requests.clone();
-    let server = tokio::spawn(async move {
-        for (index, (status, response)) in replies.into_iter().enumerate() {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(stream.read_u8().await.unwrap());
-            }
-            let request = String::from_utf8(request).unwrap();
-            let request = request.lines().next().unwrap().to_owned();
-            assert!(
-                request.starts_with("GET "),
-                "read-only discovery: {request}"
-            );
-            recorded.lock().unwrap().push(request);
-            let body = response.to_string();
-            stream.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
-            if let Some(hook) = after_reply.as_mut() {
-                hook(index);
-            }
-        }
-    });
-    let (actor, containers) = crate::container_state_actor::ContainerStateActor::new();
-    tokio::spawn(actor.run());
-    let manager = Arc::new(DockerManager {
-        docker: bollard::Docker::connect_with_http(
-            &format!("http://{address}"),
-            5,
-            bollard::API_DEFAULT_VERSION,
-        )
-        .unwrap(),
-        config: DockerManagerConfig::default(),
-        containers,
-        main_network_name: Arc::new(tokio::sync::RwLock::new("test".into())),
-        api_cache: Arc::new(crate::api_cache::DockerApiCache::new(600, 600, 100)),
-    });
+    let (address, requests, server) = daemon(replies, after_reply).await;
+    let manager = manager_at(address).await;
     let name =
         crate::utils::DockerUtils::generate_container_name(service_type.container_prefix(), APP)
             .unwrap();
@@ -111,6 +74,61 @@ async fn fixture_with_hook(
         requests,
         server,
     }
+}
+
+/// 只读的假 daemon：按顺序应答，记下每个请求行
+async fn daemon(
+    replies: Vec<(u16, Value)>,
+    mut after_reply: Option<Box<dyn FnMut(usize) + Send + 'static>>,
+) -> (
+    std::net::SocketAddr,
+    Arc<Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let server = tokio::spawn(async move {
+        for (index, (status, response)) in replies.into_iter().enumerate() {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap();
+            let request = request.lines().next().unwrap().to_owned();
+            assert!(
+                request.starts_with("GET "),
+                "read-only discovery: {request}"
+            );
+            recorded.lock().unwrap().push(request);
+            let body = response.to_string();
+            stream.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            if let Some(hook) = after_reply.as_mut() {
+                hook(index);
+            }
+        }
+    });
+    (address, requests, server)
+}
+
+/// 连到假 daemon 的管理器，内存注册表和缓存都是空的：rcoder 刚重启时的样子
+async fn manager_at(address: std::net::SocketAddr) -> Arc<DockerManager> {
+    let (actor, containers) = crate::container_state_actor::ContainerStateActor::new();
+    tokio::spawn(actor.run());
+    Arc::new(DockerManager {
+        docker: bollard::Docker::connect_with_http(
+            &format!("http://{address}"),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap(),
+        config: DockerManagerConfig::default(),
+        containers,
+        main_network_name: Arc::new(tokio::sync::RwLock::new("test".into())),
+        api_cache: Arc::new(crate::api_cache::DockerApiCache::new(600, 600, 100)),
+    })
 }
 
 fn context() -> shared_types::UserAppExecutionContext {
@@ -512,6 +530,76 @@ async fn other_agent_families_keep_the_existing_cached_find_path() {
         .unwrap();
     assert_eq!(observed.container_id, OLD_ID);
     assert_eq!(observed.container_ip, "192.0.2.10");
+    assert!(f.requests.lock().unwrap().is_empty());
+}
+
+/// rcoder 重启之后内存注册表是空的，web agent 容器还在。只查注册表的话，升级之后它对任务
+/// 状态查询、停止和取消都是"没有登记"。注册表里没有时按名字问 Docker。
+#[tokio::test]
+async fn web_agent_is_found_by_name_once_the_registry_no_longer_knows_it() {
+    let name = crate::utils::DockerUtils::generate_container_name(
+        ServiceType::WebAgentRunner.container_prefix(),
+        APP,
+    )
+    .unwrap();
+    let running = json!({
+        "Id": "web-physical-id",
+        "Name": format!("/{name}"),
+        "Created": "2026-01-01T00:00:00Z",
+        "State": {"Status": "running", "Running": true},
+        "NetworkSettings": {"Networks": {"test": {"IPAddress": "192.0.2.30"}}}
+    });
+    // 先按名字读一次，再按物理 ID 读网络信息
+    let (address, requests, server) =
+        daemon(vec![(200, running.clone()), (200, running)], None).await;
+    let manager = manager_at(address).await;
+    let runtime = DockerRuntime::new(manager.clone());
+    // deploy-host 形态下地址经发布端口注册表解析：容器建出来时登记的是直拨到它的 IP。
+    #[cfg(feature = "deploy-host")]
+    shared_types::published::register_direct(&name, "192.0.2.30".parse().unwrap());
+
+    let info = runtime
+        .get_container_info_by_identifier(APP, &ServiceType::WebAgentRunner)
+        .await
+        .unwrap()
+        .expect("the container outlived the registry");
+
+    assert_eq!(info.container_id, "web-physical-id");
+    assert_eq!(info.container_ip, "192.0.2.30");
+    assert_eq!(info.project_id, APP);
+    assert_eq!(info.internal_port, shared_types::HTTP_DEFAULT_PORT);
+    assert!(info.service_url.ends_with(":8086"), "{}", info.service_url);
+    let recorded = requests.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    assert!(recorded[0].contains(&format!("/containers/{name}/json")));
+    assert!(recorded.iter().all(|request| request.starts_with("GET ")));
+    assert!(
+        manager.containers.get(APP).await.is_none(),
+        "looking the container up does not register it"
+    );
+    drop(runtime);
+    drop(manager);
+    server.abort();
+}
+
+/// 注册表里还有它的时候照旧走注册表，不发请求。
+#[tokio::test]
+async fn web_agent_still_comes_from_the_registry_while_it_is_registered() {
+    let f = fixture(ServiceType::WebAgentRunner, vec![]).await;
+    #[cfg(feature = "deploy-host")]
+    shared_types::published::register_direct(
+        &f.manager.containers.get(APP).await.unwrap().container_name,
+        "192.0.2.10".parse().unwrap(),
+    );
+    let info = f
+        .runtime
+        .get_container_info_by_identifier(APP, &ServiceType::WebAgentRunner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.container_id, OLD_ID);
+    assert_eq!(info.container_ip, "192.0.2.10");
+    assert!(info.service_url.ends_with(":8086"), "{}", info.service_url);
     assert!(f.requests.lock().unwrap().is_empty());
 }
 

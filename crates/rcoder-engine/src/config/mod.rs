@@ -109,6 +109,9 @@ pub struct AppConfig {
     /// UserApp 镜像漂移治理（R3 只读台账 + R4 观察兜底）
     #[serde(default)]
     pub userapp_image_drift: UserAppImageDriftConfig,
+    /// 沙箱镜像追平（/computer/pod/restart-all）
+    #[serde(default)]
+    pub sandbox_reconcile: SandboxReconcileConfig,
     /// OpenSandbox 兼容门面。段缺失 = 不装配（无监听、无任务、无存储连接）。
     #[serde(default)]
     pub opensandbox_sandbox: OpensandboxSandboxConfig,
@@ -185,6 +188,7 @@ impl Default for AppConfig {
             cleanup_config: CleanupConfigSettings::default(),
             userapp_recycle: UserAppRecycleConfig::default(),
             userapp_image_drift: UserAppImageDriftConfig::default(),
+            sandbox_reconcile: SandboxReconcileConfig::default(),
             opensandbox_sandbox: OpensandboxSandboxConfig::default(),
             userapp_error_page: None,
             storage: StorageConfig::default(),
@@ -210,5 +214,6 @@ pub use loader::{
 pub use sections::{
     CleanupConfigSettings, ConfigSecret, DeployHostConfig, DockerConfig, OpensandboxApiKeySeed,
     OpensandboxCredentialKeySeed, OpensandboxSandboxConfig, OpensandboxTemplateSeed,
-    OrphanReconcileMode, ProxyConfig, UserAppImageDriftConfig, UserAppRecycleConfig,
+    OrphanReconcileMode, ProxyConfig, SandboxReconcileConfig, UserAppImageDriftConfig,
+    UserAppRecycleConfig,
 };

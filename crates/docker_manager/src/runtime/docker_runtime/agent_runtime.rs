@@ -114,6 +114,35 @@ impl AgentContainerRuntime for DockerRuntime {
             .await
     }
 
+    async fn list_agent_workloads(
+        &self,
+    ) -> ContainerRuntimeResult<Vec<container_runtime_api::ManagedWorkload>> {
+        self.list_agent_workloads_inner().await
+    }
+
+    fn verify_preserved_limits(
+        &self,
+        workload: &container_runtime_api::ManagedWorkload,
+        resolved: &shared_types::ServiceResourceLimits,
+    ) -> Result<(), String> {
+        crate::runtime::docker_workload_inventory::verify_preserved_limits(workload, resolved)
+    }
+
+    async fn get_agent_workload(
+        &self,
+        name: &str,
+    ) -> ContainerRuntimeResult<Option<container_runtime_api::ManagedWorkload>> {
+        self.get_agent_workload_inner(name).await
+    }
+
+    async fn agent_env_drift(
+        &self,
+        workload: &container_runtime_api::ManagedWorkload,
+        params: &ContainerCreateParams,
+    ) -> ContainerRuntimeResult<Option<container_runtime_api::EnvDrift>> {
+        self.agent_env_drift_inner(workload, params).await
+    }
+
     async fn start_builder_control_with_options(
         &self,
         target: &shared_types::BuilderControlTarget,
@@ -879,14 +908,39 @@ impl AgentContainerRuntime for DockerRuntime {
         service_type: &ServiceType,
     ) -> ContainerRuntimeResult<Option<ContainerBasicInfo>> {
         match service_type {
-            ServiceType::WebAgentRunner => self
-                .inner
-                .get_agent_info(identifier)
-                .await
-                .map_err(|e| ContainerRuntimeError::ConnectionError(e.to_string())),
-            // 使用 find_container 实时查询 Docker API 获取 IP，
-            // 避免 get_user_container_info → get_agent_info → get_container_info 只查缓存
-            // 导致服务重启后缓存丢失返回 None。
+            // 注册表里有就用它，连"容器已经没了就清掉登记"的语义一起保留。rcoder 重启之后
+            // 注册表是空的，而容器还在：按名字问 Docker，和下面 computer、builder 两类一样。
+            // 只查注册表的话，升级之后 web agent 对任务状态查询、停止和取消都是"不存在"。
+            ServiceType::WebAgentRunner => {
+                match self
+                    .inner
+                    .get_agent_info(identifier)
+                    .await
+                    .map_err(|e| ContainerRuntimeError::ConnectionError(e.to_string()))?
+                {
+                    Some(info) => Ok(Some(info)),
+                    None => {
+                        let Some(pod) = self.find_container(identifier, service_type).await? else {
+                            return Ok(None);
+                        };
+                        let service_url =
+                            web_agent_server_url(&pod.container_name, &pod.container_ip)?;
+                        Ok(Some(ContainerBasicInfo {
+                            container_id: pod.container_id,
+                            service_url,
+                            container_name: pod.container_name,
+                            container_ip: pod.container_ip,
+                            // web agent 的 HTTP 接口在 8086；gRPC 地址由调用方按默认端口推导。
+                            internal_port: shared_types::HTTP_DEFAULT_PORT,
+                            external_port: 0,
+                            project_id: identifier.to_string(),
+                            status: String::from(pod.status),
+                            created_at: pod.created_at,
+                            workload_uid: None,
+                        }))
+                    }
+                }
+            }
             // UserappBuilder 复用 agent-runner 镜像(有 gRPC),同样走实时查询。
             // ComputerNormalProject（常规项目）与 Computer 共享容器，同走实时查询。
             ServiceType::ComputerAgentRunner
@@ -1206,6 +1260,29 @@ impl AgentContainerRuntime for DockerRuntime {
         })?;
         Ok(())
     }
+}
+
+/// web agent 的 HTTP 地址，和 `get_agent_info` 同一个口径：deploy-host 形态下宿主机路由不到
+/// 容器网段，地址一律经发布端口注册表解析，没登记就明确报"地址未就绪"，不猜本机端口；
+/// 其余形态用容器 IP。
+#[cfg_attr(not(feature = "deploy-host"), allow(unused_variables))]
+fn web_agent_server_url(
+    container_name: &str,
+    container_ip: &str,
+) -> ContainerRuntimeResult<String> {
+    #[cfg(feature = "deploy-host")]
+    if shared_types::is_deploy_host() {
+        return shared_types::published::resolve_published_addr(
+            container_name,
+            shared_types::HTTP_DEFAULT_PORT,
+        )
+        .map(|address| format!("http://{address}"))
+        .map_err(|error| ContainerRuntimeError::ConnectionError(error.to_string()));
+    }
+    Ok(format!(
+        "http://{container_ip}:{}",
+        shared_types::HTTP_DEFAULT_PORT
+    ))
 }
 
 fn docker_diagnostic_evidence(

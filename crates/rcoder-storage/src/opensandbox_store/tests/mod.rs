@@ -630,7 +630,7 @@ async fn the_main_service_opens_a_database_that_still_records_the_retired_sandbo
 
     assert_eq!(
         ledger_rows(&dsn, &schema).await,
-        ["project:1", "project:2", "sandbox:1"]
+        ["project:1", "project:2", "project:3", "sandbox:1"]
     );
     drop_schema(&dsn, schema).await;
 }

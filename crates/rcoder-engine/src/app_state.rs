@@ -64,6 +64,8 @@ pub struct AppState {
     ///   使 /web/ttyd、/computer/ttyd 等路由能解析容器 IP
     ///   （DashMap 的 clone 是深拷贝，必须共享同一 Arc 实例才能保证数据一致）
     pub projects: Arc<ProjectStoreBackend>,
+    /// 沙箱镜像追平的操作记录。PG 后端才有；`None` 时接口返回不支持。
+    pub reconcile_store: Option<Arc<dyn shared_types::ReconcileOperationStore>>,
     /// Pingora 代理服务引用（用于读取真实指标）
     pub pingora_service: Option<Arc<rcoder_proxy::PingoraProxyService>>,
     /// UserApp 错误页存储/加载服务（配置了 `userapp_error_page` 段才装配；
@@ -197,8 +199,10 @@ impl AppState {
         ))?;
 
         let app_service: Arc<dyn app_manager::AppServiceTrait> = app_service_arc.clone();
+        let reconcile_store = projects.reconcile_store();
 
         let state = Arc::new(Self {
+            reconcile_store,
             userapp_store,
             userapp_store_control,
             userapp_op_flight: app_service_arc.operation_flight(),

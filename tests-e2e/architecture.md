@@ -1,6 +1,6 @@
 # 测试逻辑与验收流程
 
-本文描述实现，不代表任何一轮全部测试已通过。数量基于`2578a86c`，以后以[suite_cases.json](tools/suite_cases.json)与`make test-e2e-list`为准。
+本文描述实现，不代表任何一轮全部测试已通过。数量是2026-12-23按登记文件核对的快照，以后以[suite_cases.json](tools/suite_cases.json)与`make test-e2e-list`为准。
 
 ## 1. 测试层级
 
@@ -43,8 +43,8 @@ HEAD是历史锚点，`worktree_sha256`是本轮实际输入。冻结快照支�
 
 | Make入口 | 默认范围 | 注意 |
 |---|---|---|
-| test-e2e | userapp：12 suites / 55 cases | 基础/dev/build-rules/faults/deploy/lifecycle、存储/并发/崩溃；含8个真实agent/chat，非纯无LLM |
-| test-e2e-compose | compose：7 suites / 68 cases | chat/SSE/session/webchat/preview及部分UserApp；缺faults/deploy/storage/crash |
+| test-e2e | userapp：13 suites / 64 cases | 基础/dev/build-rules/faults/deploy/lifecycle、存储/并发/崩溃、沙箱镜像追平；含8个真实agent/chat，非纯无LLM |
+| test-e2e-compose | compose：8 suites / 75 cases | chat/SSE/session/webchat/preview及部分UserApp；缺faults/deploy/storage/crash |
 | test-e2e-compose-deploy | deploy：2 cases | 七服务部署及dev/prod隔离，也在userapp组 |
 | test-e2e-host / host-direct | Published：2；Direct：1 | 宿主机Docker可达方式 |
 | test-e2e-host-k8s | 2 cases | 宿主机K8s控制与计算 |
@@ -55,7 +55,7 @@ HEAD是历史锚点，`worktree_sha256`是本轮实际输入。冻结快照支�
 | test-e2e-app-cli-cephfs-lock | 跨节点CephFS，9必测项 | opt-in；保namespace/PVC；all另含RBD/同Pod重启，共29项 |
 | userapp_project_repair.py | 原始导入/嵌套工程适配 | 真实agent/LLM；preflight不是修复成功 |
 
-分组有重叠，不相加为唯一样本数。全部静态登记20 suites / 92 cases，不是已运行数量。真实K8s构建部署优先使用[远端配置](../tools/remote_k8s/env.example)与[Make工作流](../make/remote-k8s.mk)。
+分组有重叠，不相加为唯一样本数。全部静态登记22 suites / 109 cases，不是已运行数量。真实K8s构建部署优先使用[远端配置](../tools/remote_k8s/env.example)与[Make工作流](../make/remote-k8s.mk)。
 
 ### 筛选与门控
 

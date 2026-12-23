@@ -24,6 +24,7 @@ mod db;
 mod adapter;
 mod backend;
 pub mod config;
+mod memory_reconcile;
 mod stop_frame;
 mod userapp_agent;
 mod workload_admission;
@@ -33,6 +34,7 @@ pub mod pg;
 
 pub use adapter::ProjectAdapter;
 pub use backend::ProjectStoreBackend;
+pub use memory_reconcile::MemoryReconcileStore;
 pub use shared_types::{ContainerEntry, IdleContainerInfo, StorageStats};
 pub use stop_frame::ProjectStopFrame;
 pub use workload_admission::{

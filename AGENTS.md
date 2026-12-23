@@ -134,6 +134,7 @@ cargo nextest run --workspace --no-fail-fast --all-features
 | Compose chat/SSE | `make test-e2e-compose` |
 | 本地 Compose 核心业务回归（UserApp 基础、生命周期、构建部署等） | `make test-e2e` |
 | Compose 制品部署 | `make test-e2e-compose-deploy` |
+| 沙箱镜像追平（`/computer/pod/restart-all`，隔离 rcoder 上四类沙箱旧标签追到新标签） | `make test-e2e-reconcile`；回执先由 `make test-e2e-reconcile-build` 生成 |
 | K8s 基础部署健康 | `make remote-k8s-verify SUITE=smoke` |
 | K8s UserApp workspace、构建与部署 | `make remote-k8s-verify SUITE=userapp` |
 | K8s 真实 AI、会话与续传 | `make remote-k8s-verify SUITE=chat` |
