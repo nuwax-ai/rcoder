@@ -148,5 +148,8 @@
   "compose_devcomputer": [
     "devcomputer_main_protocol_contract",
     "devcomputer_main_real_model_smoke"
+  ],
+  "compose_reconcile": [
+    "sandbox_image_reconcile_contract"
   ]
 }

@@ -646,5 +646,11 @@
       "scenario": "userapp_prod_startup_failed_restore_contract",
       "backend": "compose"
     }
+  ],
+  "sandbox_image_reconcile_contract": [
+    {
+      "scenario": "sandbox_image_reconcile_contract",
+      "backend": "compose-docker"
+    }
   ]
 }

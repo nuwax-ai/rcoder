@@ -8,10 +8,14 @@
 //!   创建未满保护期的、未就绪的、另一个操作正持有准入的也跳过。
 //! - 怎么做：逐个追平，上一个就绪并核对通过才开始下一个。有失败即停。
 //!   重启复用 `/computer/pod/restart` 的同一段逻辑，limits 原样保留，数据卷不动。
-//! - 结果：调用立即返回操作 ID，按 ID 查询，任何副本都能查到。记录落 PG，保留 30 天。
+//! - 结果：调用立即返回操作 ID，按 ID 查询，任何副本都能查到。记录落存储后端，
+//!   保留 30 天。
 //!
-//! 重启会打断沙箱里正在进行的会话；生产实例重启期间短暂不可用（Deployment 是 Recreate）。
-//! 必须等 rcoder 的全部副本升级完成之后再调用：旧副本按旧配置判断。
+//! 两种部署形态都支持。K8s 上的工作负载是 StatefulSet 和 Deployment，数据卷是 PVC；
+//! Docker Compose 上是 rcoder 直接创建的容器，数据在主机目录和 Docker 卷里。
+//!
+//! 重启会打断沙箱里正在进行的会话；生产实例重启期间短暂不可用（Deployment 是 Recreate，
+//! Docker 是停掉再建）。必须等 rcoder 的全部副本升级完成之后再调用：旧副本按旧配置判断。
 
 mod env_hints;
 mod execute;
@@ -47,7 +51,7 @@ const OPERATION_PATH: &str = "/computer/pod/restart-all/operations/";
 /// 结果按 `/computer/pod/restart-all/operations/{operation_id}` 查询。
 ///
 /// 执行时每个沙箱在动手之前都会复核现场：轮到它时读不到、和计划对不上（已被别的操作重建、
-/// 换了身份、改了 limits、缩容或删掉）、任务在跑或任务状态判断不了，都不动它，结果里写明原因。
+/// 换了身份、改了 limits、停止或删掉）、任务在跑或任务状态判断不了，都不动它，结果里写明原因。
 /// 默认有失败即停，后面的沙箱记为待处理；重跑一次会按当时的状态重新计划。
 #[utoipa::path(
     post,
@@ -56,7 +60,7 @@ const OPERATION_PATH: &str = "/computer/pod/restart-all/operations/";
     params(
         ("dry_run" = Option<bool>, Query, description = "只盘点和计划、不重启任何沙箱；默认 true。接受 JSON 布尔、true/false、整数（非零为真）；其它值（如 0.5）返回 400"),
         ("only_drifted" = Option<bool>, Query, description = "只处理镜像落后的沙箱；默认 true。取值规则同 dry_run"),
-        ("include_env_drift" = Option<bool>, Query, description = "把平台环境变量的差异也算作需要追平；默认 false。只对三类 StatefulSet 沙箱有意义"),
+        ("include_env_drift" = Option<bool>, Query, description = "把平台环境变量的差异也算作需要追平；默认 false。只对三类 agent 沙箱有意义"),
         ("skip_busy" = Option<bool>, Query, description = "跳过任务在跑的沙箱；默认 true。false 时全部追平，供人工点名使用"),
         ("continue_on_failure" = Option<bool>, Query, description = "某个沙箱追平失败后继续处理其余的；默认 false（有失败即停）"),
         ("service_types" = Option<Vec<String>>, Query, description = "处理范围（服务类型名），可重复或逗号分隔；空表示 rcoder 创建的全部沙箱。给了值却全是空白返回 400"),
@@ -69,7 +73,7 @@ const OPERATION_PATH: &str = "/computer/pod/restart-all/operations/";
         (status = 400, description = "请求参数无效", body = HttpResult<String>),
         (status = 401, description = "API Key 鉴权失败", body = HttpResult<String>),
         (status = 409, description = "另一个追平正在执行", body = HttpResult<String>),
-        (status = 503, description = "运行时不支持（如 Docker 模式）、未启用 PG 存储后端，或工作负载清单读取失败", body = HttpResult<String>),
+        (status = 503, description = "运行时不提供沙箱清单，或工作负载清单读取失败", body = HttpResult<String>),
         (status = 500, description = "服务器内部错误", body = HttpResult<String>)
     ),
     tag = "pod",
@@ -222,7 +226,7 @@ pub async fn pod_restart_all(
         (status = 200, description = "操作记录", body = HttpResult<RestartAllOperation>),
         (status = 401, description = "API Key 鉴权失败", body = HttpResult<String>),
         (status = 404, description = "操作 ID 不存在", body = HttpResult<String>),
-        (status = 503, description = "未启用 PG 存储后端，或存储读取失败", body = HttpResult<String>)
+        (status = 503, description = "存储读取失败", body = HttpResult<String>)
     ),
     tag = "pod",
     operation_id = "pod_restart_all_operation"
@@ -262,7 +266,7 @@ fn store_unsupported() -> AppError {
     AppError::from_code(code).with_error_detail(shared_types::ErrorDetail::new(
         code,
         "pod.restart_all.store",
-        "image reconcile needs the PostgreSQL storage backend for its operation records",
+        "this storage backend keeps no image reconcile operation records",
     ))
 }
 

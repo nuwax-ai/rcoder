@@ -551,10 +551,10 @@ impl ProjectStoreBackend {
     }
 
     /// 沙箱镜像追平（`/computer/pod/restart-all`）的操作记录。
-    /// PG 后端才有；内存后端返回 `None`，调用方明确返回不支持。
+    /// PG 后端持久化；内存后端放在本进程里，随进程消失。
     pub fn reconcile_store(&self) -> Option<Arc<dyn shared_types::ReconcileOperationStore>> {
         match self {
-            Self::Memory(_) => None,
+            Self::Memory(adapter) => Some(adapter.reconcile.clone()),
             #[cfg(feature = "pg")]
             Self::Postgres(store) => Some(store.reconcile_store()),
         }

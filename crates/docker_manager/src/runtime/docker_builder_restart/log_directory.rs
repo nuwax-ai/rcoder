@@ -47,13 +47,13 @@ use container_runtime_api::ContainerRuntimeResult as Result;
 use shared_types::{AppResourceIdentity, AppResourceKind, BuilderRestartTemplate};
 
 use super::{Archive, DockerRuntime, conflict};
-use crate::log_directory::{DirectoryBeingReclaimed, LogMountRecord, PendingBinds};
+use crate::log_directory::{
+    CONTAINER_LOG_NAME_ENV, CONTAINER_LOGS_DIR_ENV, DirectoryBeingReclaimed, LogMountRecord,
+    PendingBinds,
+};
 use crate::runtime::docker_runtime::host_path_space::{
     HostPathSpace, LogDomainAdmission, LogDomainVerdict, bind_source, create_host_directory,
 };
-
-const CONTAINER_LOGS_DIR_ENV: &str = "CONTAINER_LOGS_DIR";
-const CONTAINER_LOG_NAME_ENV: &str = "CONTAINER_LOG_NAME";
 
 impl DockerRuntime {
     /// 这次操作用的路径空间和日志域。定位不完整也不让恢复失败，见 `LogDomainAdmission`
@@ -226,31 +226,16 @@ pub(super) async fn plan<'a>(
     Ok(binds)
 }
 
-/// 这条挂载是不是 RCoder 为这个容器独占新建的日志目录（角色）。
-///
-/// 只认创建时的记录，见模块说明：
-///
-/// - 归档带着日志挂载记录（空记录也算带着）：挂载点和源都对得上才算。源和记录不一样，说明记录
-///   之外有人动过这条 bind，不算；
-/// - 归档没有记录（升级之前建的容器）：创建时写进环境变量的那两个值要**一起**对上这一条 bind
-///   ——`CONTAINER_LOGS_DIR` 就是这个挂载点，并且 `CONTAINER_LOG_NAME` 就是这个源目录的名字。
-///   两个值说的是同一个日志目录，谁都不能单独作证：别的父目录下的数据目录可以和日志目录同名。
-///
-/// 目录名的格式、挂载点的拼写都不是证据：带数据的目录也可以叫 `<什么>-<时间戳>`
+/// 原容器的一条 bind 是不是 RCoder 为这个容器独占新建的日志目录（角色）。
+/// 判据和镜像追平核对数据挂载用的是同一个，见 [`crate::log_directory::is_log_mount`]。
 pub(super) fn is_log_mount(target: &str, source: &str, archive: &Archive) -> bool {
-    if shared_types::is_builder_persistent_data_mount(target) {
-        return false;
-    }
-    match archive.log_mounts() {
-        Some(record) => record
-            .iter()
-            .any(|mount| mount.target == target && mount.source == source),
-        None => archive.log_target() == Some(target) && archive.names_log_directory(source),
-    }
-}
-
-fn file_name(path: &str) -> Option<&str> {
-    Path::new(path).file_name().and_then(|name| name.to_str())
+    crate::log_directory::is_log_mount(
+        target,
+        source,
+        archive.log_mounts(),
+        archive.log_target(),
+        archive.env_value(CONTAINER_LOG_NAME_ENV),
+    )
 }
 
 /// 归档里没有挂载见证的 bind（归档里有、模板的卷里没有）没有挂载点可用，只能按源认：记录里
@@ -461,12 +446,6 @@ impl Archive {
     /// 原容器创建时的日志挂载记录。升级之前建的容器没有
     pub(super) fn log_mounts(&self) -> Option<&[LogMountRecord]> {
         self.log_mounts.as_deref()
-    }
-
-    /// 归档的 `CONTAINER_LOG_NAME` 就是这个源目录的名字。空值不算
-    fn names_log_directory(&self, source: &str) -> bool {
-        self.env_value(CONTAINER_LOG_NAME_ENV)
-            .is_some_and(|name| !name.is_empty() && file_name(source) == Some(name))
     }
 }
 

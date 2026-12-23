@@ -1,10 +1,11 @@
-//! 受管 agent 工作负载清单与规格保留预演（`/computer/pod/restart-all` 的 K8s 侧）。
+//! 受管沙箱清单与规格保留预演（`/computer/pod/restart-all` 的 K8s 侧）。
 //!
 //! 清单分两次 LIST：按标签 `app.kubernetes.io/managed-by=rcoder-runtime` 列 StatefulSet
 //! （含已缩容到 0 的），按 `app.kubernetes.io/managed-by=rcoder-app-manager` 列 UserApp
 //! 生产实例的 Deployment。读对象的 UID、模板里主容器的镜像、limits/requests、环境变量
 //! 和数据卷绑定。预演用创建路径的同一个正向函数（[`KubernetesRuntime::build_resource_requirements`]），
-//! 保证批量重启传入的资源限制能原样保留 limits。
+//! 保证批量重启传入的资源限制能原样保留 limits。Docker Compose 的对应实现在
+//! [`super::docker_workload_inventory`]。
 
 #![cfg(feature = "kubernetes")]
 
@@ -14,7 +15,7 @@ use chrono::{DateTime, Utc};
 use container_runtime_api::{
     AgentContainerRuntime as _, ContainerRuntimeError, ContainerRuntimeResult, EnvDrift,
     IDENTITY_ENV_KEYS, ManagedWorkload, VolumeIdentity, WorkloadKind, WorkspaceBinding, env_drift,
-    resource_maps_equal,
+    platform_env, resource_maps_equal,
 };
 use k8s_openapi::api::{apps::v1::Deployment, apps::v1::StatefulSet, core::v1::Container};
 use kube::api::ListParams;
@@ -215,7 +216,7 @@ impl KubernetesRuntime {
         else {
             return Ok(None);
         };
-        let desired = platform_env(container.env.as_deref().unwrap_or(&[]));
+        let desired = platform_env(literal_env(container.env.iter().flatten()));
         Ok(Some(env_drift(&workload.env, &desired)))
     }
 
@@ -284,17 +285,6 @@ fn literal_env<'a>(
                 .map(|value| (entry.name.clone(), value))
         })
         .collect()
-}
-
-/// 期望模板里属于平台的环境变量：去掉身份变量，再去掉每次创建都会变的凭据。
-fn platform_env(env: &[k8s_openapi::api::core::v1::EnvVar]) -> BTreeMap<String, String> {
-    let mut entries = literal_env(env.iter());
-    for key in IDENTITY_ENV_KEYS {
-        entries.remove(key);
-    }
-    // canonical_env 剔除的每次请求/创建会变的键，这里同样不比较。
-    entries.remove("APP_CLI_DEPLOY_TOKEN");
-    entries
 }
 
 /// 模板里的数据卷：优先名为 workspace / app-workspace 的 PVC，其次第一个 PVC。
@@ -455,6 +445,8 @@ fn workload_from_template(
         identity_env,
         env,
         workspace: pod_spec.and_then(workspace_binding),
+        // K8s 上数据身份是 PVC，没有 Docker 那样的挂载清单。
+        mounts: Vec::new(),
         created_at: timestamp(metadata.creation_timestamp.as_ref()),
     }
 }

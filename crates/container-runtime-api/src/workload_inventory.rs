@@ -1,7 +1,10 @@
-//! 受管 agent 工作负载的当前模板快照——`/computer/pod/restart-all` 的数据源。
+//! 受管沙箱的当前快照——`/computer/pod/restart-all` 的数据源。
 //!
-//! 运行时列出自己管理的工作负载（K8s 下为 StatefulSet，含已缩容到 0 的），给出
-//! 模板里的镜像、limits/requests 与身份环境变量。哪些需要重启、怎么重启由调用方决定。
+//! 运行时列出自己管理的全部工作负载，给出镜像、limits/requests、身份环境变量和数据卷。
+//! K8s 上是 StatefulSet（含已缩容到 0 的）和 Deployment，数据卷是 PVC；Docker Compose
+//! 上是 rcoder 直接创建的容器，数据在主机目录或 Docker 卷里。两种形态折成同一个
+//! [`ManagedWorkload`]：容器的"副本数"是在跑记 1、不在跑记 0。哪些需要追平、
+//! 怎么重启由调用方决定。
 
 use std::collections::BTreeMap;
 
@@ -20,12 +23,14 @@ pub const IDENTITY_ENV_KEYS: [&str; 5] = [
     "ISOLATION_TYPE",
 ];
 
-/// 工作负载的控制器形态。
+/// 工作负载的形态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkloadKind {
     StatefulSet,
     Deployment,
+    /// Docker Compose 模式下 rcoder 直接管理的容器，没有控制器；重建就是换一个容器。
+    Container,
 }
 
 impl WorkloadKind {
@@ -33,7 +38,49 @@ impl WorkloadKind {
         match self {
             Self::StatefulSet => "statefulset",
             Self::Deployment => "deployment",
+            Self::Container => "container",
         }
+    }
+
+    /// 数据卷是不是 PersistentVolumeClaim。只有 K8s 上的工作负载才有 PVC 身份可查。
+    pub fn has_persistent_volume_claims(self) -> bool {
+        match self {
+            Self::StatefulSet | Self::Deployment => true,
+            Self::Container => false,
+        }
+    }
+}
+
+/// Docker 容器的一个挂载：主机目录或 Docker 卷挂进容器的某个路径。
+///
+/// Docker 没有 PVC 的 UID 可查，挂载源就是数据的身份：追平前后逐项比对，
+/// 全部一致才说明新容器挂的还是原来的地方。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeMount {
+    /// `bind`（主机目录）、`volume`（Docker 卷）或 `tmpfs`。
+    pub kind: String,
+    /// Docker 卷的卷名；其余挂载为空。
+    pub name: String,
+    /// 宿主机目录，或 Docker 卷在宿主机上的路径；`tmpfs` 为空。
+    pub source: String,
+    pub destination: String,
+    pub read_write: bool,
+    /// 容器的日志目录挂载：rcoder 每建一次容器就给它换一个新目录。日志不是沙箱数据，
+    /// 核对"重建后数据还在原来的地方"时跳过它。
+    pub log_directory: bool,
+}
+
+impl VolumeMount {
+    /// 给人看的一行：`<类型>:<源> -> <容器内路径>`。
+    pub fn describe(&self) -> String {
+        format!("{}:{} -> {}", self.kind, self.source, self.destination)
+    }
+
+    /// 是不是匿名卷。Docker 给匿名卷起的名字就是 64 位十六进制的卷 ID。
+    pub fn is_anonymous(&self) -> bool {
+        self.kind == "volume"
+            && self.name.len() == 64
+            && self.name.bytes().all(|byte| byte.is_ascii_hexdigit())
     }
 }
 
@@ -118,7 +165,23 @@ pub fn env_drift(
     drift
 }
 
-/// 一个受管 agent 工作负载的当前模板。
+/// 每次创建都会变、没有可比值的键。它们在期望模板里不出现，比较时跳过。
+pub const PER_CREATION_ENV_KEYS: [&str; 1] = ["APP_CLI_DEPLOY_TOKEN"];
+
+/// 期望模板里属于平台的环境变量：去掉身份变量，再去掉每次创建都会变的凭据。
+/// 身份变量单独比（换了身份就是另一个沙箱），不进差异提示。
+pub fn platform_env(env: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut entries = env;
+    for key in IDENTITY_ENV_KEYS {
+        entries.remove(key);
+    }
+    for key in PER_CREATION_ENV_KEYS {
+        entries.remove(key);
+    }
+    entries
+}
+
+/// 一个受管沙箱的当前快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedWorkload {
     /// 工作负载名（K8s：StatefulSet 或 Deployment 名）。
@@ -149,8 +212,10 @@ pub struct ManagedWorkload {
     pub identity_env: BTreeMap<String, String>,
     /// 模板里 agent 容器的字面值环境变量。`valueFrom` 的条目不在此列。
     pub env: BTreeMap<String, String>,
-    /// 模板里挂的 PVC。没有 PVC 时为 `None`。
+    /// 模板里挂的 PVC。没有 PVC（含 Docker 容器）时为 `None`。
     pub workspace: Option<WorkspaceBinding>,
+    /// Docker 容器的全部挂载，按容器内路径排好序。K8s 上的工作负载为空。
+    pub mounts: Vec<VolumeMount>,
     pub created_at: Option<DateTime<Utc>>,
 }
 
@@ -169,12 +234,47 @@ impl ManagedWorkload {
     }
 
     /// 是否就绪：有副本在跑、全部就绪，并且没有还在按旧模板跑的副本。
+    /// Docker 容器没有滚动更新，就绪只看它自己：在跑、没暂停、健康检查通过。
     pub fn is_ready(&self) -> bool {
         self.running()
             && self.ready_replicas >= self.replicas
             && self
                 .updated_replicas
                 .is_none_or(|updated| updated >= self.replicas)
+    }
+
+    /// 数据卷是不是 PVC：只有 K8s 上的工作负载才有 claim 身份可查。
+    /// Docker 容器的数据身份在 [`Self::mounts`] 里。
+    pub fn has_persistent_volume_claims(&self) -> bool {
+        self.kind.has_persistent_volume_claims()
+    }
+
+    /// 重启之后要不要等 agent 回答状态查询。computer 和 web 两类 agent 沙箱要：
+    /// 容器起来不等于 agent 能用了。userapp 两类不要：它们的重启操作自己等到实例可用才成功。
+    pub fn answers_status_queries(&self) -> bool {
+        matches!(
+            self.kind,
+            WorkloadKind::StatefulSet | WorkloadKind::Container
+        ) && (self.service_type.is_computer_family()
+            || self.service_type == ServiceType::WebAgentRunner)
+    }
+
+    /// 重建后必须原样保留的挂载：Docker 容器的全部挂载，去掉每次重建都换新目录的
+    /// 日志挂载。K8s 上的工作负载恒为空。
+    pub fn data_mounts(&self) -> Vec<&VolumeMount> {
+        self.mounts
+            .iter()
+            .filter(|mount| !mount.log_directory)
+            .collect()
+    }
+
+    /// 重建会丢数据的匿名卷：Docker 重建容器时会给它换一个新的空卷，原来卷里的
+    /// 数据不会跟过来。K8s 上的工作负载恒为空。
+    pub fn anonymous_volumes(&self) -> Vec<&VolumeMount> {
+        self.mounts
+            .iter()
+            .filter(|mount| mount.is_anonymous())
+            .collect()
     }
 
     /// 从现有 limits 反推出创建请求用的资源限制，字段一一对应；读不出来的留 `None`，
@@ -190,7 +290,12 @@ impl ManagedWorkload {
                 .limits
                 .get("cpu")
                 .and_then(|value| shared_types::parse_cpu_quantity(value)),
-            swap: None,
+            // Docker 容器的 `memory_swap`：内存加 swap 的总上限。K8s 的 limits 没有这一项。
+            swap: self
+                .limits
+                .get("swap")
+                .and_then(|value| shared_types::parse_memory_quantity(value))
+                .map(|bytes| bytes as f64),
             storage_size: None,
             ephemeral_storage_limit: self.limits.get("ephemeral-storage").cloned(),
         }
@@ -272,6 +377,7 @@ mod tests {
             identity_env: BTreeMap::new(),
             env: BTreeMap::new(),
             workspace: None,
+            mounts: Vec::new(),
             created_at: None,
         }
     }
@@ -305,6 +411,126 @@ mod tests {
         current.ready_replicas = 0;
         current.updated_replicas = Some(0);
         assert!(!current.is_ready(), "a stopped workload is not ready");
+    }
+
+    #[test]
+    fn only_agent_sandboxes_wait_for_the_agent_to_answer() {
+        let mut workload = workload("repo/runner:1", "repo/runner:2", 1);
+        assert!(workload.answers_status_queries(), "computer agent");
+        workload.kind = WorkloadKind::Container;
+        assert!(workload.answers_status_queries(), "Docker web agent");
+        workload.service_type = ServiceType::UserappBuilder;
+        assert!(
+            !workload.answers_status_queries(),
+            "the builder restart operation waits for readiness itself"
+        );
+        // K8s 上生产实例是 Deployment；Docker 上它和 agent 一样是普通容器，按服务类型区分。
+        workload.kind = WorkloadKind::Deployment;
+        workload.service_type = ServiceType::Userapp;
+        assert!(!workload.answers_status_queries());
+        assert!(workload.has_persistent_volume_claims());
+        workload.kind = WorkloadKind::Container;
+        assert!(
+            !workload.answers_status_queries(),
+            "a Docker production instance has no agent to answer"
+        );
+        assert!(!workload.has_persistent_volume_claims());
+    }
+
+    #[test]
+    fn docker_swap_and_anonymous_volumes_are_recognized() {
+        let bind = VolumeMount {
+            kind: "bind".into(),
+            name: String::new(),
+            source: "/host/workspace".into(),
+            destination: "/home/user".into(),
+            read_write: true,
+            log_directory: false,
+        };
+        let named = VolumeMount {
+            kind: "volume".into(),
+            name: "rcoder_cache".into(),
+            source: "/var/lib/docker/volumes/rcoder_cache/_data".into(),
+            destination: "/cache".into(),
+            read_write: true,
+            log_directory: false,
+        };
+        let anonymous = VolumeMount {
+            kind: "volume".into(),
+            name: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            source: "/var/lib/docker/volumes/0123456789abcdef/_data".into(),
+            destination: "/data".into(),
+            read_write: true,
+            log_directory: false,
+        };
+        assert!(!bind.is_anonymous());
+        assert!(!named.is_anonymous(), "a chosen name is not anonymous");
+        assert!(anonymous.is_anonymous());
+        assert_eq!(bind.describe(), "bind:/host/workspace -> /home/user");
+
+        let logs = VolumeMount {
+            kind: "bind".into(),
+            name: String::new(),
+            source: "/host/logs/container/runner-20261223-1200".into(),
+            destination: "/app/container-logs".into(),
+            read_write: true,
+            log_directory: true,
+        };
+        let limits: BTreeMap<String, String> = [
+            ("memory".to_string(), "4Gi".to_string()),
+            ("swap".to_string(), "8Gi".to_string()),
+            ("cpu".to_string(), "2".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let current = ManagedWorkload {
+            limits,
+            mounts: vec![named, anonymous, bind, logs],
+            ..workload("runner:1", "runner:2", 1)
+        };
+        assert_eq!(
+            current.resource_limits().swap,
+            Some(8.0 * 1024.0 * 1024.0 * 1024.0)
+        );
+        // 没有 swap 这一项时是 None：K8s 的 limits 从不带它。
+        assert_eq!(
+            workload("runner:1", "runner:2", 1).resource_limits().swap,
+            None
+        );
+        let anonymous = current.anonymous_volumes();
+        assert_eq!(anonymous.len(), 1);
+        assert_eq!(anonymous[0].destination, "/data");
+        assert!(
+            workload("runner:1", "runner:2", 1)
+                .anonymous_volumes()
+                .is_empty()
+        );
+        // 数据挂载不含每次重建都换新目录的日志挂载，匿名卷照常算在里面（由调用方拦）。
+        let data: Vec<&str> = current
+            .data_mounts()
+            .iter()
+            .map(|mount| mount.destination.as_str())
+            .collect();
+        assert_eq!(data, vec!["/cache", "/data", "/home/user"]);
+    }
+
+    #[test]
+    fn platform_env_drops_identity_and_per_creation_keys_only() {
+        let env: BTreeMap<String, String> = [
+            ("PROJECT_ID".to_string(), "p1".to_string()),
+            ("USER_ID".to_string(), "u1".to_string()),
+            ("APP_CLI_DEPLOY_TOKEN".to_string(), "secret".to_string()),
+            ("RUST_LOG".to_string(), "info".to_string()),
+        ]
+        .into_iter()
+        .collect();
+
+        let platform = platform_env(env);
+
+        assert_eq!(
+            platform.keys().cloned().collect::<Vec<_>>(),
+            vec!["RUST_LOG"]
+        );
     }
 
     #[test]
@@ -360,6 +586,13 @@ mod tests {
     fn workload_kind_has_stable_names() {
         assert_eq!(WorkloadKind::StatefulSet.as_str(), "statefulset");
         assert_eq!(WorkloadKind::Deployment.as_str(), "deployment");
+        assert_eq!(WorkloadKind::Container.as_str(), "container");
+        assert!(WorkloadKind::StatefulSet.has_persistent_volume_claims());
+        assert!(WorkloadKind::Deployment.has_persistent_volume_claims());
+        assert!(
+            !WorkloadKind::Container.has_persistent_volume_claims(),
+            "a Docker container has no PersistentVolumeClaim to look up"
+        );
     }
 
     #[test]

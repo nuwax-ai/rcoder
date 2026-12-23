@@ -845,10 +845,10 @@ pub trait AgentContainerRuntime: Send + Sync {
         Ok(false)
     }
 
-    /// 列出运行时管理的全部 agent 工作负载及其当前模板（含已缩容到 0 的）。
+    /// 列出运行时管理的全部沙箱及其当前快照（含已停止的）。
     ///
-    /// `/computer/pod/restart-all` 的数据源。默认 Unsupported——Docker 容器重建即新
-    /// 镜像、测试替身无此语义，均不覆写；调用方映射为 503。
+    /// `/computer/pod/restart-all` 的数据源。K8s 列 StatefulSet 和 Deployment，
+    /// Docker 列带管理标签的容器。默认 Unsupported，只有测试替身不覆写；调用方映射为 503。
     async fn list_agent_workloads(&self) -> ContainerRuntimeResult<Vec<crate::ManagedWorkload>> {
         Err(ContainerRuntimeError::ConfigurationError(
             "agent workload inventory is unsupported by this runtime".into(),
@@ -857,7 +857,7 @@ pub trait AgentContainerRuntime: Send + Sync {
 
     /// 用创建路径的同一个正向函数预演 `resolved`，要求算出的 limits 与
     /// `workload` 现有的逐项相等；不等时返回原因，调用方不得重启它。
-    /// requests 不在比较之列（按平台当前策略重算）。默认 Unsupported。
+    /// requests 不在比较之列（按平台当前策略重算）。默认 Unsupported，只有测试替身不覆写。
     fn verify_preserved_limits(
         &self,
         _workload: &crate::ManagedWorkload,
@@ -866,9 +866,9 @@ pub trait AgentContainerRuntime: Send + Sync {
         Err("resource limits cannot be preserved by this runtime".into())
     }
 
-    /// 按名字读单个受管工作负载，找不到返回 `None`。
+    /// 按名字读单个受管沙箱，找不到或不是受管的返回 `None`。
     ///
-    /// 镜像追平动手之前的复核用它，不重新 LIST 全量清单。默认 Unsupported。
+    /// 镜像追平动手之前的复核用它，不重新读全量清单。默认 Unsupported，只有测试替身不覆写。
     async fn get_agent_workload(
         &self,
         _name: &str,
@@ -878,7 +878,8 @@ pub trait AgentContainerRuntime: Send + Sync {
         ))
     }
 
-    /// PVC 的身份。追平前后比对，证明数据卷没有被删掉重建。默认 Unsupported。
+    /// PVC 的身份。追平前后比对，证明数据卷没有被删掉重建。
+    /// 只有 K8s 实现；Docker 容器没有 claim，调用方不会对它们调用这一方法。
     async fn persistent_volume_claim_identity(
         &self,
         _claim: &str,
@@ -891,8 +892,8 @@ pub trait AgentContainerRuntime: Send + Sync {
     /// 用创建路径的同一个构造函数，按 `params` 重建期望的 agent 容器环境变量，
     /// 与 `workload` 现有的比较，只报平台派生部分的差异。
     ///
-    /// 生产实例的 Deployment 不走那个构造函数，返回 `Ok(None)`。
-    /// 默认 Unsupported。
+    /// 生产实例不走那个构造函数，返回 `Ok(None)`。
+    /// 默认 Unsupported，只有测试替身不覆写。
     async fn agent_env_drift(
         &self,
         _workload: &crate::ManagedWorkload,

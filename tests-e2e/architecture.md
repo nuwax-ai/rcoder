@@ -55,7 +55,7 @@ HEAD是历史锚点，`worktree_sha256`是本轮实际输入。冻结快照支�
 | test-e2e-app-cli-cephfs-lock | 跨节点CephFS，9必测项 | opt-in；保namespace/PVC；all另含RBD/同Pod重启，共29项 |
 | userapp_project_repair.py | 原始导入/嵌套工程适配 | 真实agent/LLM；preflight不是修复成功 |
 
-分组有重叠，不相加为唯一样本数。全部静态登记20 suites / 92 cases，不是已运行数量。真实K8s构建部署优先使用[远端配置](../tools/remote_k8s/env.example)与[Make工作流](../make/remote-k8s.mk)。
+分组有重叠，不相加为唯一样本数。全部静态登记21 suites / 93 cases，不是已运行数量。真实K8s构建部署优先使用[远端配置](../tools/remote_k8s/env.example)与[Make工作流](../make/remote-k8s.mk)。
 
 ### 筛选与门控
 

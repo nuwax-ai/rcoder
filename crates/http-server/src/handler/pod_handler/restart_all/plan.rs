@@ -16,6 +16,10 @@ use shared_types::{
 use super::super::types::RestartPodRequest;
 use super::types::RestartAllPodsRequest;
 
+/// 已停止的沙箱不动它的理由：下次启动自然用当前镜像。
+pub(super) const NOT_RUNNING_REASON: &str =
+    "not running; the next start applies the current image and configuration";
+
 /// 默认范围：rcoder 创建的全部沙箱。
 pub(super) const DEFAULT_FAMILIES: [ServiceType; 4] = [
     ServiceType::ComputerAgentRunner,
@@ -157,7 +161,7 @@ pub(super) fn classify(workload: ManagedWorkload, env_hints: Vec<String>) -> Ent
     }
 }
 
-/// 计划里的顺序：先三类 StatefulSet 沙箱，再生产实例（重启会短暂不可用）；
+/// 计划里的顺序：先三类 agent 沙箱，再生产实例（重启会短暂不可用）；
 /// 同一形态里按创建时间从旧到新，没有创建时间的排在最后。
 pub(super) fn sort_entries(entries: &mut [Entry]) {
     entries.sort_by(|a, b| {
@@ -174,9 +178,10 @@ pub(super) fn sort_entries(entries: &mut [Entry]) {
     });
 }
 
+/// K8s 的 StatefulSet 和 Docker 的容器都是 agent 沙箱，排在同一档。
 fn rank(kind: WorkloadKind) -> u8 {
     match kind {
-        WorkloadKind::StatefulSet => 0,
+        WorkloadKind::StatefulSet | WorkloadKind::Container => 0,
         WorkloadKind::Deployment => 1,
     }
 }
@@ -200,7 +205,7 @@ pub(super) fn target_images(entries: &[Entry]) -> BTreeMap<String, String> {
 }
 
 /// 条目的起点：盘点时的事实，动作和结局由 `action` 决定。
-fn item(
+pub(super) fn item(
     entry: &Entry,
     action: ReconcileAction,
     busy: Option<ReconcileBusyState>,
@@ -228,6 +233,12 @@ fn item(
             .as_ref()
             .map(|binding| binding.sub_paths.clone())
             .unwrap_or_default(),
+        mounts: entry
+            .workload
+            .data_mounts()
+            .iter()
+            .map(|mount| mount.describe())
+            .collect(),
         action,
         outcome: action.outcome(),
         reason: None,
@@ -302,10 +313,9 @@ pub(super) fn plan(
                     ReconcileAction::SkipAligned,
                     "image already matches the current configuration".to_string(),
                 ),
-                ReconcileWorkloadState::StaleStopped => (
-                    ReconcileAction::SkipStopped,
-                    "scaled to 0; the next start applies the current template".to_string(),
-                ),
+                ReconcileWorkloadState::StaleStopped => {
+                    (ReconcileAction::SkipStopped, NOT_RUNNING_REASON.to_string())
+                }
                 ReconcileWorkloadState::Unknown => (
                     ReconcileAction::SkipUnknownState,
                     entry
@@ -326,7 +336,19 @@ pub(super) fn plan(
             items.push(skipped(
                 entry,
                 ReconcileAction::SkipStopped,
-                "scaled to 0; the next start applies the current template",
+                NOT_RUNNING_REASON,
+            ));
+            continue;
+        }
+        if let Some(volume) = entry.workload.anonymous_volumes().first() {
+            items.push(skipped(
+                entry,
+                ReconcileAction::SkipAnonymousVolume,
+                format!(
+                    "the container has an anonymous volume at {}; Docker would give the rebuilt \
+                     container a new empty volume and its data would not carry over",
+                    volume.destination
+                ),
             ));
             continue;
         }
@@ -340,7 +362,11 @@ pub(super) fn plan(
         }
         if !entry.workload.is_ready() {
             let workload = &entry.workload;
-            let reason = if workload.ready_replicas < workload.replicas {
+            let reason = if workload.kind == WorkloadKind::Container {
+                // 在跑但没就绪，只有三种可能：被暂停、在重启循环里、健康检查没过。
+                "the container is running but not ready (paused, restarting or failing its health check)"
+                    .to_string()
+            } else if workload.ready_replicas < workload.replicas {
                 format!(
                     "{} of {} replicas ready",
                     workload.ready_replicas, workload.replicas

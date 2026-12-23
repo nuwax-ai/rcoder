@@ -106,10 +106,10 @@ pub struct RestartAllPodsRequest {
     #[serde(default = "default_true", deserialize_with = "flexible_bool")]
     pub dry_run: bool,
     /// 只处理镜像落后的沙箱；默认 true。取值规则同 `dry_run`。
-    /// false 时范围内在运行的沙箱全部重启（判断不了的和已缩容到 0 的仍然不动）
+    /// false 时范围内在运行的沙箱全部重启（判断不了的和已停止的仍然不动）
     #[serde(default = "default_true", deserialize_with = "flexible_bool")]
     pub only_drifted: bool,
-    /// 把平台环境变量的差异也算作需要追平；默认 false。只对三类 StatefulSet 沙箱有意义，
+    /// 把平台环境变量的差异也算作需要追平；默认 false。只对三类 agent 沙箱有意义，
     /// UserApp 生产实例不做环境变量比较。取值规则同 `dry_run`
     #[serde(default, deserialize_with = "flexible_bool")]
     pub include_env_drift: bool,

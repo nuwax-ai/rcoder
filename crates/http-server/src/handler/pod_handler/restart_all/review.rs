@@ -32,7 +32,7 @@ pub(super) enum Stale {
     Gone,
     /// 同名的工作负载换了一批身份（服务类型、标识或身份环境变量变了）。
     Replaced,
-    /// 已经缩容到 0。
+    /// 已经停止（缩容到 0，或 Docker 容器不在运行）。
     Stopped,
     /// 已经不需要追平了。
     Aligned,
@@ -67,7 +67,10 @@ impl Stale {
             ),
             Self::Stopped => (
                 Action::SkipStopped,
-                "scaled to 0 after the plan was made; the next start applies the current template".to_string(),
+                format!(
+                    "{} after the plan was made",
+                    plan::NOT_RUNNING_REASON
+                ),
             ),
             Self::Aligned => (
                 Action::SkipAligned,
@@ -121,7 +124,7 @@ pub(super) fn verify(
     if !resource_maps_equal(&current.limits, &planned.workload.limits) {
         return Err(Stale::LimitsChanged);
     }
-    // 物理身份放在最后比：重建之后的那个若已缩容、已对齐或改了 limits，报那一条更准确，
+    // 物理身份放在最后比：重建之后的那个若已停止、已对齐或改了 limits，报那一条更准确，
     // 也更说明下一步（不用重跑）。其余都对得上时，计划里的这个实例确实已经不在了。
     if current.uid != planned.workload.uid {
         return Err(Stale::Recreated);

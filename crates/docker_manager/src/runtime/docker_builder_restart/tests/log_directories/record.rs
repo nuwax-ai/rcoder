@@ -150,3 +150,58 @@ async fn an_empty_record_survives_the_capture_and_still_disables_the_log_env_fal
     );
     assert!(body["Labels"][RESTART_LOG_DIR].is_null());
 }
+
+/// 采集归档时把原容器的资源上限一起存下来，swap 也在内：重启出替代容器时原样用回去。
+#[tokio::test]
+#[allow(unsafe_code)] // 测试内设置进程环境变量；nextest 每个用例独立进程
+async fn the_archive_carries_the_resource_limits_of_the_original_container() {
+    let gib: i64 = 1024 * 1024 * 1024;
+    let receipts = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("RCODER_OPERATION_RECEIPT_ROOT", receipts.path());
+    }
+    let restart = LoggedRestart::new();
+    let template = &restart.template;
+    let workspace = restart.workspace.path().to_string_lossy().into_owned();
+    let mut inspect = inspectable(
+        template,
+        ORIGINAL_UID,
+        json!({ LOG_MOUNTS_LABEL: "[]" }),
+        json!([{"Type": "bind", "Source": workspace, "Destination": WORKSPACE_TARGET}]),
+    );
+    inspect["Config"]["Image"] = json!("builder-image:1");
+    inspect["Config"]["Env"] = json!(&restart.archive.env);
+    inspect["HostConfig"] = json!({
+        "Binds": &restart.archive.binds,
+        "Memory": 8 * gib,
+        "MemorySwap": 16 * gib,
+        "NanoCpus": 2_000_000_000,
+    });
+    // 第一次按容器 ID 读原容器（采集归档），第二次按名字读（采集后的漂移核对）
+    let daemon = scripted(vec![
+        step("GET", ORIGINAL_UID, 200, inspect.clone()),
+        step("GET", "rcoder-app-builder-", 200, inspect.clone()),
+    ])
+    .await;
+    let runtime = restart.runtime(daemon.address);
+
+    let archived = runtime
+        .archive_builder_template(&template.source)
+        .await
+        .unwrap()
+        .unwrap();
+
+    daemon.assert_followed(2);
+    let payload = std::fs::read(
+        receipts
+            .path()
+            .join(".app-operation-receipts")
+            .join(&template.source.context.app_id)
+            .join(format!("{}.json", archived.archive.name)),
+    )
+    .unwrap();
+    let archive: Archive = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(archive.memory, Some(8 * gib));
+    assert_eq!(archive.memory_swap, Some(16 * gib));
+    assert_eq!(archive.nano_cpus, Some(2_000_000_000));
+}

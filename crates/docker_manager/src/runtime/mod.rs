@@ -29,6 +29,7 @@ pub(crate) mod fake_kube_api;
 pub(crate) mod docker_disk_usage;
 mod docker_readiness;
 pub mod docker_runtime;
+mod docker_workload_inventory;
 pub(crate) mod docker_workspace;
 mod idle_builder_retirement;
 #[cfg(feature = "kubernetes")]

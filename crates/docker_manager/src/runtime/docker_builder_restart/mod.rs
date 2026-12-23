@@ -78,6 +78,9 @@ struct Archive {
     domainname: Option<String>,
     security_opt: Option<Vec<String>>,
     memory: Option<i64>,
+    /// 内存加 swap 的总上限。归档于带上它之前的版本没有这一项：照旧不设，和那时重启的结果一样
+    #[serde(default)]
+    memory_swap: Option<i64>,
     nano_cpus: Option<i64>,
     cpu_shares: Option<i64>,
     cpuset_cpus: Option<String>,
@@ -553,6 +556,7 @@ impl DockerRuntime {
             domainname: config.domainname.clone(),
             security_opt: host.and_then(|h| h.security_opt.clone()),
             memory: host.and_then(|h| h.memory),
+            memory_swap: host.and_then(|h| h.memory_swap),
             nano_cpus: host.and_then(|h| h.nano_cpus),
             cpu_shares: host.and_then(|h| h.cpu_shares),
             cpuset_cpus: host.and_then(|h| h.cpuset_cpus.clone()),
@@ -1090,6 +1094,7 @@ fn restore_body(
         auto_remove: Some(true),
         security_opt: archive.security_opt.clone(),
         memory: archive.memory,
+        memory_swap: archive.memory_swap,
         nano_cpus: archive.nano_cpus,
         cpu_shares: archive.cpu_shares,
         cpuset_cpus: archive.cpuset_cpus.clone(),

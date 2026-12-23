@@ -71,7 +71,7 @@ pub enum ReconcileWorkloadState {
     Current,
     /// 在运行，镜像落后。
     Stale,
-    /// 已缩容到 0，镜像落后。下次启动自动更新。
+    /// 在运行，镜像落后：K8s 已缩容到 0，Docker 容器已停止。下次启动自动更新。
     StaleStopped,
     /// 判断不了，原因在条目里。
     Unknown,
@@ -94,7 +94,7 @@ pub enum ReconcileAction {
     Reconcile,
     /// 镜像已经一致。
     SkipAligned,
-    /// 已缩容到 0，下次启动自动更新。
+    /// 已停止（K8s 缩容到 0、Docker 容器不在运行），下次启动自动更新。
     SkipStopped,
     /// 判断不了镜像状态，原因在条目里。
     SkipUnknownState,
@@ -112,6 +112,8 @@ pub enum ReconcileAction {
     SkipAdmissionHeld,
     /// limits 无法原样保留。
     SkipSpecUnverifiable,
+    /// Docker 容器带着匿名卷：重建会换一个新的空卷，里面的数据不会跟过来。
+    SkipAnonymousVolume,
     /// 身份信息不完整，拼不出重启请求。
     SkipInvalid,
     /// 动手之前复核时现场和计划对不上。
@@ -136,6 +138,7 @@ impl ReconcileAction {
             | Self::SkipUnknownBusy
             | Self::SkipAdmissionHeld
             | Self::SkipSpecUnverifiable
+            | Self::SkipAnonymousVolume
             | Self::SkipInvalid
             | Self::SkipChanged => ReconcileItemOutcome::Skipped,
         }
@@ -155,11 +158,11 @@ pub enum ReconcileItemOutcome {
 /// 一个沙箱在这次操作里的情况。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ReconcileItemRecord {
-    /// 工作负载名（StatefulSet 或 Deployment 名）。
+    /// 工作负载名（K8s：StatefulSet 或 Deployment 名；Docker：容器名）。
     pub name: String,
     /// 服务类型名。
     pub service_type: String,
-    /// `statefulset` 或 `deployment`。
+    /// `statefulset`、`deployment`（K8s）或 `container`（Docker Compose）。
     pub kind: String,
     /// 标识：computer 是 user_id，web 是 project_id，userapp 两类是 app_id。
     pub identifier: String,
@@ -175,14 +178,17 @@ pub struct ReconcileItemRecord {
     pub env_hints: Vec<String>,
     pub created_at: Option<DateTime<Utc>>,
     pub ready: bool,
-    /// 数据卷的 PVC claim 名。
+    /// 数据卷的 PVC claim 名。Docker 容器没有，为空。
     pub claim: Option<String>,
     /// 指向这个 claim 的全部 subPath 挂载，没有 subPath 时为空。
     pub sub_paths: Vec<String>,
+    /// Docker 容器重建前后核对过的数据挂载，写成 `<类型>:<源> -> <容器内路径>`；
+    /// 每次重建都换新目录的日志挂载不在其中。K8s 上的工作负载为空。
+    pub mounts: Vec<String>,
     /// 动作：`reconcile` / `skip_aligned` / `skip_stopped` / `skip_unknown_state` /
     /// `skip_not_selected` / `skip_protected` / `skip_not_ready` / `skip_busy` /
-    /// `skip_unknown_busy` / `skip_admission_held` / `skip_spec_unverifiable` / `skip_invalid` /
-    /// `skip_changed` / `failed`
+    /// `skip_unknown_busy` / `skip_admission_held` / `skip_spec_unverifiable` /
+    /// `skip_anonymous_volume` / `skip_invalid` / `skip_changed` / `failed`
     pub action: ReconcileAction,
     /// 结局：`restarted` / `skipped` / `failed` / `pending`
     pub outcome: ReconcileItemOutcome,
@@ -348,6 +354,10 @@ mod tests {
             serde_json::to_value(ReconcileOperationStatus::Interrupted).unwrap(),
             "interrupted"
         );
+        assert_eq!(
+            serde_json::to_value(ReconcileAction::SkipAnonymousVolume).unwrap(),
+            "skip_anonymous_volume"
+        );
     }
 
     #[test]
@@ -371,6 +381,7 @@ mod tests {
             ReconcileAction::SkipUnknownBusy,
             ReconcileAction::SkipAdmissionHeld,
             ReconcileAction::SkipSpecUnverifiable,
+            ReconcileAction::SkipAnonymousVolume,
             ReconcileAction::SkipInvalid,
             ReconcileAction::SkipChanged,
         ];
@@ -407,6 +418,7 @@ mod tests {
             ready: true,
             claim: None,
             sub_paths: Vec::new(),
+            mounts: Vec::new(),
             action,
             outcome: action.outcome(),
             reason: None,

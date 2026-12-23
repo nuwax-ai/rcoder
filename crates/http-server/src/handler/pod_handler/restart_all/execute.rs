@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::Utc;
 use container_runtime_api::{
-    ManagedWorkload, VolumeIdentity, WorkloadKind, resource_map_changes, resource_maps_equal,
+    ManagedWorkload, VolumeIdentity, resource_map_changes, resource_maps_equal,
 };
 use rcoder_engine::sandbox_reconcile::busy::{self, BusyVerdict, GrpcTaskProbe, TaskProbe};
 use shared_types::{
@@ -572,6 +572,7 @@ async fn process_item(
         );
     };
     let workload = &entry.workload;
+    // PVC 的身份只有 K8s 上有；Docker 容器的数据身份是挂载清单，重启之后直接比对。
     let claim = workload
         .workspace
         .as_ref()
@@ -734,7 +735,7 @@ async fn volume_identity(ctx: &RunContext, claim: &str) -> Result<VolumeIdentity
     Ok(identity)
 }
 
-/// 等到就绪：副本全部就绪；三类 agent 沙箱还要求 agent 回答状态查询。
+/// 等到就绪：工作负载自己报就绪；computer 和 web 两类 agent 沙箱还要求 agent 回答状态查询。
 async fn wait_ready(
     ctx: &RunContext,
     planned: &ManagedWorkload,
@@ -753,9 +754,7 @@ async fn wait_ready(
         match current {
             None => return Err("the workload is missing after the restart".to_string()),
             Some(current) if current.is_ready() => {
-                if planned.kind == WorkloadKind::StatefulSet
-                    && planned.service_type != ServiceType::UserappBuilder
-                {
+                if planned.answers_status_queries() {
                     match agent_answers(ctx, &current).await {
                         Ok(()) => return Ok(current),
                         Err(reason) => {
@@ -803,7 +802,8 @@ async fn agent_answers(ctx: &RunContext, workload: &ManagedWorkload) -> Result<(
         .map(|_| ())
 }
 
-/// 回读核对：不再需要追平；limits 不变；数据卷绑定不变；PVC 还是原来那一个。
+/// 回读核对：不再需要追平；limits 不变；数据卷绑定不变；PVC 还是原来那一个；
+/// Docker 容器的数据挂载逐项不变。
 async fn verify_after(
     ctx: &RunContext,
     before: &ManagedWorkload,
@@ -843,6 +843,22 @@ async fn verify_after(
         return Err(format!(
             "data volume binding changed from {:?} to {:?}",
             before.workspace, after.workspace
+        ));
+    }
+    let mounts_before = before.data_mounts();
+    let mounts_after = after.data_mounts();
+    if mounts_before != mounts_after {
+        // 挂载清单里可能有凭据一样的主机路径吗？没有：只有目录和卷名，原样写进原因。
+        return Err(format!(
+            "data mounts changed from {:?} to {:?}",
+            mounts_before
+                .iter()
+                .map(|mount| mount.describe())
+                .collect::<Vec<_>>(),
+            mounts_after
+                .iter()
+                .map(|mount| mount.describe())
+                .collect::<Vec<_>>(),
         ));
     }
     if let Some(binding) = &before.workspace {

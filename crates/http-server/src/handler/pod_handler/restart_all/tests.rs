@@ -19,8 +19,8 @@ use axum::{
 use chrono::{DateTime, Utc};
 use container_runtime_api::{
     AgentContainerRuntime, ContainerCreateParams, ContainerRuntimeResult, DeploymentStatus,
-    ManagedWorkload, RuntimeContainerInfo, UserAppDeploymentRuntime, VolumeIdentity, WorkloadKind,
-    WorkspaceBinding, WorkspaceRuntime,
+    ManagedWorkload, RuntimeContainerInfo, UserAppDeploymentRuntime, VolumeIdentity, VolumeMount,
+    WorkloadKind, WorkspaceBinding, WorkspaceRuntime,
 };
 use rcoder_engine::sandbox_reconcile::busy::{BusyVerdict, TaskProbe};
 use shared_types::{
@@ -81,7 +81,54 @@ fn computer(user: &str, image: &str, created: &str) -> ManagedWorkload {
             claim: format!("rcoder-computer-agent-runner-{user}-workspace"),
             sub_paths: Vec::new(),
         }),
+        mounts: Vec::new(),
         created_at: Some(created.parse::<DateTime<Utc>>().unwrap()),
+    }
+}
+
+fn bind(source: &str, destination: &str) -> VolumeMount {
+    VolumeMount {
+        kind: "bind".into(),
+        name: String::new(),
+        source: source.into(),
+        destination: destination.into(),
+        read_write: true,
+        log_directory: false,
+    }
+}
+
+/// Docker Compose 上的 computer 容器：没有控制器，数据在主机目录的 bind 挂载里。
+fn docker_computer(user: &str, image: &str, created: &str) -> ManagedWorkload {
+    ManagedWorkload {
+        name: format!("computer-agent-runner-{user}"),
+        uid: format!("container-{user}"),
+        kind: WorkloadKind::Container,
+        updated_replicas: Some(1),
+        // Docker 没有 requests。
+        requests: BTreeMap::new(),
+        workspace: None,
+        mounts: vec![
+            bind(
+                &format!("/host/computer-project-workspace/{user}"),
+                "/home/user",
+            ),
+            bind("/host/wallpaper", "/app/assets"),
+        ],
+        ..computer(user, image, created)
+    }
+}
+
+/// Docker Compose 上的 UserApp 生产实例：和 agent 一样是普通容器，按服务类型区分。
+fn docker_app(app_id: &str, image: &str) -> ManagedWorkload {
+    ManagedWorkload {
+        kind: WorkloadKind::Container,
+        updated_replicas: Some(1),
+        workspace: None,
+        mounts: vec![bind(
+            &format!("/host/userapp-workspace/prod/u/data/{app_id}"),
+            "/home/user/app",
+        )],
+        ..app(app_id, image)
     }
 }
 
@@ -109,6 +156,7 @@ fn app(app_id: &str, image: &str) -> ManagedWorkload {
             claim: format!("rcoder-app-{app_id}-workspace"),
             sub_paths: Vec::new(),
         }),
+        mounts: Vec::new(),
         created_at: Some(CREATED.parse::<DateTime<Utc>>().unwrap()),
     }
 }
@@ -357,6 +405,8 @@ struct FakeRuntime {
     env_missing: Mutex<Vec<(String, String)>>,
     /// 环境变量比较直接报错。
     env_fails: AtomicBool,
+    /// PVC 身份查了几次。Docker 容器没有 PVC，一次都不该查。
+    volume_lookups: AtomicUsize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,6 +415,8 @@ enum RestartEffect {
     StillDrifted,
     LimitsChanged,
     VolumeChanged,
+    /// Docker 容器重建后挂载源变了。
+    MountsChanged,
 }
 
 impl FakeRuntime {
@@ -376,6 +428,7 @@ impl FakeRuntime {
             listings: AtomicUsize::new(0),
             env_missing: Mutex::new(Vec::new()),
             env_fails: AtomicBool::new(false),
+            volume_lookups: AtomicUsize::new(0),
         })
     }
 
@@ -403,11 +456,17 @@ impl FakeRuntime {
             RestartEffect::StillDrifted => {}
             RestartEffect::Aligned
             | RestartEffect::LimitsChanged
-            | RestartEffect::VolumeChanged => {
+            | RestartEffect::VolumeChanged
+            | RestartEffect::MountsChanged => {
                 workload.image = workload.desired_image.clone();
-                workload.requests = [("memory".to_string(), "1Gi".to_string())]
-                    .into_iter()
-                    .collect();
+                // Docker 没有 requests，重建之后照旧是空的。
+                workload.requests = if workload.kind == WorkloadKind::Container {
+                    BTreeMap::new()
+                } else {
+                    [("memory".to_string(), "1Gi".to_string())]
+                        .into_iter()
+                        .collect()
+                };
                 // 按当前模板重建之后环境变量也一致了。
                 self.env_missing.lock().unwrap().clear();
                 if effect == RestartEffect::LimitsChanged {
@@ -419,6 +478,11 @@ impl FakeRuntime {
                     && let Some(binding) = workload.workspace.as_mut()
                 {
                     binding.claim = format!("{}-replacement", binding.claim);
+                }
+                if effect == RestartEffect::MountsChanged
+                    && let Some(mount) = workload.mounts.first_mut()
+                {
+                    mount.source = format!("{}-replacement", mount.source);
                 }
             }
         }
@@ -441,6 +505,7 @@ impl AgentContainerRuntime for FakeRuntime {
         &self,
         claim: &str,
     ) -> ContainerRuntimeResult<Option<VolumeIdentity>> {
+        self.volume_lookups.fetch_add(1, Ordering::SeqCst);
         Ok(Some(VolumeIdentity {
             uid: format!("pvc-{claim}"),
             created_at: "2026-11-20T01:02:03Z".parse().unwrap(),
@@ -1565,7 +1630,7 @@ async fn without_the_record_store_or_with_an_unsupported_runtime_the_call_is_ref
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    // 默认实现（Docker 运行时、测试替身）的清单不受支持。
+    // 默认实现（测试替身）的清单不受支持；两种真实运行时都实现了它。
     struct Unsupported;
     #[async_trait]
     impl AgentContainerRuntime for Unsupported {
@@ -1667,5 +1732,269 @@ async fn an_unreachable_agent_is_reported_as_unknown_in_the_dry_run() {
             .contains("agent status unavailable"),
         "{}",
         body["data"]["items"][0]["reason"]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Docker Compose：沙箱是 rcoder 直接创建的容器
+// ---------------------------------------------------------------------------
+
+#[test]
+fn docker_containers_rank_with_the_agent_sandboxes_and_carry_their_mounts() {
+    let mut sorted = vec![
+        plan::classify(docker_app(APP, RUNTIME_OLD), Vec::new()),
+        plan::classify(
+            docker_computer(USER, OLD_IMAGE, "2026-10-01T00:00:00Z"),
+            Vec::new(),
+        ),
+        plan::classify(
+            computer(OTHER_USER, OLD_IMAGE, "2026-09-01T00:00:00Z"),
+            Vec::new(),
+        ),
+    ];
+    plan::sort_entries(&mut sorted);
+
+    let items = plan::plan(
+        &sorted,
+        &options(&RestartAllPodsRequest::default()),
+        &BTreeMap::new(),
+        chrono::Duration::seconds(0),
+        Utc::now(),
+    );
+
+    // Docker 容器和 K8s 的 StatefulSet 是同一档 agent 沙箱，按创建时间排；生产实例最后。
+    let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "rcoder-computer-agent-runner-8",
+            "computer-agent-runner-7",
+            "rcoder-app-app-9",
+        ]
+    );
+    let docker = &items[1];
+    assert_eq!(
+        (
+            docker.kind.as_str(),
+            docker.claim.as_ref(),
+            docker.sub_paths.len()
+        ),
+        ("container", None, 0)
+    );
+    assert_eq!(
+        docker.mounts,
+        vec![
+            "bind:/host/computer-project-workspace/7 -> /home/user".to_string(),
+            "bind:/host/wallpaper -> /app/assets".to_string(),
+        ]
+    );
+    // K8s 的条目照旧带 claim、不带挂载清单。
+    let kubernetes = &items[0];
+    assert_eq!(kubernetes.kind, "statefulset");
+    assert_eq!(
+        kubernetes.claim.as_deref(),
+        Some("rcoder-computer-agent-runner-8-workspace")
+    );
+    assert!(kubernetes.mounts.is_empty());
+    // 只有核对过的数据挂载进记录：每次重建都换新目录的日志挂载不算。
+    let mut logging = docker_computer(USER, OLD_IMAGE, CREATED);
+    logging.mounts.push(VolumeMount {
+        kind: "bind".into(),
+        name: String::new(),
+        source: "/host/logs/container/7-20261101".into(),
+        destination: "/app/container-logs".into(),
+        read_write: true,
+        log_directory: true,
+    });
+    let record = plan::item(
+        &plan::classify(logging, Vec::new()),
+        ReconcileAction::Reconcile,
+        None,
+    );
+    assert_eq!(record.mounts.len(), 2);
+}
+
+#[test]
+fn a_stopped_or_not_ready_docker_container_is_left_alone_with_a_reason() {
+    let now = Utc::now();
+    let mut exited = docker_computer(USER, OLD_IMAGE, CREATED);
+    exited.replicas = 0;
+    exited.ready_replicas = 0;
+    exited.updated_replicas = Some(0);
+    let mut paused = docker_computer(OTHER_USER, OLD_IMAGE, CREATED);
+    paused.ready_replicas = 0;
+    let mut sorted = vec![
+        plan::classify(exited, Vec::new()),
+        plan::classify(paused, Vec::new()),
+    ];
+    plan::sort_entries(&mut sorted);
+
+    let items = plan::plan(
+        &sorted,
+        &options(&RestartAllPodsRequest::default()),
+        &BTreeMap::new(),
+        chrono::Duration::seconds(0),
+        now,
+    );
+
+    let stopped = &items[0];
+    assert_eq!(stopped.state, ReconcileWorkloadState::StaleStopped);
+    assert_eq!(stopped.action, ReconcileAction::SkipStopped);
+    assert_eq!(stopped.reason.as_deref(), Some(plan::NOT_RUNNING_REASON));
+    assert!(!stopped.ready);
+    let not_ready = &items[1];
+    assert_eq!(not_ready.action, ReconcileAction::SkipNotReady);
+    assert_eq!(
+        not_ready.reason.as_deref(),
+        Some(
+            "the container is running but not ready (paused, restarting or failing its health check)"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_docker_container_is_rebuilt_on_the_same_mounts_without_looking_up_a_pvc() {
+    let fixture = Fixture::new(vec![
+        docker_computer(USER, OLD_IMAGE, CREATED),
+        docker_app(APP, RUNTIME_OLD),
+    ])
+    .await;
+
+    let record = fixture.run(RestartAllPodsRequest::default()).await;
+
+    assert_eq!(record.status, ReconcileOperationStatus::Succeeded);
+    let restarted = item(&record, "computer-agent-runner-7");
+    assert_eq!(restarted.outcome, ReconcileItemOutcome::Restarted);
+    assert_eq!(restarted.kind, "container");
+    assert_eq!(
+        (
+            restarted.image_before.as_deref(),
+            restarted.image_after.as_deref()
+        ),
+        (Some(OLD_IMAGE), Some(NEW_IMAGE))
+    );
+    assert_eq!(
+        restarted.requests_changed.len(),
+        0,
+        "Docker has no requests"
+    );
+    let after = fixture.runtime.find("computer-agent-runner-7").unwrap();
+    // 物理身份换了（新容器），数据挂载逐项不变。
+    assert_eq!(after.uid, "container-7-after");
+    assert_eq!(
+        after.mounts,
+        docker_computer(USER, NEW_IMAGE, CREATED).mounts
+    );
+    // 生产实例同样按容器走它自己的重启操作。
+    assert_eq!(
+        item(&record, "rcoder-app-app-9").outcome,
+        ReconcileItemOutcome::Restarted
+    );
+    assert_eq!(fixture.restarter.calls().len(), 2);
+    // Docker 容器没有 PVC：一次身份查询都不该有。
+    assert_eq!(fixture.runtime.volume_lookups.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_docker_container_rebuilt_on_different_mounts_fails_verification() {
+    let fixture = Fixture::new(vec![docker_computer(USER, OLD_IMAGE, CREATED)]).await;
+    *fixture.runtime.effect.lock().unwrap() = RestartEffect::MountsChanged;
+
+    let record = fixture.run(RestartAllPodsRequest::default()).await;
+
+    assert_eq!(record.status, ReconcileOperationStatus::Failed);
+    let failed = item(&record, "computer-agent-runner-7");
+    assert_eq!(failed.outcome, ReconcileItemOutcome::Failed);
+    let reason = failed.reason.clone().unwrap();
+    assert!(reason.contains("data mounts changed"), "{reason}");
+    assert!(
+        reason.contains("/host/computer-project-workspace/7 -> /home/user"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("/host/computer-project-workspace/7-replacement -> /home/user"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn a_docker_container_with_an_anonymous_volume_is_left_alone() {
+    let mut with_volume = docker_computer(USER, OLD_IMAGE, CREATED);
+    with_volume.mounts.push(VolumeMount {
+        kind: "volume".into(),
+        name: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        source: "/var/lib/docker/volumes/0123456789abcdef/_data".into(),
+        destination: "/data".into(),
+        read_write: true,
+        log_directory: false,
+    });
+    let fixture = Fixture::new(vec![with_volume]).await;
+
+    let record = fixture.run(RestartAllPodsRequest::default()).await;
+
+    // 重建会换一个新的空卷：不重启，原因写明是哪个挂载。
+    let skipped = item(&record, "computer-agent-runner-7");
+    assert_eq!(skipped.action, ReconcileAction::SkipAnonymousVolume);
+    assert_eq!(skipped.outcome, ReconcileItemOutcome::Skipped);
+    let reason = skipped.reason.clone().unwrap();
+    assert!(reason.contains("/data"), "{reason}");
+    assert!(reason.contains("anonymous volume"), "{reason}");
+    assert!(fixture.restarter.calls().is_empty());
+    assert_eq!(record.status, ReconcileOperationStatus::Succeeded);
+    assert_eq!(
+        fixture.runtime.find("computer-agent-runner-7").unwrap().uid,
+        format!("container-{USER}")
+    );
+}
+
+#[tokio::test]
+async fn a_docker_agent_must_answer_after_the_restart() {
+    let fixture = Fixture::new(vec![docker_computer(USER, OLD_IMAGE, CREATED)]).await;
+    // 点名重启：不查任务状态。重启之后 agent 一直不应答，就绪判定不能只看容器在跑。
+    fixture
+        .probe
+        .set(USER, BusyVerdict::Unknown("connection refused".to_string()));
+
+    let record = fixture
+        .run_with_timeout(
+            RestartAllPodsRequest {
+                skip_busy: false,
+                ..RestartAllPodsRequest::default()
+            },
+            Duration::from_millis(60),
+        )
+        .await;
+
+    assert_eq!(record.status, ReconcileOperationStatus::Failed);
+    let reason = item(&record, "computer-agent-runner-7")
+        .reason
+        .clone()
+        .unwrap();
+    assert!(reason.contains("the agent did not answer"), "{reason}");
+    assert!(reason.contains("connection refused"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_docker_production_instance_needs_no_agent_answer() {
+    let fixture = Fixture::new(vec![docker_app(APP, RUNTIME_OLD)]).await;
+    // 生产实例没有 agent 可问：即便探针对谁都不应答，它也按自己的重启操作收场。
+    fixture
+        .probe
+        .set(APP, BusyVerdict::Unknown("connection refused".to_string()));
+
+    let record = fixture
+        .run_with_timeout(
+            RestartAllPodsRequest {
+                skip_busy: false,
+                ..RestartAllPodsRequest::default()
+            },
+            Duration::from_millis(60),
+        )
+        .await;
+
+    assert_eq!(record.status, ReconcileOperationStatus::Succeeded);
+    assert_eq!(
+        item(&record, "rcoder-app-app-9").outcome,
+        ReconcileItemOutcome::Restarted
     );
 }

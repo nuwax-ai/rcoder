@@ -155,6 +155,7 @@ fn archive_for(template: &BuilderRestartTemplate, binds: Vec<String>, env: Vec<S
         domainname: None,
         security_opt: None,
         memory: None,
+        memory_swap: None,
         nano_cpus: None,
         cpu_shares: None,
         cpuset_cpus: None,
@@ -256,6 +257,53 @@ async fn the_replacement_is_created_once_the_image_is_ready() {
     );
     assert_eq!(body["Labels"][RESTORE], template.archive.uid);
     assert!(body["Labels"].get(RESTART_LOG_DIR).is_none());
+}
+
+/// 替代容器沿用原容器的资源上限，swap 也在内：重启不该把 builder 的 limits 改掉。
+#[tokio::test]
+async fn the_replacement_keeps_the_resource_limits_of_the_original() {
+    let gib: i64 = 1024 * 1024 * 1024;
+    let workspace = tempfile::tempdir().unwrap();
+    let template = restart_template(workspace.path());
+    let mut archive = restart_archive(&template);
+    archive.memory = Some(8 * gib);
+    archive.memory_swap = Some(16 * gib);
+    archive.nano_cpus = Some(2_000_000_000);
+    let daemon = scripted(creation_script(step(
+        "POST",
+        "/containers/create",
+        200,
+        created(),
+    )))
+    .await;
+    let runtime = runtime(daemon.address);
+
+    runtime
+        .replace_builder_container(&template, &archive, original(&template))
+        .await
+        .unwrap();
+
+    let limits = daemon.body(4)["HostConfig"].clone();
+    assert_eq!(limits["Memory"], 8 * gib);
+    assert_eq!(limits["MemorySwap"], 16 * gib);
+    assert_eq!(limits["NanoCpus"], 2_000_000_000);
+}
+
+/// 归档于带上 swap 之前的版本没有这一项：这样的归档照样读得出来，重启时不设 swap。
+#[test]
+fn an_archive_from_before_swap_was_recorded_still_reads() {
+    let workspace = tempfile::tempdir().unwrap();
+    let template = restart_template(workspace.path());
+    let archive = restart_archive(&template);
+    let mut json = serde_json::to_value(&archive).unwrap();
+    let object = json.as_object_mut().unwrap();
+    object.remove("memory_swap").unwrap();
+    object.insert("memory".into(), 1024.into());
+
+    let decoded: Archive = serde_json::from_value(json).unwrap();
+
+    assert_eq!(decoded.memory, Some(1024));
+    assert_eq!(decoded.memory_swap, None);
 }
 
 /// 旧版本保留的停止容器先被移除，替代容器才创建。

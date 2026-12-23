@@ -61,6 +61,21 @@ test-e2e-compose:
 test-e2e-compose-deploy:
 	python3 tests-e2e/tools/run.py --group deploy
 
+# 沙箱镜像追平（/computer/pod/restart-all）的真实 Compose 回归：隔离的 rcoder 控制面，
+# 四类沙箱先落在旧镜像标签上，再按新标签追平。不调用模型、不动日常 Compose 服务。
+# 前置：本机有 dev-master-rcoder、dev-rcoder-agent-runner、dev-app-runtime 三个镜像，
+# 以及 E2E_RECONCILE_BUILD_RECEIPT 指向的构建回执（当前源码编译的 rcoder 镜像）。
+# 顺序：make test-e2e-reconcile-build RECONCILE_CACHE_VOLUMES=1 → make test-e2e-reconcile
+E2E_RECONCILE_RECEIPT ?= tests-e2e/reports/reconcile-build/receipt.json
+.PHONY: test-e2e-reconcile test-e2e-reconcile-build
+test-e2e-reconcile:
+	E2E_SUITE=compose_reconcile python3 tests-e2e/tools/run.py --group userapp
+
+# 从当前源码编译 Linux rcoder（容器内，同 make dev-hot 的脚本）、冻结成镜像并写构建回执。
+# RECONCILE_CACHE_VOLUMES=1 复用日常 Compose 的 cargo 缓存卷：与 make dev-hot 串行使用。
+test-e2e-reconcile-build:
+	python3 tests-e2e/tools/reconcile_runtime_contract.py build --receipt "$(E2E_RECONCILE_RECEIPT)" $(if $(RECONCILE_CACHE_VOLUMES),--cache-volumes,)
+
 # 仅显式选择测试集群。
 test-e2e-k8s:
 	python3 tests-e2e/tools/run.py --group k8s $(if $(RUN_LB),--ignored,)

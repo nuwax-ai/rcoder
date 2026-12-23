@@ -1,5 +1,7 @@
 //! 沙箱镜像追平（`/computer/pod/restart-all`）的引擎侧：任务在跑的判定、
 //! 互斥准入。编排在 http-server 的 `restart_all`。
+//!
+//! 运行时无关：K8s 和 Docker Compose 走同一段。差别都在运行时的清单实现里。
 
 pub mod busy;
 
@@ -17,7 +19,7 @@ pub const RECONCILE_ADMISSION_NAME: &str = "rcoder-restart-all";
 pub const RECONCILE_ADMISSION_WAIT: Duration = Duration::from_secs(2);
 
 impl crate::app_state::AppState {
-    /// 操作记录。非 PG 后端没有，调用方明确返回不支持。
+    /// 操作记录。PG 后端持久化；内存后端放在本进程里，随进程消失。
     pub fn reconcile_store(&self) -> Option<&Arc<dyn ReconcileOperationStore>> {
         self.reconcile_store.as_ref()
     }
