@@ -477,6 +477,25 @@ impl ProjectAdapter {
         self.remove_locked(project_id)
     }
 
+    /// Remove only the projection `matches` still accepts, under the same
+    /// per-project lock as insert/remove.
+    #[cfg(feature = "pg")]
+    pub(crate) fn remove_if_projection(
+        &self,
+        project_id: &str,
+        matches: impl FnOnce(&Arc<ProjectAndContainerInfo>) -> bool,
+    ) -> Option<Arc<ProjectAndContainerInfo>> {
+        let _project_guard = self.project_locks.entry_by_ref(project_id);
+        if !self
+            .projects
+            .view(project_id, |_, info| matches(info))
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        self.remove_locked(project_id)
+    }
+
     fn remove_locked(&self, project_id: &str) -> Option<Arc<ProjectAndContainerInfo>> {
         // 1. 先从主存储移除，获取 info 所有权（避免后续从 map 读取时被并发修改）
         let (_, info) = self.projects.remove(project_id)?;
