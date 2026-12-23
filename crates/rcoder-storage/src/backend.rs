@@ -529,6 +529,47 @@ impl ProjectStoreBackend {
         }
     }
 
+    /// Adopt the authoritative container identity when the DB row names the
+    /// same physical container as `observed` (rejected-registration fallback).
+    /// The in-memory backend is single-process and has no cross-replica cursor
+    /// to refresh, so it always reports `false`.
+    pub async fn refresh_container_registration_authoritative(
+        &self,
+        name: &str,
+        observed: &ContainerBasicInfo,
+        service_type: &ServiceType,
+    ) -> anyhow::Result<bool> {
+        match self {
+            Self::Memory(_) => {
+                let _ = (name, observed, service_type);
+                Ok(false)
+            }
+            #[cfg(feature = "pg")]
+            Self::Postgres(store) => {
+                store
+                    .refresh_container_registration_authoritative(name, observed, service_type)
+                    .await
+            }
+        }
+    }
+
+    /// Drop the local mirror projection of a rejected (Superseded) project
+    /// registration without emitting SQL, so the same request can retry with a
+    /// fresh identity. Only the exact generation is removed.
+    pub fn discard_uncommitted_project_projection(
+        &self,
+        project_id: &str,
+        generation: &str,
+    ) -> bool {
+        match self {
+            Self::Memory(inner) => inner.remove_if_generation(project_id, generation).is_some(),
+            #[cfg(feature = "pg")]
+            Self::Postgres(store) => {
+                store.discard_uncommitted_project_projection(project_id, generation)
+            }
+        }
+    }
+
     /// The user-scoped on-miss refresh hook for the proxy: PG deployments
     /// re-read the user's authoritative rows through the guarded project
     /// read-through; memory-only deployments have nothing to fall back to.

@@ -214,6 +214,60 @@ impl crate::pg::PgStore {
             .await
     }
 
+    /// Adopt the authoritative container identity after a rejected registration
+    /// when the DB row names the same physical container as `observed`.
+    ///
+    /// Only a row with the same `container_id` + `workload_uid` of the same
+    /// container family is adopted; a missing row or a different workload
+    /// returns `false` so callers keep refusing instead of guessing.
+    pub async fn refresh_container_registration_authoritative(
+        &self,
+        name: &str,
+        observed: &ContainerBasicInfo,
+        service_type: &ServiceType,
+    ) -> anyhow::Result<bool> {
+        let deadline = tokio::time::Instant::now() + self.durable_commit_budget();
+        let key = name.to_owned();
+        let row = tokio::time::timeout_at(
+            deadline,
+            super::database::read(&self.database, move |tx| {
+                Box::pin(async move { repo::fetch_container_registration(tx, &key).await })
+            }),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("Container registration refresh exceeded the durable deadline")
+        })??;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let row_service_type = row
+            .service_type
+            .parse::<ServiceType>()
+            .map_err(anyhow::Error::msg)?;
+        let same_physical = row.container_id.as_deref() == Some(observed.container_id.as_str())
+            && row.workload_uid == observed.workload_uid
+            && row_service_type.same_container_family(*service_type);
+        if !same_physical {
+            return Ok(false);
+        }
+        let target = row.persistence_identity();
+        let _registration = self.registration.lock().unwrap_or_else(|p| p.into_inner());
+        let mut registrations = self
+            .container_registration
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if registrations.get(name) == Some(&target) {
+            return Ok(true);
+        }
+        if self.inner.registered_container_by_key(name).is_none() {
+            self.inner
+                .restore_unreferenced_container(container_row_to_basic(&row), row_service_type)?;
+        }
+        registrations.insert(name.to_owned(), target);
+        Ok(true)
+    }
+
     /// Deadline-carrying variant for callers that own a SHARED budget (the
     /// user-scope read-through refreshes several candidates and must not let
     /// each one restart the clock).

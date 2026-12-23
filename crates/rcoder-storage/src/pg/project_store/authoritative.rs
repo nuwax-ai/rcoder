@@ -423,6 +423,37 @@ impl PgStore {
                         registration.insert(id.clone(), generation.clone());
                     }
                 }
+                if read.based_on.is_none()
+                    && let Some(row) = read.canonical_container.as_ref()
+                {
+                    // Local replica has no cursor for this container (e.g. an idle
+                    // retirement pruned it, then a peer rebuilt and registered the
+                    // same physical container before sync landed) while the
+                    // authoritative row exists. Rebuild the local cursor from the
+                    // row identity so prepare_info decides same-physical update vs
+                    // replacement through the existing gate; a missing row means a
+                    // brand-new container and needs nothing here.
+                    let mut registrations = self
+                        .container_registration
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if registrations.get(&read.name).is_some() {
+                        return Err(anyhow::Error::new(AuthoritativeVerificationRequired {
+                            name: read.name.clone(),
+                        }));
+                    }
+                    let service_type = row
+                        .service_type
+                        .parse::<shared_types::ServiceType>()
+                        .map_err(anyhow::Error::msg)?;
+                    if self.inner.registered_container_by_key(&read.name).is_none() {
+                        self.inner.restore_unreferenced_container(
+                            super::load::container_row_to_basic(row),
+                            service_type,
+                        )?;
+                    }
+                    registrations.insert(read.name.clone(), row.persistence_identity());
+                }
             }
         }
         self.prepare_info(info, registration, authority)

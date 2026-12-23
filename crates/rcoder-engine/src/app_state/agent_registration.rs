@@ -230,6 +230,29 @@ impl AppState {
                         ensure_request_owner(&refreshed, &incoming)?;
                         continue;
                     }
+                    // 本地镜像可能滞后于权威容器行（闲置退休删掉本地游标后，
+                    // peer 已重建并登记同一台物理容器，跨副本同步还没到）。
+                    // 只有本次请求新建的项目（before 为空）才能整条重来：按权威
+                    // 容器行把本地游标拉回同一物理容器的当前代次，并丢掉本次失败
+                    // 尝试留在镜像里的未提交项目投影（SQL 已回滚），然后重试一次。
+                    if before.is_none()
+                        && self
+                            .projects
+                            .refresh_container_registration_authoritative(
+                                &observed.container_name,
+                                &observed,
+                                &params.service_type,
+                            )
+                            .await?
+                    {
+                        if let Some(failed) = self.projects.get(project_id) {
+                            self.projects.discard_uncommitted_project_projection(
+                                project_id,
+                                &failed.persistence_identity().generation,
+                            );
+                        }
+                        continue;
+                    }
                     return Err(AppError::conflict(
                         "Computer registration was retired or replaced before task dispatch",
                     )

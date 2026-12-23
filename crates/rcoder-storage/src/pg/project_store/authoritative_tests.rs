@@ -310,3 +310,184 @@ async fn peer_rebuilt_successor_is_visible_to_the_deleting_replica_without_sync(
         f.finish().await;
     }
 }
+
+/// 2026-12-23 事故复现：本副本闲置退休时容器游标被 prune，peer 随后用同一台
+/// 物理新容器登记了自己的项目，跨副本同步还没到。本副本再登记一个共享该
+/// 物理容器的新项目，应沿用权威行代次提交，而不是新起代次被换代 CAS 拒绝。
+#[tokio::test]
+async fn missing_local_cursor_after_prune_adopts_peer_rebuilt_same_physical_container() {
+    let Some(f) = fixture().await else { return };
+    f.delete_original().await;
+    f.first
+        .container_registration
+        .lock()
+        .unwrap()
+        .remove(&f.original.container_name);
+    // Peer 副本先登记重建后的物理容器（生产里是唤醒路径的 internal-wake 项目）。
+    assert_eq!(
+        f.peer
+            .insert_project_registration_durable(
+                f.id.clone(),
+                info_for(&f.id, Some(f.replacement.clone())),
+            )
+            .await
+            .unwrap(),
+        PersistenceWriteOutcome::Committed
+    );
+    // 本副本从未见过新游标（无同步）：无游标的新项目也必须靠权威行提交。
+    let fresh = format!("fresh-after-prune-{}", f.id);
+    assert_eq!(
+        f.first
+            .insert_project_registration_durable(
+                fresh.clone(),
+                info_for(&fresh, Some(f.replacement.clone())),
+            )
+            .await
+            .unwrap(),
+        PersistenceWriteOutcome::Committed
+    );
+    let persisted = f
+        .first
+        .refresh_project_registration(&fresh)
+        .await
+        .unwrap()
+        .expect("fresh registration must be visible");
+    assert_eq!(
+        persisted.container_info().unwrap().container_id,
+        f.replacement.container_id
+    );
+    assert_eq!(
+        persisted.container_info().unwrap().workload_uid,
+        f.replacement.workload_uid
+    );
+    f.finish().await;
+}
+
+/// 无游标时只沿用「同一台物理容器」的权威行；权威行是别的物理容器时不得放行。
+#[tokio::test]
+async fn missing_local_cursor_does_not_adopt_a_different_physical_container() {
+    let Some(f) = fixture().await else { return };
+    f.delete_original().await;
+    f.first
+        .container_registration
+        .lock()
+        .unwrap()
+        .remove(&f.original.container_name);
+    let mut other = f.replacement.clone();
+    other.container_id = format!("other-pod-{}", f.id);
+    other.workload_uid = Some(format!("other-workload-{}", f.id));
+    assert_eq!(
+        f.peer
+            .insert_project_registration_durable(f.id.clone(), info_for(&f.id, Some(other.clone())))
+            .await
+            .unwrap(),
+        PersistenceWriteOutcome::Committed
+    );
+    let fresh = format!("fresh-wrong-physical-{}", f.id);
+    let outcome = f
+        .first
+        .insert_project_registration_durable(
+            fresh.clone(),
+            info_for(&fresh, Some(f.replacement.clone())),
+        )
+        .await;
+    assert!(
+        !matches!(outcome, Ok(PersistenceWriteOutcome::Committed)),
+        "a different physical container must not be adopted: {outcome:?}"
+    );
+    let persisted = f
+        .peer
+        .refresh_project_registration(&f.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        persisted.container_info().unwrap().container_id,
+        other.container_id
+    );
+    f.finish().await;
+}
+
+/// 方案二兜底：失败尝试留下的错代次游标（同物理、generation 不是 DB 行）
+/// 注册会被拒；按权威行刷新只认同一物理容器，刷新后的游标让重试成功。
+#[tokio::test]
+async fn stale_same_physical_cursor_is_refreshed_from_authoritative_row() {
+    let Some(f) = fixture().await else { return };
+    f.delete_original().await;
+    f.first
+        .container_registration
+        .lock()
+        .unwrap()
+        .remove(&f.original.container_name);
+    assert_eq!(
+        f.peer
+            .insert_project_registration_durable(
+                f.id.clone(),
+                info_for(&f.id, Some(f.replacement.clone())),
+            )
+            .await
+            .unwrap(),
+        PersistenceWriteOutcome::Committed
+    );
+    f.first.container_registration.lock().unwrap().insert(
+        f.original.container_name.clone(),
+        shared_types::persistence::ContainerPersistenceIdentity {
+            generation: format!("stale-generation-{}", f.id),
+            revision: 1,
+            physical_uid: Some(f.replacement.container_id.clone()),
+            predecessor: None,
+            predecessor_revision: None,
+        },
+    );
+    let failed = format!("stale-cursor-project-{}", f.id);
+    assert_eq!(
+        f.first
+            .insert_project_registration_durable(
+                failed.clone(),
+                info_for(&failed, Some(f.replacement.clone())),
+            )
+            .await
+            .unwrap(),
+        PersistenceWriteOutcome::Superseded
+    );
+    let mut other = f.replacement.clone();
+    other.container_id = format!("other-pod-{}", f.id);
+    assert!(
+        !f.first
+            .refresh_container_registration_authoritative(
+                &f.original.container_name,
+                &other,
+                &shared_types::ServiceType::WebAgentRunner,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        f.first
+            .refresh_container_registration_authoritative(
+                &f.original.container_name,
+                &f.replacement,
+                &shared_types::ServiceType::WebAgentRunner,
+            )
+            .await
+            .unwrap()
+    );
+    let failed_info = f.first.get(&failed).unwrap();
+    assert!(f.first.discard_uncommitted_project_projection(
+        &failed,
+        &failed_info.persistence_identity().generation,
+    ));
+    assert!(f.first.get(&failed).is_none());
+    let retry = format!("retry-after-refresh-{}", f.id);
+    assert_eq!(
+        f.first
+            .insert_project_registration_durable(
+                retry.clone(),
+                info_for(&retry, Some(f.replacement.clone())),
+            )
+            .await
+            .unwrap(),
+        PersistenceWriteOutcome::Committed
+    );
+    f.finish().await;
+}

@@ -119,6 +119,40 @@ impl PgStore {
         }
     }
 
+    /// Drop the local mirror projection of a project whose registration write
+    /// was rejected (Superseded: SQL rolled back). No SQL op is emitted — the
+    /// periodic cross-replica sync removes the same stale projection; dropping
+    /// it right away lets the same request retry with a fresh identity. Only
+    /// the exact generation is removed, so a newer accepted projection is
+    /// never touched.
+    pub fn discard_uncommitted_project_projection(
+        &self,
+        project_id: &str,
+        generation: &str,
+    ) -> bool {
+        let _registration = self
+            .registration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.inner
+            .remove_if_generation(project_id, generation)
+            .is_some()
+    }
+
+    /// 测试钩子：直接写入/覆盖本地容器注册游标，构造"失败尝试残留"等
+    /// 正常 API 产生不了的历史形态（仅供 rcoder-engine 的 PG 集成测试）。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn seed_container_registration_cursor_for_test(
+        &self,
+        name: &str,
+        identity: shared_types::persistence::ContainerPersistenceIdentity,
+    ) {
+        self.container_registration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(name.to_owned(), identity);
+    }
+
     /// Stop admission before draining accepted direct writes and the fallback queue.
     pub async fn shutdown_flush_outcome(&self, timeout: Duration) -> shared_types::FlushOutcome {
         let deadline = tokio::time::Instant::now() + timeout;
@@ -347,6 +381,18 @@ impl PgStore {
                 .cloned()
                 .or_else(|| identity.container.clone());
             let physical_uid = (!basic.container_id.is_empty()).then(|| basic.container_id.clone());
+            if current.is_none()
+                && physical_uid.is_some()
+                && matches!(authority, GateAuthority::Deferred)
+            {
+                // 本副本没有该容器的注册游标（例如闲置退休时被 prune、跨副本
+                // 同步尚未到），而权威 DB 里可能已有 peer 登记的同名容器行。
+                // 先读权威快照再裁决：同物理沿用其代次，而不是直接新起代次
+                // 撞上 PG 的换代 CAS。DB 无行（全新容器）时照旧新起代次。
+                return Err(anyhow::Error::new(AuthoritativeVerificationRequired {
+                    name: key.clone(),
+                }));
+            }
             if let (Some(previous), Some(supplied)) = (&current, &supplied.container) {
                 anyhow::ensure!(
                     supplied.generation == previous.generation
