@@ -119,26 +119,6 @@ impl PgStore {
         }
     }
 
-    /// Drop the local mirror projection of a project whose registration write
-    /// was rejected (Superseded: SQL rolled back). No SQL op is emitted — the
-    /// periodic cross-replica sync removes the same stale projection; dropping
-    /// it right away lets the same request retry with a fresh identity. Only
-    /// the exact generation is removed, so a newer accepted projection is
-    /// never touched.
-    pub fn discard_uncommitted_project_projection(
-        &self,
-        project_id: &str,
-        generation: &str,
-    ) -> bool {
-        let _registration = self
-            .registration
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.inner
-            .remove_if_generation(project_id, generation)
-            .is_some()
-    }
-
     /// 测试钩子：直接写入/覆盖本地容器注册游标，构造"失败尝试残留"等
     /// 正常 API 产生不了的历史形态（仅供 rcoder-engine 的 PG 集成测试）。
     #[cfg(any(test, feature = "test-support"))]

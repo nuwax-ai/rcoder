@@ -390,12 +390,10 @@ async fn missing_local_cursor_does_not_adopt_a_different_physical_container() {
             fresh.clone(),
             info_for(&fresh, Some(f.replacement.clone())),
         )
-        .await;
-    let error = outcome.expect_err("a different physical container must not be adopted");
-    assert!(
-        format!("{error:#}").contains("same second as the current binding"),
-        "unexpected refusal: {error:#}"
-    );
+        .await
+        .unwrap();
+    assert_eq!(outcome, PersistenceWriteOutcome::Superseded);
+    assert!(f.first.get(&fresh).is_none());
     let persisted = f
         .peer
         .refresh_project_registration(&f.id)
@@ -405,6 +403,75 @@ async fn missing_local_cursor_does_not_adopt_a_different_physical_container() {
     assert_eq!(
         persisted.container_info().unwrap().container_id,
         other.container_id
+    );
+    f.finish().await;
+}
+
+/// P1 反例：同一 StatefulSet 的迟到旧 Pod 观察（workload UID 相同、旧 Pod 从未
+/// 登记故无墓碑）在缺游标时不得借用 peer 已登记的新 Pod 行做换代前驱。
+#[tokio::test]
+async fn missing_local_cursor_late_older_pod_cannot_replace_peer_registered_pod() {
+    let Some(f) = fixture().await else { return };
+    f.delete_original().await;
+    f.first
+        .container_registration
+        .lock()
+        .unwrap()
+        .remove(&f.original.container_name);
+
+    // 同一 StatefulSet（同一 workload UID）的旧 Pod P1（从未登记、无墓碑）与新 Pod P2。
+    let mut old_pod = f.original.clone();
+    old_pod.container_id = format!("late-old-pod-{}", f.id);
+    old_pod.workload_uid = Some(format!("sts-{}", f.id));
+    let mut new_pod = old_pod.clone();
+    new_pod.container_id = format!("new-pod-{}", f.id);
+
+    let peer_project = format!("peer-new-pod-{}", f.id);
+    assert_eq!(
+        f.peer
+            .insert_project_registration_durable(
+                peer_project.clone(),
+                info_for(&peer_project, Some(new_pod.clone())),
+            )
+            .await
+            .unwrap(),
+        PersistenceWriteOutcome::Committed
+    );
+    // 缺游标的副本拿着旧 Pod 观察来注册：必须被拒，不得把 P2 换回 P1。
+    let stale = format!("late-old-pod-project-{}", f.id);
+    assert_eq!(
+        f.first
+            .insert_project_registration_durable(
+                stale.clone(),
+                info_for(&stale, Some(old_pod.clone())),
+            )
+            .await
+            .unwrap(),
+        PersistenceWriteOutcome::Superseded
+    );
+    assert!(f.first.get(&stale).is_none());
+    // P2 的登记与关联项目都保留。
+    let persisted = f
+        .peer
+        .refresh_project_registration(&peer_project)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        persisted.container_info().unwrap().container_id,
+        new_pod.container_id
+    );
+    // P2 未被立墓碑，仍可继续被登记。
+    let another = format!("after-p2-{}", f.id);
+    assert_eq!(
+        f.peer
+            .insert_project_registration_durable(
+                another.clone(),
+                info_for(&another, Some(new_pod.clone())),
+            )
+            .await
+            .unwrap(),
+        PersistenceWriteOutcome::Committed
     );
     f.finish().await;
 }
@@ -473,12 +540,10 @@ async fn stale_same_physical_cursor_is_refreshed_from_authoritative_row() {
             .await
             .unwrap()
     );
-    let failed_info = f.first.get(&failed).unwrap();
-    assert!(f.first.discard_uncommitted_project_projection(
-        &failed,
-        &failed_info.persistence_identity().generation,
-    ));
-    assert!(f.first.get(&failed).is_none());
+    assert!(
+        f.first.get(&failed).is_none(),
+        "a rejected fresh projection must not linger in the local mirror"
+    );
     let retry = format!("retry-after-refresh-{}", f.id);
     assert_eq!(
         f.first

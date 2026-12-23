@@ -65,6 +65,9 @@ impl PgStore {
             project_id == info.project_id(),
             "Project registration key differs from its payload"
         );
+        // 本次注册之前本地是否已有同名项目投影：只有「全新项目」在 SQL 拒绝
+        // 后才允许清理本次尝试插入的投影（已存在的项目继续走既有刷新/同步）。
+        let previous_local = self.inner.get(project_id.as_str());
         if let Some(reconciled) = self
             .reconcile_rejected_container_intent(&container_entry_key(&info), deadline)
             .await?
@@ -153,6 +156,20 @@ impl PgStore {
                 // its narrow correction proof for the next fresh entrance;
                 // a readback fault never turns Superseded into unknown write.
                 tracing::warn!(%error, "Known rejected container cursor readback failed");
+            }
+            // SQL 已回滚：全新项目本次插入的乐观本地投影不能滞留。只删
+            // 本次捕获、且此刻仍在原位的那一份（reconcile 改写或并发登记
+            // 替换过的新投影保留）。已 Committed 后才降级为 Superseded 的
+            // 路径（下方）不走这里。
+            if previous_local.is_none()
+                && let Some(current) = self.inner.get(project_id.as_str())
+                && Arc::ptr_eq(&current, &captured)
+            {
+                let _registration = self.registration.lock().unwrap_or_else(|p| p.into_inner());
+                self.inner.remove_if_generation(
+                    project_id.as_str(),
+                    &captured.persistence_identity().generation,
+                );
             }
         }
         if outcome == PersistenceWriteOutcome::Committed {

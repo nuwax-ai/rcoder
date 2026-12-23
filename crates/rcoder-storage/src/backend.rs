@@ -553,23 +553,6 @@ impl ProjectStoreBackend {
         }
     }
 
-    /// Drop the local mirror projection of a rejected (Superseded) project
-    /// registration without emitting SQL, so the same request can retry with a
-    /// fresh identity. Only the exact generation is removed.
-    pub fn discard_uncommitted_project_projection(
-        &self,
-        project_id: &str,
-        generation: &str,
-    ) -> bool {
-        match self {
-            Self::Memory(inner) => inner.remove_if_generation(project_id, generation).is_some(),
-            #[cfg(feature = "pg")]
-            Self::Postgres(store) => {
-                store.discard_uncommitted_project_projection(project_id, generation)
-            }
-        }
-    }
-
     /// The user-scoped on-miss refresh hook for the proxy: PG deployments
     /// re-read the user's authoritative rows through the guarded project
     /// read-through; memory-only deployments have nothing to fall back to.

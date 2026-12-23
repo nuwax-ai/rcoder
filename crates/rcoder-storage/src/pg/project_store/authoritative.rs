@@ -426,6 +426,13 @@ impl PgStore {
                 }
                 if read.based_on.is_none()
                     && let Some(row) = read.canonical_container.as_ref()
+                    && let Some(observed) = info.container_info()
+                    && row_matches_observed_identity(
+                        row,
+                        &read.name,
+                        &observed,
+                        info.service_type(),
+                    )
                 {
                     // Local replica has no cursor for this container (e.g. an idle
                     // retirement pruned it, then a peer rebuilt and registered the
@@ -436,6 +443,13 @@ impl PgStore {
                     // brand-new container and needs nothing here. The container
                     // mirror entry is rebuilt by the project insertion that
                     // follows, so only the cursor is restored here.
+                    //
+                    // Only the same physical instance is adopted here: a stale
+                    // observation of a *different* pod (e.g. the same StatefulSet's
+                    // previous pod arriving late, same workload_uid) must not borrow
+                    // the current row as its replacement predecessor; that case
+                    // falls through to the fresh-identity path and is refused by
+                    // the database CAS like before.
                     let mut registrations = self
                         .container_registration
                         .lock()
@@ -553,4 +567,29 @@ impl PgStore {
         }
         Ok(())
     }
+}
+
+/// 缺游标时能否直接复用权威容器行的身份：只有「同一台物理实例」可以
+/// （容器名、logical owner、服务族一致，物理 UID 非空且与行相同，workload
+/// UID 相同）。物理实例不同（例如同一 StatefulSet 的迟到旧 Pod 观察）不得
+/// 借用当前行构造换代前驱，应回到既有流程或由数据库拒绝。
+pub(in crate::pg) fn row_matches_observed_identity(
+    row: &super::repo::ContainerRow,
+    name: &str,
+    observed: &shared_types::ContainerBasicInfo,
+    service_type: Option<shared_types::ServiceType>,
+) -> bool {
+    let Some(service_type) = service_type else {
+        return false;
+    };
+    let Ok(row_service_type) = row.service_type.parse::<shared_types::ServiceType>() else {
+        return false;
+    };
+    !observed.container_id.is_empty()
+        && row.container_name == name
+        && observed.container_name == name
+        && row.logical_id == observed.project_id
+        && row.container_id.as_deref() == Some(observed.container_id.as_str())
+        && row.workload_uid == observed.workload_uid
+        && row_service_type.same_container_family(service_type)
 }

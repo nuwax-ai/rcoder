@@ -272,14 +272,12 @@ impl crate::pg::PgStore {
         if retired {
             return Ok(false);
         }
-        let row_service_type = row
-            .service_type
-            .parse::<ServiceType>()
-            .map_err(anyhow::Error::msg)?;
-        let same_physical = row.container_id.as_deref() == Some(observed.container_id.as_str())
-            && row.workload_uid == observed.workload_uid
-            && row_service_type.same_container_family(*service_type);
-        if !same_physical {
+        if !super::authoritative::row_matches_observed_identity(
+            &row,
+            name,
+            observed,
+            Some(*service_type),
+        ) {
             return Ok(false);
         }
         let target = row.persistence_identity();
