@@ -76,19 +76,11 @@ impl EnvDrift {
         self.missing.is_empty() && self.changed.is_empty()
     }
 
-    /// 给人看的差异清单。
+    /// 给人看的差异清单，只有键名。环境变量的值不写进去：它会进操作记录和日志，
+    /// 平台注入的环境变量里可能有凭据。和 builder 模板校验的写法一致（只列差异键）。
     pub fn hints(&self) -> Vec<String> {
-        let missing = self
-            .missing
-            .iter()
-            .map(|(name, value)| format!("missing {name} (desired {value})"));
-        let changed = self.changed.iter().map(|(name, change)| {
-            format!(
-                "{name}: {} -> {}",
-                change.current.as_deref().unwrap_or("<unset>"),
-                change.desired.as_deref().unwrap_or("<unset>")
-            )
-        });
+        let missing = self.missing.keys().map(|name| format!("missing {name}"));
+        let changed = self.changed.keys().map(|name| format!("{name} differs"));
         missing.chain(changed).collect()
     }
 }
@@ -142,6 +134,9 @@ pub struct ManagedWorkload {
     pub identifier: String,
     pub replicas: i32,
     pub ready_replicas: i32,
+    /// 按当前模板建出来的副本数（`status.updatedReplicas`）。比 `replicas` 小说明
+    /// 滚动更新还没完成，虽然有副本就绪，也不算就绪。状态里没有这一项时为 `None`。
+    pub updated_replicas: Option<i32>,
     /// 模板里 agent 容器的镜像。
     pub image: String,
     /// 该服务类型在运行时当前配置下的镜像。
@@ -171,6 +166,15 @@ impl ManagedWorkload {
     /// 是否有副本在跑（replicas=0 的停止态不算）。
     pub fn running(&self) -> bool {
         self.replicas > 0
+    }
+
+    /// 是否就绪：有副本在跑、全部就绪，并且没有还在按旧模板跑的副本。
+    pub fn is_ready(&self) -> bool {
+        self.running()
+            && self.ready_replicas >= self.replicas
+            && self
+                .updated_replicas
+                .is_none_or(|updated| updated >= self.replicas)
     }
 
     /// 从现有 limits 反推出创建请求用的资源限制，字段一一对应；读不出来的留 `None`，
@@ -260,6 +264,7 @@ mod tests {
             identifier: "7".into(),
             replicas,
             ready_replicas: 0,
+            updated_replicas: None,
             image: image.into(),
             desired_image: desired.into(),
             limits: BTreeMap::new(),
@@ -277,6 +282,29 @@ mod tests {
         assert!(!workload("repo/runner:2", "repo/runner:2", 1).drifted());
         assert!(workload("repo/runner:1", "repo/runner:2", 1).running());
         assert!(!workload("repo/runner:1", "repo/runner:2", 0).running());
+    }
+
+    #[test]
+    fn ready_requires_every_replica_ready_and_current() {
+        let mut current = workload("repo/runner:2", "repo/runner:2", 2);
+        current.ready_replicas = 2;
+        assert!(
+            current.is_ready(),
+            "no updated_replicas in the status: readiness is enough"
+        );
+        current.updated_replicas = Some(1);
+        assert!(
+            !current.is_ready(),
+            "one replica still runs the previous template"
+        );
+        current.updated_replicas = Some(2);
+        assert!(current.is_ready());
+        current.ready_replicas = 1;
+        assert!(!current.is_ready());
+        current.replicas = 0;
+        current.ready_replicas = 0;
+        current.updated_replicas = Some(0);
+        assert!(!current.is_ready(), "a stopped workload is not ready");
     }
 
     #[test]
@@ -320,9 +348,9 @@ mod tests {
         assert_eq!(
             drift.hints(),
             vec![
-                "missing MISSING (desired wanted)".to_string(),
-                "CHANGED: old -> new".to_string(),
-                "UNSET_NOW: <unset> -> value".to_string(),
+                "missing MISSING".to_string(),
+                "CHANGED differs".to_string(),
+                "UNSET_NOW differs".to_string(),
             ]
         );
         assert!(env_drift(&existing, &existing).is_empty());

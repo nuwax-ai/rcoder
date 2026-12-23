@@ -537,8 +537,29 @@ fn deployment(name: &str, app_id: &str) -> serde_json::Value {
                 "persistentVolumeClaim": {"claimName": format!("rcoder-app-{app_id}-workspace")}
             }]
         }}},
-        "status": {"readyReplicas": 1}
+        "status": {"readyReplicas": 1, "updatedReplicas": 1}
     })
+}
+
+#[test]
+fn a_deployment_with_every_replica_ready_but_the_rollout_in_progress_is_not_ready() {
+    let mut json = deployment("rcoder-app-51", "51");
+    json["status"] = serde_json::json!({"readyReplicas": 2, "updatedReplicas": 1});
+    let lagging = deployment_to_workload(
+        &serde_json::from_value(json.clone()).unwrap(),
+        String::new(),
+    )
+    .unwrap();
+    assert_eq!(lagging.ready_replicas, 2);
+    assert!(
+        !lagging.is_ready(),
+        "one replica still runs the previous template"
+    );
+
+    json["status"] = serde_json::json!({"readyReplicas": 2, "updatedReplicas": 2});
+    let settled =
+        deployment_to_workload(&serde_json::from_value(json).unwrap(), String::new()).unwrap();
+    assert!(settled.is_ready());
 }
 
 fn builder_with_sub_paths() -> serde_json::Value {
@@ -625,6 +646,8 @@ async fn listing_reads_statefulsets_then_deployments_with_their_own_selectors() 
     assert_eq!(app.image, "registry/app-runtime:0.1.490");
     assert_eq!(app.desired_image, k8s.platform_runtime_image());
     assert_eq!((app.replicas, app.ready_replicas), (2, 1));
+    assert_eq!(app.updated_replicas, Some(1));
+    assert!(!app.is_ready(), "only one of two replicas is ready");
     assert_eq!(app.limits["memory"], "4Gi");
     assert_eq!(app.env["APP_STAGE"], "prod");
     assert_eq!(
@@ -888,12 +911,14 @@ async fn env_drift_reports_only_platform_environment() {
     // 身份变量相同不算差异。
     assert!(!drift.changed.contains_key("USER_ID"));
     assert!(!drift.missing.contains_key("USER_ID"));
-    // 工程里加的环境变量提示是给人看的。
+    // 提示只写键名，不写值：值会进操作记录，平台环境变量里可能有凭据。
     assert!(
         drift
             .hints()
             .iter()
-            .any(|hint| hint.starts_with("PIP_INDEX_URL: "))
+            .any(|hint| hint == "PIP_INDEX_URL differs"),
+        "{:?}",
+        drift.hints()
     );
 }
 

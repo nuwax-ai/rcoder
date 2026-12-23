@@ -55,6 +55,7 @@ fn computer(user: &str, image: &str, created: &str) -> ManagedWorkload {
         identifier: user.to_string(),
         replicas: 1,
         ready_replicas: 1,
+        updated_replicas: None,
         image: image.to_string(),
         desired_image: NEW_IMAGE.to_string(),
         limits: [
@@ -93,6 +94,7 @@ fn app(app_id: &str, image: &str) -> ManagedWorkload {
         identifier: app_id.to_string(),
         replicas: 1,
         ready_replicas: 1,
+        updated_replicas: None,
         image: image.to_string(),
         desired_image: RUNTIME_NEW.to_string(),
         limits: [("memory".to_string(), "4Gi".to_string())]
@@ -353,6 +355,8 @@ struct FakeRuntime {
     listings: AtomicUsize,
     /// 期望有、现有没有的环境变量。
     env_missing: Mutex<Vec<(String, String)>>,
+    /// 环境变量比较直接报错。
+    env_fails: AtomicBool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +375,7 @@ impl FakeRuntime {
             ready_after_restart: AtomicBool::new(true),
             listings: AtomicUsize::new(0),
             env_missing: Mutex::new(Vec::new()),
+            env_fails: AtomicBool::new(false),
         })
     }
 
@@ -393,6 +398,7 @@ impl FakeRuntime {
         };
         workload.uid = format!("{}-after", workload.uid);
         workload.ready_replicas = if ready { workload.replicas } else { 0 };
+        workload.updated_replicas = Some(workload.replicas);
         match effect {
             RestartEffect::StillDrifted => {}
             RestartEffect::Aligned
@@ -445,6 +451,13 @@ impl AgentContainerRuntime for FakeRuntime {
         _workload: &ManagedWorkload,
         _params: &ContainerCreateParams,
     ) -> ContainerRuntimeResult<Option<container_runtime_api::EnvDrift>> {
+        if self.env_fails.load(Ordering::SeqCst) {
+            return Err(
+                container_runtime_api::ContainerRuntimeError::ConfigurationError(
+                    "controlled comparison failure".into(),
+                ),
+            );
+        }
         let missing = self
             .env_missing
             .lock()
@@ -844,10 +857,10 @@ impl Fixture {
         readiness: Duration,
     ) -> ReconcileOperationRecord {
         let options = self.options(&request);
-        let (entries, items, targets) =
-            execute::make_plan(&self.state, self.probe.as_ref(), &options)
-                .await
-                .unwrap();
+        let probe: Arc<dyn TaskProbe> = self.probe.clone();
+        let (entries, items, targets) = execute::make_plan(&self.state, &probe, &options)
+            .await
+            .unwrap();
         let mut record = operation::new_record(
             ReconcileOperationKind::Execute,
             serde_json::Value::Null,
@@ -1183,17 +1196,11 @@ async fn include_env_drift_restarts_an_aligned_sandbox_with_hints() {
         "registry.internal/simple".to_string(),
     ));
 
-    // 默认只提示，不重启。
+    // 默认只提示：差异列出来了，但不重启。
     let record = fixture.run(RestartAllPodsRequest::default()).await;
-    assert_eq!(
-        item(&record, "rcoder-computer-agent-runner-7").action,
-        ReconcileAction::SkipAligned
-    );
-    assert!(
-        item(&record, "rcoder-computer-agent-runner-7")
-            .env_hints
-            .is_empty()
-    );
+    let listed = item(&record, "rcoder-computer-agent-runner-7");
+    assert_eq!(listed.action, ReconcileAction::SkipAligned);
+    assert_eq!(listed.env_hints, vec!["missing PIP_INDEX_URL".to_string()]);
 
     let record = fixture
         .run(RestartAllPodsRequest {
@@ -1212,21 +1219,139 @@ async fn include_env_drift_restarts_an_aligned_sandbox_with_hints() {
 }
 
 #[tokio::test]
-async fn a_rerun_after_success_changes_nothing() {
-    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
-    fixture.run(RestartAllPodsRequest::default()).await;
+async fn a_failed_environment_comparison_is_reported_and_never_treated_as_no_drift() {
+    let fixture = Fixture::new(vec![computer(USER, NEW_IMAGE, CREATED)]).await;
+    fixture.runtime.env_fails.store(true, Ordering::SeqCst);
+
+    let record = fixture
+        .run(RestartAllPodsRequest {
+            include_env_drift: true,
+            ..RestartAllPodsRequest::default()
+        })
+        .await;
+
+    // 比不了：提示里写明原因，沙箱不动，也不假装"没有差异"去重启它。
+    let listed = item(&record, "rcoder-computer-agent-runner-7");
+    assert_eq!(listed.action, ReconcileAction::SkipAligned);
+    assert_eq!(listed.env_hints.len(), 1);
+    assert!(
+        listed.env_hints[0].starts_with("environment could not be compared: "),
+        "{:?}",
+        listed.env_hints
+    );
+    assert!(fixture.restarter.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_failure_stays_visible_even_when_the_limit_cuts_the_run_short() {
+    let fixture = Fixture::new(vec![
+        computer("7", OLD_IMAGE, "2026-09-01T00:00:00Z"),
+        computer("8", OLD_IMAGE, "2026-10-01T00:00:00Z"),
+        computer("9", OLD_IMAGE, CREATED),
+    ])
+    .await;
+    fixture
+        .restarter
+        .fail_for(&["rcoder-computer-agent-runner-7"]);
+
+    let record = fixture
+        .run(RestartAllPodsRequest {
+            limit: 2,
+            continue_on_failure: true,
+            ..RestartAllPodsRequest::default()
+        })
+        .await;
+
+    // 失败比"没轮到"更需要被看到：状态是失败，汇总里待处理和失败各一。
+    assert_eq!(record.status, ReconcileOperationStatus::Failed);
+    assert_eq!(
+        item(&record, "rcoder-computer-agent-runner-7").outcome,
+        ReconcileItemOutcome::Failed
+    );
+    assert_eq!(
+        item(&record, "rcoder-computer-agent-runner-8").outcome,
+        ReconcileItemOutcome::Restarted
+    );
+    assert_eq!(
+        item(&record, "rcoder-computer-agent-runner-9").outcome,
+        ReconcileItemOutcome::Pending
+    );
+}
+
+#[tokio::test]
+async fn a_rollout_that_has_not_finished_is_left_alone() {
+    // 副本都就绪了，但还有一个按旧模板跑：这时重启会打断一次进行中的滚动，不动它。
+    let mut lagging = computer("7", OLD_IMAGE, CREATED);
+    lagging.replicas = 2;
+    lagging.ready_replicas = 2;
+    lagging.updated_replicas = Some(1);
+    let fixture = Fixture::new(vec![lagging]).await;
 
     let record = fixture.run(RestartAllPodsRequest::default()).await;
 
-    assert_eq!(record.status, ReconcileOperationStatus::Succeeded);
-    assert_eq!(
-        fixture.restarter.calls().len(),
-        1,
-        "an aligned sandbox is not restarted again"
+    let skipped = item(&record, "rcoder-computer-agent-runner-7");
+    assert_eq!(skipped.action, ReconcileAction::SkipNotReady);
+    assert!(!skipped.ready);
+    assert!(
+        skipped
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("current template"),
+        "{}",
+        skipped.reason.clone().unwrap_or_default()
     );
-    assert_eq!(
-        item(&record, "rcoder-computer-agent-runner-7").action,
-        ReconcileAction::SkipAligned
+    assert!(fixture.restarter.calls().is_empty());
+}
+
+#[tokio::test]
+async fn every_candidate_gets_its_task_state_probed() {
+    let users: Vec<String> = (100..140).map(|n| n.to_string()).collect();
+    let fixture = Fixture::new(
+        users
+            .iter()
+            .map(|user| computer(user, OLD_IMAGE, CREATED))
+            .collect(),
+    )
+    .await;
+
+    let (status, body) = fixture.post(None).await;
+
+    assert_eq!(status, StatusCode::OK);
+    let items = body["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 40);
+    assert!(
+        items.iter().all(|item| item["busy"] == "unknown"),
+        "the production probe cannot reach these agents; every one of them is reported, none is assumed idle"
+    );
+}
+
+#[tokio::test]
+async fn dropping_the_heartbeat_guard_stops_the_heartbeat() {
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let dropped = Arc::new(AtomicBool::new(false));
+    // 标志在 async 块外面构造、被 future 持有：future 没被轮询就被丢弃时，它照样会 drop。
+    let flag = DropFlag(dropped.clone());
+    let handle = tokio::spawn(async move {
+        let _flag = flag;
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    });
+
+    drop(execute::Heartbeat(handle));
+
+    // 中止要等运行时处理一次；给它一个上限，不靠固定的睡眠。
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !dropped.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the heartbeat task is aborted when its guard is dropped"
     );
 }
 

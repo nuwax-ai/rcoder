@@ -29,7 +29,7 @@ use axum::extract::{Request, State};
 use axum::response::IntoResponse;
 use chrono::Utc;
 use shared_types::{AppError, HttpResult, ReconcileOperationKind, ReconcileOperationStatus};
-use tracing::{info, instrument};
+use tracing::{info, instrument, warn};
 
 use crate::router::AppState;
 use plan::Options;
@@ -87,8 +87,7 @@ pub async fn pod_restart_all(
         return Err(store_unsupported());
     };
     let probe = execute::production_probe(&state);
-    let (entries, items, target_images) =
-        execute::make_plan(&state, probe.as_ref(), &options).await?;
+    let (entries, items, target_images) = execute::make_plan(&state, &probe, &options).await?;
     rcoder_telemetry::prometheus::set_sandbox_reconcile_stale(
         items
             .iter()
@@ -130,12 +129,18 @@ pub async fn pod_restart_all(
         Ok(admission) => admission,
         Err(reason) => {
             // 锁被别人拿着：有还在刷新的 running 记录就是它在跑；没有就是准入自己出了问题。
-            let running = store
-                .running()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .find(|record| !record.is_stale_running(Utc::now()));
+            let running = store.running().await;
+            let running = match running {
+                Ok(running) => running
+                    .into_iter()
+                    .find(|record| !record.is_stale_running(Utc::now())),
+                Err(error) => {
+                    // 读不到记录分不清有没有人在跑。带着两处原因报不可用，不说有人在跑。
+                    return Err(admission_unavailable(&format!(
+                        "{reason}; running operations could not be read: {error}"
+                    )));
+                }
+            };
             return Err(match running {
                 Some(record) => AppError::conflict(&format!(
                     "another image reconcile is running (operation {}); query it or retry after it finishes",
@@ -146,11 +151,24 @@ pub async fn pod_restart_all(
         }
     };
     // 锁是空闲的：还留在 running 的记录，持有它的进程已经不在。
-    for mut stale in store.running().await.unwrap_or_default() {
-        stale.status = ReconcileOperationStatus::Interrupted;
-        stale.finished_at = Some(Utc::now());
-        operation::persist(store.as_ref(), &mut stale).await;
+    let leftovers = store.running().await;
+    match leftovers {
+        Ok(leftovers) => {
+            for mut stale in leftovers {
+                info!(operation_id = %stale.operation_id, "[POD_RESTART_ALL] a run left without an owner is marked interrupted");
+                stale.status = ReconcileOperationStatus::Interrupted;
+                stale.finished_at = Some(Utc::now());
+                operation::persist(store.as_ref(), &mut stale).await;
+            }
+        }
+        Err(error) => warn!(
+            %error,
+            "[POD_RESTART_ALL] leftover running records could not be read; they stay as they are"
+        ),
     }
+    // 先确认服务还在接单，再落记录：关机中途被拒的话，不会留下一条没有主人的 running 记录，
+    // 准入也随守卫一起放开。
+    let flight = crate::handler::utils::owned_operation_flight(&state)?;
     let mut record = operation::new_record(
         ReconcileOperationKind::Execute,
         params,
@@ -178,7 +196,6 @@ pub async fn pod_restart_all(
         readiness_timeout: readiness,
         poll_interval: execute::READY_POLL_INTERVAL,
     };
-    let flight = crate::handler::utils::owned_operation_flight(&state)?;
     crate::handler::utils::spawn_owned_operation(flight, async move {
         execute::execute_run(ctx, record, admission).await;
     });

@@ -107,12 +107,25 @@ pub(super) struct Entry {
     pub workload: ManagedWorkload,
     pub state: ReconcileWorkloadState,
     pub state_reason: Option<String>,
+    /// 平台环境变量的差异，只有键名。
     pub env_hints: Vec<String>,
+    /// 环境变量比不了的原因。比不了不等于没有差异：它不会让沙箱被追平，
+    /// 但会原样出现在结果的提示里。
+    pub env_unavailable: Option<String>,
 }
 
 impl Entry {
     pub fn name(&self) -> &str {
         &self.workload.name
+    }
+
+    /// 给人看的全部环境变量提示：差异，加上比不了的原因。
+    pub fn env_notes(&self) -> Vec<String> {
+        let mut notes = self.env_hints.clone();
+        if let Some(reason) = &self.env_unavailable {
+            notes.push(format!("environment could not be compared: {reason}"));
+        }
+        notes
     }
 }
 
@@ -140,6 +153,7 @@ pub(super) fn classify(workload: ManagedWorkload, env_hints: Vec<String>) -> Ent
         state,
         state_reason,
         env_hints,
+        env_unavailable: None,
     }
 }
 
@@ -200,9 +214,9 @@ fn item(
         desired_image: entry.workload.desired_image.clone(),
         state: entry.state,
         state_reason: entry.state_reason.clone(),
-        env_hints: entry.env_hints.clone(),
+        env_hints: entry.env_notes(),
         created_at: entry.workload.created_at,
-        ready: is_ready(&entry.workload),
+        ready: entry.workload.is_ready(),
         claim: entry
             .workload
             .workspace
@@ -242,10 +256,6 @@ fn busy_state(verdict: &BusyVerdict) -> ReconcileBusyState {
         BusyVerdict::Busy(_) => ReconcileBusyState::Busy,
         BusyVerdict::Unknown(_) => ReconcileBusyState::Unknown,
     }
-}
-
-pub(super) fn is_ready(workload: &ManagedWorkload) -> bool {
-    workload.replicas > 0 && workload.ready_replicas >= workload.replicas
 }
 
 /// 创建未满保护期。
@@ -328,15 +338,22 @@ pub(super) fn plan(
             ));
             continue;
         }
-        if !is_ready(&entry.workload) {
-            items.push(skipped(
-                entry,
-                ReconcileAction::SkipNotReady,
+        if !entry.workload.is_ready() {
+            let workload = &entry.workload;
+            let reason = if workload.ready_replicas < workload.replicas {
                 format!(
                     "{} of {} replicas ready",
-                    entry.workload.ready_replicas, entry.workload.replicas
-                ),
-            ));
+                    workload.ready_replicas, workload.replicas
+                )
+            } else {
+                // 副本都就绪了，但还有按旧模板跑的：滚动没完成。
+                format!(
+                    "{} replicas ready but only {} built from the current template",
+                    workload.replicas,
+                    workload.updated_replicas.unwrap_or_default()
+                )
+            };
+            items.push(skipped(entry, ReconcileAction::SkipNotReady, reason));
             continue;
         }
         let verdict = busy

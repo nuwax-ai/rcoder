@@ -365,6 +365,10 @@ fn deployment_to_workload(
             .status
             .as_ref()
             .and_then(|status| status.ready_replicas),
+        deployment
+            .status
+            .as_ref()
+            .and_then(|status| status.updated_replicas),
         Some(pod_spec),
         container,
         WorkloadKind::Deployment,
@@ -394,6 +398,9 @@ pub(super) fn workload_from_statefulset(
         &sts.metadata,
         sts.spec.as_ref().and_then(|spec| spec.replicas),
         sts.status.as_ref().and_then(|status| status.ready_replicas),
+        sts.status
+            .as_ref()
+            .and_then(|status| status.updated_replicas),
         pod_spec,
         container.unwrap_or(&placeholder),
         WorkloadKind::StatefulSet,
@@ -408,6 +415,7 @@ fn workload_from_template(
     metadata: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta,
     replicas: Option<i32>,
     ready_replicas: Option<i32>,
+    updated_replicas: Option<i32>,
     pod_spec: Option<&k8s_openapi::api::core::v1::PodSpec>,
     container: &Container,
     kind: WorkloadKind,
@@ -439,6 +447,7 @@ fn workload_from_template(
         identifier: identifier.to_string(),
         replicas: replicas.unwrap_or(1),
         ready_replicas: ready_replicas.unwrap_or(0),
+        updated_replicas,
         image: container.image.clone().unwrap_or_default(),
         desired_image,
         limits: resources.0,

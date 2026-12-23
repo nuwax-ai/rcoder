@@ -46,6 +46,8 @@ pub(super) enum Stale {
     UnknownBusy(String),
     /// 另一个操作正持有这个沙箱的准入。
     AdmissionHeld(String),
+    /// 选了纳入环境变量差异，但比不了：判断不了还要不要追平，不动它。
+    EnvUnknown(String),
 }
 
 impl Stale {
@@ -84,6 +86,10 @@ impl Stale {
             Self::Busy(reason) => (Action::SkipBusy, reason),
             Self::UnknownBusy(reason) => (Action::SkipUnknownBusy, reason),
             Self::AdmissionHeld(reason) => (Action::SkipAdmissionHeld, reason),
+            Self::EnvUnknown(reason) => (
+                Action::SkipUnknownState,
+                format!("environment could not be compared: {reason}"),
+            ),
         }
     }
 }
@@ -150,9 +156,18 @@ pub(super) async fn review_now(
         .get_agent_workload(planned.name())
         .await
         .map_err(|error| review_unavailable(&error.to_string()))?;
+    // 选了纳入环境变量差异时，提示参与"还要不要追平"的判断；这时比不了就不能放行：
+    // 当成没有差异去重启，或者当成已对齐去跳过，都是猜。
     let hints = match current.as_ref() {
         Some(current) if options.include_env_drift => {
-            super::env_hints::env_hints(state, current).await
+            match super::env_hints::env_hints(state, current).await {
+                Ok(hints) => hints,
+                Err(reason) => {
+                    return Err(Abort::Declined {
+                        stale: Stale::EnvUnknown(reason),
+                    });
+                }
+            }
         }
         Some(_) | None => Vec::new(),
     };

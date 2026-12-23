@@ -30,7 +30,7 @@ use super::super::helpers::resolve_resource_limits_from_config;
 use super::super::restart::restart_reviewed;
 use super::super::types::{RestartPodRequest, RestartPodResponse};
 use super::env_hints::env_hints;
-use super::plan::{self, Entry, Options, is_protected, is_ready, restart_request};
+use super::plan::{self, Entry, Options, is_protected, restart_request};
 use super::review::{Abort, Review, Stale};
 use crate::app_state::AppState;
 
@@ -212,8 +212,9 @@ pub(super) struct RunContext {
     pub poll_interval: Duration,
 }
 
-/// 盘点：分类、排序，再按需查任务状态。返回排序后的条目和任务状态。
-pub(super) async fn inventory(state: &AppState, options: &Options) -> Result<Vec<Entry>, AppError> {
+/// 盘点：分类、排序。每个沙箱都算一次环境变量提示（纯本地计算，不访问 API）：
+/// 提示默认就要列出来，不是选了 `include_env_drift` 才有。
+pub(super) async fn inventory(state: &AppState) -> Result<Vec<Entry>, AppError> {
     let workloads = state
         .runtime()
         .list_agent_workloads()
@@ -221,41 +222,73 @@ pub(super) async fn inventory(state: &AppState, options: &Options) -> Result<Vec
         .map_err(|error| inventory_unavailable(&error.to_string()))?;
     let mut entries = Vec::with_capacity(workloads.len());
     for workload in workloads {
-        let hints = if options.include_env_drift {
-            env_hints(state, &workload).await
-        } else {
-            Vec::new()
+        // 比不了不拦住盘点：原因进提示，选了纳入环境变量差异时这个沙箱也不会被当成"没有差异"去动。
+        let (hints, env_unavailable) = match env_hints(state, &workload).await {
+            Ok(hints) => (hints, None),
+            Err(reason) => (Vec::new(), Some(reason)),
         };
-        entries.push(plan::classify(workload, hints));
+        let mut entry = plan::classify(workload, hints);
+        entry.env_unavailable = env_unavailable;
+        entries.push(entry);
     }
     plan::sort_entries(&mut entries);
     Ok(entries)
 }
 
-/// 计划时查任务状态：只为可能要追平的、在运行的沙箱查。
+/// 同时最多查这么多个沙箱的 agent。每个探针有自己的超时，不并发的话，
+/// 一批不应答的沙箱会让出计划按"沙箱数 × 超时"拖长，调用方早就断开了。
+const BUSY_PROBE_CONCURRENCY: usize = 16;
+
+/// 计划时查任务状态：只为可能要追平的、在运行的沙箱查。并发的查询里哪一个没跑完，
+/// 它那个沙箱就不会出现在结果里，计划按"没查到"处理，不会当成空闲。
 pub(super) async fn probe_busy(
     state: &AppState,
-    probe: &dyn TaskProbe,
+    probe: &Arc<dyn TaskProbe>,
     entries: &[Entry],
     options: &Options,
 ) -> BTreeMap<String, BusyVerdict> {
+    let now = Utc::now();
+    let protection = protection_of(state);
+    let candidates: Vec<&Entry> = entries
+        .iter()
+        .filter(|entry| {
+            options.needs(entry)
+                && entry.workload.running()
+                && !is_protected(&entry.workload, protection, now)
+                && entry.workload.is_ready()
+        })
+        .collect();
     let mut busy = BTreeMap::new();
-    if !options.skip_busy {
+    if !options.skip_busy || candidates.is_empty() {
         return busy;
     }
-    let now = Utc::now();
-    for entry in entries {
-        if !options.needs(entry)
-            || !entry.workload.running()
-            || is_protected(&entry.workload, protection_of(state), now)
-            || !is_ready(&entry.workload)
-        {
-            continue;
+    let gates = Arc::new(tokio::sync::Semaphore::new(BUSY_PROBE_CONCURRENCY));
+    let mut jobs = tokio::task::JoinSet::new();
+    for entry in candidates {
+        let Ok(permit) = Arc::clone(&gates).acquire_owned().await else {
+            break;
+        };
+        let state = state.clone();
+        let probe = Arc::clone(probe);
+        let workload = entry.workload.clone();
+        jobs.spawn(async move {
+            let _permit = permit;
+            (
+                workload.name.clone(),
+                busy::evaluate(&state, probe.as_ref(), &workload).await,
+            )
+        });
+    }
+    while let Some(joined) = jobs.join_next().await {
+        match joined {
+            Ok((name, verdict)) => {
+                busy.insert(name, verdict);
+            }
+            Err(error) => warn!(
+                %error,
+                "[POD_RESTART_ALL] a task-state probe did not finish; its sandbox is treated as not probed"
+            ),
         }
-        busy.insert(
-            entry.name().to_string(),
-            busy::evaluate(state, probe, &entry.workload).await,
-        );
     }
     busy
 }
@@ -269,7 +302,7 @@ fn protection_of(state: &AppState) -> chrono::Duration {
 /// 造一个计划：盘点 + 任务状态 + 纯计算的计划。
 pub(super) async fn make_plan(
     state: &AppState,
-    probe: &dyn TaskProbe,
+    probe: &Arc<dyn TaskProbe>,
     options: &Options,
 ) -> Result<
     (
@@ -279,7 +312,7 @@ pub(super) async fn make_plan(
     ),
     AppError,
 > {
-    let entries = inventory(state, options).await?;
+    let entries = inventory(state).await?;
     let busy = probe_busy(state, probe, &entries, options).await;
     let items = plan::plan(&entries, options, &busy, protection_of(state), Utc::now());
     let targets = plan::target_images(&entries);
@@ -294,25 +327,53 @@ pub(super) fn production_probe(state: &AppState) -> Arc<dyn TaskProbe> {
     Arc::new(GrpcTaskProbe::new(state.grpc_pool.clone()))
 }
 
+/// 心跳任务的句柄。drop 时中止：正常收尾、提前返回、panic 展开都会走到这里。
+/// 不这样的话，执行里出了 panic，心跳会一直刷新一条永远停在 running 的记录。
+pub(super) struct Heartbeat(pub(super) tokio::task::JoinHandle<()>);
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// "正在执行"的指标。drop 时清零，panic 时也不会卡在 1。
+struct RunningGauge;
+
+impl Drop for RunningGauge {
+    fn drop(&mut self) {
+        rcoder_telemetry::prometheus::set_sandbox_reconcile_running(false);
+    }
+}
+
 /// 跑完一次执行并把记录收到终态。返回最终的记录。
 pub(super) async fn execute_run(
     ctx: RunContext,
     mut record: ReconcileOperationRecord,
     admission: rcoder_storage::WorkloadAdmissionGuard,
 ) -> ReconcileOperationRecord {
-    let heartbeat = spawn_heartbeat(ctx.store.clone(), record.operation_id.clone());
+    let heartbeat = Heartbeat(spawn_heartbeat(
+        ctx.store.clone(),
+        record.operation_id.clone(),
+    ));
+    let _running = RunningGauge;
     rcoder_telemetry::prometheus::set_sandbox_reconcile_running(true);
     let outcome = run_items(&ctx, &mut record, &admission).await;
-    heartbeat.abort();
+    drop(heartbeat);
     if let Err(error) = admission.verify_current().await {
-        warn!(operation_id = %record.operation_id, %error, "[POD_RESTART_ALL] admission session lost while finishing");
+        warn!(
+            operation_id = %record.operation_id,
+            %error,
+            "[POD_RESTART_ALL] admission session lost while finishing"
+        );
     }
+    let summary = record.summary();
     record.status = match outcome {
-        Stop::Failed => ReconcileOperationStatus::Failed,
-        Stop::Limit => ReconcileOperationStatus::Incomplete,
+        // rcoder 开始退出：没轮到的保持待处理，如实记中断，即使之前有过失败。
         Stop::Shutdown => ReconcileOperationStatus::Interrupted,
-        Stop::Completed => {
-            let summary = record.summary();
+        Stop::Failed | Stop::Limit | Stop::Completed => {
+            // 有沙箱追平失败就报失败，哪怕因为 limit 没轮到其余的：
+            // 失败比"未完成"更需要被看到。
             if summary.failed > 0 {
                 ReconcileOperationStatus::Failed
             } else if summary.pending > 0 {
@@ -326,7 +387,6 @@ pub(super) async fn execute_run(
     record.finished_at = Some(now);
     record.updated_at = now;
     super::operation::persist(ctx.store.as_ref(), &mut record).await;
-    rcoder_telemetry::prometheus::set_sandbox_reconcile_running(false);
     rcoder_telemetry::prometheus::record_sandbox_reconcile_run(
         record.status.as_str(),
         std::time::SystemTime::now(),
@@ -396,9 +456,17 @@ async fn run_items(
         if is_shutdown(&ctx.state) {
             return Stop::Shutdown;
         }
+        if admission.verify_current().await.is_err() {
+            warn!("[POD_RESTART_ALL] admission session lost; stopping");
+            return Stop::Shutdown;
+        }
         budget = budget.map(|left| left - 1);
-        let _ = process_item(ctx, record, index).await;
+        let failed = process_item(ctx, record, index).await;
         super::operation::persist(ctx.store.as_ref(), record).await;
+        if failed && !ctx.options.continue_on_failure {
+            // 再看一次的这一轮同样有失败即停：后面没轮到重试的保持跳过。
+            return Stop::Failed;
+        }
     }
     let pending = record
         .items
@@ -476,7 +544,8 @@ fn declined(stale: Stale) -> ItemEnd {
         | Stale::Aligned
         | Stale::LimitsChanged
         | Stale::Recreated
-        | Stale::AdmissionHeld(_) => None,
+        | Stale::AdmissionHeld(_)
+        | Stale::EnvUnknown(_) => None,
     };
     let (action, reason) = stale.describe();
     ItemEnd::Skipped(action, reason, busy)
@@ -683,7 +752,7 @@ async fn wait_ready(
             })?;
         match current {
             None => return Err("the workload is missing after the restart".to_string()),
-            Some(current) if is_ready(&current) => {
+            Some(current) if current.is_ready() => {
                 if planned.kind == WorkloadKind::StatefulSet
                     && planned.service_type != ServiceType::UserappBuilder
                 {
@@ -742,7 +811,10 @@ async fn verify_after(
     volume_before: Option<VolumeIdentity>,
 ) -> Result<(), String> {
     let hints = if ctx.options.include_env_drift {
-        env_hints(&ctx.state, after).await
+        // 选了纳入环境变量差异，追平后就得核对它；比不了不算核对通过。
+        env_hints(&ctx.state, after).await.map_err(|reason| {
+            format!("environment could not be compared after the restart: {reason}")
+        })?
     } else {
         Vec::new()
     };

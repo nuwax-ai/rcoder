@@ -125,18 +125,41 @@ pub struct AgentEvidence {
     pub projects: Vec<(String, Result<String, String>)>,
 }
 
-fn is_idle(status: &str) -> bool {
-    status.trim().eq_ignore_ascii_case("idle")
+/// 认识的执行状态只有这几种（`AgentExecution.status` 与 `GetStatus.status` 的注释）。
+/// 别的值不是"在跑"也不是"空闲"，是判断不了，按 Unknown 报，不猜。
+enum KnownStatus {
+    Idle,
+    Busy,
+    NotFound,
+    Unrecognized,
 }
 
-/// 纯判定：任一来源报在跑就是 Busy；任一来源查不到就是 Unknown；都没有就是 Idle。
+fn classify_status(status: &str) -> KnownStatus {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "idle" => KnownStatus::Idle,
+        "busy" | "processing" | "terminating" | "active" | "pending" => KnownStatus::Busy,
+        "not_found" | "notfound" => KnownStatus::NotFound,
+        _ => KnownStatus::Unrecognized,
+    }
+}
+
+/// 纯判定：任一来源报在跑就是 Busy；任一来源查不到或报了不认识的状态就是 Unknown；
+/// 都没有就是 Idle。
 pub fn decide(evidence: &AgentEvidence) -> BusyVerdict {
     match &evidence.executions {
         Err(reason) => return BusyVerdict::Unknown(format!("agent status unavailable: {reason}")),
         Ok(executions) => {
             for (project, status) in executions {
-                if !is_idle(status) {
-                    return BusyVerdict::Busy(format!("agent for {project} is {status}"));
+                match classify_status(status) {
+                    KnownStatus::Idle => {}
+                    KnownStatus::Busy => {
+                        return BusyVerdict::Busy(format!("agent for {project} is {status}"));
+                    }
+                    KnownStatus::NotFound | KnownStatus::Unrecognized => {
+                        return BusyVerdict::Unknown(format!(
+                            "status of project {project} is unrecognized: {status}"
+                        ));
+                    }
                 }
             }
         }
@@ -148,19 +171,17 @@ pub fn decide(evidence: &AgentEvidence) -> BusyVerdict {
                     "status of project {project} is unknown: {reason}"
                 ));
             }
-            Ok(status) if status.eq_ignore_ascii_case("busy") => {
-                return BusyVerdict::Busy(format!("agent for {project} is busy"));
-            }
-            // 认识的状态只有 idle 和 not_found；别的一律当在跑，不猜。
-            Ok(status)
-                if !status.eq_ignore_ascii_case("idle")
-                    && !status.eq_ignore_ascii_case("not_found") =>
-            {
-                return BusyVerdict::Busy(format!(
-                    "agent for {project} reports unrecognized status {status}"
-                ));
-            }
-            Ok(_) => {}
+            Ok(status) => match classify_status(status) {
+                KnownStatus::Busy => {
+                    return BusyVerdict::Busy(format!("agent for {project} is busy"));
+                }
+                KnownStatus::Idle | KnownStatus::NotFound => {}
+                KnownStatus::Unrecognized => {
+                    return BusyVerdict::Unknown(format!(
+                        "status of project {project} is unrecognized: {status}"
+                    ));
+                }
+            },
         }
     }
     BusyVerdict::Idle
@@ -233,7 +254,13 @@ async fn fenced(state: &AppState, app_id: &str) -> Option<BusyVerdict> {
         app_id,
     )
     .await
-    .then(|| BusyVerdict::Busy("an in-flight userapp operation holds this app".to_string()))
+    // 读不到生命周期也按围栏处理，和 cleaner 一致：原因里如实写上两种可能。
+    .then(|| {
+        BusyVerdict::Busy(
+            "an in-flight userapp operation holds this app, or its lifecycle could not be read"
+                .to_string(),
+        )
+    })
 }
 
 /// 判定一个沙箱现在是否任务在跑。
@@ -320,15 +347,17 @@ mod tests {
     }
 
     #[test]
-    fn an_unrecognized_status_is_busy_not_idle() {
-        assert_eq!(
-            decide(&evidence(Ok(vec![]), vec![("p1", Ok("draining"))])),
-            BusyVerdict::Busy("agent for p1 reports unrecognized status draining".to_string())
+    fn an_unrecognized_status_is_unknown_not_idle() {
+        let verdict = decide(&evidence(Ok(vec![]), vec![("p1", Ok("error"))]));
+        assert!(verdict.is_unknown());
+        assert!(
+            verdict.describe().contains("unrecognized: error"),
+            "{}",
+            verdict.describe()
         );
-        assert_eq!(
-            decide(&evidence(Ok(vec![("p1", "weird")]), vec![])),
-            BusyVerdict::Busy("agent for p1 is weird".to_string())
-        );
+
+        let verdict = decide(&evidence(Ok(vec![("p1", "weird")]), vec![]));
+        assert!(verdict.is_unknown());
     }
 
     #[test]
@@ -355,5 +384,25 @@ mod tests {
             vec![("p2", Err("down"))],
         ));
         assert!(verdict.is_busy());
+    }
+
+    #[test]
+    fn every_documented_busy_word_counts_as_busy() {
+        for status in ["busy", "Processing", "TERMINATING", "active", "pending"] {
+            assert!(
+                decide(&evidence(Ok(vec![("p1", status)]), vec![])).is_busy(),
+                "{status}"
+            );
+            assert!(
+                decide(&evidence(Ok(vec![]), vec![("p1", Ok(status))])).is_busy(),
+                "{status}"
+            );
+        }
+        for status in ["idle", "Idle", "not_found"] {
+            assert!(
+                !decide(&evidence(Ok(vec![]), vec![("p1", Ok(status))])).is_busy(),
+                "{status}"
+            );
+        }
     }
 }

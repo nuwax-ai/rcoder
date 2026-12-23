@@ -20,6 +20,8 @@ rcoder 创建的四类沙箱：
 | userapp-builder | StatefulSet，每个 app 一个 | app_id | 当前配置的 builder 镜像 |
 | userapp（UserApp 生产实例） | Deployment，每个 app 一套 | app_id | rcoder 环境变量 `RCODER_RUNTIME_IMAGE_DIGEST` |
 
+响应里的 `service_type` 写作 `computer-agent-runner`、`web-agent-runner`、`user-app-builder`、`user-app`，和仓库其它接口的写法一致；入参两种写法都认。
+
 只在 K8s 运行时、并且存储后端是 PostgreSQL 时可用；其它情况返回 503。Docker Compose 模式下容器由 rcoder 直接重建，不存在这个问题。
 
 ## 怎么用
@@ -40,7 +42,7 @@ curl -s -X POST -H "Authorization: Bearer $RCODER_API_KEY" \
 | `state` | `current`（镜像一致）、`stale`（在运行且落后）、`stale_stopped`（已缩容到 0，下次启动自动更新）、`unknown`（判断不了，原因在 `state_reason`） |
 | `action` | 这次会怎么处理，见下表 |
 | `busy` | 任务状态：`idle`、`busy`、`unknown` |
-| `env_hints` | 平台环境变量的差异提示，只提示、默认不触发重启 |
+| `env_hints` | 平台环境变量的差异提示，只有键名。默认就列出来，不触发重启；`include_env_drift=true` 才会因此重启 |
 | `image` / `desired_image` | 当前镜像和期望镜像 |
 
 | `action` | 含义 |
@@ -51,9 +53,9 @@ curl -s -X POST -H "Authorization: Bearer $RCODER_API_KEY" \
 | `skip_unknown_state` | 判断不了镜像状态，比如镜像仓库和平台的不同，或者取不到期望镜像 |
 | `skip_not_selected` | 不在点名的标识里 |
 | `skip_protected` | 创建未满保护期（`cleanup_config.container_protection_seconds`） |
-| `skip_not_ready` | 副本没有全部就绪 |
+| `skip_not_ready` | 副本没有全部就绪，或者滚动更新还没完成（有副本还在按旧模板跑） |
 | `skip_busy` | 任务在跑 |
-| `skip_unknown_busy` | 任务状态判断不了。未知不等于没有任务，不动它 |
+| `skip_unknown_busy` | 任务状态判断不了：agent 没应答、超时，或者报了不认识的状态。未知不等于没有任务，不动它 |
 | `skip_admission_held` | 另一个操作正持有这个沙箱 |
 | `skip_spec_unverifiable` | limits 无法原样保留 |
 | `skip_invalid` | 身份信息不完整，拼不出重启请求 |
@@ -74,7 +76,7 @@ curl -s -H "Authorization: Bearer $RCODER_API_KEY" \
   "http://<rcoder>/computer/pod/restart-all/operations/<operation_id>"
 ```
 
-操作状态：`planned`（只演练）、`running`、`succeeded`、`failed`、`incomplete`（达到 `limit`，其余没轮到）、`interrupted`（rcoder 退出，或者持有它的进程已经不在）。`running` 的记录超过 3 分钟没有更新时，查询按 `interrupted` 报告，`recorded_status` 仍是记录里存的值。记录保留 30 天。
+操作状态：`planned`（只演练）、`running`、`succeeded`、`failed`（有沙箱追平失败；哪怕因为 `limit` 没轮到其余的也报失败）、`incomplete`（达到 `limit`，其余没轮到）、`interrupted`（rcoder 退出，或者持有它的进程已经不在）。`running` 的记录超过 3 分钟没有更新时，查询按 `interrupted` 报告，`recorded_status` 仍是记录里存的值。记录保留 30 天。
 
 ### 参数
 
@@ -113,7 +115,7 @@ curl -s -H "Authorization: Bearer $RCODER_API_KEY" \
 - 逐个处理，上一个就绪并核对通过才开始下一个。
 - 重启复用单沙箱重启的同一段逻辑：limits 原样保留，数据卷不动。requests 按平台当前策略重算，前后不同的写进结果。
 - 每个沙箱动手之前复核现场。轮到它时和计划对不上、或者任务开始跑了，就不动它。
-- 追平后回读核对：不再落后；limits 不变；数据卷绑定不变；PVC 还是原来那一个。任一不满足记为失败。
+- 追平后回读核对：不再落后；limits 不变；数据卷绑定不变；PVC 还是原来那一个。任一不满足记为失败。选了 `include_env_drift` 时环境变量比不了，也算核对不通过。
 - 因任务在跑被跳过的，其余做完后再看一次。
 
 ### 停止

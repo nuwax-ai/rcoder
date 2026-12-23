@@ -1,4 +1,7 @@
-//! 盘点时的环境变量差异提示。只对三类 StatefulSet 沙箱做；比较失败只记日志，不影响盘点。
+//! 盘点时的环境变量差异提示。只对三类 StatefulSet 沙箱做；生产实例的模板来自建应用时的
+//! 请求，不走 agent 的构造函数，不比较。
+//!
+//! 提示只有键名，不带值：它会进操作记录和日志，平台注入的环境变量里可能有凭据。
 
 use container_runtime_api::{ContainerCreateParams, ManagedWorkload};
 use shared_types::ServiceType;
@@ -38,20 +41,18 @@ fn creation_params(workload: &ManagedWorkload) -> Option<ContainerCreateParams> 
     }
 }
 
-pub(super) async fn env_hints(state: &AppState, workload: &ManagedWorkload) -> Vec<String> {
+/// 平台环境变量的差异提示。生产实例没有提示；比较失败带着原因返回，由调用方决定
+/// 怎么报——选了"把环境变量差异算进去"时，比不了不能当成"没有差异"。
+pub(super) async fn env_hints(
+    state: &AppState,
+    workload: &ManagedWorkload,
+) -> Result<Vec<String>, String> {
     let Some(params) = creation_params(workload) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     match state.runtime().agent_env_drift(workload, &params).await {
-        Ok(Some(drift)) => drift.hints(),
-        Ok(None) => Vec::new(),
-        Err(error) => {
-            tracing::warn!(
-                name = %workload.name,
-                %error,
-                "[POD_RESTART_ALL] environment could not be compared; no hints for this workload"
-            );
-            Vec::new()
-        }
+        Ok(Some(drift)) => Ok(drift.hints()),
+        Ok(None) => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
     }
 }
