@@ -40,3 +40,23 @@ fn other_families_are_out_of_scope_without_being_an_error() {
         );
     }
 }
+
+#[test]
+fn classify_drift_matches_alignment_guard_semantics() {
+    use DriftClass::*;
+    assert_eq!(
+        classify_drift("reg/ns/app:1", Some("reg/ns/app:1")),
+        Aligned
+    );
+    assert_eq!(
+        classify_drift("reg/ns/app:0.1.306", Some("reg/ns/app:0.1.456")),
+        DriftedPlatform
+    );
+    assert_eq!(
+        classify_drift("docker.io/someone/custom:1", Some("reg/ns/app:1")),
+        Foreign
+    );
+    assert_eq!(classify_drift("sha256:abc", Some("reg/ns/app:1")), Foreign);
+    assert_eq!(classify_drift("reg/ns/app:1", None), UnknownTarget);
+    assert_eq!(classify_drift("", None), UnknownTarget);
+}

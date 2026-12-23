@@ -1,282 +1,647 @@
-//! 批量重启的执行与回读核对。
+//! 一次追平的执行：逐个追平、等就绪、回读核对、写记录。
 //!
-//! 普通 agent 走 `/computer/pod/restart` 的同一段逻辑，资源限制从现有 limits 反推并预演过；
-//! 轮到每个工作负载时在独占准入之下复核现场，和计划对不上就不动它（见 [`super::review`]）。
-//! userApp 开发容器提交与单个重启相同的计算操作（提交之前也尽力争读一次），等它到终态。
-//! 重启后重新读一遍清单核对镜像和 limits。
+//! 重启原语来自 [`Restarter`]：生产实现走 `/computer/pod/restart` 的同一段逻辑，以及
+//! userapp 两类的持久化重启操作；测试替换它。动手之前的复核（现场是否变了、有没有任务在跑）
+//! 在 [`super::review`] 里，普通 agent 在独占准入之下做。
+//!
+//! 停止规则：默认有失败即停；达到 `limit` 停；rcoder 开始退出做完手里这个停。
+//! 没轮到的条目结局是 `Pending`。因任务在跑被跳过的，其余做完之后再试一次。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use container_runtime_api::{ManagedWorkload, resource_map_changes, resource_maps_equal};
+use chrono::Utc;
+use container_runtime_api::{
+    ManagedWorkload, VolumeIdentity, WorkloadKind, resource_map_changes, resource_maps_equal,
+};
+use rcoder_engine::sandbox_reconcile::busy::{self, BusyVerdict, GrpcTaskProbe, TaskProbe};
 use shared_types::{
-    AppError, ComputeControlAction, ComputeControlState, HttpResult, ServiceResourceLimits,
+    AppError, ComputeControlAction, HttpResult, RECONCILE_HEARTBEAT_SECONDS, ReconcileAction,
+    ReconcileBusyState, ReconcileItemOutcome, ReconcileItemRecord, ReconcileOperationRecord,
+    ReconcileOperationStatus, ReconcileOperationStore, ReconcileStoreError, ServiceType,
     UserAppControlRequest, UserAppOperationScope,
 };
+use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 use super::super::helpers::resolve_resource_limits_from_config;
-use super::super::restart;
+use super::super::restart::restart_reviewed;
 use super::super::types::{RestartPodRequest, RestartPodResponse};
-use super::plan::{self, Options, Selection};
-use super::review::{self, Abort, Review, Stale};
-use super::types::{
-    RestartAllPodsItem, RestartAllPodsResponse, RestartAllPodsResult, RestartAllPodsSummary,
-};
+use super::env_hints::env_hints;
+use super::plan::{self, Entry, Options, is_protected, is_ready, restart_request};
+use super::review::{Abort, Review, Stale};
 use crate::app_state::AppState;
 
-pub(super) const ACTION_RESTART: &str = "restart";
-pub(super) const ACTION_SKIP_ALIGNED: &str = "skip_aligned";
-pub(super) const ACTION_SKIP_NOT_SELECTED: &str = "skip_not_selected";
-pub(super) const ACTION_SKIP_STOPPED: &str = "skip_stopped";
-pub(super) const ACTION_SKIP_SPEC_UNVERIFIABLE: &str = "skip_spec_unverifiable";
-pub(super) const ACTION_SKIP_LIMIT: &str = "skip_limit";
-pub(super) const ACTION_SKIP_INVALID: &str = "skip_invalid";
-pub(super) const ACTION_SKIP_GONE: &str = "skip_gone";
-pub(super) const ACTION_SKIP_CHANGED: &str = "skip_changed";
-
-const STATUS_OK: &str = "ok";
-const STATUS_FAILED: &str = "failed";
-const MODE_DRY_RUN: &str = "dry_run";
-const MODE_EXECUTE: &str = "execute";
-
-/// userApp 开发容器的重启是离线的持久操作：排空旧执行最多 2 分钟，等新实例就绪
+/// 就绪轮询间隔（生产值；测试通过 `RunContext::poll_interval` 调短）。
+pub(super) const READY_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// 探测沙箱准入是否空闲最多等这么久。
+const ADMISSION_PROBE_WAIT: Duration = Duration::from_millis(200);
+/// userapp 两类的重启是离线的持久化操作：排空旧执行最多 2 分钟，等新实例就绪
 /// 最多 5 分钟。超出这个预算就不再等，操作本身会继续跑到终态。
-const BUILDER_WAIT_BUDGET: Duration = Duration::from_secs(8 * 60);
-const BUILDER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const APP_RESTART_WAIT_BUDGET: Duration = Duration::from_secs(8 * 60);
+const APP_RESTART_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// 一次 agent 重启的结局。
 pub(super) enum AgentRestart {
     /// 停旧建新已经发出；成败在结果里。
     Attempted(Result<Box<HttpResult<RestartPodResponse>>, AppError>),
-    /// 独占准入之下复核时现场与计划对不上，没有动它；`observed` 是复核时读到的现场。
-    Declined {
-        stale: Stale,
-        observed: Option<Box<ManagedWorkload>>,
-    },
+    /// 独占准入之下复核时现场与计划对不上，没有动它。
+    Declined { stale: Stale },
 }
 
-/// 一次重启怎么发出去。生产实现走 `/computer/pod/restart` 的同一段逻辑；测试替换它。
+/// 一次 userapp 重启的结局。`Ok` 带计算操作 ID。
+pub(super) enum AppRestart {
+    Done(Result<String, String>),
+    Declined { stale: Stale },
+}
+
+/// 重启原语的来源。生产实现见 [`LiveRestarter`]；测试替换它。
 #[async_trait]
 pub(super) trait Restarter: Send + Sync {
-    /// `planned` 是计划时的快照：正式实现拿着它在独占准入之下复核现场。
     async fn restart_agent(
         &self,
         state: Arc<AppState>,
-        planned: &ManagedWorkload,
+        planned: &Entry,
+        options: &Options,
+        probe: Arc<dyn TaskProbe>,
         request: RestartPodRequest,
     ) -> AgentRestart;
 
-    /// 返回这次重启对应的计算操作 id。
-    async fn restart_builder(&self, state: Arc<AppState>, app_id: &str) -> Result<String, String>;
+    async fn restart_app(
+        &self,
+        state: Arc<AppState>,
+        planned: &Entry,
+        options: &Options,
+        probe: Arc<dyn TaskProbe>,
+        scope: UserAppOperationScope,
+    ) -> AppRestart;
 }
 
-pub(super) struct LiveRestarter {
-    only_drifted: bool,
-}
-
-impl LiveRestarter {
-    pub(super) fn new(only_drifted: bool) -> Self {
-        Self { only_drifted }
-    }
-}
+pub(super) struct LiveRestarter;
 
 #[async_trait]
 impl Restarter for LiveRestarter {
     async fn restart_agent(
         &self,
         state: Arc<AppState>,
-        planned: &ManagedWorkload,
+        planned: &Entry,
+        options: &Options,
+        probe: Arc<dyn TaskProbe>,
         request: RestartPodRequest,
     ) -> AgentRestart {
-        let review = Review::new(planned, self.only_drifted);
-        let outcome = restart::restart_reviewed(state, request, move |state, request| async move {
-            review.run(state, request).await
+        let review = Review::new(planned.clone(), options.clone());
+        let outcome = restart_reviewed(state, request, move |state, request| async move {
+            review.run(state, probe, request).await
         })
         .await;
         match outcome {
             Ok(response) => AgentRestart::Attempted(Ok(Box::new(response))),
             Err(Abort::Restart(error)) => AgentRestart::Attempted(Err(error)),
-            Err(Abort::Declined { stale, observed }) => AgentRestart::Declined { stale, observed },
+            Err(Abort::Declined { stale, .. }) => AgentRestart::Declined { stale },
         }
     }
 
-    async fn restart_builder(&self, state: Arc<AppState>, app_id: &str) -> Result<String, String> {
-        restart_builder_to_completion(&state, app_id).await
+    async fn restart_app(
+        &self,
+        state: Arc<AppState>,
+        planned: &Entry,
+        options: &Options,
+        probe: Arc<dyn TaskProbe>,
+        scope: UserAppOperationScope,
+    ) -> AppRestart {
+        // 没有可以插复核的独占准入：提交之前复核一次（含任务状态）。
+        if let Err(abort) =
+            super::review::review_now(&state, planned, options, probe.as_ref()).await
+        {
+            return match abort {
+                Abort::Restart(error) => AppRestart::Done(Err(describe(error))),
+                Abort::Declined { stale, .. } => AppRestart::Declined { stale },
+            };
+        }
+        let app_id = planned.workload.identifier.clone();
+        let submitted = crate::userapp_builder::compute_control::submit(
+            &state,
+            app_id.clone(),
+            scope,
+            ComputeControlAction::Restart,
+            UserAppControlRequest {
+                lifecycle_id: None,
+                request_id: None,
+            },
+        )
+        .await;
+        let operation = match submitted {
+            Ok(operation) => operation,
+            Err(error) => {
+                // 另一个操作正占着这个 app：不动它，不算失败。
+                if is_operation_in_progress(&error) {
+                    return AppRestart::Declined {
+                        stale: Stale::AdmissionHeld(
+                            "another operation holds this app; run again later".to_string(),
+                        ),
+                    };
+                }
+                return AppRestart::Done(Err(describe(crate::userapp_builder::control_error(
+                    &error,
+                ))));
+            }
+        };
+        AppRestart::Done(wait_for_compute_operation(&state, &app_id, &operation.operation_id).await)
     }
 }
 
-pub(super) async fn run(
-    state: Arc<AppState>,
-    dry_run: bool,
-    options: &Options,
-    restarter: &dyn Restarter,
-) -> Result<HttpResult<RestartAllPodsResponse>, AppError> {
+fn is_operation_in_progress(error: &anyhow::Error) -> bool {
+    matches!(
+        crate::userapp_builder::control_error(error),
+        AppError::Structured(ref detail)
+            if detail.code == shared_types::error_codes::ERR_OPERATION_IN_PROGRESS
+    )
+}
+
+async fn wait_for_compute_operation(
+    state: &Arc<AppState>,
+    app_id: &str,
+    operation_id: &str,
+) -> Result<String, String> {
+    let deadline = Instant::now() + APP_RESTART_WAIT_BUDGET;
+    loop {
+        let record = state
+            .userapp_store
+            .get_compute_control(app_id, operation_id)
+            .await
+            .map_err(|error| format!("read compute operation {operation_id}: {error}"))?
+            .ok_or_else(|| format!("compute operation {operation_id} is gone"))?;
+        let view = crate::userapp_builder::compute_control::ComputeOperationView::from(record);
+        use shared_types::ComputeControlState as State;
+        match view.state {
+            State::Succeeded => return Ok(operation_id.to_string()),
+            State::Failed => {
+                return Err(format!(
+                    "compute operation failed ({}): {}",
+                    view.error_code.as_deref().unwrap_or("-"),
+                    view.error_message.as_deref().unwrap_or("-")
+                ));
+            }
+            State::Superseded => {
+                return Err("superseded by another compute operation".to_string());
+            }
+            State::Pending | State::Running | State::RecoveryRequired => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "not finished within {} seconds; check /computer/pod/operations/{app_id}/{operation_id}",
+                APP_RESTART_WAIT_BUDGET.as_secs()
+            ));
+        }
+        tokio::time::sleep(APP_RESTART_POLL_INTERVAL).await;
+    }
+}
+
+/// 执行需要的依赖。记录和互斥准入由调用方拿好后交进来。
+pub(super) struct RunContext {
+    pub state: Arc<AppState>,
+    pub options: Options,
+    pub restarter: Arc<dyn Restarter>,
+    pub probe: Arc<dyn TaskProbe>,
+    pub store: Arc<dyn ReconcileOperationStore>,
+    /// 计划时每个条目的盘点事实，按工作负载名取。
+    pub entries: BTreeMap<String, Entry>,
+    pub readiness_timeout: Duration,
+    pub poll_interval: Duration,
+}
+
+/// 盘点：分类、排序，再按需查任务状态。返回排序后的条目和任务状态。
+pub(super) async fn inventory(state: &AppState, options: &Options) -> Result<Vec<Entry>, AppError> {
     let workloads = state
         .runtime()
         .list_agent_workloads()
         .await
         .map_err(|error| inventory_unavailable(&error.to_string()))?;
-    let selected = plan::select(&workloads, options);
-    let mut report = Report {
-        target_images: plan::target_images(&selected),
-        items: Vec::with_capacity(selected.len()),
-        attempted: Vec::new(),
-    };
-    let mut budget = options.limit;
-    for (workload, selection) in selected {
-        let item = RestartAllPodsItem::described(&workload);
-        let skip = match selection {
-            Selection::SkipNotSelected => {
-                Some((ACTION_SKIP_NOT_SELECTED, "not listed in identifiers"))
-            }
-            Selection::SkipAligned => Some((
-                ACTION_SKIP_ALIGNED,
-                "image already matches the current configuration",
-            )),
-            Selection::SkipStopped => Some((
-                ACTION_SKIP_STOPPED,
-                "scaled to 0; the next start applies the current template",
-            )),
-            Selection::Restart => None,
-        };
-        if let Some((action, reason)) = skip {
-            report.items.push(item.skipped(action, reason));
-            continue;
-        }
-        let Some(mut request) = plan::restart_request(&workload) else {
-            warn!(
-                name = %workload.name,
-                "skip: identity environment variables are incomplete, a restart request cannot be built"
-            );
-            report.items.push(item.skipped(
-                ACTION_SKIP_INVALID,
-                "identity environment variables are incomplete; a restart request cannot be built",
-            ));
-            continue;
-        };
-        let limits = match preserved_limits(&state, &workload).await {
-            Ok(limits) => limits,
-            Err(reason) => {
-                info!(name = %workload.name, reason, "skip: the container limits cannot be preserved");
-                report
-                    .items
-                    .push(item.skipped(ACTION_SKIP_SPEC_UNVERIFIABLE, reason));
-                continue;
-            }
-        };
-        request.resource_limits = limits;
-        if budget == Some(0) {
-            report.items.push(item.skipped(
-                ACTION_SKIP_LIMIT,
-                "not attempted: the per-call limit is reached",
-            ));
-            continue;
-        }
-        budget = budget.map(|left| left - 1);
-        if dry_run {
-            report.items.push(item.planned());
-            continue;
-        }
-        let step = if plan::is_builder(&workload) {
-            // userApp 开发容器的重启是离线的持久操作，没有可以插复核的独占准入：提交之前尽力争读一次。
-            // 读和提交之间仍有窗口；它的重启模板原样拷贝当前的 resources，窗口里出事也不会按旧规格建回。
-            let locale = shared_types::current_request_locale();
-            match review::review_now(&state, &workload, options.only_drifted).await {
-                Ok(_) => Step::Done(Outcome::Builder(
-                    restarter
-                        .restart_builder(state.clone(), &workload.identifier)
-                        .await,
-                )),
-                Err(Abort::Restart(error)) => {
-                    Step::Done(Outcome::Builder(Err(describe(error, locale))))
-                }
-                Err(Abort::Declined { stale, observed }) => Step::Declined { stale, observed },
-            }
+    let mut entries = Vec::with_capacity(workloads.len());
+    for workload in workloads {
+        let hints = if options.include_env_drift {
+            env_hints(state, &workload).await
         } else {
-            match restarter
-                .restart_agent(state.clone(), &workload, request)
-                .await
-            {
-                AgentRestart::Attempted(result) => Step::Done(Outcome::Agent(result)),
-                AgentRestart::Declined { stale, observed } => Step::Declined { stale, observed },
-            }
+            Vec::new()
         };
-        let outcome = match step {
-            Step::Done(outcome) => outcome,
-            Step::Declined { stale, observed } => {
-                // 现场已经和计划对不上：没有动它，也就不算一次重启，名额让给后面的。
-                let (action, reason) = stale.describe();
-                info!(name = %workload.name, %action, %reason, "skip: the workload no longer matches the plan");
-                budget = budget.map(|left| left + 1);
-                report
-                    .items
-                    .push(item.showing(observed.as_deref()).skipped(action, reason));
-                continue;
-            }
-        };
-        let index = report.items.len();
-        report.items.push(item.planned());
-        report.attempted.push(Attempt {
-            index,
-            before: workload,
-            outcome,
-        });
+        entries.push(plan::classify(workload, hints));
     }
-
-    if !dry_run {
-        let after = state
-            .runtime()
-            .list_agent_workloads()
-            .await
-            .map(|workloads| {
-                workloads
-                    .into_iter()
-                    .map(|workload| (workload.name.clone(), workload))
-                    .collect::<BTreeMap<_, _>>()
-            })
-            .map_err(|error| error.to_string());
-        report.verify(after, shared_types::current_request_locale());
-    }
-    let summary = summary(&report.items);
-    info!(
-        mode = if dry_run { MODE_DRY_RUN } else { MODE_EXECUTE },
-        summary.total,
-        summary.drifted,
-        summary.restarted,
-        summary.failed,
-        summary.skipped,
-        summary.remaining,
-        "[POD_RESTART_ALL] finished"
-    );
-    Ok(HttpResult::success(RestartAllPodsResponse {
-        mode: if dry_run { MODE_DRY_RUN } else { MODE_EXECUTE }.to_string(),
-        target_images: report.target_images,
-        summary,
-        items: report.items,
-    }))
+    plan::sort_entries(&mut entries);
+    Ok(entries)
 }
 
-/// 重启时传给创建路径的资源限制。
-///
-/// userApp 开发容器的重启路径自己原样保留 `resources`。普通 agent 的创建路径只认
-/// `resource_limits`：从现有 limits 反推，按配置补上缺的字段，再用创建路径的同一个
-/// 正向函数预演，limits 对不上就不重启。
+/// 计划时查任务状态：只为可能要追平的、在运行的沙箱查。
+pub(super) async fn probe_busy(
+    state: &AppState,
+    probe: &dyn TaskProbe,
+    entries: &[Entry],
+    options: &Options,
+) -> BTreeMap<String, BusyVerdict> {
+    let mut busy = BTreeMap::new();
+    if !options.skip_busy {
+        return busy;
+    }
+    let now = Utc::now();
+    for entry in entries {
+        if !options.needs(entry)
+            || !entry.workload.running()
+            || is_protected(&entry.workload, protection_of(state), now)
+            || !is_ready(&entry.workload)
+        {
+            continue;
+        }
+        busy.insert(
+            entry.name().to_string(),
+            busy::evaluate(state, probe, &entry.workload).await,
+        );
+    }
+    busy
+}
+
+fn protection_of(state: &AppState) -> chrono::Duration {
+    chrono::Duration::seconds(
+        i64::try_from(state.config.cleanup_config.container_protection_seconds).unwrap_or(i64::MAX),
+    )
+}
+
+/// 造一个计划：盘点 + 任务状态 + 纯计算的计划。
+pub(super) async fn make_plan(
+    state: &AppState,
+    probe: &dyn TaskProbe,
+    options: &Options,
+) -> Result<
+    (
+        BTreeMap<String, Entry>,
+        Vec<ReconcileItemRecord>,
+        BTreeMap<String, String>,
+    ),
+    AppError,
+> {
+    let entries = inventory(state, options).await?;
+    let busy = probe_busy(state, probe, &entries, options).await;
+    let items = plan::plan(&entries, options, &busy, protection_of(state), Utc::now());
+    let targets = plan::target_images(&entries);
+    let entries = entries
+        .into_iter()
+        .map(|entry| (entry.name().to_string(), entry))
+        .collect();
+    Ok((entries, items, targets))
+}
+
+pub(super) fn production_probe(state: &AppState) -> Arc<dyn TaskProbe> {
+    Arc::new(GrpcTaskProbe::new(state.grpc_pool.clone()))
+}
+
+/// 跑完一次执行并把记录收到终态。返回最终的记录。
+pub(super) async fn execute_run(
+    ctx: RunContext,
+    mut record: ReconcileOperationRecord,
+    admission: rcoder_storage::WorkloadAdmissionGuard,
+) -> ReconcileOperationRecord {
+    let heartbeat = spawn_heartbeat(ctx.store.clone(), record.operation_id.clone());
+    rcoder_telemetry::prometheus::set_sandbox_reconcile_running(true);
+    let outcome = run_items(&ctx, &mut record, &admission).await;
+    heartbeat.abort();
+    if let Err(error) = admission.verify_current().await {
+        warn!(operation_id = %record.operation_id, %error, "[POD_RESTART_ALL] admission session lost while finishing");
+    }
+    record.status = match outcome {
+        Stop::Failed => ReconcileOperationStatus::Failed,
+        Stop::Limit => ReconcileOperationStatus::Incomplete,
+        Stop::Shutdown => ReconcileOperationStatus::Interrupted,
+        Stop::Completed => {
+            let summary = record.summary();
+            if summary.failed > 0 {
+                ReconcileOperationStatus::Failed
+            } else if summary.pending > 0 {
+                ReconcileOperationStatus::Incomplete
+            } else {
+                ReconcileOperationStatus::Succeeded
+            }
+        }
+    };
+    let now = Utc::now();
+    record.finished_at = Some(now);
+    record.updated_at = now;
+    super::operation::persist(ctx.store.as_ref(), &mut record).await;
+    rcoder_telemetry::prometheus::set_sandbox_reconcile_running(false);
+    rcoder_telemetry::prometheus::record_sandbox_reconcile_run(
+        record.status.as_str(),
+        std::time::SystemTime::now(),
+    );
+    info!(
+        operation_id = %record.operation_id,
+        status = record.status.as_str(),
+        restarted = record.summary().restarted,
+        skipped = record.summary().skipped,
+        failed = record.summary().failed,
+        pending = record.summary().pending,
+        "[POD_RESTART_ALL] finished"
+    );
+    record
+}
+
+enum Stop {
+    Completed,
+    Failed,
+    Limit,
+    Shutdown,
+}
+
+fn is_shutdown(state: &AppState) -> bool {
+    // 关门之后 guard() 被拒；拿到就立刻放回。
+    state.userapp_op_flight.guard().is_err()
+}
+
+async fn run_items(
+    ctx: &RunContext,
+    record: &mut ReconcileOperationRecord,
+    admission: &rcoder_storage::WorkloadAdmissionGuard,
+) -> Stop {
+    let mut budget = ctx.options.limit;
+    // 第一轮：按计划顺序处理将要追平的条目。
+    for index in 0..record.items.len() {
+        if record.items[index].action != ReconcileAction::Reconcile {
+            continue;
+        }
+        if budget.is_some_and(|left| left == 0) {
+            // 没轮到：结局保持待处理。
+            continue;
+        }
+        if is_shutdown(&ctx.state) {
+            return Stop::Shutdown;
+        }
+        if admission.verify_current().await.is_err() {
+            warn!("[POD_RESTART_ALL] admission session lost; stopping");
+            return Stop::Shutdown;
+        }
+        budget = budget.map(|left| left - 1);
+        let failed = process_item(ctx, record, index).await;
+        super::operation::persist(ctx.store.as_ref(), record).await;
+        if failed && !ctx.options.continue_on_failure {
+            // 后面的不再处理，结局保持待处理。
+            return Stop::Failed;
+        }
+    }
+    // 第二轮：因任务在跑被跳过的，其余做完再看一次。复核里会再查任务状态。
+    for index in 0..record.items.len() {
+        if record.items[index].action != ReconcileAction::SkipBusy {
+            continue;
+        }
+        if budget.is_some_and(|left| left == 0) {
+            break;
+        }
+        if is_shutdown(&ctx.state) {
+            return Stop::Shutdown;
+        }
+        budget = budget.map(|left| left - 1);
+        let _ = process_item(ctx, record, index).await;
+        super::operation::persist(ctx.store.as_ref(), record).await;
+    }
+    let pending = record
+        .items
+        .iter()
+        .any(|item| item.outcome == ReconcileItemOutcome::Pending);
+    if pending && budget == Some(0) {
+        return Stop::Limit;
+    }
+    Stop::Completed
+}
+
+/// 一个条目的收场。
+enum ItemEnd {
+    Restarted {
+        image_after: String,
+        requests_changed: BTreeMap<String, String>,
+    },
+    Skipped(ReconcileAction, String, Option<ReconcileBusyState>),
+    Failed(String),
+}
+
+/// 把结局写进条目，返回是否失败。
+fn settle(
+    record: &mut ReconcileOperationRecord,
+    index: usize,
+    end: ItemEnd,
+    started: chrono::DateTime<Utc>,
+) -> bool {
+    let item = &mut record.items[index];
+    item.started_at = Some(started);
+    item.finished_at = Some(Utc::now());
+    item.image_before = Some(item.image.clone());
+    match end {
+        ItemEnd::Restarted {
+            image_after,
+            requests_changed,
+        } => {
+            item.action = ReconcileAction::Reconcile;
+            item.outcome = ReconcileItemOutcome::Restarted;
+            item.reason = None;
+            item.busy = Some(ReconcileBusyState::Idle);
+            item.image_after = Some(image_after);
+            item.requests_changed = requests_changed;
+            info!(name = %item.name, "reconciled and verified");
+            false
+        }
+        ItemEnd::Skipped(action, reason, busy) => {
+            item.action = action;
+            item.outcome = ReconcileItemOutcome::Skipped;
+            item.reason = Some(reason);
+            if busy.is_some() {
+                item.busy = busy;
+            }
+            info!(name = %item.name, action = ?action, reason = %item.reason.clone().unwrap_or_default(), "skipped");
+            false
+        }
+        ItemEnd::Failed(reason) => {
+            item.action = ReconcileAction::Failed;
+            item.outcome = ReconcileItemOutcome::Failed;
+            item.reason = Some(reason);
+            item.busy = Some(ReconcileBusyState::Idle);
+            warn!(name = %item.name, reason = %item.reason.clone().unwrap_or_default(), "reconcile did not verify");
+            true
+        }
+    }
+}
+
+fn declined(stale: Stale) -> ItemEnd {
+    let busy = match &stale {
+        Stale::Busy(_) => Some(ReconcileBusyState::Busy),
+        Stale::UnknownBusy(_) => Some(ReconcileBusyState::Unknown),
+        Stale::Gone
+        | Stale::Replaced
+        | Stale::Stopped
+        | Stale::Aligned
+        | Stale::LimitsChanged
+        | Stale::Recreated
+        | Stale::AdmissionHeld(_) => None,
+    };
+    let (action, reason) = stale.describe();
+    ItemEnd::Skipped(action, reason, busy)
+}
+
+/// 处理一个条目：重启、等就绪、回读核对。返回是否失败。
+async fn process_item(
+    ctx: &RunContext,
+    record: &mut ReconcileOperationRecord,
+    index: usize,
+) -> bool {
+    let started = Utc::now();
+    let name = record.items[index].name.clone();
+    let Some(entry) = ctx.entries.get(&name) else {
+        return settle(
+            record,
+            index,
+            ItemEnd::Skipped(
+                ReconcileAction::SkipChanged,
+                "the workload is not in the plan".to_string(),
+                None,
+            ),
+            started,
+        );
+    };
+    let workload = &entry.workload;
+    let claim = workload
+        .workspace
+        .as_ref()
+        .map(|binding| binding.claim.as_str());
+    let volume_before = match claim {
+        Some(claim) => match volume_identity(ctx, claim).await {
+            Ok(identity) => Some(identity),
+            Err(reason) => return settle(record, index, ItemEnd::Failed(reason), started),
+        },
+        None => None,
+    };
+
+    let restarted = match workload.service_type {
+        ServiceType::Userapp | ServiceType::UserappBuilder => {
+            let scope = match workload.service_type {
+                ServiceType::Userapp => UserAppOperationScope::Prod,
+                ServiceType::UserappBuilder => UserAppOperationScope::Dev,
+                ServiceType::ComputerAgentRunner
+                | ServiceType::ComputerNormalProject
+                | ServiceType::WebAgentRunner => {
+                    return settle(
+                        record,
+                        index,
+                        ItemEnd::Failed("unexpected service type".to_string()),
+                        started,
+                    );
+                }
+            };
+            match ctx
+                .restarter
+                .restart_app(
+                    ctx.state.clone(),
+                    entry,
+                    &ctx.options,
+                    ctx.probe.clone(),
+                    scope,
+                )
+                .await
+            {
+                AppRestart::Done(Ok(_)) => Ok(()),
+                AppRestart::Done(Err(reason)) => Err(ItemEnd::Failed(reason)),
+                AppRestart::Declined { stale } => Err(declined(stale)),
+            }
+        }
+        ServiceType::ComputerAgentRunner
+        | ServiceType::ComputerNormalProject
+        | ServiceType::WebAgentRunner => {
+            let Some(mut request) = restart_request(workload) else {
+                return settle(
+                    record,
+                    index,
+                    ItemEnd::Skipped(
+                        ReconcileAction::SkipInvalid,
+                        "identity environment variables are incomplete; a restart request cannot be built".to_string(),
+                        None,
+                    ),
+                    started,
+                );
+            };
+            let limits = match preserved_limits(&ctx.state, workload).await {
+                Ok(limits) => limits,
+                Err(reason) => {
+                    return settle(
+                        record,
+                        index,
+                        ItemEnd::Skipped(ReconcileAction::SkipSpecUnverifiable, reason, None),
+                        started,
+                    );
+                }
+            };
+            request.resource_limits = limits;
+            if let Err(reason) = ctx
+                .state
+                .agent_admission_is_free(
+                    &workload.identifier,
+                    &workload.service_type,
+                    ADMISSION_PROBE_WAIT,
+                )
+                .await
+            {
+                return settle(
+                    record,
+                    index,
+                    ItemEnd::Skipped(ReconcileAction::SkipAdmissionHeld, reason, None),
+                    started,
+                );
+            }
+            match ctx
+                .restarter
+                .restart_agent(
+                    ctx.state.clone(),
+                    entry,
+                    &ctx.options,
+                    ctx.probe.clone(),
+                    request,
+                )
+                .await
+            {
+                AgentRestart::Attempted(Ok(response)) if response.success => Ok(()),
+                AgentRestart::Attempted(Ok(response)) => Err(ItemEnd::Failed(response.message)),
+                AgentRestart::Attempted(Err(error)) => Err(ItemEnd::Failed(describe(error))),
+                AgentRestart::Declined { stale } => Err(declined(stale)),
+            }
+        }
+    };
+    if let Err(end) = restarted {
+        return settle(record, index, end, started);
+    }
+
+    let after = match wait_ready(ctx, workload).await {
+        Ok(after) => after,
+        Err(reason) => return settle(record, index, ItemEnd::Failed(reason), started),
+    };
+    if let Err(reason) = verify_after(ctx, workload, &after, volume_before).await {
+        return settle(record, index, ItemEnd::Failed(reason), started);
+    }
+    settle(
+        record,
+        index,
+        ItemEnd::Restarted {
+            image_after: after.image.clone(),
+            requests_changed: resource_map_changes(&workload.requests, &after.requests),
+        },
+        started,
+    )
+}
+
+/// 重启时传给创建路径的资源限制：从现有 limits 反推，按配置补上缺的字段，
+/// 再用创建路径的同一个正向函数预演，对不上就不重启。
 async fn preserved_limits(
     state: &AppState,
     workload: &ManagedWorkload,
-) -> Result<Option<ServiceResourceLimits>, String> {
-    if plan::is_builder(workload) {
-        return Ok(None);
-    }
+) -> Result<Option<shared_types::ServiceResourceLimits>, String> {
     let resolved = resolve_resource_limits_from_config(
         state,
         &workload.service_type,
         Some(workload.resource_limits()),
     )
-    .map_err(|error| describe(error, shared_types::current_request_locale()))?;
+    .map_err(describe)?;
     if let Some(resolved) = &resolved {
         state
             .runtime()
@@ -289,194 +654,157 @@ async fn preserved_limits(
     Ok(resolved)
 }
 
-async fn restart_builder_to_completion(
-    state: &Arc<AppState>,
-    app_id: &str,
-) -> Result<String, String> {
-    let operation = crate::userapp_builder::compute_control::submit(
-        state,
-        app_id.to_string(),
-        UserAppOperationScope::Dev,
-        ComputeControlAction::Restart,
-        UserAppControlRequest {
-            lifecycle_id: None,
-            request_id: None,
-        },
-    )
-    .await
-    .map_err(|error| {
-        describe(
-            crate::userapp_builder::control_error(&error),
-            shared_types::current_request_locale(),
-        )
-    })?;
-    let operation_id = operation.operation_id;
-    let deadline = Instant::now() + BUILDER_WAIT_BUDGET;
+async fn volume_identity(ctx: &RunContext, claim: &str) -> Result<VolumeIdentity, String> {
+    let identity = ctx
+        .state
+        .runtime()
+        .persistent_volume_claim_identity(claim)
+        .await
+        .map_err(|error| format!("data volume {claim} could not be read: {error}"))?
+        .ok_or_else(|| format!("data volume {claim} is missing"))?;
+    Ok(identity)
+}
+
+/// 等到就绪：副本全部就绪；三类 agent 沙箱还要求 agent 回答状态查询。
+async fn wait_ready(
+    ctx: &RunContext,
+    planned: &ManagedWorkload,
+) -> Result<ManagedWorkload, String> {
+    let deadline = Instant::now() + ctx.readiness_timeout;
+    let mut note: String;
     loop {
-        let record = state
-            .userapp_store
-            .get_compute_control(app_id, &operation_id)
+        let current = ctx
+            .state
+            .runtime()
+            .get_agent_workload(&planned.name)
             .await
-            .map_err(|error| format!("read compute operation {operation_id}: {error}"))?
-            .ok_or_else(|| format!("compute operation {operation_id} is gone"))?;
-        let view = crate::userapp_builder::compute_control::ComputeOperationView::from(record);
-        match view.state {
-            ComputeControlState::Succeeded => return Ok(operation_id),
-            ComputeControlState::Failed => {
-                return Err(format!(
-                    "compute operation failed ({}): {}",
-                    view.error_code.as_deref().unwrap_or("-"),
-                    view.error_message.as_deref().unwrap_or("-")
-                ));
+            .map_err(|error| {
+                format!("the workload could not be re-read after the restart: {error}")
+            })?;
+        match current {
+            None => return Err("the workload is missing after the restart".to_string()),
+            Some(current) if is_ready(&current) => {
+                if planned.kind == WorkloadKind::StatefulSet
+                    && planned.service_type != ServiceType::UserappBuilder
+                {
+                    match agent_answers(ctx, &current).await {
+                        Ok(()) => return Ok(current),
+                        Err(reason) => {
+                            note = format!("; the agent did not answer its status query: {reason}")
+                        }
+                    }
+                } else {
+                    // userapp 两类的重启操作自己等到实例可用才成功。
+                    return Ok(current);
+                }
             }
-            ComputeControlState::Superseded => {
-                return Err("superseded by another compute operation".to_string());
+            Some(current) => {
+                note = format!(
+                    "; {} of {} replicas ready",
+                    current.ready_replicas, current.replicas
+                );
             }
-            ComputeControlState::Pending
-            | ComputeControlState::Running
-            | ComputeControlState::RecoveryRequired => {}
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "not finished within {} seconds; check /computer/pod/operations/{app_id}/{operation_id}",
-                BUILDER_WAIT_BUDGET.as_secs()
+                "not ready within {} seconds{note}",
+                ctx.readiness_timeout.as_secs()
             ));
         }
-        tokio::time::sleep(BUILDER_POLL_INTERVAL).await;
+        tokio::time::sleep(ctx.poll_interval).await;
     }
 }
 
-enum Outcome {
-    Agent(Result<Box<HttpResult<RestartPodResponse>>, AppError>),
-    Builder(Result<String, String>),
+async fn agent_answers(ctx: &RunContext, workload: &ManagedWorkload) -> Result<(), String> {
+    let info = ctx
+        .state
+        .runtime()
+        .get_container_info_by_identifier(&workload.identifier, &workload.service_type)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "the container is not registered".to_string())?;
+    let address = rcoder_engine::utils::extract_grpc_addr_with_port(
+        &info.service_url,
+        shared_types::GRPC_DEFAULT_PORT,
+    )
+    .map_err(|error| error.to_string())?;
+    ctx.probe
+        .executions(&address, &workload.identifier)
+        .await
+        .map(|_| ())
 }
 
-/// 这一个工作负载这一轮怎么收场。
-enum Step {
-    /// 重启已经发出；成败在结果里。
-    Done(Outcome),
-    /// 复核时现场与计划对不上，没有动它；`observed` 是复核时读到的现场。
-    Declined {
-        stale: Stale,
-        observed: Option<Box<ManagedWorkload>>,
-    },
-}
-
-impl Outcome {
-    fn settle(self, locale: &str) -> (bool, String) {
-        match self {
-            Outcome::Agent(Ok(response)) => (response.success, response.message),
-            Outcome::Agent(Err(error)) => (false, describe(error, locale)),
-            Outcome::Builder(Ok(operation_id)) => {
-                (true, format!("compute operation {operation_id} succeeded"))
-            }
-            Outcome::Builder(Err(reason)) => (false, reason),
-        }
-    }
-}
-
-struct Attempt {
-    index: usize,
-    before: ManagedWorkload,
-    outcome: Outcome,
-}
-
-struct Report {
-    target_images: BTreeMap<String, String>,
-    items: Vec<RestartAllPodsItem>,
-    attempted: Vec<Attempt>,
-}
-
-impl Report {
-    /// 重启后回读，逐个核对镜像和 limits；读不到新清单按核对不通过处理。
-    fn verify(&mut self, after: Result<BTreeMap<String, ManagedWorkload>, String>, locale: &str) {
-        for attempt in std::mem::take(&mut self.attempted) {
-            let (succeeded, message) = attempt.outcome.settle(locale);
-            let observed = after
-                .as_ref()
-                .ok()
-                .and_then(|after| after.get(&attempt.before.name));
-            let requests_changed = observed
-                .map(|current| resource_map_changes(&attempt.before.requests, &current.requests))
-                .unwrap_or_default();
-            let failure = match (&after, observed) {
-                (Err(error), _) => Some(format!("the result could not be verified: {error}")),
-                (Ok(_), None) => Some("the workload is missing after the restart".to_string()),
-                (Ok(_), Some(current)) => verify_workload(current, &attempt.before).err(),
-            };
-            let spec_preserved = failure.is_none();
-            let status = if succeeded && spec_preserved {
-                STATUS_OK
-            } else {
-                STATUS_FAILED
-            };
-            let message = match failure {
-                Some(reason) => format!("{message}; {reason}"),
-                None => message,
-            };
-            if status == STATUS_OK {
-                info!(name = %attempt.before.name, "restarted and verified");
-            } else {
-                warn!(name = %attempt.before.name, %message, "restart did not verify");
-            }
-            self.items[attempt.index].result = Some(RestartAllPodsResult {
-                status: status.to_string(),
-                message,
-                spec_preserved,
-                requests_changed,
-            });
-        }
-    }
-}
-
-fn verify_workload(current: &ManagedWorkload, before: &ManagedWorkload) -> Result<(), String> {
-    if current.drifted() {
+/// 回读核对：不再需要追平；limits 不变；数据卷绑定不变；PVC 还是原来那一个。
+async fn verify_after(
+    ctx: &RunContext,
+    before: &ManagedWorkload,
+    after: &ManagedWorkload,
+    volume_before: Option<VolumeIdentity>,
+) -> Result<(), String> {
+    let hints = if ctx.options.include_env_drift {
+        env_hints(&ctx.state, after).await
+    } else {
+        Vec::new()
+    };
+    let entry = plan::classify(after.clone(), hints);
+    if ctx.options.needs(&entry) {
+        let hints = if entry.env_hints.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; environment still differs: {}",
+                entry.env_hints.join(", ")
+            )
+        };
         return Err(format!(
-            "image is still {} after the restart, expected {}",
-            current.image, current.desired_image
+            "still needs reconcile after the restart: image {} (desired {}){hints}",
+            after.image, after.desired_image
         ));
     }
-    if !resource_maps_equal(&current.limits, &before.limits) {
+    if !resource_maps_equal(&after.limits, &before.limits) {
         return Err(format!(
             "limits changed from {:?} to {:?}",
-            before.limits, current.limits
+            before.limits, after.limits
         ));
+    }
+    if after.workspace != before.workspace {
+        return Err(format!(
+            "data volume binding changed from {:?} to {:?}",
+            before.workspace, after.workspace
+        ));
+    }
+    if let Some(binding) = &before.workspace {
+        let identity = volume_identity(ctx, &binding.claim).await;
+        match (volume_before, identity) {
+            (Some(before), Ok(after)) if before == after => {}
+            (before, after) => {
+                return Err(format!(
+                    "data volume identity changed or unreadable: before {before:?}, after {after:?}"
+                ));
+            }
+        }
     }
     Ok(())
 }
 
-fn summary(items: &[RestartAllPodsItem]) -> RestartAllPodsSummary {
-    let result_of = |status: &str| {
-        items
-            .iter()
-            .filter(|item| {
-                item.result
-                    .as_ref()
-                    .is_some_and(|result| result.status == status)
-            })
-            .count()
-    };
-    RestartAllPodsSummary {
-        total: items.len(),
-        drifted: items.iter().filter(|item| item.drifted).count(),
-        restarted: result_of(STATUS_OK),
-        failed: result_of(STATUS_FAILED),
-        skipped: items
-            .iter()
-            .filter(|item| {
-                item.result.is_none()
-                    && item.action != ACTION_RESTART
-                    && item.action != ACTION_SKIP_LIMIT
-            })
-            .count(),
-        remaining: items
-            .iter()
-            .filter(|item| item.action == ACTION_SKIP_LIMIT)
-            .count(),
-    }
+fn spawn_heartbeat(
+    store: Arc<dyn ReconcileOperationStore>,
+    operation_id: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(RECONCILE_HEARTBEAT_SECONDS));
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if let Err(error) = store.touch(&operation_id).await {
+                warn!(%operation_id, %error, "[POD_RESTART_ALL] heartbeat skipped");
+            }
+        }
+    })
 }
 
-fn inventory_unavailable(detail: &str) -> AppError {
+pub(super) fn inventory_unavailable(detail: &str) -> AppError {
     let code = shared_types::error_codes::ERR_SERVICE_UNAVAILABLE;
     AppError::from_code(code).with_error_detail(shared_types::ErrorDetail::new(
         code,
@@ -485,13 +813,24 @@ fn inventory_unavailable(detail: &str) -> AppError {
     ))
 }
 
-fn describe(error: AppError, locale: &str) -> String {
+pub(super) fn store_unavailable(error: &ReconcileStoreError) -> AppError {
+    let code = shared_types::error_codes::ERR_SERVICE_UNAVAILABLE;
+    AppError::from_code(code).with_error_detail(shared_types::ErrorDetail::new(
+        code,
+        "pod.restart_all.store",
+        format!("reconcile operation store is unavailable: {error}"),
+    ))
+}
+
+fn describe(error: AppError) -> String {
     let code = match &error {
         AppError::Structured(detail) => detail.code.clone(),
         AppError::AnyhowError(_) | AppError::IoError(_) => {
             shared_types::error_codes::ERR_INTERNAL_SERVER_ERROR.to_string()
         }
     };
-    let message = error.into_http_result::<()>(locale).message;
+    let message = error
+        .into_http_result::<()>(shared_types::current_request_locale())
+        .message;
     format!("{code}: {message}")
 }

@@ -234,6 +234,7 @@ pub(crate) fn storage_models() -> toasty::ModelSet {
         SessionTombstone,
         ContainerTombstone,
         ProjectWriteReceipt,
+        SandboxReconcileOperation,
         UserAppAgentBinding,
         UserAppAgentSession,
         OpensandboxTemplate,
@@ -241,6 +242,20 @@ pub(crate) fn storage_models() -> toasty::ModelSet {
         OpensandboxApiKey,
         OpensandboxInstance
     )
+}
+
+/// 沙箱镜像追平的操作记录（`/computer/pod/restart-all`）。整条记录以 JSON 存一列。
+#[derive(toasty::Model)]
+#[table = "sandbox_reconcile_operations"]
+pub(crate) struct SandboxReconcileOperation {
+    #[key]
+    pub operation_id: String,
+    pub kind: String,
+    pub status: String,
+    pub revision: i64,
+    pub record_json: String,
+    pub created_at_us: i64,
+    pub updated_at_us: i64,
 }
 
 #[derive(toasty::Model)]

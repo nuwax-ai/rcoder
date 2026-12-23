@@ -1,5 +1,5 @@
-//! `restart_all` 的用例：受控运行时给出工作负载清单，受控 Restarter 记下重启请求。
-//! 夹具（`test_support::Fixture`）需要 `userapp-turso` 特性。
+//! `/computer/pod/restart-all` 的用例：受控运行时给出工作负载清单，受控 Restarter 记下重启请求，
+//! 受控探针给出任务状态。夹具（`test_support::Fixture`）需要 `userapp-turso` 特性。
 #![cfg(feature = "userapp-turso")]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,181 +7,504 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{
     Router,
     body::Body,
     http::{Request, StatusCode},
-    routing::post,
+    routing::{get, post},
 };
+use chrono::{DateTime, Utc};
 use container_runtime_api::{
-    AgentContainerRuntime, ContainerCreateParams, ContainerRuntimeError, ContainerRuntimeResult,
-    DeploymentStatus, ManagedWorkload, RuntimeContainerInfo, UserAppDeploymentRuntime,
-    WorkspaceRuntime,
+    AgentContainerRuntime, ContainerCreateParams, ContainerRuntimeResult, DeploymentStatus,
+    ManagedWorkload, RuntimeContainerInfo, UserAppDeploymentRuntime, VolumeIdentity, WorkloadKind,
+    WorkspaceBinding, WorkspaceRuntime,
 };
-use shared_types::{AppError, ContainerBasicInfo, HttpResult, ServiceResourceLimits, ServiceType};
+use rcoder_engine::sandbox_reconcile::busy::{BusyVerdict, TaskProbe};
+use shared_types::{
+    AppError, ContainerBasicInfo, HttpResult, ReconcileAction, ReconcileBusyState,
+    ReconcileItemOutcome, ReconcileItemRecord, ReconcileOperationKind, ReconcileOperationRecord,
+    ReconcileOperationStatus, ReconcileOperationStore, ReconcileStoreError, ReconcileWorkloadState,
+    ServiceType, UserAppOperationScope,
+};
 use tower::ServiceExt;
 
 use super::super::types::{PodContainerInfo, RestartPodRequest, RestartPodResponse};
-use super::execute::AgentRestart;
-use super::plan::Options;
-use super::review::Stale;
 use super::{
-    RestartAllPodsItem, RestartAllPodsRequest, RestartAllPodsResponse, execute, pod_restart_all,
+    RestartAllPodsRequest, execute, operation, plan, pod_restart_all, pod_restart_all_operation,
 };
 use crate::app_state::AppState;
-
-mod real_path;
-mod real_path_tests;
-mod review_path_tests;
 
 const USER: &str = "7";
 const OTHER_USER: &str = "8";
 const APP: &str = "app-9";
 const OLD_IMAGE: &str = "registry/runner:0.1.490";
 const NEW_IMAGE: &str = "registry/runner:0.1.495";
+const RUNTIME_OLD: &str = "registry/app-runtime:0.1.490";
+const RUNTIME_NEW: &str = "registry/app-runtime:0.1.495";
+const CREATED: &str = "2026-11-01T00:00:00Z";
 
-/// 假 Restarter 重启后对清单做的事。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Effect {
-    Aligned,
-    LimitsChanged,
-    Removed,
-    StillDrifted,
+fn computer(user: &str, image: &str, created: &str) -> ManagedWorkload {
+    ManagedWorkload {
+        name: format!("rcoder-computer-agent-runner-{user}"),
+        uid: format!("uid-{user}"),
+        kind: WorkloadKind::StatefulSet,
+        service_type: ServiceType::ComputerAgentRunner,
+        identifier: user.to_string(),
+        replicas: 1,
+        ready_replicas: 1,
+        image: image.to_string(),
+        desired_image: NEW_IMAGE.to_string(),
+        limits: [
+            ("cpu".to_string(), "2".to_string()),
+            ("memory".to_string(), "8Gi".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        requests: [
+            ("cpu".to_string(), "50m".to_string()),
+            ("memory".to_string(), "64Mi".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        identity_env: [
+            ("PROJECT_ID".to_string(), format!("proj-{user}")),
+            ("USER_ID".to_string(), user.to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        env: BTreeMap::new(),
+        workspace: Some(WorkspaceBinding {
+            claim: format!("rcoder-computer-agent-runner-{user}-workspace"),
+            sub_paths: Vec::new(),
+        }),
+        created_at: Some(created.parse::<DateTime<Utc>>().unwrap()),
+    }
 }
 
-/// 清单交出之后对它做的一次性改动。
-type InventoryChange = Box<dyn FnOnce(&mut Vec<ManagedWorkload>) + Send>;
+fn app(app_id: &str, image: &str) -> ManagedWorkload {
+    ManagedWorkload {
+        name: format!("rcoder-app-{app_id}"),
+        uid: format!("uid-{app_id}"),
+        kind: WorkloadKind::Deployment,
+        service_type: ServiceType::Userapp,
+        identifier: app_id.to_string(),
+        replicas: 1,
+        ready_replicas: 1,
+        image: image.to_string(),
+        desired_image: RUNTIME_NEW.to_string(),
+        limits: [("memory".to_string(), "4Gi".to_string())]
+            .into_iter()
+            .collect(),
+        requests: [("memory".to_string(), "1Gi".to_string())]
+            .into_iter()
+            .collect(),
+        identity_env: BTreeMap::new(),
+        env: BTreeMap::new(),
+        workspace: Some(WorkspaceBinding {
+            claim: format!("rcoder-app-{app_id}-workspace"),
+            sub_paths: Vec::new(),
+        }),
+        created_at: Some(CREATED.parse::<DateTime<Utc>>().unwrap()),
+    }
+}
 
-struct InventoryRuntime {
+// ---------------------------------------------------------------------------
+// 盘点与计划（纯计算）
+// ---------------------------------------------------------------------------
+
+fn options(request: &RestartAllPodsRequest) -> plan::Options {
+    plan::Options::from_request(request).unwrap()
+}
+
+fn needs(request: &RestartAllPodsRequest) -> bool {
+    let entry = plan::classify(computer(USER, OLD_IMAGE, CREATED), Vec::new());
+    options(request).needs(&entry)
+}
+
+#[test]
+fn a_stale_image_needs_reconcile_and_an_aligned_one_does_not() {
+    let default = RestartAllPodsRequest::default();
+    assert!(needs(&default));
+    assert!(!options(&default).needs(&plan::classify(
+        computer(USER, NEW_IMAGE, CREATED),
+        Vec::new()
+    )));
+    // 判断不了的永远不算，即使要求全部重启。
+    let foreign = plan::classify(
+        ManagedWorkload {
+            image: "docker.io/someone/custom:1".to_string(),
+            ..computer(USER, OLD_IMAGE, CREATED)
+        },
+        Vec::new(),
+    );
+    assert_eq!(foreign.state, ReconcileWorkloadState::Unknown);
+    assert!(
+        !options(&RestartAllPodsRequest {
+            only_drifted: false,
+            ..default.clone()
+        })
+        .needs(&foreign)
+    );
+    // 期望镜像取不到也是判断不了。
+    let no_target = plan::classify(
+        ManagedWorkload {
+            desired_image: String::new(),
+            ..computer(USER, OLD_IMAGE, CREATED)
+        },
+        Vec::new(),
+    );
+    assert_eq!(no_target.state, ReconcileWorkloadState::Unknown);
+}
+
+#[test]
+fn env_hints_only_count_when_asked_for() {
+    let aligned = plan::classify(computer(USER, NEW_IMAGE, CREATED), Vec::new());
+    let aligned_with_hints = plan::classify(
+        computer(USER, NEW_IMAGE, CREATED),
+        vec!["missing PIP_INDEX_URL (desired x)".to_string()],
+    );
+    assert_eq!(aligned_with_hints.state, ReconcileWorkloadState::Current);
+    let plain = options(&RestartAllPodsRequest::default());
+    let asking = options(&RestartAllPodsRequest {
+        include_env_drift: true,
+        ..RestartAllPodsRequest::default()
+    });
+    // 默认只提示；选了纳入才追平；没有差异的照旧不动。
+    assert!(!plain.needs(&aligned_with_hints));
+    assert!(asking.needs(&aligned_with_hints));
+    assert!(!asking.needs(&aligned));
+}
+
+#[test]
+fn stopped_is_stale_stopped_and_not_running() {
+    let entry = plan::classify(
+        ManagedWorkload {
+            replicas: 0,
+            ready_replicas: 0,
+            ..computer(USER, OLD_IMAGE, CREATED)
+        },
+        Vec::new(),
+    );
+    assert_eq!(entry.state, ReconcileWorkloadState::StaleStopped);
+    assert!(!entry.workload.running());
+}
+
+#[test]
+fn plan_skips_protected_not_ready_busy_and_unknown_and_orders_apps_last() {
+    let now = Utc::now();
+    let protected = ManagedWorkload {
+        created_at: Some(now - chrono::Duration::seconds(30)),
+        ..computer("10", OLD_IMAGE, CREATED)
+    };
+    let not_ready = ManagedWorkload {
+        ready_replicas: 0,
+        ..computer("11", OLD_IMAGE, CREATED)
+    };
+    let mut sorted = vec![
+        plan::classify(app(APP, RUNTIME_OLD), Vec::new()),
+        plan::classify(
+            computer(USER, OLD_IMAGE, "2026-10-01T00:00:00Z"),
+            Vec::new(),
+        ),
+        plan::classify(
+            computer(OTHER_USER, OLD_IMAGE, "2026-09-01T00:00:00Z"),
+            Vec::new(),
+        ),
+        plan::classify(protected, Vec::new()),
+        plan::classify(not_ready, Vec::new()),
+        plan::classify(computer("12", NEW_IMAGE, CREATED), Vec::new()),
+    ];
+    plan::sort_entries(&mut sorted);
+    let busy = BTreeMap::from([
+        (
+            format!("rcoder-computer-agent-runner-{OTHER_USER}"),
+            BusyVerdict::Busy("agent for proj-8 is Processing".to_string()),
+        ),
+        (
+            "rcoder-computer-agent-runner-10".to_string(),
+            BusyVerdict::Unknown("agent status unavailable".to_string()),
+        ),
+        (
+            format!("rcoder-computer-agent-runner-{USER}"),
+            BusyVerdict::Idle,
+        ),
+        ("rcoder-app-app-9".to_string(), BusyVerdict::Idle),
+    ]);
+
+    let items = plan::plan(
+        &sorted,
+        &options(&RestartAllPodsRequest::default()),
+        &busy,
+        chrono::Duration::seconds(300),
+        now,
+    );
+
+    let action_of = |name: &str| {
+        items
+            .iter()
+            .find(|item| item.name == name)
+            .map(|item| (item.action, item.outcome))
+            .unwrap()
+    };
+    // 先 StatefulSet 后 Deployment；StatefulSet 里最老的在前（10 是 30 秒前创建的，最新）。
+    let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "rcoder-computer-agent-runner-8",
+            "rcoder-computer-agent-runner-7",
+            "rcoder-computer-agent-runner-11",
+            "rcoder-computer-agent-runner-12",
+            "rcoder-computer-agent-runner-10",
+            "rcoder-app-app-9",
+        ]
+    );
+    assert_eq!(
+        action_of("rcoder-computer-agent-runner-7"),
+        (ReconcileAction::Reconcile, ReconcileItemOutcome::Pending)
+    );
+    assert_eq!(
+        action_of("rcoder-computer-agent-runner-8"),
+        (ReconcileAction::SkipBusy, ReconcileItemOutcome::Skipped)
+    );
+    // 保护期内的不查任务状态，即使查到判断不了也按保护期报。
+    assert_eq!(
+        action_of("rcoder-computer-agent-runner-10"),
+        (
+            ReconcileAction::SkipProtected,
+            ReconcileItemOutcome::Skipped
+        )
+    );
+    assert_eq!(
+        action_of("rcoder-computer-agent-runner-11"),
+        (ReconcileAction::SkipNotReady, ReconcileItemOutcome::Skipped)
+    );
+    assert_eq!(
+        action_of("rcoder-computer-agent-runner-12"),
+        (ReconcileAction::SkipAligned, ReconcileItemOutcome::Skipped)
+    );
+    assert_eq!(
+        action_of("rcoder-app-app-9"),
+        (ReconcileAction::Reconcile, ReconcileItemOutcome::Pending)
+    );
+}
+
+#[test]
+fn an_unknown_task_state_is_skipped_not_assumed_idle_in_the_plan() {
+    let now = Utc::now();
+    let sorted = vec![plan::classify(
+        computer(USER, OLD_IMAGE, CREATED),
+        Vec::new(),
+    )];
+    let busy = BTreeMap::from([(
+        format!("rcoder-computer-agent-runner-{USER}"),
+        BusyVerdict::Unknown("agent status unavailable: connection refused".to_string()),
+    )]);
+    let items = plan::plan(
+        &sorted,
+        &options(&RestartAllPodsRequest::default()),
+        &busy,
+        chrono::Duration::seconds(0),
+        now,
+    );
+    assert_eq!(items[0].action, ReconcileAction::SkipUnknownBusy);
+    assert_eq!(items[0].busy, Some(ReconcileBusyState::Unknown));
+    assert!(
+        items[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("connection refused")
+    );
+    assert_eq!(items[0].state, ReconcileWorkloadState::Stale);
+    assert_eq!(
+        items[0].claim.as_deref(),
+        Some("rcoder-computer-agent-runner-7-workspace")
+    );
+}
+
+#[test]
+fn request_validation_rejects_blank_filters_and_unknown_types() {
+    let blank = RestartAllPodsRequest {
+        identifiers: vec!["  ".to_string()],
+        ..RestartAllPodsRequest::default()
+    };
+    assert!(plan::Options::from_request(&blank).is_err());
+    let unknown = RestartAllPodsRequest {
+        service_types: vec!["no-such-type".to_string()],
+        ..RestartAllPodsRequest::default()
+    };
+    assert!(plan::Options::from_request(&unknown).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 夹具：受控运行时、受控重启原语、受控探针、内存记录
+// ---------------------------------------------------------------------------
+
+struct FakeRuntime {
     workloads: Mutex<Vec<ManagedWorkload>>,
-    limits_verifiable: AtomicBool,
-    /// 列举次数：用来断言某个请求有没有碰过清单。
+    /// 重启后在清单上留下的结果。
+    effect: Mutex<RestartEffect>,
+    /// 重启后副本就绪吗。
+    ready_after_restart: AtomicBool,
     listings: AtomicUsize,
-    /// 假 Restarter 改过清单的次数。
-    restarts: AtomicUsize,
-    listing_fails: AtomicBool,
-    /// 重启之后的回读失败（第一次列举照常）。
-    reread_fails: AtomicBool,
-    /// 第 `fail_listings_after` 次之后（不含）的列举都失败；`usize::MAX` = 都不失败。
-    fail_listings_after: AtomicUsize,
-    /// 下一次列举返回之后对清单做的事：模拟清单读走之后别的操作动了工作负载。
-    after_next_listing: Mutex<Option<InventoryChange>>,
+    /// 期望有、现有没有的环境变量。
+    env_missing: Mutex<Vec<(String, String)>>,
 }
 
-impl InventoryRuntime {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestartEffect {
+    Aligned,
+    StillDrifted,
+    LimitsChanged,
+    VolumeChanged,
+}
+
+impl FakeRuntime {
     fn new(workloads: Vec<ManagedWorkload>) -> Arc<Self> {
         Arc::new(Self {
             workloads: Mutex::new(workloads),
-            limits_verifiable: AtomicBool::new(true),
+            effect: Mutex::new(RestartEffect::Aligned),
+            ready_after_restart: AtomicBool::new(true),
             listings: AtomicUsize::new(0),
-            restarts: AtomicUsize::new(0),
-            listing_fails: AtomicBool::new(false),
-            reread_fails: AtomicBool::new(false),
-            fail_listings_after: AtomicUsize::new(usize::MAX),
-            after_next_listing: Mutex::new(None),
+            env_missing: Mutex::new(Vec::new()),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<ManagedWorkload>> {
-        self.workloads.lock().unwrap()
+    fn find(&self, name: &str) -> Option<ManagedWorkload> {
+        self.workloads
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.name == name)
+            .cloned()
     }
 
-    fn listings(&self) -> usize {
-        self.listings.load(Ordering::SeqCst)
-    }
-
-    /// 下一次列举交出的是改之前的清单，之后的列举看到的是改之后的。
-    fn change_after_next_listing(
-        &self,
-        change: impl FnOnce(&mut Vec<ManagedWorkload>) + Send + 'static,
-    ) {
-        *self.after_next_listing.lock().unwrap() = Some(Box::new(change));
-    }
-
-    fn change_workload_after_next_listing(
-        &self,
-        identifier: &str,
-        change: impl FnOnce(&mut ManagedWorkload) + Send + 'static,
-    ) {
-        let identifier = identifier.to_string();
-        self.change_after_next_listing(move |workloads| {
-            let workload = workloads
-                .iter_mut()
-                .find(|workload| workload.identifier == identifier)
-                .expect("the workload is in the inventory");
-            change(workload);
-        });
-    }
-
-    fn remove_after_next_listing(&self, identifier: &str) {
-        let identifier = identifier.to_string();
-        self.change_after_next_listing(move |workloads| {
-            workloads.retain(|workload| workload.identifier != identifier);
-        });
-    }
-
-    fn fail_listings_after(&self, successful_listings: usize) {
-        self.fail_listings_after
-            .store(successful_listings, Ordering::SeqCst);
-    }
-
-    fn list(&self) -> ContainerRuntimeResult<Vec<ManagedWorkload>> {
-        let listing = self.listings.fetch_add(1, Ordering::SeqCst) + 1;
-        let failed = self.listing_fails.load(Ordering::SeqCst)
-            || (self.reread_fails.load(Ordering::SeqCst)
-                && self.restarts.load(Ordering::SeqCst) > 0)
-            || listing > self.fail_listings_after.load(Ordering::SeqCst);
-        if failed {
-            return Err(ContainerRuntimeError::ConnectionError(
-                "controlled listing failure".into(),
-            ));
-        }
-        let snapshot = self.lock().clone();
-        let change = self.after_next_listing.lock().unwrap().take();
-        if let Some(change) = change {
-            change(&mut self.lock());
-        }
-        Ok(snapshot)
-    }
-
-    fn verify(&self, _resolved: &ServiceResourceLimits) -> Result<(), String> {
-        if self.limits_verifiable.load(Ordering::SeqCst) {
-            Ok(())
-        } else {
-            Err("controlled: the limits cannot be preserved".into())
+    /// 模拟重启在清单上留下的结果。
+    fn apply(&self, name: &str) {
+        let effect = *self.effect.lock().unwrap();
+        let ready = self.ready_after_restart.load(Ordering::SeqCst);
+        let mut workloads = self.workloads.lock().unwrap();
+        let Some(workload) = workloads.iter_mut().find(|w| w.name == name) else {
+            return;
+        };
+        workload.uid = format!("{}-after", workload.uid);
+        workload.ready_replicas = if ready { workload.replicas } else { 0 };
+        match effect {
+            RestartEffect::StillDrifted => {}
+            RestartEffect::Aligned
+            | RestartEffect::LimitsChanged
+            | RestartEffect::VolumeChanged => {
+                workload.image = workload.desired_image.clone();
+                workload.requests = [("memory".to_string(), "1Gi".to_string())]
+                    .into_iter()
+                    .collect();
+                // 按当前模板重建之后环境变量也一致了。
+                self.env_missing.lock().unwrap().clear();
+                if effect == RestartEffect::LimitsChanged {
+                    workload
+                        .limits
+                        .insert("memory".to_string(), "4Gi".to_string());
+                }
+                if effect == RestartEffect::VolumeChanged
+                    && let Some(binding) = workload.workspace.as_mut()
+                {
+                    binding.claim = format!("{}-replacement", binding.claim);
+                }
+            }
         }
     }
 }
 
 #[async_trait]
-impl AgentContainerRuntime for InventoryRuntime {
+impl AgentContainerRuntime for FakeRuntime {
     async fn list_agent_workloads(&self) -> ContainerRuntimeResult<Vec<ManagedWorkload>> {
-        self.list()
+        self.listings.fetch_add(1, Ordering::SeqCst);
+        Ok(self.workloads.lock().unwrap().clone())
     }
-
-    fn verify_preserved_limits(
+    async fn get_agent_workload(
+        &self,
+        name: &str,
+    ) -> ContainerRuntimeResult<Option<ManagedWorkload>> {
+        Ok(self.find(name))
+    }
+    async fn persistent_volume_claim_identity(
+        &self,
+        claim: &str,
+    ) -> ContainerRuntimeResult<Option<VolumeIdentity>> {
+        Ok(Some(VolumeIdentity {
+            uid: format!("pvc-{claim}"),
+            created_at: "2026-11-20T01:02:03Z".parse().unwrap(),
+        }))
+    }
+    async fn agent_env_drift(
         &self,
         _workload: &ManagedWorkload,
-        resolved: &ServiceResourceLimits,
-    ) -> Result<(), String> {
-        self.verify(resolved)
+        _params: &ContainerCreateParams,
+    ) -> ContainerRuntimeResult<Option<container_runtime_api::EnvDrift>> {
+        let missing = self
+            .env_missing
+            .lock()
+            .unwrap()
+            .clone()
+            .into_iter()
+            .collect();
+        Ok(Some(container_runtime_api::EnvDrift {
+            missing,
+            changed: BTreeMap::new(),
+        }))
     }
-
+    fn verify_preserved_limits(
+        &self,
+        _: &ManagedWorkload,
+        _: &shared_types::ServiceResourceLimits,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn agent_workload_name(
+        &self,
+        identifier: &str,
+        _: &ServiceType,
+    ) -> ContainerRuntimeResult<String> {
+        Ok(format!("owned-{identifier}"))
+    }
     async fn create_container(
         &self,
         _: ContainerCreateParams,
     ) -> ContainerRuntimeResult<ContainerBasicInfo> {
-        Err(ContainerRuntimeError::ConfigurationError(
-            "unexpected create".into(),
-        ))
+        Err(
+            container_runtime_api::ContainerRuntimeError::ConfigurationError(
+                "unexpected create".into(),
+            ),
+        )
     }
     async fn get_container_info(
         &self,
         _: &str,
     ) -> ContainerRuntimeResult<Option<ContainerBasicInfo>> {
         Ok(None)
+    }
+    /// 登记信息带着地址：任务状态的探针和就绪判定都靠它找到 agent。
+    async fn get_container_info_by_identifier(
+        &self,
+        identifier: &str,
+        _: &ServiceType,
+    ) -> ContainerRuntimeResult<Option<ContainerBasicInfo>> {
+        Ok(Some(ContainerBasicInfo {
+            container_id: format!("container-{identifier}"),
+            container_name: format!("pod-{identifier}"),
+            container_ip: "127.0.0.1".into(),
+            internal_port: shared_types::GRPC_DEFAULT_PORT,
+            external_port: 0,
+            project_id: identifier.to_string(),
+            status: "Running".into(),
+            created_at: Utc::now(),
+            service_url: "http://127.0.0.1:50051".into(),
+            workload_uid: None,
+        }))
     }
     async fn find_container(
         &self,
@@ -191,9 +514,11 @@ impl AgentContainerRuntime for InventoryRuntime {
         Ok(None)
     }
     async fn stop_container(&self, _: &str) -> ContainerRuntimeResult<()> {
-        Err(ContainerRuntimeError::ConfigurationError(
-            "unexpected container stop".into(),
-        ))
+        Err(
+            container_runtime_api::ContainerRuntimeError::ConfigurationError(
+                "unexpected stop".into(),
+            ),
+        )
     }
     async fn is_container_running(&self, _: &str) -> ContainerRuntimeResult<bool> {
         Ok(false)
@@ -210,107 +535,143 @@ impl AgentContainerRuntime for InventoryRuntime {
 }
 
 #[async_trait]
-impl WorkspaceRuntime for InventoryRuntime {}
+impl WorkspaceRuntime for FakeRuntime {}
 
 #[async_trait]
-impl UserAppDeploymentRuntime for InventoryRuntime {
+impl UserAppDeploymentRuntime for FakeRuntime {
     async fn list_deployments(&self) -> ContainerRuntimeResult<Vec<DeploymentStatus>> {
         Ok(vec![])
     }
 }
 
-struct RecordingRestarter {
-    runtime: Arc<InventoryRuntime>,
-    requests: Mutex<Vec<RestartPodRequest>>,
-    builders: Mutex<Vec<String>>,
-    failures: Mutex<BTreeSet<String>>,
-    /// 这些标识的重启「实际生效了，但调用报错」（例如调用超时，重建其实已完成）。
-    misreported: Mutex<BTreeSet<String>>,
-    /// 这些标识的重启在独占准入之下复核时被叫停（现场与计划对不上），连同复核时读到的现场。
-    declined: Mutex<BTreeMap<String, (Stale, Option<ManagedWorkload>)>>,
-    effect: Mutex<Effect>,
+/// 受控探针：按工作负载名给出任务状态。
+struct FakeProbe {
+    verdicts: Mutex<BTreeMap<String, BusyVerdict>>,
 }
 
-impl RecordingRestarter {
-    fn new(runtime: Arc<InventoryRuntime>) -> Arc<Self> {
+impl FakeProbe {
+    fn new() -> Arc<Self> {
         Arc::new(Self {
-            runtime,
-            requests: Mutex::new(Vec::new()),
-            builders: Mutex::new(Vec::new()),
-            failures: Mutex::new(BTreeSet::new()),
-            misreported: Mutex::new(BTreeSet::new()),
-            declined: Mutex::new(BTreeMap::new()),
-            effect: Mutex::new(Effect::Aligned),
+            verdicts: Mutex::new(BTreeMap::new()),
         })
     }
-
-    fn set_effect(&self, effect: Effect) {
-        *self.effect.lock().unwrap() = effect;
+    fn set(&self, identifier: &str, verdict: BusyVerdict) {
+        self.verdicts
+            .lock()
+            .unwrap()
+            .insert(identifier.to_string(), verdict);
     }
+}
 
-    fn fail_for(&self, identifiers: &[&str]) {
+#[async_trait]
+impl TaskProbe for FakeProbe {
+    async fn executions(&self, _: &str, identifier: &str) -> Result<Vec<(String, String)>, String> {
+        match self.verdicts.lock().unwrap().get(identifier).cloned() {
+            Some(BusyVerdict::Busy(_)) => {
+                Ok(vec![(identifier.to_string(), "Processing".to_string())])
+            }
+            Some(BusyVerdict::Unknown(reason)) => Err(reason),
+            Some(BusyVerdict::Idle) | None => Ok(vec![]),
+        }
+    }
+    async fn project_status(&self, _: &str, _: &str) -> Result<String, String> {
+        Ok("idle".to_string())
+    }
+}
+
+/// 受控重启原语：记下调用，按运行时的效果改清单。
+struct FakeRestarter {
+    runtime: Arc<FakeRuntime>,
+    calls: Mutex<Vec<String>>,
+    /// 这些名字的重启调用报错。
+    failures: Mutex<BTreeSet<String>>,
+    /// 这些名字的重启在复核时被叫停。
+    declines: Mutex<BTreeMap<String, super::review::Stale>>,
+}
+
+impl FakeRestarter {
+    fn new(runtime: Arc<FakeRuntime>) -> Arc<Self> {
+        Arc::new(Self {
+            runtime,
+            calls: Mutex::new(Vec::new()),
+            failures: Mutex::new(BTreeSet::new()),
+            declines: Mutex::new(BTreeMap::new()),
+        })
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+    fn fail_for(&self, names: &[&str]) {
         self.failures
             .lock()
             .unwrap()
-            .extend(identifiers.iter().map(|id| (*id).to_string()));
+            .extend(names.iter().map(|n| (*n).to_string()));
     }
+}
 
-    fn decline(&self, identifier: &str, stale: Stale, observed: Option<ManagedWorkload>) {
-        self.declined
-            .lock()
-            .unwrap()
-            .insert(identifier.to_string(), (stale, observed));
-    }
-
-    fn misreport_for(&self, identifiers: &[&str]) {
-        self.misreported
-            .lock()
-            .unwrap()
-            .extend(identifiers.iter().map(|id| (*id).to_string()));
-    }
-
-    fn requests(&self) -> Vec<RestartPodRequest> {
-        self.requests.lock().unwrap().clone()
-    }
-
-    fn builders(&self) -> Vec<String> {
-        self.builders.lock().unwrap().clone()
-    }
-
-    fn fails(&self, identifier: &str) -> bool {
-        self.failures.lock().unwrap().contains(identifier)
-    }
-
-    /// 模拟重启在清单上留下的结果。
-    fn apply(&self, identifier: &str) {
-        let effect = *self.effect.lock().unwrap();
-        self.runtime.restarts.fetch_add(1, Ordering::SeqCst);
-        let mut workloads = self.runtime.lock();
-        let Some(index) = workloads
-            .iter()
-            .position(|workload| workload.identifier == identifier)
-        else {
-            return;
-        };
-        match effect {
-            Effect::Removed => {
-                workloads.remove(index);
-            }
-            Effect::StillDrifted => {}
-            Effect::Aligned | Effect::LimitsChanged => {
-                let workload = &mut workloads[index];
-                workload.image = workload.desired_image.clone();
-                // 平台当前的 requests 策略。
-                workload.requests = [("memory".to_string(), "1Gi".to_string())]
-                    .into_iter()
-                    .collect();
-                if effect == Effect::LimitsChanged {
-                    workload
-                        .limits
-                        .insert("memory".to_string(), "4Gi".to_string());
-                }
-            }
+#[async_trait]
+impl execute::Restarter for FakeRestarter {
+    async fn restart_agent(
+        &self,
+        state: Arc<AppState>,
+        planned: &plan::Entry,
+        options: &plan::Options,
+        probe: Arc<dyn TaskProbe>,
+        request: RestartPodRequest,
+    ) -> execute::AgentRestart {
+        let name = planned.name().to_string();
+        self.calls.lock().unwrap().push(name.clone());
+        if let Some(stale) = self.declines.lock().unwrap().get(&name).cloned() {
+            return execute::AgentRestart::Declined { stale };
         }
+        // 和生产实现一样：复核在独占准入之下做。
+        if let Err(abort) =
+            super::review::review_now(&state, planned, options, probe.as_ref()).await
+        {
+            return match abort {
+                super::review::Abort::Restart(error) => {
+                    execute::AgentRestart::Attempted(Err(error))
+                }
+                super::review::Abort::Declined { stale } => {
+                    execute::AgentRestart::Declined { stale }
+                }
+            };
+        }
+        if self.failures.lock().unwrap().contains(&name) {
+            return execute::AgentRestart::Attempted(Err(AppError::internal_server_error(
+                "controlled restart failure",
+            )));
+        }
+        drop(request);
+        self.runtime.apply(&name);
+        execute::AgentRestart::Attempted(Ok(Box::new(restarted_response())))
+    }
+
+    async fn restart_app(
+        &self,
+        state: Arc<AppState>,
+        planned: &plan::Entry,
+        options: &plan::Options,
+        probe: Arc<dyn TaskProbe>,
+        scope: UserAppOperationScope,
+    ) -> execute::AppRestart {
+        let name = planned.name().to_string();
+        self.calls.lock().unwrap().push(format!("{scope:?}:{name}"));
+        if let Err(abort) =
+            super::review::review_now(&state, planned, options, probe.as_ref()).await
+        {
+            return match abort {
+                super::review::Abort::Restart(error) => {
+                    execute::AppRestart::Done(Err(error.to_string()))
+                }
+                super::review::Abort::Declined { stale } => execute::AppRestart::Declined { stale },
+            };
+        }
+        if self.failures.lock().unwrap().contains(&name) {
+            return execute::AppRestart::Done(Err("controlled restart failure".to_string()));
+        }
+        self.runtime.apply(&name);
+        execute::AppRestart::Done(Ok("compute-op-1".to_string()))
     }
 }
 
@@ -326,1007 +687,860 @@ fn restarted_response() -> HttpResult<RestartPodResponse> {
     })
 }
 
-#[async_trait]
-impl execute::Restarter for RecordingRestarter {
-    async fn restart_agent(
-        &self,
-        _state: Arc<AppState>,
-        _planned: &ManagedWorkload,
-        request: RestartPodRequest,
-    ) -> AgentRestart {
-        let identifier = request
-            .pod_id
-            .clone()
-            .unwrap_or_else(|| request.user_id.clone());
-        if let Some((stale, observed)) = self.declined.lock().unwrap().remove(&identifier) {
-            return AgentRestart::Declined {
-                stale,
-                observed: observed.map(Box::new),
-            };
-        }
-        self.requests.lock().unwrap().push(request);
-        if self.misreported.lock().unwrap().contains(&identifier) {
-            self.apply(&identifier);
-            return AgentRestart::Attempted(Err(AppError::conflict(
-                "controlled outcome-unknown failure",
-            )));
-        }
-        if self.fails(&identifier) {
-            return AgentRestart::Attempted(Err(AppError::conflict("controlled restart failure")));
-        }
-        self.apply(&identifier);
-        AgentRestart::Attempted(Ok(Box::new(restarted_response())))
-    }
+/// 内存里的操作记录，带 revision 的条件更新。
+struct MemoryStore {
+    records: Mutex<Vec<ReconcileOperationRecord>>,
+    touches: AtomicUsize,
+}
 
-    async fn restart_builder(&self, _state: Arc<AppState>, app_id: &str) -> Result<String, String> {
-        self.builders.lock().unwrap().push(app_id.to_string());
-        if self.fails(app_id) {
-            return Err("ERR_CONFLICT: controlled compute conflict".to_string());
+impl MemoryStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            records: Mutex::new(Vec::new()),
+            touches: AtomicUsize::new(0),
+        })
+    }
+    fn get_sync(&self, id: &str) -> Option<ReconcileOperationRecord> {
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.operation_id == id)
+            .cloned()
+    }
+}
+
+#[async_trait]
+impl ReconcileOperationStore for MemoryStore {
+    async fn insert(&self, record: &ReconcileOperationRecord) -> Result<(), ReconcileStoreError> {
+        self.records.lock().unwrap().push(record.clone());
+        Ok(())
+    }
+    async fn save(&self, record: &ReconcileOperationRecord) -> Result<i64, ReconcileStoreError> {
+        let mut records = self.records.lock().unwrap();
+        let Some(stored) = records
+            .iter_mut()
+            .find(|r| r.operation_id == record.operation_id)
+        else {
+            return Err(ReconcileStoreError::Conflict("missing".into()));
+        };
+        if stored.revision != record.revision {
+            return Err(ReconcileStoreError::Conflict("revision".into()));
         }
-        self.apply(app_id);
-        Ok("operation-1".to_string())
+        let next = record.revision + 1;
+        *stored = record.clone();
+        stored.revision = next;
+        Ok(next)
+    }
+    async fn get(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<ReconcileOperationRecord>, ReconcileStoreError> {
+        Ok(self.get_sync(operation_id))
+    }
+    async fn running(&self) -> Result<Vec<ReconcileOperationRecord>, ReconcileStoreError> {
+        Ok(self
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.status == ReconcileOperationStatus::Running)
+            .cloned()
+            .collect())
+    }
+    async fn touch(&self, operation_id: &str) -> Result<(), ReconcileStoreError> {
+        self.touches.fetch_add(1, Ordering::SeqCst);
+        if let Some(stored) = self
+            .records
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.operation_id == operation_id)
+            && stored.status == ReconcileOperationStatus::Running
+        {
+            stored.updated_at = Utc::now();
+        }
+        Ok(())
+    }
+    async fn prune(&self, older_than: DateTime<Utc>) -> Result<u64, ReconcileStoreError> {
+        let mut records = self.records.lock().unwrap();
+        let before = records.len();
+        records.retain(|r| {
+            r.status == ReconcileOperationStatus::Running || r.updated_at >= older_than
+        });
+        Ok((before - records.len()) as u64)
     }
 }
 
 struct Fixture {
     state: Arc<AppState>,
-    runtime: Arc<InventoryRuntime>,
-    restarter: Arc<RecordingRestarter>,
+    runtime: Arc<FakeRuntime>,
+    restarter: Arc<FakeRestarter>,
+    probe: Arc<FakeProbe>,
+    store: Arc<MemoryStore>,
 }
 
 impl Fixture {
     async fn new(workloads: Vec<ManagedWorkload>) -> Self {
-        let fixture = crate::handler::userapp_agent_target::test_support::Fixture::new().await;
-        let runtime = InventoryRuntime::new(workloads);
-        let mut state = (*fixture.state).clone();
+        let support = crate::handler::userapp_agent_target::test_support::Fixture::new().await;
+        let runtime = FakeRuntime::new(workloads);
+        let store = MemoryStore::new();
+        let mut state = (*support.state).clone();
         state.runtime = runtime.clone();
-        drop(fixture);
+        state.reconcile_store = Some(store.clone());
+        let state = Arc::new(state);
+        drop(support);
         Self {
-            state: Arc::new(state),
-            restarter: RecordingRestarter::new(runtime.clone()),
+            state,
+            restarter: FakeRestarter::new(runtime.clone()),
             runtime,
+            probe: FakeProbe::new(),
+            store,
         }
     }
 
-    async fn run(
+    fn router(&self) -> Router {
+        Router::new()
+            .route("/restart-all", post(pod_restart_all))
+            .route(
+                "/restart-all/operations/{operation_id}",
+                get(pod_restart_all_operation),
+            )
+            .with_state(self.state.clone())
+    }
+
+    async fn post(&self, body: Option<&str>) -> (StatusCode, serde_json::Value) {
+        let request = Request::post("/restart-all");
+        let request = match body {
+            Some(json) => request
+                .header("content-type", "application/json")
+                .body(Body::from(json.to_string())),
+            None => request.body(Body::empty()),
+        }
+        .unwrap();
+        let response = self.router().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    fn options(&self, request: &RestartAllPodsRequest) -> plan::Options {
+        plan::Options::from_request(request).unwrap()
+    }
+
+    /// 直接跑一次执行（不经 HTTP），返回最终记录。
+    async fn run(&self, request: RestartAllPodsRequest) -> ReconcileOperationRecord {
+        self.run_with_timeout(request, Duration::from_secs(5)).await
+    }
+
+    async fn run_with_timeout(
         &self,
-        request: &RestartAllPodsRequest,
-    ) -> Result<RestartAllPodsResponse, AppError> {
-        // 与 handler 同一口径：选项不合法就是 400，发生在读清单之前。
-        let options =
-            Options::from_request(request).map_err(|message| AppError::bad_request(&message))?;
-        execute::run(
-            self.state.clone(),
-            request.dry_run,
-            &options,
-            self.restarter.as_ref(),
-        )
-        .await
-        .map(|result| result.data.expect("response data"))
-    }
-
-    async fn execute(&self) -> Result<RestartAllPodsResponse, AppError> {
-        self.run(&RestartAllPodsRequest {
-            dry_run: false,
-            ..Default::default()
-        })
-        .await
-    }
-}
-
-fn created_at(text: &str) -> chrono::DateTime<chrono::Utc> {
-    text.parse().unwrap()
-}
-
-struct WorkloadSpec {
-    service_type: ServiceType,
-    identifier: &'static str,
-    image: &'static str,
-    desired: &'static str,
-    replicas: i32,
-    created_at: &'static str,
-}
-
-fn workload(spec: WorkloadSpec) -> ManagedWorkload {
-    ManagedWorkload {
-        name: format!("{}-{}", spec.service_type, spec.identifier),
-        uid: format!("uid-{}-{}", spec.service_type, spec.identifier),
-        service_type: spec.service_type,
-        identifier: spec.identifier.to_string(),
-        replicas: spec.replicas,
-        ready_replicas: 0,
-        image: spec.image.to_string(),
-        desired_image: spec.desired.to_string(),
-        limits: [
-            ("cpu".to_string(), "2".to_string()),
-            ("memory".to_string(), "8Gi".to_string()),
-            ("ephemeral-storage".to_string(), "10Gi".to_string()),
-        ]
-        .into_iter()
-        .collect(),
-        requests: [("memory".to_string(), "64Mi".to_string())]
-            .into_iter()
-            .collect(),
-        identity_env: [
-            ("USER_ID".to_string(), USER.to_string()),
-            ("PROJECT_ID".to_string(), "proj-1".to_string()),
-        ]
-        .into_iter()
-        .collect(),
-        created_at: Some(created_at(spec.created_at)),
+        request: RestartAllPodsRequest,
+        readiness: Duration,
+    ) -> ReconcileOperationRecord {
+        let options = self.options(&request);
+        let (entries, items, targets) =
+            execute::make_plan(&self.state, self.probe.as_ref(), &options)
+                .await
+                .unwrap();
+        let mut record = operation::new_record(
+            ReconcileOperationKind::Execute,
+            serde_json::Value::Null,
+            targets,
+            items,
+        );
+        record.started_at = Some(Utc::now());
+        self.store.insert(&record).await.unwrap();
+        let admission = self
+            .state
+            .acquire_reconcile_admission()
+            .await
+            .expect("the admission is free");
+        let ctx = execute::RunContext {
+            state: self.state.clone(),
+            options,
+            restarter: self.restarter.clone(),
+            probe: self.probe.clone(),
+            store: self.store.clone(),
+            entries,
+            readiness_timeout: readiness,
+            poll_interval: Duration::from_millis(10),
+        };
+        execute::execute_run(ctx, record, admission).await
     }
 }
 
-fn drifted_computer(identifier: &'static str, created_at: &'static str) -> ManagedWorkload {
-    workload(WorkloadSpec {
-        service_type: ServiceType::ComputerAgentRunner,
-        identifier,
-        image: OLD_IMAGE,
-        desired: NEW_IMAGE,
-        replicas: 1,
-        created_at,
-    })
+fn item<'a>(record: &'a ReconcileOperationRecord, name: &str) -> &'a ReconcileItemRecord {
+    record.items.iter().find(|item| item.name == name).unwrap()
 }
 
-fn drifted_builder() -> ManagedWorkload {
-    ManagedWorkload {
-        identity_env: BTreeMap::new(),
-        ..workload(WorkloadSpec {
-            service_type: ServiceType::UserappBuilder,
-            identifier: APP,
-            image: OLD_IMAGE,
-            desired: NEW_IMAGE,
-            replicas: 1,
-            created_at: "2026-11-03T00:00:00Z",
-        })
-    }
-}
-
-fn item<'a>(response: &'a RestartAllPodsResponse, identifier: &str) -> &'a RestartAllPodsItem {
-    response
-        .items
-        .iter()
-        .find(|item| item.identifier == identifier)
-        .unwrap_or_else(|| panic!("{identifier} is not in the report: {:?}", response.items))
-}
-
-fn actions(response: &RestartAllPodsResponse) -> Vec<(String, String)> {
-    response
-        .items
-        .iter()
-        .map(|item| (item.identifier.clone(), item.action.clone()))
-        .collect()
-}
+// ---------------------------------------------------------------------------
+// 执行
+// ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn dry_run_reports_the_plan_and_touches_nothing() {
+async fn a_stale_sandbox_is_restarted_and_verified() {
     let fixture = Fixture::new(vec![
-        drifted_computer(USER, "2026-11-02T00:00:00Z"),
-        ManagedWorkload {
-            image: NEW_IMAGE.into(),
-            ..drifted_computer(OTHER_USER, "2026-11-01T00:00:00Z")
-        },
-        ManagedWorkload {
-            replicas: 0,
-            ..drifted_builder()
-        },
+        computer(USER, OLD_IMAGE, CREATED),
+        computer(OTHER_USER, NEW_IMAGE, CREATED),
     ])
     .await;
 
-    let response = fixture
-        .run(&RestartAllPodsRequest::default())
-        .await
-        .unwrap();
+    let record = fixture.run(RestartAllPodsRequest::default()).await;
 
-    assert_eq!(response.mode, "dry_run");
-    assert!(fixture.restarter.requests().is_empty());
-    assert!(fixture.restarter.builders().is_empty());
-    // 清单原样未动。
+    assert_eq!(record.status, ReconcileOperationStatus::Succeeded);
+    let restarted = item(&record, "rcoder-computer-agent-runner-7");
+    assert_eq!(restarted.outcome, ReconcileItemOutcome::Restarted);
+    assert_eq!(restarted.image_before.as_deref(), Some(OLD_IMAGE));
+    assert_eq!(restarted.image_after.as_deref(), Some(NEW_IMAGE));
+    assert_eq!(restarted.requests_changed["memory"], "64Mi -> 1Gi");
+    // 镜像一致的不动。
     assert_eq!(
-        fixture
-            .runtime
-            .lock()
-            .iter()
-            .map(|workload| workload.image.as_str())
-            .collect::<Vec<_>>(),
-        [OLD_IMAGE, NEW_IMAGE, OLD_IMAGE]
+        item(&record, "rcoder-computer-agent-runner-8").action,
+        ReconcileAction::SkipAligned
     );
-    // 创建早的排前面。
     assert_eq!(
-        actions(&response),
-        [
-            (
-                OTHER_USER.to_string(),
-                execute::ACTION_SKIP_ALIGNED.to_string()
-            ),
-            (USER.to_string(), execute::ACTION_RESTART.to_string()),
-            (APP.to_string(), execute::ACTION_SKIP_STOPPED.to_string()),
-        ]
+        fixture.restarter.calls(),
+        vec!["rcoder-computer-agent-runner-7".to_string()]
     );
-    let planned = item(&response, USER);
-    assert!(planned.result.is_none());
-    assert_eq!(planned.current_image, OLD_IMAGE);
-    assert_eq!(planned.target_image, NEW_IMAGE);
-    assert!(planned.drifted && planned.running);
-    assert_eq!(planned.limits["memory"], "8Gi");
+    // 进度落了记录，并且是终态。
+    let stored = fixture.store.get_sync(&record.operation_id).unwrap();
+    assert_eq!(stored.status, ReconcileOperationStatus::Succeeded);
+    assert!(stored.finished_at.is_some());
+    assert!(record.revision > 1);
+}
+
+#[tokio::test]
+async fn a_production_instance_is_restarted_through_its_own_operation() {
+    let fixture = Fixture::new(vec![app(APP, RUNTIME_OLD)]).await;
+
+    let record = fixture.run(RestartAllPodsRequest::default()).await;
+
+    assert_eq!(record.status, ReconcileOperationStatus::Succeeded);
     assert_eq!(
-        response.target_images,
-        [
-            ("computer-agent-runner".to_string(), NEW_IMAGE.to_string()),
-            ("user-app-builder".to_string(), NEW_IMAGE.to_string()),
-        ]
-        .into_iter()
-        .collect()
+        item(&record, "rcoder-app-app-9").outcome,
+        ReconcileItemOutcome::Restarted
     );
-    let summary = &response.summary;
-    assert_eq!((summary.total, summary.drifted), (3, 2));
     assert_eq!(
-        (
-            summary.restarted,
-            summary.failed,
-            summary.skipped,
-            summary.remaining
-        ),
-        (0, 0, 2, 0)
+        fixture.restarter.calls(),
+        vec![format!(
+            "{:?}:rcoder-app-app-9",
+            UserAppOperationScope::Prod
+        )]
     );
 }
 
 #[tokio::test]
-async fn execute_restarts_drifted_workloads_with_their_limits_carried_over() {
-    let fixture = Fixture::new(vec![
-        drifted_computer(USER, "2026-11-02T00:00:00Z"),
-        drifted_builder(),
-    ])
-    .await;
+async fn a_busy_sandbox_is_skipped_and_retried_once_at_the_end() {
+    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
+    fixture.probe.set(
+        USER,
+        BusyVerdict::Busy("agent for proj-7 is Processing".to_string()),
+    );
 
-    let response = fixture.execute().await.unwrap();
+    let record = fixture.run(RestartAllPodsRequest::default()).await;
 
-    assert_eq!(response.mode, "execute");
-    let requests = fixture.restarter.requests();
-    assert_eq!(requests.len(), 1, "exactly one agent restart");
-    let request = &requests[0];
-    let limits = request
-        .resource_limits
-        .as_ref()
-        .expect("the restart carries resource limits");
-    assert_eq!(limits.cpu, Some(2.0));
-    assert_eq!(limits.memory, Some(8.0 * 1024.0 * 1024.0 * 1024.0));
-    assert_eq!(limits.ephemeral_storage_limit.as_deref(), Some("10Gi"));
-    assert_eq!(request.user_id, USER);
-    assert_eq!(request.project_id, "proj-1");
-    assert_eq!(fixture.restarter.builders(), [APP]);
-
-    let result = item(&response, USER).result.as_ref().unwrap();
-    assert_eq!(result.status, "ok");
-    assert!(result.spec_preserved);
-    assert_eq!(result.requests_changed["memory"], "64Mi -> 1Gi");
-    assert_eq!(item(&response, APP).result.as_ref().unwrap().status, "ok");
-    let summary = &response.summary;
+    let skipped = item(&record, "rcoder-computer-agent-runner-7");
+    assert_eq!(skipped.action, ReconcileAction::SkipBusy);
+    assert_eq!(skipped.busy, Some(ReconcileBusyState::Busy));
+    assert!(skipped.reason.as_deref().unwrap().contains("Processing"));
+    // 本轮结束再看了一次，复核时任务还在跑，依旧不动它。
     assert_eq!(
-        (summary.restarted, summary.failed, summary.remaining),
-        (2, 0, 0)
+        fixture.restarter.calls().len(),
+        1,
+        "re-checked once at the end"
     );
-    // 清单里已是新镜像。
-    assert!(
-        fixture
-            .runtime
-            .lock()
-            .iter()
-            .all(|workload| !workload.drifted())
-    );
-}
-
-#[tokio::test]
-async fn limits_that_cannot_be_preserved_leave_the_workload_alone() {
-    let fixture = Fixture::new(vec![
-        drifted_computer(USER, "2026-11-02T00:00:00Z"),
-        drifted_builder(),
-    ])
-    .await;
-    fixture
+    let untouched = fixture
         .runtime
-        .limits_verifiable
-        .store(false, Ordering::SeqCst);
-
-    let response = fixture.execute().await.unwrap();
-
-    let skipped = item(&response, USER);
-    assert_eq!(skipped.action, execute::ACTION_SKIP_SPEC_UNVERIFIABLE);
-    assert_eq!(
-        skipped.reason.as_deref(),
-        Some("controlled: the limits cannot be preserved")
-    );
-    assert!(skipped.result.is_none());
-    assert!(fixture.restarter.requests().is_empty());
-    // userApp 开发容器不走这套预演，照常重启。
-    assert_eq!(fixture.restarter.builders(), [APP]);
-    assert_eq!(response.summary.skipped, 1);
-}
-
-#[tokio::test]
-async fn a_restart_that_changes_the_limits_fails_verification() {
-    let fixture = Fixture::new(vec![drifted_computer(USER, "2026-11-02T00:00:00Z")]).await;
-    fixture.restarter.set_effect(Effect::LimitsChanged);
-
-    let response = fixture.execute().await.unwrap();
-
-    let result = item(&response, USER).result.as_ref().unwrap();
-    assert_eq!(result.status, "failed");
-    assert!(!result.spec_preserved);
-    assert!(
-        result.message.contains("limits changed"),
-        "{}",
-        result.message
-    );
-    assert_eq!(
-        (response.summary.failed, response.summary.restarted),
-        (1, 0)
-    );
-}
-
-#[tokio::test]
-async fn a_restart_that_leaves_the_old_image_fails_verification() {
-    let fixture = Fixture::new(vec![drifted_computer(USER, "2026-11-02T00:00:00Z")]).await;
-    fixture.restarter.set_effect(Effect::StillDrifted);
-
-    let response = fixture.execute().await.unwrap();
-
-    let result = item(&response, USER).result.as_ref().unwrap();
-    assert_eq!(result.status, "failed");
-    assert!(
-        result
-            .message
-            .contains(&format!("image is still {OLD_IMAGE}")),
-        "{}",
-        result.message
-    );
-}
-
-#[tokio::test]
-async fn one_failed_restart_does_not_stop_the_others() {
-    let fixture = Fixture::new(vec![
-        drifted_computer(USER, "2026-11-01T00:00:00Z"),
-        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
-        drifted_builder(),
-    ])
-    .await;
-    fixture.restarter.fail_for(&[USER, APP]);
-
-    let response = fixture.execute().await.unwrap();
-
-    let failed = item(&response, USER).result.as_ref().unwrap();
-    assert_eq!(failed.status, "failed");
-    assert!(
-        failed.message.contains("controlled restart failure"),
-        "{}",
-        failed.message
-    );
-    let builder = item(&response, APP).result.as_ref().unwrap();
-    assert_eq!(builder.status, "failed");
-    assert!(
-        builder.message.contains("controlled compute conflict"),
-        "{}",
-        builder.message
-    );
-    assert_eq!(
-        item(&response, OTHER_USER).result.as_ref().unwrap().status,
-        "ok"
-    );
-    assert_eq!(fixture.restarter.requests().len(), 2);
-    assert_eq!(
-        (response.summary.restarted, response.summary.failed),
-        (1, 2)
-    );
-}
-
-#[tokio::test]
-async fn a_restart_that_reports_failure_stays_failed_even_when_the_workload_looks_aligned() {
-    let fixture = Fixture::new(vec![drifted_computer(USER, "2026-11-01T00:00:00Z")]).await;
-    fixture.restarter.misreport_for(&[USER]);
-
-    let response = fixture.execute().await.unwrap();
-
-    // 容器确实换成了新镜像、limits 也没变，但重启调用自己报了失败，不能算成功。
-    let result = item(&response, USER).result.as_ref().unwrap();
-    assert!(result.spec_preserved);
-    assert_eq!(result.status, "failed");
-    assert!(
-        result
-            .message
-            .contains("controlled outcome-unknown failure"),
-        "{}",
-        result.message
-    );
-    assert_eq!(
-        (response.summary.failed, response.summary.restarted),
-        (1, 0)
-    );
-}
-
-#[tokio::test]
-async fn limit_leaves_the_rest_for_the_next_call() {
-    let fixture = Fixture::new(vec![
-        drifted_computer(USER, "2026-11-01T00:00:00Z"),
-        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
-        drifted_computer("9", "2026-11-03T00:00:00Z"),
-    ])
-    .await;
-
-    let first = fixture
-        .run(&RestartAllPodsRequest {
-            dry_run: false,
-            limit: 1,
-            ..Default::default()
-        })
-        .await
+        .find("rcoder-computer-agent-runner-7")
         .unwrap();
-
-    let requests = fixture.restarter.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].user_id, USER);
-    assert_eq!(item(&first, USER).result.as_ref().unwrap().status, "ok");
-    for identifier in [OTHER_USER, "9"] {
-        assert_eq!(item(&first, identifier).action, execute::ACTION_SKIP_LIMIT);
-        assert!(item(&first, identifier).result.is_none());
-    }
-    assert_eq!((first.summary.remaining, first.summary.skipped), (2, 0));
-
-    // 重跑是幂等的：已对齐的跳过，剩下的一次补齐。
-    let second = fixture.execute().await.unwrap();
-    assert_eq!((second.summary.restarted, second.summary.remaining), (2, 0));
-    assert_eq!(item(&second, USER).action, execute::ACTION_SKIP_ALIGNED);
+    assert_eq!(untouched.image, OLD_IMAGE);
+    assert_eq!(untouched.uid, format!("uid-{USER}"));
+    assert_eq!(record.status, ReconcileOperationStatus::Succeeded);
 }
 
-/// 轮到某个工作负载时现场已经和计划对不上：不重启它，报告成跳过并写明原因，不算失败。
 #[tokio::test]
-async fn a_restart_declined_under_admission_is_reported_as_skipped() {
-    let fixture = Fixture::new(vec![
-        drifted_computer(USER, "2026-11-01T00:00:00Z"),
-        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
-    ])
-    .await;
-    fixture.restarter.decline(USER, Stale::LimitsChanged, None);
-
-    let response = fixture.execute().await.unwrap();
-
-    let declined = item(&response, USER);
-    assert_eq!(declined.action, execute::ACTION_SKIP_CHANGED);
-    assert_eq!(
-        declined.reason.as_deref(),
-        Some(
-            "the limits changed after the plan was made; run again to restart it with its current limits"
-        )
+async fn an_unknown_task_state_is_skipped_not_assumed_idle() {
+    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
+    fixture.probe.set(
+        USER,
+        BusyVerdict::Unknown("agent status unavailable: connection refused".to_string()),
     );
-    assert!(declined.result.is_none(), "没有动它，就没有重启结果");
-    assert_eq!(fixture.restarter.requests().len(), 1, "只重启了另一个");
+
+    let record = fixture.run(RestartAllPodsRequest::default()).await;
+
+    let skipped = item(&record, "rcoder-computer-agent-runner-7");
+    assert_eq!(skipped.action, ReconcileAction::SkipUnknownBusy);
+    assert_eq!(skipped.busy, Some(ReconcileBusyState::Unknown));
+    assert!(fixture.restarter.calls().is_empty());
+}
+
+#[tokio::test]
+async fn skip_busy_off_restarts_even_when_the_agent_reports_busy() {
+    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
+    fixture
+        .probe
+        .set(USER, BusyVerdict::Busy("Processing".to_string()));
+
+    let record = fixture
+        .run(RestartAllPodsRequest {
+            skip_busy: false,
+            ..RestartAllPodsRequest::default()
+        })
+        .await;
+
     assert_eq!(
-        item(&response, OTHER_USER).result.as_ref().unwrap().status,
-        "ok"
-    );
-    let summary = &response.summary;
-    assert_eq!(
-        (
-            summary.restarted,
-            summary.failed,
-            summary.skipped,
-            summary.remaining
-        ),
-        (1, 0, 1, 0)
+        item(&record, "rcoder-computer-agent-runner-7").outcome,
+        ReconcileItemOutcome::Restarted
     );
 }
 
-/// 被叫停的那个，报告里的现状写复核时的样子：别的操作已经把它重建成当前镜像，就不能再写有漂移。
 #[tokio::test]
-async fn a_declined_workload_is_reported_as_it_is_now() {
+async fn failure_stops_the_run_and_leaves_the_rest_pending() {
     let fixture = Fixture::new(vec![
-        drifted_computer(USER, "2026-11-01T00:00:00Z"),
-        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
+        computer("7", OLD_IMAGE, "2026-09-01T00:00:00Z"),
+        computer("8", OLD_IMAGE, "2026-10-01T00:00:00Z"),
+        computer("9", OLD_IMAGE, "2026-11-01T00:00:00Z"),
     ])
     .await;
-    let aligned = ManagedWorkload {
-        image: NEW_IMAGE.into(),
-        ..drifted_computer(USER, "2026-11-01T00:00:00Z")
-    };
     fixture
         .restarter
-        .decline(USER, Stale::Aligned, Some(aligned));
+        .fail_for(&["rcoder-computer-agent-runner-8"]);
 
-    let response = fixture.execute().await.unwrap();
+    let record = fixture.run(RestartAllPodsRequest::default()).await;
 
-    let declined = item(&response, USER);
-    assert!(!declined.drifted, "{declined:?}");
-    assert_eq!(declined.current_image, NEW_IMAGE);
-    assert_eq!(declined.action, execute::ACTION_SKIP_ALIGNED);
-    assert!(declined.result.is_none());
-    // 汇总按复核时的样子数：被叫停的这个不算有漂移，另一个按它重启前的样子算。
-    assert_eq!(response.summary.drifted, 1);
-    assert_eq!(response.summary.skipped, 1);
-}
-
-/// 被叫停的那一个没有重启，不占 `limit` 的名额。
-#[tokio::test]
-async fn a_declined_restart_does_not_use_up_the_limit() {
-    let fixture = Fixture::new(vec![
-        drifted_computer(USER, "2026-11-01T00:00:00Z"),
-        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
-    ])
-    .await;
-    fixture.restarter.decline(USER, Stale::Aligned, None);
-
-    let response = fixture
-        .run(&RestartAllPodsRequest {
-            dry_run: false,
-            limit: 1,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-
-    // 清单里的身份环境变量是同一个用户，请求本身分不出谁是谁；按报告核对。
+    assert_eq!(record.status, ReconcileOperationStatus::Failed);
     assert_eq!(
-        fixture.restarter.requests().len(),
-        1,
-        "名额让给了下一个: {response:?}"
+        item(&record, "rcoder-computer-agent-runner-7").outcome,
+        ReconcileItemOutcome::Restarted
     );
-    assert_eq!(item(&response, USER).action, execute::ACTION_SKIP_ALIGNED);
-    assert_eq!(
-        item(&response, OTHER_USER).result.as_ref().unwrap().status,
-        "ok"
-    );
-    assert_eq!(
-        (
-            response.summary.restarted,
-            response.summary.skipped,
-            response.summary.remaining
-        ),
-        (1, 1, 0)
-    );
-}
-
-/// userApp 开发容器的重启会把副本从 0 拉回 1：计划之后被停掉的（用户停的、平台闲置回收的）不能被这次
-/// 批量重启重新拉起。
-#[tokio::test]
-async fn a_builder_stopped_after_the_plan_is_not_started_by_the_batch() {
-    let fixture = Fixture::new(vec![drifted_builder()]).await;
-    fixture
-        .runtime
-        .change_workload_after_next_listing(APP, |workload| workload.replicas = 0);
-
-    let response = fixture.execute().await.unwrap();
-
-    let skipped = item(&response, APP);
-    assert_eq!(skipped.action, execute::ACTION_SKIP_STOPPED);
-    assert!(!skipped.running);
-    assert!(skipped.result.is_none());
-    assert!(fixture.restarter.builders().is_empty(), "没有提交重启");
-    assert_eq!(response.summary.skipped, 1);
-}
-
-/// 计划之后现场变了的开发容器留给下一次调用：镜像已一致的不必再重启，limits 变了的要按新清单重新
-/// 计划（它的重启模板原样拷贝当前的 resources，重启后的回读不能拿旧清单去比）。关掉 only_drifted 时
-/// 镜像已一致的照常重启。
-#[tokio::test]
-async fn a_builder_changed_after_the_plan_is_left_to_the_next_call() {
-    // 镜像已一致
-    let fixture = Fixture::new(vec![drifted_builder()]).await;
-    fixture
-        .runtime
-        .change_workload_after_next_listing(APP, |workload| {
-            workload.image = workload.desired_image.clone();
-        });
-    let response = fixture.execute().await.unwrap();
-    let skipped = item(&response, APP);
-    assert_eq!(skipped.action, execute::ACTION_SKIP_ALIGNED);
-    assert!(!skipped.drifted);
-    assert!(fixture.restarter.builders().is_empty());
-
-    // limits 变了
-    let fixture = Fixture::new(vec![drifted_builder()]).await;
-    fixture
-        .runtime
-        .change_workload_after_next_listing(APP, |workload| {
-            workload
-                .limits
-                .insert("memory".to_string(), "4Gi".to_string());
-        });
-    let response = fixture.execute().await.unwrap();
-    let skipped = item(&response, APP);
-    assert_eq!(skipped.action, execute::ACTION_SKIP_CHANGED);
-    assert_eq!(
-        skipped.reason.as_deref(),
-        Some(
-            "the limits changed after the plan was made; run again to restart it with its current limits"
-        )
-    );
-    assert!(fixture.restarter.builders().is_empty());
-
-    // 删掉重建过：身份、规格、镜像都没变，也不是计划里的那一个了
-    let fixture = Fixture::new(vec![drifted_builder()]).await;
-    fixture
-        .runtime
-        .change_workload_after_next_listing(APP, |workload| {
-            workload.uid = "uid-after-recreation".into();
-        });
-    let response = fixture.execute().await.unwrap();
-    let skipped = item(&response, APP);
-    assert_eq!(skipped.action, execute::ACTION_SKIP_CHANGED);
-    assert_eq!(
-        skipped.reason.as_deref(),
-        Some(
-            "the workload was recreated after the plan was made; run again to restart the current instance"
-        )
-    );
-    assert!(fixture.restarter.builders().is_empty());
-
-    // 已经不在
-    let fixture = Fixture::new(vec![drifted_builder()]).await;
-    fixture.runtime.remove_after_next_listing(APP);
-    let response = fixture.execute().await.unwrap();
-    assert_eq!(item(&response, APP).action, execute::ACTION_SKIP_GONE);
-    assert!(fixture.restarter.builders().is_empty());
-
-    // 关掉 only_drifted：镜像已一致的照常重启
-    let fixture = Fixture::new(vec![drifted_builder()]).await;
-    fixture
-        .runtime
-        .change_workload_after_next_listing(APP, |workload| {
-            workload.image = workload.desired_image.clone();
-        });
-    let response = fixture
-        .run(&RestartAllPodsRequest {
-            dry_run: false,
-            only_drifted: false,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(fixture.restarter.builders(), [APP]);
-    assert_eq!(item(&response, APP).result.as_ref().unwrap().status, "ok");
-}
-
-/// 开发容器的现场读不到就不提交重启，按失败报。
-#[tokio::test]
-async fn a_builder_that_cannot_be_re_read_is_not_restarted() {
-    let fixture = Fixture::new(vec![drifted_builder()]).await;
-    fixture.runtime.fail_listings_after(1);
-
-    let response = fixture.execute().await.unwrap();
-
-    let result = item(&response, APP).result.as_ref().unwrap();
-    assert_eq!(result.status, "failed");
+    let failed = item(&record, "rcoder-computer-agent-runner-8");
+    assert_eq!(failed.outcome, ReconcileItemOutcome::Failed);
     assert!(
-        result
-            .message
-            .contains("could not be re-read before restarting it"),
-        "{}",
-        result.message
-    );
-    assert!(fixture.restarter.builders().is_empty());
-}
-
-#[tokio::test]
-async fn identifiers_narrow_the_batch_and_gaps_in_identity_skip_the_workload() {
-    let mut nameless = drifted_computer("9", "2026-11-03T00:00:00Z");
-    nameless.identity_env.remove("PROJECT_ID");
-    let fixture = Fixture::new(vec![
-        drifted_computer(USER, "2026-11-01T00:00:00Z"),
-        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
-        nameless,
-    ])
-    .await;
-
-    let response = fixture
-        .run(&RestartAllPodsRequest {
-            dry_run: false,
-            identifiers: vec![USER.to_string(), "9".to_string()],
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-
-    assert_eq!(fixture.restarter.requests().len(), 1);
-    assert_eq!(
-        item(&response, OTHER_USER).action,
-        execute::ACTION_SKIP_NOT_SELECTED
-    );
-    let invalid = item(&response, "9");
-    assert_eq!(invalid.action, execute::ACTION_SKIP_INVALID);
-    assert!(
-        invalid
+        failed
             .reason
-            .as_ref()
-            .is_some_and(|reason| reason.contains("identity"))
+            .as_deref()
+            .unwrap()
+            .contains("controlled restart failure")
     );
-}
-
-#[tokio::test]
-async fn a_blank_identifier_filter_never_widens_into_a_full_restart() {
-    let fixture = Fixture::new(vec![
-        drifted_computer(USER, "2026-11-01T00:00:00Z"),
-        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
-    ])
-    .await;
-
-    // 点名了一组标识，却一个非空的都没有：归一化成空集合等于"不限制"，
-    // 一次点名重启会被放大成全部——必须在读清单之前拒绝。
-    let error = fixture
-        .run(&RestartAllPodsRequest {
-            dry_run: false,
-            identifiers: vec![" ".into()],
-            ..Default::default()
-        })
-        .await
-        .expect_err("a blank filter is rejected");
-    assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
-    assert!(fixture.restarter.requests().is_empty());
-
-    // 真的没给值：照常是全部 drifted 工作负载。
-    let response = fixture.execute().await.unwrap();
-    assert_eq!(response.summary.restarted, 2);
-}
-
-#[tokio::test]
-async fn verification_reports_a_missing_workload() {
-    let fixture = Fixture::new(vec![
-        drifted_computer(USER, "2026-11-01T00:00:00Z"),
-        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
-    ])
-    .await;
-    fixture.restarter.set_effect(Effect::Removed);
-
-    let response = fixture.execute().await.unwrap();
-
-    for identifier in [USER, OTHER_USER] {
-        let result = item(&response, identifier).result.as_ref().unwrap();
-        assert_eq!(result.status, "failed");
-        assert!(
-            result
-                .message
-                .contains("the workload is missing after the restart"),
-            "{}",
-            result.message
-        );
-    }
-    assert_eq!(response.summary.failed, 2);
-}
-
-#[tokio::test]
-async fn a_reread_that_fails_leaves_the_restart_unverified() {
-    let fixture = Fixture::new(vec![drifted_computer(USER, "2026-11-01T00:00:00Z")]).await;
-    fixture.runtime.reread_fails.store(true, Ordering::SeqCst);
-
-    let response = fixture.execute().await.unwrap();
-
-    assert_eq!(fixture.restarter.requests().len(), 1);
-    let result = item(&response, USER).result.as_ref().unwrap();
-    assert_eq!(result.status, "failed");
-    assert!(!result.spec_preserved);
+    let pending = item(&record, "rcoder-computer-agent-runner-9");
+    assert_eq!(pending.outcome, ReconcileItemOutcome::Pending);
     assert!(
-        result.message.contains("the result could not be verified")
-            && result.message.contains("controlled listing failure"),
-        "{}",
-        result.message
+        !fixture
+            .restarter
+            .calls()
+            .contains(&"rcoder-computer-agent-runner-9".to_string())
     );
-    assert_eq!(fixture.runtime.listings(), 2);
 }
 
 #[tokio::test]
-async fn a_listing_that_fails_is_service_unavailable() {
-    let fixture = Fixture::new(vec![drifted_computer(USER, "2026-11-01T00:00:00Z")]).await;
-    fixture.runtime.listing_fails.store(true, Ordering::SeqCst);
-
-    let error = fixture
-        .execute()
-        .await
-        .expect_err("a failed listing is reported");
-
-    assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(fixture.restarter.requests().is_empty());
-}
-
-async fn call(state: Arc<AppState>, request: Request<Body>) -> (StatusCode, serde_json::Value) {
-    let response = Router::new()
-        .route("/restart-all", post(pod_restart_all))
-        .with_state(state)
-        .oneshot(request)
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let text = String::from_utf8_lossy(&bytes);
-    (
-        status,
-        serde_json::from_str(&text).unwrap_or_else(|error| panic!("{error}: {text}")),
-    )
-}
-
-#[tokio::test]
-async fn a_bare_post_is_a_dry_run() {
-    let fixture = Fixture::new(vec![drifted_computer(USER, "2026-11-01T00:00:00Z")]).await;
-
-    let (status, body) = call(
-        fixture.state.clone(),
-        Request::post("/restart-all")
-            .header("content-type", "application/json")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["success"], true, "{body}");
-    assert_eq!(body["data"]["mode"], "dry_run", "{body}");
-    assert_eq!(
-        body["data"]["items"][0]["action"],
-        execute::ACTION_RESTART,
-        "{body}"
-    );
-    // handler 接的是真实 Restarter；dry-run 不会走到它。
-    assert!(fixture.runtime.lock()[0].drifted());
-}
-
-#[tokio::test]
-async fn parameters_are_read_from_the_query_string_the_body_or_both() {
+async fn continue_on_failure_processes_the_rest_and_still_reports_failed() {
     let fixture = Fixture::new(vec![
-        drifted_computer(USER, "2026-11-01T00:00:00Z"),
-        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
+        computer("7", OLD_IMAGE, "2026-09-01T00:00:00Z"),
+        computer("8", OLD_IMAGE, CREATED),
+    ])
+    .await;
+    fixture
+        .restarter
+        .fail_for(&["rcoder-computer-agent-runner-7"]);
+
+    let record = fixture
+        .run(RestartAllPodsRequest {
+            continue_on_failure: true,
+            ..RestartAllPodsRequest::default()
+        })
+        .await;
+
+    assert_eq!(record.status, ReconcileOperationStatus::Failed);
+    assert_eq!(
+        item(&record, "rcoder-computer-agent-runner-7").outcome,
+        ReconcileItemOutcome::Failed
+    );
+    assert_eq!(
+        item(&record, "rcoder-computer-agent-runner-8").outcome,
+        ReconcileItemOutcome::Restarted
+    );
+    assert_eq!(fixture.restarter.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn limit_leaves_the_rest_pending_and_the_run_incomplete() {
+    let fixture = Fixture::new(vec![
+        computer("7", OLD_IMAGE, "2026-09-01T00:00:00Z"),
+        computer("8", OLD_IMAGE, CREATED),
     ])
     .await;
 
-    let (status, query) = call(
-        fixture.state.clone(),
-        Request::post(
-            "/restart-all?dry_run=true&only_drifted=true&limit=1&identifiers=7&identifiers=8",
-        )
-        .header("content-type", "application/json")
-        .body(Body::empty())
-        .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{query}");
-    assert_eq!(
-        query["data"]["items"][1]["action"],
-        execute::ACTION_SKIP_LIMIT,
-        "{query}"
-    );
+    let record = fixture
+        .run(RestartAllPodsRequest {
+            limit: 1,
+            ..RestartAllPodsRequest::default()
+        })
+        .await;
 
-    let (status, body) = call(
-        fixture.state.clone(),
-        Request::post("/restart-all?dry_run=false")
-            .header("content-type", "application/json")
-            .body(Body::from(r#"{"dry_run": true, "only_drifted": false}"#))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    // body 优先于 query：dry_run 仍是 true。
-    assert_eq!(body["data"]["mode"], "dry_run", "{body}");
-    assert_eq!(body["data"]["summary"]["restarted"], 0, "{body}");
-    assert!(fixture.runtime.lock().iter().all(ManagedWorkload::drifted));
+    assert_eq!(record.status, ReconcileOperationStatus::Incomplete);
+    assert_eq!(
+        item(&record, "rcoder-computer-agent-runner-7").outcome,
+        ReconcileItemOutcome::Restarted
+    );
+    assert_eq!(
+        item(&record, "rcoder-computer-agent-runner-8").outcome,
+        ReconcileItemOutcome::Pending
+    );
+    assert_eq!(fixture.restarter.calls().len(), 1);
 }
 
 #[tokio::test]
-async fn invalid_requests_are_rejected_before_anything_is_listed() {
-    let fixture = Fixture::new(vec![drifted_computer(USER, "2026-11-01T00:00:00Z")]).await;
+async fn a_restart_that_leaves_the_image_behind_or_breaks_the_guarantees_fails() {
+    // 重启后镜像还是旧的。
+    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
+    *fixture.runtime.effect.lock().unwrap() = RestartEffect::StillDrifted;
+    let record = fixture.run(RestartAllPodsRequest::default()).await;
+    let failed = item(&record, "rcoder-computer-agent-runner-7");
+    assert_eq!(failed.outcome, ReconcileItemOutcome::Failed);
+    assert!(
+        failed
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("still needs reconcile"),
+        "{}",
+        failed.reason.clone().unwrap()
+    );
 
-    for (query, body, expected) in [
-        ("", "{not json", "not JSON"),
-        ("", "[1, 2]", "must be a JSON object"),
-        ("?dry_run=maybe", "", "expected true or false"),
-        ("?limit=-1", "", "non-negative integer"),
-        ("?service_types=runner", "", "unknown service type"),
-        (
-            "?identifiers=7&identifiers",
-            "{\"limit\": \"many\"}",
-            "non-negative integer",
-        ),
-        ("", r#"{"dry_run": 0.5}"#, "expected true or false, got 0.5"),
-        (
-            "",
-            r#"{"only_drifted": 1.0}"#,
-            "expected true or false, got 1.0",
-        ),
-        (
-            "",
-            r#"{"identifiers": [" "]}"#,
-            "identifiers was given but contains no non-blank value",
-        ),
-        (
-            "?identifiers=%20",
-            "",
-            "identifiers was given but contains no non-blank value",
-        ),
-        (
-            "?identifiers=,%20,",
-            r#"{"dry_run": false}"#,
-            "identifiers was given but contains no non-blank value",
-        ),
-        (
-            "",
-            r#"{"service_types": " , "}"#,
-            "service_types was given but contains no non-blank value",
-        ),
-        (
-            "",
-            r#"{"dry_run": false, "identifier": "7"}"#,
-            "unknown field `identifier`",
-        ),
-        (
-            "?dry_run=false&identifer=7",
-            "",
-            "unknown field `identifer`",
-        ),
-    ] {
-        let (status, body) = call(
-            fixture.state.clone(),
-            Request::post(format!("/restart-all{query}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body))
+    // limits 变了。
+    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
+    *fixture.runtime.effect.lock().unwrap() = RestartEffect::LimitsChanged;
+    let record = fixture.run(RestartAllPodsRequest::default()).await;
+    assert!(
+        item(&record, "rcoder-computer-agent-runner-7")
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("limits changed")
+    );
+
+    // 数据卷换了。
+    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
+    *fixture.runtime.effect.lock().unwrap() = RestartEffect::VolumeChanged;
+    let record = fixture.run(RestartAllPodsRequest::default()).await;
+    assert_eq!(record.status, ReconcileOperationStatus::Failed);
+    assert!(
+        item(&record, "rcoder-computer-agent-runner-7")
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("data volume")
+    );
+
+    // 超过就绪时限。
+    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
+    fixture
+        .runtime
+        .ready_after_restart
+        .store(false, Ordering::SeqCst);
+    let record = fixture
+        .run_with_timeout(RestartAllPodsRequest::default(), Duration::from_millis(30))
+        .await;
+    assert_eq!(record.status, ReconcileOperationStatus::Failed);
+    assert!(
+        item(&record, "rcoder-computer-agent-runner-7")
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("not ready within")
+    );
+}
+
+#[tokio::test]
+async fn a_sandbox_recreated_after_the_plan_is_left_alone() {
+    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
+    fixture.restarter.declines.lock().unwrap().insert(
+        "rcoder-computer-agent-runner-7".to_string(),
+        super::review::Stale::Recreated,
+    );
+
+    let record = fixture.run(RestartAllPodsRequest::default()).await;
+
+    let skipped = item(&record, "rcoder-computer-agent-runner-7");
+    assert_eq!(skipped.action, ReconcileAction::SkipChanged);
+    assert_eq!(skipped.outcome, ReconcileItemOutcome::Skipped);
+    assert_eq!(record.status, ReconcileOperationStatus::Succeeded);
+    // 第二轮只重试因任务在跑被跳过的，这个不会再碰。
+    assert_eq!(fixture.restarter.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn include_env_drift_restarts_an_aligned_sandbox_with_hints() {
+    let fixture = Fixture::new(vec![computer(USER, NEW_IMAGE, CREATED)]).await;
+    fixture.runtime.env_missing.lock().unwrap().push((
+        "PIP_INDEX_URL".to_string(),
+        "registry.internal/simple".to_string(),
+    ));
+
+    // 默认只提示，不重启。
+    let record = fixture.run(RestartAllPodsRequest::default()).await;
+    assert_eq!(
+        item(&record, "rcoder-computer-agent-runner-7").action,
+        ReconcileAction::SkipAligned
+    );
+    assert!(
+        item(&record, "rcoder-computer-agent-runner-7")
+            .env_hints
+            .is_empty()
+    );
+
+    let record = fixture
+        .run(RestartAllPodsRequest {
+            include_env_drift: true,
+            ..RestartAllPodsRequest::default()
+        })
+        .await;
+    let restarted = item(&record, "rcoder-computer-agent-runner-7");
+    assert_eq!(
+        restarted.outcome,
+        ReconcileItemOutcome::Restarted,
+        "{}",
+        restarted.reason.clone().unwrap_or_default()
+    );
+    assert!(!restarted.env_hints.is_empty());
+}
+
+#[tokio::test]
+async fn a_rerun_after_success_changes_nothing() {
+    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
+    fixture.run(RestartAllPodsRequest::default()).await;
+
+    let record = fixture.run(RestartAllPodsRequest::default()).await;
+
+    assert_eq!(record.status, ReconcileOperationStatus::Succeeded);
+    assert_eq!(
+        fixture.restarter.calls().len(),
+        1,
+        "an aligned sandbox is not restarted again"
+    );
+    assert_eq!(
+        item(&record, "rcoder-computer-agent-runner-7").action,
+        ReconcileAction::SkipAligned
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 接口
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn dry_run_returns_the_plan_and_never_restarts() {
+    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
+
+    let (status, body) = fixture.post(None).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["mode"], "dry_run");
+    // 接口走生产探针，夹具里没有 agent 在应答：任务状态如实报判断不了，不排进追平。
+    assert_eq!(body["data"]["items"][0]["action"], "skip_unknown_busy");
+    assert_eq!(body["data"]["items"][0]["outcome"], "skipped");
+    assert_eq!(body["data"]["items"][0]["busy"], "unknown");
+    assert_eq!(body["data"]["summary"]["stale"], 1);
+    assert!(fixture.restarter.calls().is_empty());
+    let operation_id = body["data"]["operation_id"].as_str().unwrap().to_string();
+    let stored = fixture.store.get_sync(&operation_id).unwrap();
+    assert_eq!(stored.kind, ReconcileOperationKind::DryRun);
+    assert_eq!(stored.status, ReconcileOperationStatus::Planned);
+}
+
+#[tokio::test]
+async fn execute_is_accepted_with_an_operation_id_and_runs_detached() {
+    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
+
+    let (status, body) = fixture.post(Some(r#"{"dry_run": false}"#)).await;
+
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let operation_id = body["data"]["operation_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        body["data"]["status_url"].as_str().unwrap(),
+        format!("/computer/pod/restart-all/operations/{operation_id}")
+    );
+    // 执行脱离请求运行：等它收敛。
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let stored = fixture.store.get_sync(&operation_id).unwrap();
+        if stored.status != ReconcileOperationStatus::Running {
+            assert_eq!(stored.status, ReconcileOperationStatus::Succeeded);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_operation_is_readable_by_id_and_a_stale_runner_reports_interrupted() {
+    let fixture = Fixture::new(vec![]).await;
+    let mut record = operation::new_record(
+        ReconcileOperationKind::Execute,
+        serde_json::Value::Null,
+        BTreeMap::new(),
+        vec![],
+    );
+    record.status = ReconcileOperationStatus::Running;
+    record.updated_at = Utc::now() - chrono::Duration::seconds(600);
+    fixture.store.insert(&record).await.unwrap();
+
+    let response = fixture
+        .router()
+        .oneshot(
+            Request::get(format!("/restart-all/operations/{}", record.operation_id))
+                .body(Body::empty())
                 .unwrap(),
         )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{query} {body}");
-        assert!(
-            body["message"]
-                .as_str()
-                .is_some_and(|message| message.contains(expected)),
-            "{query} {body}"
-        );
-    }
-    assert_eq!(fixture.runtime.listings(), 0);
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["data"]["status"], "interrupted");
+    assert_eq!(body["data"]["recorded_status"], "running");
+    assert_eq!(body["data"]["stale_running"], true);
+
+    // 新鲜的 running 记录照常报 running。
+    let mut fresh = fixture.store.get_sync(&record.operation_id).unwrap();
+    fresh.updated_at = Utc::now();
+    fixture.store.save(&fresh).await.unwrap();
+    let response = fixture
+        .router()
+        .oneshot(
+            Request::get(format!("/restart-all/operations/{}", record.operation_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["data"]["status"], "running");
+
+    // 不存在的 ID。
+    let response = fixture
+        .router()
+        .oneshot(
+            Request::get("/restart-all/operations/nope")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
-/// 键名拼错的筛选条件不能被悄悄丢掉：丢掉就等于不限制，点名一个工作负载的请求会变成全部。
 #[tokio::test]
-async fn a_misspelled_filter_key_is_rejected_instead_of_dropping_the_filter() {
-    let fixture = Fixture::new(vec![
-        drifted_computer(USER, "2026-11-01T00:00:00Z"),
-        drifted_computer(OTHER_USER, "2026-11-02T00:00:00Z"),
-    ])
-    .await;
+async fn a_second_execution_while_one_is_running_is_rejected_with_its_id() {
+    let fixture = Fixture::new(vec![]).await;
+    let mut record = operation::new_record(
+        ReconcileOperationKind::Execute,
+        serde_json::Value::Null,
+        BTreeMap::new(),
+        vec![],
+    );
+    record.status = ReconcileOperationStatus::Running;
+    fixture.store.insert(&record).await.unwrap();
+    // 持有互斥准入，模拟另一次执行正在进行。
+    let _held = fixture
+        .state
+        .acquire_reconcile_admission()
+        .await
+        .expect("free");
 
-    let (status, body) = call(
-        fixture.state.clone(),
-        Request::post("/restart-all")
-            .header("content-type", "application/json")
-            .body(Body::from(r#"{"dry_run": false, "identifier": "7"}"#))
-            .unwrap(),
-    )
-    .await;
+    let (status, body) = fixture.post(Some(r#"{"dry_run": false}"#)).await;
 
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(
         body["message"]
             .as_str()
-            .is_some_and(|message| message.contains("unknown field `identifier`")),
+            .unwrap()
+            .contains(&record.operation_id),
         "{body}"
-    );
-    assert_eq!(fixture.runtime.listings(), 0, "拒绝发生在读清单之前");
-    assert!(
-        fixture.runtime.lock().iter().all(ManagedWorkload::drifted),
-        "两个工作负载都没有被动过"
     );
 }
 
 #[tokio::test]
-async fn a_runtime_without_a_workload_inventory_answers_service_unavailable() {
-    let fixture = crate::handler::userapp_agent_target::test_support::Fixture::new().await;
+async fn an_unavailable_admission_without_a_runner_is_reported_as_unavailable() {
+    let fixture = Fixture::new(vec![]).await;
+    // 锁被别人拿着，但没有还在刷新的 running 记录：这是准入自己出了问题，不是有人在跑。
+    let _held = fixture
+        .state
+        .acquire_reconcile_admission()
+        .await
+        .expect("free");
 
-    let (status, body) = call(
-        fixture.state.clone(),
-        Request::post("/restart-all").body(Body::empty()).unwrap(),
-    )
-    .await;
+    let (status, body) = fixture.post(Some(r#"{"dry_run": false}"#)).await;
 
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    let detail = &body["error_detail"];
-    assert_eq!(detail["stage"], "pod.restart_all.list", "{body}");
     assert!(
-        detail["detail"]
-            .as_str()
-            .is_some_and(|message| message.contains("unsupported")),
+        body["error_detail"]["stage"].as_str().unwrap() == "pod.restart_all.admission"
+            || body["message"].as_str().unwrap().contains("admission"),
         "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_leftover_running_record_is_interrupted_when_the_lock_is_free() {
+    let fixture = Fixture::new(vec![]).await;
+    let mut record = operation::new_record(
+        ReconcileOperationKind::Execute,
+        serde_json::Value::Null,
+        BTreeMap::new(),
+        vec![],
+    );
+    record.status = ReconcileOperationStatus::Running;
+    record.updated_at = Utc::now() - chrono::Duration::seconds(600);
+    fixture.store.insert(&record).await.unwrap();
+
+    let (status, _) = fixture.post(Some(r#"{"dry_run": false}"#)).await;
+
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if fixture.store.get_sync(&record.operation_id).unwrap().status
+            == ReconcileOperationStatus::Interrupted
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stale record was not interrupted"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn without_the_record_store_or_with_an_unsupported_runtime_the_call_is_refused() {
+    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
+    let mut state = (*fixture.state).clone();
+    state.reconcile_store = None;
+    let router = Router::new()
+        .route("/restart-all", post(pod_restart_all))
+        .with_state(Arc::new(state));
+    let response = router
+        .oneshot(Request::post("/restart-all").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // 默认实现（Docker 运行时、测试替身）的清单不受支持。
+    struct Unsupported;
+    #[async_trait]
+    impl AgentContainerRuntime for Unsupported {
+        async fn create_container(
+            &self,
+            _: ContainerCreateParams,
+        ) -> ContainerRuntimeResult<ContainerBasicInfo> {
+            unreachable!()
+        }
+        async fn get_container_info(
+            &self,
+            _: &str,
+        ) -> ContainerRuntimeResult<Option<ContainerBasicInfo>> {
+            unreachable!()
+        }
+        async fn find_container(
+            &self,
+            _: &str,
+            _: &ServiceType,
+        ) -> ContainerRuntimeResult<Option<RuntimeContainerInfo>> {
+            unreachable!()
+        }
+        async fn stop_container(&self, _: &str) -> ContainerRuntimeResult<()> {
+            unreachable!()
+        }
+        async fn is_container_running(&self, _: &str) -> ContainerRuntimeResult<bool> {
+            unreachable!()
+        }
+        async fn list_containers(&self) -> ContainerRuntimeResult<Vec<RuntimeContainerInfo>> {
+            unreachable!()
+        }
+        async fn cleanup_all(&self) -> ContainerRuntimeResult<()> {
+            unreachable!()
+        }
+        async fn health_check(&self) -> ContainerRuntimeResult<()> {
+            unreachable!()
+        }
+    }
+    #[async_trait]
+    impl WorkspaceRuntime for Unsupported {}
+    #[async_trait]
+    impl UserAppDeploymentRuntime for Unsupported {
+        async fn list_deployments(&self) -> ContainerRuntimeResult<Vec<DeploymentStatus>> {
+            Ok(vec![])
+        }
+    }
+    let mut state = (*fixture.state).clone();
+    state.runtime = Arc::new(Unsupported);
+    let router = Router::new()
+        .route("/restart-all", post(pod_restart_all))
+        .with_state(Arc::new(state));
+    let response = router
+        .oneshot(Request::post("/restart-all").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn invalid_parameters_are_rejected_before_any_change() {
+    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
+
+    let (status, _) = fixture.post(Some(r#"{"identifiers": "  "}"#)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = fixture
+        .post(Some(r#"{"service_types": "no-such-type"}"#))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = fixture.post(Some(r#"{"identifier": "7"}"#)).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a misspelled filter is not silently dropped"
+    );
+    let (status, _) = fixture.post(Some(r#"{"dry_run": 0.5}"#)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(fixture.store.records.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture.runtime.listings.load(Ordering::SeqCst),
+        0,
+        "rejected before reading the inventory"
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_agent_is_reported_as_unknown_in_the_dry_run() {
+    // 接口走生产探针：沙箱里的 agent 连不上，任务状态如实报判断不了，不猜成空闲。
+    let fixture = Fixture::new(vec![computer(USER, OLD_IMAGE, CREATED)]).await;
+
+    let (status, body) = fixture.post(None).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["items"][0]["action"], "skip_unknown_busy");
+    assert_eq!(body["data"]["items"][0]["busy"], "unknown");
+    assert!(
+        body["data"]["items"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("agent status unavailable"),
+        "{}",
+        body["data"]["items"][0]["reason"]
     );
 }

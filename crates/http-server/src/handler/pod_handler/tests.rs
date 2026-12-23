@@ -525,6 +525,7 @@ mod compute_error_route_tests {
                 crate::storage::ProjectAdapter::new("test-ns".into(), "cluster.local".into());
             let (pod_created_tx, _) = tokio::sync::broadcast::channel(8);
             let state = Arc::new(crate::app_state::AppState {
+                reconcile_store: None,
                 userapp_store: store.clone(),
                 userapp_store_control: store.clone(),
                 userapp_op_flight: Arc::new(Default::default()),

@@ -54,6 +54,10 @@ pub(super) fn computer_routes(state: Arc<AppState>) -> Router {
         .route("/computer/pod/keepalive", post(handler::pod_keepalive))
         .route("/computer/pod/restart", post(handler::pod_restart))
         .route("/computer/pod/restart-all", post(handler::pod_restart_all))
+        .route(
+            "/computer/pod/restart-all/operations/{operation_id}",
+            get(handler::pod_restart_all_operation),
+        )
         .route("/computer/pod/stop", post(handler::pod_stop))
         .route(
             "/computer/pod/operations/{app_id}/{operation_id}",

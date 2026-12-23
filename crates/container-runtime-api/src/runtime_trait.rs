@@ -866,6 +866,43 @@ pub trait AgentContainerRuntime: Send + Sync {
         Err("resource limits cannot be preserved by this runtime".into())
     }
 
+    /// 按名字读单个受管工作负载，找不到返回 `None`。
+    ///
+    /// 镜像追平动手之前的复核用它，不重新 LIST 全量清单。默认 Unsupported。
+    async fn get_agent_workload(
+        &self,
+        _name: &str,
+    ) -> ContainerRuntimeResult<Option<crate::ManagedWorkload>> {
+        Err(ContainerRuntimeError::ConfigurationError(
+            "reading a single agent workload is unsupported by this runtime".into(),
+        ))
+    }
+
+    /// PVC 的身份。追平前后比对，证明数据卷没有被删掉重建。默认 Unsupported。
+    async fn persistent_volume_claim_identity(
+        &self,
+        _claim: &str,
+    ) -> ContainerRuntimeResult<Option<crate::VolumeIdentity>> {
+        Err(ContainerRuntimeError::ConfigurationError(
+            "reading a PersistentVolumeClaim is unsupported by this runtime".into(),
+        ))
+    }
+
+    /// 用创建路径的同一个构造函数，按 `params` 重建期望的 agent 容器环境变量，
+    /// 与 `workload` 现有的比较，只报平台派生部分的差异。
+    ///
+    /// 生产实例的 Deployment 不走那个构造函数，返回 `Ok(None)`。
+    /// 默认 Unsupported。
+    async fn agent_env_drift(
+        &self,
+        _workload: &crate::ManagedWorkload,
+        _params: &ContainerCreateParams,
+    ) -> ContainerRuntimeResult<Option<crate::EnvDrift>> {
+        Err(ContainerRuntimeError::ConfigurationError(
+            "comparing agent environment is unsupported by this runtime".into(),
+        ))
+    }
+
     /// Get container status
     async fn is_container_running(&self, project_id: &str) -> ContainerRuntimeResult<bool>;
 

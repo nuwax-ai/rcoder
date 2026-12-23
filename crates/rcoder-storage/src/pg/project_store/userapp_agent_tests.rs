@@ -781,7 +781,8 @@ async fn project_v1_upgrade_preserves_old_physical_routes_without_importing_lega
         .unwrap();
     owner.shutdown().await.unwrap();
     // Reconstruct the actual released v1 catalog and keep its ledger unchanged.
-    client.batch_execute(&format!("SET search_path TO {schema}; DROP TABLE userapp_agent_bindings,userapp_agent_sessions; DELETE FROM rcoder_schema_migrations WHERE component='project' AND version=2; INSERT INTO containers(container_name,container_generation,container_id,logical_id,service_type,container_ip,internal_port,external_port,status,service_url,last_activity_at_us,created_at_us,row_revision) VALUES('legacy-builder','old-container-generation','old-pod','kept-app','user-app-builder','10.42.0.3',50051,0,'Running','http://legacy-builder:50051',1,1,1); INSERT INTO projects(project_id,generation,container_name,container_generation,service_type,payload_version,last_activity_at_us,created_at_us,row_revision) VALUES('kept-app','old-project-generation','legacy-builder','old-container-generation','user-app-builder',1,1,1,1); INSERT INTO sessions(session_id,generation,project_id,project_generation,created_at_us,last_seen_at_us) VALUES('old-legacy-sid','old-session-generation','kept-app','old-project-generation',1,1); UPDATE projects SET latest_session='old-legacy-sid' WHERE project_id='kept-app';")).await.unwrap();
+    // Project 现在到 v3：v2 的表和 v3 的表（镜像追平的操作记录）都要撤掉，账本只留 v1。
+    client.batch_execute(&format!("SET search_path TO {schema}; DROP TABLE userapp_agent_bindings,userapp_agent_sessions,sandbox_reconcile_operations; DELETE FROM rcoder_schema_migrations WHERE component='project' AND version IN (2,3); INSERT INTO containers(container_name,container_generation,container_id,logical_id,service_type,container_ip,internal_port,external_port,status,service_url,last_activity_at_us,created_at_us,row_revision) VALUES('legacy-builder','old-container-generation','old-pod','kept-app','user-app-builder','10.42.0.3',50051,0,'Running','http://legacy-builder:50051',1,1,1); INSERT INTO projects(project_id,generation,container_name,container_generation,service_type,payload_version,last_activity_at_us,created_at_us,row_revision) VALUES('kept-app','old-project-generation','legacy-builder','old-container-generation','user-app-builder',1,1,1,1); INSERT INTO sessions(session_id,generation,project_id,project_generation,created_at_us,last_seen_at_us) VALUES('old-legacy-sid','old-session-generation','kept-app','old-project-generation',1,1); UPDATE projects SET latest_session='old-legacy-sid' WHERE project_id='kept-app';")).await.unwrap();
     let query = "SELECT checksum,schema_fingerprint FROM rcoder_schema_migrations WHERE component='project' AND version=1";
     let row = client.query_one(query, &[]).await.unwrap();
     let before: (String, String) = (row.get(0), row.get(1));
@@ -809,7 +810,7 @@ async fn project_v1_upgrade_preserves_old_physical_routes_without_importing_lega
     let row = client.query_one(query, &[]).await.unwrap();
     assert_eq!(before, (row.get(0), row.get(1)));
     let versions: Vec<i64> = client.query("SELECT version FROM rcoder_schema_migrations WHERE component='project' ORDER BY version", &[]).await.unwrap().iter().map(|row| row.get(0)).collect();
-    assert_eq!(versions, vec![1, 2]);
+    assert_eq!(versions, vec![1, 2, 3]);
     let count: i64 = client
         .query_one("SELECT count(*) FROM userapp_agent_sessions", &[])
         .await

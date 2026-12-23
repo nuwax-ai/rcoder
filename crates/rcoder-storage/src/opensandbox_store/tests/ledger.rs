@@ -24,7 +24,7 @@ async fn expect_rejected(dsn: &str, schema: &str, needle: &str, what: &str) {
     assert!(error.contains(needle), "{what}: {error}");
 }
 
-/// 恢复原样之后主服务照常打开：补上自己的两行，已下线组件那一行不动。
+/// 恢复原样之后主服务照常打开：补上自己的三行，已下线组件那一行不动。
 async fn open_and_check_rows(dsn: &str, schema: &str) {
     let owner = crate::db::postgres::open(&scoped_config(dsn, schema), vec![Component::Project])
         .await
@@ -32,7 +32,7 @@ async fn open_and_check_rows(dsn: &str, schema: &str) {
     owner.shutdown().await.unwrap();
     assert_eq!(
         ledger_rows(dsn, schema).await,
-        ["project:1", "project:2", "sandbox:1"]
+        ["project:1", "project:2", "project:3", "sandbox:1"]
     );
 }
 

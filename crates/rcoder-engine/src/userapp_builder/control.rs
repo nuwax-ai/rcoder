@@ -691,6 +691,7 @@ mod tests {
             Arc::new(AgentDownloadManager::new(download_dir.path()).expect("downloads"));
         let (pod_created_tx, _) = broadcast::channel(32);
         let state = Arc::new(AppState {
+            reconcile_store: None,
             userapp_store: metadata_store.clone(),
             userapp_store_control: metadata_store,
             userapp_op_flight: Arc::new(

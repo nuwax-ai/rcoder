@@ -9,6 +9,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use shared_types::{ServiceResourceLimits, ServiceType};
 
+use crate::{DriftClass, classify_drift};
+
 /// 模板里写进 agent 容器的身份环境变量名。
 pub const IDENTITY_ENV_KEYS: [&str; 5] = [
     "PROJECT_ID",
@@ -18,14 +20,122 @@ pub const IDENTITY_ENV_KEYS: [&str; 5] = [
     "ISOLATION_TYPE",
 ];
 
+/// 工作负载的控制器形态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkloadKind {
+    StatefulSet,
+    Deployment,
+}
+
+impl WorkloadKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StatefulSet => "statefulset",
+            Self::Deployment => "deployment",
+        }
+    }
+}
+
+/// 模板里挂的数据卷：PVC claim，以及指向它的全部 subPath 挂载。
+///
+/// 共享卷的沙箱靠 subPath 区分各自目录，builder 在同一个 claim 上有四个
+/// subPath 挂载。追平前后要求两者都不变。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceBinding {
+    pub claim: String,
+    /// 排好序的 subPath，整卷挂载时为空。
+    pub sub_paths: Vec<String>,
+}
+
+/// PVC 的身份。删掉重建的同名 PVC 是另一个 UID。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeIdentity {
+    pub uid: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// 平台派生环境变量的差异，只作提示。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvDrift {
+    /// 期望有、现有没有的键。
+    pub missing: BTreeMap<String, String>,
+    /// 两边都有但值不同的键。
+    pub changed: BTreeMap<String, EnvValueChange>,
+}
+
+/// 一个环境变量从什么变成什么。`None` 表示没有值或值为空。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvValueChange {
+    pub current: Option<String>,
+    pub desired: Option<String>,
+}
+
+impl EnvDrift {
+    pub fn is_empty(&self) -> bool {
+        self.missing.is_empty() && self.changed.is_empty()
+    }
+
+    /// 给人看的差异清单。
+    pub fn hints(&self) -> Vec<String> {
+        let missing = self
+            .missing
+            .iter()
+            .map(|(name, value)| format!("missing {name} (desired {value})"));
+        let changed = self.changed.iter().map(|(name, change)| {
+            format!(
+                "{name}: {} -> {}",
+                change.current.as_deref().unwrap_or("<unset>"),
+                change.desired.as_deref().unwrap_or("<unset>")
+            )
+        });
+        missing.chain(changed).collect()
+    }
+}
+
+/// 逐项比较期望的平台环境变量和现有模板。只看期望侧：期望没有、现有的键
+/// 不算差异（builder 模板允许保留应用自己的条目）。空值和没有值视为相同。
+fn present(raw: Option<&String>) -> Option<&str> {
+    raw.map(String::as_str).filter(|value| !value.is_empty())
+}
+
+pub fn env_drift(
+    existing: &BTreeMap<String, String>,
+    desired: &BTreeMap<String, String>,
+) -> EnvDrift {
+    let mut drift = EnvDrift::default();
+    for (name, wanted) in desired {
+        match existing.get(name) {
+            Some(current) if present(Some(current)) == present(Some(wanted)) => {}
+            Some(current) => {
+                drift.changed.insert(
+                    name.clone(),
+                    EnvValueChange {
+                        current: present(Some(current)).map(ToOwned::to_owned),
+                        desired: present(Some(wanted)).map(ToOwned::to_owned),
+                    },
+                );
+            }
+            None => {
+                if present(Some(wanted)).is_some() {
+                    drift.missing.insert(name.clone(), wanted.clone());
+                }
+            }
+        }
+    }
+    drift
+}
+
 /// 一个受管 agent 工作负载的当前模板。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedWorkload {
-    /// 工作负载名（K8s：StatefulSet 名）。
+    /// 工作负载名（K8s：StatefulSet 或 Deployment 名）。
     pub name: String,
     /// 对象的 UID（K8s：`metadata.uid`）。删掉重建的同名对象是一个新的 UID；
     /// 名字、身份和规格都可以原样不变，只有它能认出"换了实例"。
     pub uid: String,
+    /// 控制器形态。
+    pub kind: WorkloadKind,
     /// 容器族代表值（`rcoder.io/service-type` 标签）。
     pub service_type: ServiceType,
     /// `rcoder.io/identifier` 标签。
@@ -42,13 +152,20 @@ pub struct ManagedWorkload {
     pub requests: BTreeMap<String, String>,
     /// 模板里 agent 容器的身份环境变量（见 [`IDENTITY_ENV_KEYS`]）。
     pub identity_env: BTreeMap<String, String>,
+    /// 模板里 agent 容器的字面值环境变量。`valueFrom` 的条目不在此列。
+    pub env: BTreeMap<String, String>,
+    /// 模板里挂的 PVC。没有 PVC 时为 `None`。
+    pub workspace: Option<WorkspaceBinding>,
     pub created_at: Option<DateTime<Utc>>,
 }
 
 impl ManagedWorkload {
-    /// 模板镜像是否落后于当前配置。
+    /// 镜像是否落后：和期望镜像同仓库、但不是同一个字符串。
+    ///
+    /// 仓库不同不算落后（见 [`classify_drift`]）；期望镜像取不到时也不算，
+    /// 由调用方按 `unknown` 处理。
     pub fn drifted(&self) -> bool {
-        self.image != self.desired_image
+        classify_drift(&self.image, Some(&self.desired_image)) == DriftClass::DriftedPlatform
     }
 
     /// 是否有副本在跑（replicas=0 的停止态不算）。
@@ -138,6 +255,7 @@ mod tests {
         ManagedWorkload {
             name: "runner".into(),
             uid: "uid-runner".into(),
+            kind: WorkloadKind::StatefulSet,
             service_type: ServiceType::ComputerAgentRunner,
             identifier: "7".into(),
             replicas,
@@ -147,16 +265,73 @@ mod tests {
             limits: BTreeMap::new(),
             requests: BTreeMap::new(),
             identity_env: BTreeMap::new(),
+            env: BTreeMap::new(),
+            workspace: None,
             created_at: None,
         }
     }
 
     #[test]
     fn drift_is_image_difference_and_running_means_replicas() {
-        assert!(workload("runner:1", "runner:2", 1).drifted());
-        assert!(!workload("runner:2", "runner:2", 1).drifted());
-        assert!(workload("runner:1", "runner:2", 1).running());
-        assert!(!workload("runner:1", "runner:2", 0).running());
+        assert!(workload("repo/runner:1", "repo/runner:2", 1).drifted());
+        assert!(!workload("repo/runner:2", "repo/runner:2", 1).drifted());
+        assert!(workload("repo/runner:1", "repo/runner:2", 1).running());
+        assert!(!workload("repo/runner:1", "repo/runner:2", 0).running());
+    }
+
+    #[test]
+    fn a_foreign_repository_or_a_missing_target_is_not_drift() {
+        assert!(!workload("other/runner:1", "repo/runner:2", 1).drifted());
+        assert!(!workload("repo/runner:1", "", 1).drifted());
+    }
+
+    #[test]
+    fn env_drift_reports_missing_and_changed_desired_keys_only() {
+        let existing: BTreeMap<String, String> = [
+            ("SAME".to_string(), "1".to_string()),
+            ("CHANGED".to_string(), "old".to_string()),
+            ("EMPTY_NOW".to_string(), String::new()),
+            ("UNSET_NOW".to_string(), String::new()),
+            ("EXTRA".to_string(), "keep".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let desired: BTreeMap<String, String> = [
+            ("SAME".to_string(), "1".to_string()),
+            ("CHANGED".to_string(), "new".to_string()),
+            ("EMPTY_NOW".to_string(), String::new()),
+            ("UNSET_NOW".to_string(), "value".to_string()),
+            ("MISSING".to_string(), "wanted".to_string()),
+            ("WANTED_EMPTY".to_string(), String::new()),
+        ]
+        .into_iter()
+        .collect();
+
+        let drift = env_drift(&existing, &desired);
+
+        assert_eq!(
+            drift.changed.keys().cloned().collect::<Vec<_>>(),
+            vec!["CHANGED".to_string(), "UNSET_NOW".to_string()]
+        );
+        assert_eq!(
+            drift.missing.keys().cloned().collect::<Vec<_>>(),
+            vec!["MISSING".to_string()]
+        );
+        assert_eq!(
+            drift.hints(),
+            vec![
+                "missing MISSING (desired wanted)".to_string(),
+                "CHANGED: old -> new".to_string(),
+                "UNSET_NOW: <unset> -> value".to_string(),
+            ]
+        );
+        assert!(env_drift(&existing, &existing).is_empty());
+    }
+
+    #[test]
+    fn workload_kind_has_stable_names() {
+        assert_eq!(WorkloadKind::StatefulSet.as_str(), "statefulset");
+        assert_eq!(WorkloadKind::Deployment.as_str(), "deployment");
     }
 
     #[test]

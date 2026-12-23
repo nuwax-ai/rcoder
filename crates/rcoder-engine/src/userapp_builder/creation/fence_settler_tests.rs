@@ -1938,6 +1938,7 @@ pub(crate) async fn runtime_state_with_config(
     let download_dir = tempfile::tempdir().expect("download directory");
     let (pod_created_tx, _) = tokio::sync::broadcast::channel(8);
     Arc::new(AppState {
+        reconcile_store: None,
         userapp_store: store.clone(),
         userapp_store_control: store.clone(),
         userapp_op_flight: Arc::new(

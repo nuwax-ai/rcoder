@@ -556,6 +556,7 @@ pub(crate) mod backfill_orchestration {
             }))
             .unwrap();
         let app_state = Arc::new(AppState {
+            reconcile_store: None,
             userapp_store: metadata_store.clone(),
             userapp_store_control: metadata_store,
             userapp_op_flight: Arc::new(

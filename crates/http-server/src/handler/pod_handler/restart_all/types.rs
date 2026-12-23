@@ -1,9 +1,13 @@
-//! `/computer/pod/restart-all` 的请求与响应类型。
+//! `/computer/pod/restart-all` 的请求与响应类型。条目和汇总的形状来自
+//! `shared_types::reconcile`，接口直接把它序列化出去。
 
 use std::collections::BTreeMap;
 
-use container_runtime_api::ManagedWorkload;
 use serde::{Deserialize, Serialize};
+use shared_types::{
+    ReconcileItemRecord, ReconcileOperationKind, ReconcileOperationRecord,
+    ReconcileOperationStatus, ReconcileSummary,
+};
 use utoipa::ToSchema;
 
 /// JSON 布尔、`true`/`false`、整数（非零为真）都接受；空值按默认的 `true`。
@@ -90,27 +94,42 @@ where
     }
 }
 
-/// 批量重启请求。全部字段可省略；不带任何参数调用等于只看计划。
+/// 批量追平请求。全部字段可省略；不带任何参数调用等于只看盘点和计划。
 ///
 /// 不认识的键一律拒绝：拼写错误的筛选条件（`identifier` 而不是 `identifiers`）如果被悄悄丢掉，
 /// 点名几个工作负载的请求就成了全部。
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RestartAllPodsRequest {
-    /// 只出计划、不重启任何容器；默认 true。接受 JSON 布尔、`true`/`false`、整数（非零为真），
+    /// 只盘点和计划、不重启任何容器；默认 true。接受 JSON 布尔、`true`/`false`、整数（非零为真），
     /// 其它值（如 `0.5`）按 400 拒绝
     #[serde(default = "default_true", deserialize_with = "flexible_bool")]
     pub dry_run: bool,
-    /// 只处理镜像与当前配置不一致的工作负载；默认 true。取值规则同 `dry_run`
+    /// 只处理镜像落后的沙箱；默认 true。取值规则同 `dry_run`。
+    /// false 时范围内在运行的沙箱全部重启（判断不了的和已缩容到 0 的仍然不动）
     #[serde(default = "default_true", deserialize_with = "flexible_bool")]
     pub only_drifted: bool,
-    /// 处理范围（服务类型名）；空表示 computer-agent-runner 与 userapp-builder。给了值却全是空白按 400 拒绝
+    /// 把平台环境变量的差异也算作需要追平；默认 false。只对三类 StatefulSet 沙箱有意义，
+    /// UserApp 生产实例不做环境变量比较。取值规则同 `dry_run`
+    #[serde(default, deserialize_with = "flexible_bool")]
+    pub include_env_drift: bool,
+    /// 跳过任务在跑的沙箱；默认 true。false 时不查任务状态，全部追平，供人工点名使用。
+    /// 取值规则同 `dry_run`
+    #[serde(default = "default_true", deserialize_with = "flexible_bool")]
+    pub skip_busy: bool,
+    /// 某个沙箱追平失败后继续处理其余的；默认 false（有失败即停）。取值规则同 `dry_run`
+    #[serde(default, deserialize_with = "flexible_bool")]
+    pub continue_on_failure: bool,
+    /// 处理范围（服务类型名），可重复或逗号分隔；空表示 rcoder 创建的全部沙箱：
+    /// computer-agent-runner、web-agent-runner、userapp-builder 和 userapp（生产实例）。
+    /// 给了值却全是空白返回 400
     #[serde(default, deserialize_with = "flexible_string_list")]
     pub service_types: Vec<String>,
-    /// 本次最多重启几个工作负载；0 表示不限
+    /// 本次最多追平几个工作负载；0 表示不限
     #[serde(default, deserialize_with = "flexible_usize")]
     pub limit: usize,
-    /// 只处理这些标识（computer 族为 user_id，userapp-builder 为 app_id）；空表示不过滤。
+    /// 只处理这些标识（computer 族为 user_id，web-agent-runner 为 project_id，
+    /// userapp-builder 和生产实例为 app_id），可重复或逗号分隔；空表示不过滤。
     /// 给了值却全是空白按 400 拒绝——空集合等于不限制，不能让一次点名变成全部
     #[serde(default, deserialize_with = "flexible_string_list")]
     pub identifiers: Vec<String>,
@@ -121,6 +140,9 @@ impl Default for RestartAllPodsRequest {
         Self {
             dry_run: true,
             only_drifted: true,
+            include_env_drift: false,
+            skip_busy: true,
+            continue_on_failure: false,
             service_types: Vec::new(),
             limit: 0,
             identifiers: Vec::new(),
@@ -132,127 +154,78 @@ fn default_true() -> bool {
     true
 }
 
-/// 批量重启响应
+/// 盘点和计划（只演练的响应，也是执行请求开始前算出的计划）
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct RestartAllPodsResponse {
-    /// "dry_run"：只出了计划；"execute"：已按计划重启
+    /// 这次调用的操作 ID，结果可以按它查询
+    pub operation_id: String,
+    /// 恒为 "dry_run"
     pub mode: String,
-    /// 范围内各服务类型当前配置的镜像，也就是重启后的镜像
+    /// 范围内各服务类型当前配置的镜像，也就是追平后的镜像
     pub target_images: BTreeMap<String, String>,
-    /// 范围内每个工作负载一项
-    pub items: Vec<RestartAllPodsItem>,
-    pub summary: RestartAllPodsSummary,
+    /// 范围内每个沙箱一项：分类、会不会追平、不追平的原因、环境变量差异提示
+    pub items: Vec<ReconcileItemRecord>,
+    pub summary: ReconcileSummary,
 }
 
-/// 单个工作负载的处理情况
+/// 执行已受理。结果按操作 ID 查询。
 #[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct RestartAllPodsItem {
-    /// 工作负载名（StatefulSet 名）
-    pub name: String,
-    /// 服务类型
-    pub service_type: String,
-    /// 标识：computer 族为 user_id（共享容器为 pod_id），userapp-builder 为 app_id
-    pub identifier: String,
-    /// 重启前是否有副本在跑
-    pub running: bool,
-    /// 重启前的镜像
-    pub current_image: String,
-    /// 当前配置的镜像
-    pub target_image: String,
-    /// 镜像是否与当前配置不一致
-    pub drifted: bool,
-    /// 重启前的 limits
-    pub limits: BTreeMap<String, String>,
-    /// 对这个工作负载做了什么：restart（已重启或计划重启）、skip_aligned（镜像已一致）、
-    /// skip_not_selected（不在 identifiers 里）、skip_stopped（已缩容到 0）、
-    /// skip_spec_unverifiable（无法保证 limits 不变）、skip_limit（超出本次数量）、
-    /// skip_invalid（身份信息不完整）、skip_gone（动手之前复核时工作负载已经不在）、
-    /// skip_changed（动手之前复核时现场与计划对不上：换了身份、改了 limits，或者被删掉重建过）。
-    /// skip_aligned / skip_stopped 也可能出自动手之前的复核，原因写在 `reason` 里；
-    /// 因复核被叫停的条目，`running` / `current_image` / `drifted` / `limits` 写的是复核时的现场
-    pub action: String,
-    /// 被跳过的原因；只有 skip_* 时有
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// 重启结果；execute 模式下 action=restart 时有
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<RestartAllPodsResult>,
+pub struct RestartAllAccepted {
+    pub operation_id: String,
+    /// 结果查询地址
+    pub status_url: String,
+    /// 受理时的计划汇总：将追平几个、跳过几个
+    pub summary: ReconcileSummary,
 }
 
-impl RestartAllPodsItem {
-    pub(super) fn described(workload: &ManagedWorkload) -> Self {
+/// 一次操作的情况。`running` 且持有它的 rcoder 已经不在的记录，`status` 报 `interrupted`，
+/// `recorded_status` 保留记录里存的值。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct RestartAllOperation {
+    pub operation_id: String,
+    /// `dry_run` 或 `execute`
+    pub kind: ReconcileOperationKind,
+    /// 查询时报的状态：`planned` / `running` / `succeeded` / `failed` / `incomplete` / `interrupted`
+    pub status: ReconcileOperationStatus,
+    /// 记录里存的状态：`planned` / `running` / `succeeded` / `failed` / `incomplete` / `interrupted`
+    pub recorded_status: ReconcileOperationStatus,
+    /// 记录是 `running`，但已超过心跳时限没有更新
+    pub stale_running: bool,
+    /// 调用时的参数
+    pub params: serde_json::Value,
+    pub requested_at: chrono::DateTime<chrono::Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub target_images: BTreeMap<String, String>,
+    pub items: Vec<ReconcileItemRecord>,
+    pub summary: ReconcileSummary,
+}
+
+impl RestartAllOperation {
+    pub fn view(record: &ReconcileOperationRecord, now: chrono::DateTime<chrono::Utc>) -> Self {
+        let stale_running = record.is_stale_running(now);
+        let status = if stale_running {
+            ReconcileOperationStatus::Interrupted
+        } else {
+            record.status
+        };
         Self {
-            name: workload.name.clone(),
-            service_type: workload.service_type.to_string(),
-            identifier: workload.identifier.clone(),
-            running: workload.running(),
-            current_image: workload.image.clone(),
-            target_image: workload.desired_image.clone(),
-            drifted: workload.drifted(),
-            limits: workload.limits.clone(),
-            action: String::new(),
-            reason: None,
-            result: None,
+            operation_id: record.operation_id.clone(),
+            kind: record.kind,
+            status,
+            recorded_status: record.status,
+            stale_running,
+            params: record.params.clone(),
+            requested_at: record.requested_at,
+            started_at: record.started_at,
+            finished_at: record.finished_at,
+            updated_at: record.updated_at,
+            target_images: record.target_images.clone(),
+            summary: record.summary(),
+            items: record.items.clone(),
         }
     }
-
-    /// 按重读到的现场改写"现状"四项（是否在跑、镜像、是否漂移、limits）。
-    ///
-    /// 计划之后现场变了的那个，报告里写此刻的样子，不写计划时的快照：否则会出现
-    /// `drifted: true` 配 `skip_aligned` 这种自相矛盾的条目，`summary.drifted` 也跟着数错。
-    /// 工作负载已经不在了就是没在跑。
-    pub(super) fn showing(mut self, current: Option<&ManagedWorkload>) -> Self {
-        match current {
-            Some(current) => {
-                self.running = current.running();
-                self.current_image = current.image.clone();
-                self.drifted = current.drifted();
-                self.limits = current.limits.clone();
-            }
-            None => self.running = false,
-        }
-        self
-    }
-
-    pub(super) fn skipped(mut self, action: &str, reason: impl Into<String>) -> Self {
-        self.action = action.to_string();
-        self.reason = Some(reason.into());
-        self
-    }
-
-    pub(super) fn planned(mut self) -> Self {
-        self.action = super::execute::ACTION_RESTART.to_string();
-        self
-    }
-}
-
-/// 重启结果
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct RestartAllPodsResult {
-    /// "ok"：重启成功且回读核对通过；"failed"：重启报错，或回读核对不通过
-    pub status: String,
-    pub message: String,
-    /// 回读核对：镜像已是目标镜像，且 limits 与重启前逐项相等
-    pub spec_preserved: bool,
-    /// 重启前后数值有变化的 requests，写成 `<旧> -> <新>`。requests 按平台当前策略重算，
-    /// 不算规格变化
-    pub requests_changed: BTreeMap<String, String>,
-}
-
-/// 汇总
-#[derive(Debug, Clone, Default, Serialize, ToSchema)]
-pub struct RestartAllPodsSummary {
-    /// 范围内的工作负载数
-    pub total: usize,
-    /// 其中镜像与当前配置不一致的
-    pub drifted: usize,
-    /// 重启成功且回读核对通过的
-    pub restarted: usize,
-    /// 重启报错或回读核对不通过的
-    pub failed: usize,
-    /// 因其它原因没有重启的（已一致、不在范围内、已停止、规格无法保证、身份不完整、
-    /// 动手之前复核时现场已变）
-    pub skipped: usize,
-    /// 仅因超出本次数量而没有重启的；再调一次会处理它们
-    pub remaining: usize,
 }

@@ -102,12 +102,15 @@ fn migration_ddl(component: Component, backend: Backend, version: i64) -> Result
     if component == Component::Project && version == 2 {
         return Ok(include_str!("../../schema/project-agent-bindings-v2.sql"));
     }
+    if component == Component::Project && version == 3 {
+        return Ok(include_str!("../../schema/project-reconcile-v3.sql"));
+    }
     bail!("unsupported/future database schema version")
 }
 fn latest_version(component: Component) -> i64 {
     match component {
         Component::Userapp => 4,
-        Component::Project => 2,
+        Component::Project => 3,
         Component::Preview => 1,
         Component::Sandbox => 1,
         Component::Opensandbox => 1,
@@ -118,6 +121,8 @@ fn migration_name(component: Component, version: i64) -> &'static str {
         "baseline-v1"
     } else if component == Component::Project && version == 2 {
         "agent-bindings-v2"
+    } else if component == Component::Project && version == 3 {
+        "reconcile-v3"
     } else if version == 2 {
         "compute-control-v2"
     } else if version == 3 {
@@ -444,6 +449,26 @@ mod component_tests {
                 "name() 产出 \"{name}\" 但 from_name 无法解析回去"
             );
         }
+    }
+
+    /// Project v3：镜像追平的操作记录表。DDL 要能被基线校验解析，表名和版本号对得上。
+    /// 已发布的 v1/v2 基线不改（校验和记在库里），新表走增量迁移。
+    #[test]
+    fn project_reconcile_migration_declares_its_table() {
+        let ddl = super::migration_ddl(Component::Project, Backend::Postgres, 3).unwrap();
+        assert_eq!(
+            super::tables(ddl).unwrap(),
+            std::collections::BTreeSet::from(["sandbox_reconcile_operations".to_string()])
+        );
+        assert!(
+            super::statements(ddl)
+                .unwrap()
+                .iter()
+                .all(|statement| !statement.trim().is_empty())
+        );
+        assert_eq!(super::latest_version(Component::Project), 3);
+        assert_eq!(super::migration_name(Component::Project, 3), "reconcile-v3");
+        assert!(super::migration_ddl(Component::Project, Backend::Postgres, 4).is_err());
     }
 
     /// 已下线的 E2B 沙箱基线：启用过它的库把这份 DDL 的校验和记在了 ledger 里。改动这个文件

@@ -125,6 +125,10 @@ pub fn load_config_with_args(cli_args: CliArgs) -> anyhow::Result<AppConfig> {
         "RCODER_USERAPP_IMAGE_DRIFT_RECOVERY_COOLDOWN_SECONDS",
         &mut config.userapp_image_drift.recovery_cooldown_seconds,
     );
+    env_override_u64(
+        "RCODER_SANDBOX_RECONCILE_READINESS_TIMEOUT_SECONDS",
+        &mut config.sandbox_reconcile.readiness_timeout_seconds,
+    );
 
     storage::apply_storage_env_overrides(&mut config)?;
     config
@@ -163,6 +167,12 @@ pub fn load_config_with_args(cli_args: CliArgs) -> anyhow::Result<AppConfig> {
     if config.api_key_auth.enabled && config.api_key_auth.api_key.trim().is_empty() {
         return Err(anyhow::anyhow!(
             "API Key authentication is enabled but API Key is empty, please check config file or environment variables"
+        ));
+    }
+
+    if config.sandbox_reconcile.readiness_timeout_seconds == 0 {
+        return Err(anyhow::anyhow!(
+            "sandbox_reconcile.readiness_timeout_seconds must be positive (RCODER_SANDBOX_RECONCILE_READINESS_TIMEOUT_SECONDS)"
         ));
     }
 

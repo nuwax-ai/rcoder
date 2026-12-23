@@ -8,7 +8,8 @@
 //! - `POST /computer/pod/ensure` - 启动/确保容器存在（幂等）
 //! - `POST /computer/pod/keepalive` - 容器保活（刷新活动时间）
 //! - `POST /computer/pod/stop` - 停止并销毁容器（保留数据卷）
-//! - `POST /computer/pod/restart-all` - 批量重启并把镜像对齐到当前配置（`restart_all`）
+//! - `POST /computer/pod/restart-all` - 把镜像落后的沙箱追平到当前镜像（`restart_all`）
+//! - `GET /computer/pod/restart-all/operations/{operation_id}` - 查询一次追平的结果
 
 use axum::extract::State;
 use std::sync::Arc;

@@ -223,6 +223,8 @@ pub use shared_types_i18n::{
 
 // Validation 模块
 pub mod migration_gate;
+pub mod reconcile;
+pub use reconcile::*;
 pub mod sandbox;
 pub mod validation;
 pub use validation::{

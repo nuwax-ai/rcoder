@@ -29,6 +29,7 @@
 - [本地监督与恢复](deployment/native-supervision.md)：app-cli / file-server-proxy 的独立监督通道
 - [重复构建与等待](userapp-build-queue.md)：替换、取消与构建执行范围
 - [启动探针](userapp-startup-probes.md)：worker 与服务启动检查
+- [沙箱镜像追平](sandbox-image-reconcile.md)：发版后把镜像落后的沙箱更新到当前镜像的运维接口
 - [容器状态与业务就绪](userapp-readiness-container.md)：容器控制状态与实际 ready
 - [迁移与凭据策略](userapp-migration-policy.md)：迁移输出、失败处理与运行凭据
 - [停服日志](userapp-stopped-logs.md)：只读日志查询与边界

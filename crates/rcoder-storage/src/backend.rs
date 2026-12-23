@@ -550,6 +550,28 @@ impl ProjectStoreBackend {
         }
     }
 
+    /// 沙箱镜像追平（`/computer/pod/restart-all`）的操作记录。
+    /// PG 后端才有；内存后端返回 `None`，调用方明确返回不支持。
+    pub fn reconcile_store(&self) -> Option<Arc<dyn shared_types::ReconcileOperationStore>> {
+        match self {
+            Self::Memory(_) => None,
+            #[cfg(feature = "pg")]
+            Self::Postgres(store) => Some(store.reconcile_store()),
+        }
+    }
+
+    /// 顺手清理超过保留期的追平记录。失败只记日志，不影响调用方。
+    pub async fn prune_reconcile_operations(&self) {
+        let Some(store) = self.reconcile_store() else {
+            return;
+        };
+        let cutoff =
+            chrono::Utc::now() - chrono::Duration::days(shared_types::RECONCILE_RETENTION_DAYS);
+        if let Err(error) = store.prune(cutoff).await {
+            tracing::debug!(%error, "reconcile operation pruning skipped");
+        }
+    }
+
     /// 是否 PG 持久化后端（启动/关停行为分叉的判据）
     pub fn is_postgres(&self) -> bool {
         match self {
