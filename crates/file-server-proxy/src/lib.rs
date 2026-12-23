@@ -49,6 +49,7 @@
 //! 启动语义：同步 bind（返回时状态准确）；stop 返回时端口已确认释放。
 
 mod config;
+mod header_stat;
 mod instance;
 mod proxy;
 

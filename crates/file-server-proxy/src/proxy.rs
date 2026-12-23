@@ -190,7 +190,22 @@ async fn proxy_request(
         .and_then(|v| v.to_str().ok());
     let upstream_timeout = std::time::Duration::from_secs(config.upstream_response_timeout_secs);
     let body_idle_budget = std::time::Duration::from_secs(config.response_body_idle_secs);
-    let port = match config.upstream_port_for_method(&parts.method, path, service_type) {
+    let upstream = config.upstream_port_for_method(&parts.method, path, service_type);
+    // 观测先于分流结果的使用：per-agent RBD 关着时也要能从日志确认平台后端带没带定位头。
+    if let Some(observation) = crate::header_stat::classify(
+        config.role,
+        &parts.method,
+        path,
+        service_type,
+        parts
+            .headers
+            .get(shared_types::USER_ID_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        &upstream,
+    ) {
+        crate::header_stat::observe(&observation);
+    }
+    let port = match upstream {
         Upstream::Rust(port) => {
             // PX-02: Rust 入口的路径边界独立于策略与 header——任何方式选中 Rust
             //（AllRust 全量、TsFirst 的 userapp 前缀或 x-service-type header）都过
@@ -505,6 +520,10 @@ fn error_response(status: hyper::StatusCode, msg: &str) -> hyper::Response<Proxy
         .body(body)
         .unwrap_or_else(|_| unreachable!("static error response"))
 }
+
+#[cfg(test)]
+#[path = "header_stat_wiring_tests.rs"]
+mod header_stat_wiring_tests;
 
 #[cfg(test)]
 mod header_filter_tests {
