@@ -3,12 +3,14 @@
 //! 触发：`StartAppRequest.dev_schema_sql_url`。缺省 `strict=false`：任何失败只进
 //! `StartAppResult.schema_sync` 报告，不影响部署结果（与 `sql_report` 同契约）；
 //! `strict=true` 时按 [`SchemaSyncReport::failed`] 让部署失败（错误码按阶段映射）。
+//! 例外：apply 已发出但结果未知时，无论 strict 都让部署失败——写可能仍在生效，
+//! 不能记成部署成功（`schema_write_outcome_unknown`）。
 //! 执行点在 `deploy_control::execute_deploy_input`：部署段完成之后、包内 database SQL 之前。
+//! apply 的执行预算取配置上限和操作剩余预算的较小者；预算耗尽就不派发。
 //!
 //! 下载由 **prod 容器内 `curl`** 完成（运行时镜像预装 curl），rcoder 服务端不访问该 URL：
 //! 与制品包下载同一信任边界，不新增服务端 SSRF 面。URL 不带 sha256，由 diff 引擎的
 //! 完整快照校验兜底（无效快照在导出 prod 之前即失败）。
-
 use std::time::{Duration, Instant};
 
 use shared_types::pg_command::{
@@ -17,7 +19,8 @@ use shared_types::pg_command::{
 use shared_types::pg_schema::sync::{SchemaSyncReport, SchemaSyncStage};
 use shared_types::{
     ERR_DATABASE_COMMAND_FAILED, ERR_INTERNAL_SERVER_ERROR, ERR_PG_SCHEMA_APPLY_FAILED,
-    ERR_PG_SCHEMA_DOWNLOAD_FAILED, ERR_PG_SCHEMA_SNAPSHOT_INVALID, PgCommandRunner as _,
+    ERR_PG_SCHEMA_DOWNLOAD_FAILED, ERR_PG_SCHEMA_SNAPSHOT_INVALID, ERR_RUNTIME_TIMEOUT,
+    PgCommandRunner as _,
 };
 use tracing::{info, warn};
 
@@ -86,8 +89,11 @@ pub(super) fn strict_failure(report: &SchemaSyncReport) -> AppOperationError {
 }
 
 impl AppService {
-    /// 部署链里的库表结构对齐步骤。返回 `None` = 未请求。失败是否阻断由
-    /// `schema_sync.strict` 决定；无论哪种，报告都写入 `schema_sync_result` checkpoint。
+    /// 部署链里的库表结构对齐步骤。返回 `None` = 未请求。
+    ///
+    /// 失败是否阻断由 `schema_sync.strict` 决定，有一个例外：apply 已发出但结果未知时
+    /// 无论 strict 都让部署失败（见 [`schema_write_outcome_unknown`]）。无论哪种，报告都写入
+    /// `schema_sync_result` checkpoint。
     pub(super) async fn sync_schema_during_deploy(
         &self,
         app_id: &str,
@@ -145,17 +151,33 @@ impl AppService {
         }
         operation
             .checkpoint(
-                "schema_sync_result",
+                SCHEMA_SYNC_RESULT_STEP,
                 serde_json::to_value(&report).map_err(|error| {
                     AppOperationError::Backend(format!("Encode schema sync report: {error}"))
                 })?,
             )
             .await?;
+        if schema_write_outcome_unknown(&report) {
+            // 写已经发出、结果无从判断：可能仍在生效。这不属于"失败只进报告"的范围，
+            // 也不随 strict 变化。返回错误后调用方不会再派发包内 SQL，操作以需要恢复收尾，
+            // 围栏留到有人对账（重新导出当前库表再 diff）为止。
+            return Err(strict_failure(&report));
+        }
         if options.strict && report.failed() {
             return Err(strict_failure(&report));
         }
         Ok(Some(report))
     }
+}
+
+/// `sync_schema_during_deploy` 落报告时用的 step 名。部署重放守卫据此认出"apply 结果未知"。
+pub(super) const SCHEMA_SYNC_RESULT_STEP: &str = "schema_sync_result";
+
+/// apply 已经发出但结果未知（超时、通道断连、脚本没报告结果）。
+/// 下载、导出、计划阶段的失败都发生在写之前，不在此列。
+fn schema_write_outcome_unknown(report: &SchemaSyncReport) -> bool {
+    report.stage == Some(SchemaSyncStage::Apply)
+        && report.error_code.as_deref() == Some(shared_types::ERR_OPERATION_OUTCOME_UNKNOWN)
 }
 
 /// 通道解析失败 → 报告（阶段 Export：命令尚未派发，PG 未就绪或容器不支持）。
@@ -303,7 +325,19 @@ async fn run_schema_sync(
         return planned.clone();
     }
 
-    // 4) 授权变更（结果未知时不得提前释放租约），再执行 + 核对
+    // 4) 预算 → 授权变更（结果未知时不得提前释放租约）→ 执行 + 核对。
+    // 预算先于授权：已经耗尽就不派发这次写，也就不为它授权。
+    let Some(timeout) = apply_budget(
+        Duration::from_secs(config.apply_timeout_secs),
+        remaining_budget_ms(service, app_id, operation).await,
+    ) else {
+        let mut report = planned.clone();
+        report.stage = Some(SchemaSyncStage::Apply);
+        report.error_code = Some(ERR_RUNTIME_TIMEOUT.to_owned());
+        report.error =
+            Some("schema apply was not dispatched: the operation time budget is exhausted".into());
+        return report;
+    };
     if let Err(error) = operation.authorize_mutation().await {
         let mut report = planned.clone();
         report.stage = Some(SchemaSyncStage::Apply);
@@ -318,7 +352,6 @@ async fn run_schema_sync(
         report.error = Some(format!("mark schema sync mutation: {error}"));
         return report;
     }
-    let timeout = remaining_or_configured(service, app_id, operation, config).await;
     match pg_schema_diff::sync::execute_sync(
         runner,
         options.database.as_deref(),
@@ -339,30 +372,40 @@ async fn run_schema_sync(
     }
 }
 
-/// 执行超时 = min(配置上限, 操作剩余预算)；读不到预算就用配置值。
-async fn remaining_or_configured(
+/// 操作绑定的持久 deadline 还剩多少毫秒；没有绑定记录（或读不到）时为 `None`。
+async fn remaining_budget_ms(
     service: &AppService,
     app_id: &str,
     operation: &OwnedOperation,
-    config: &SchemaSyncConfig,
-) -> Duration {
-    let configured = Duration::from_secs(config.apply_timeout_secs);
+) -> Option<i64> {
     let context = operation.execution_context();
-    let remaining_ms = match service
+    match service
         .metadata
         .store
         .operation_deadline(app_id, &context.operation_id)
         .await
     {
-        Ok(Some(deadline_ms)) => deadline_ms.saturating_sub(chrono::Utc::now().timestamp_millis()),
-        _ => i64::MAX,
-    };
-    if remaining_ms <= 0 {
-        return Duration::from_secs(1);
+        Ok(Some(deadline_ms)) => {
+            Some(deadline_ms.saturating_sub(chrono::Utc::now().timestamp_millis()))
+        }
+        _ => None,
     }
-    configured.min(Duration::from_millis(
-        remaining_ms.min(u64::MAX as i64) as u64
-    ))
+}
+
+/// apply 的预算低于这个值就不再派发：一次写命令连往返都不够，派出去只会以"结果未知"收场。
+const MIN_APPLY_BUDGET: Duration = Duration::from_secs(1);
+
+/// 执行超时 = min(配置上限, 操作剩余预算)；`None` = 预算已耗尽，不派发。
+/// 读不到预算（没有绑定 deadline 或存储读失败）时用配置上限。
+fn apply_budget(configured: Duration, remaining: Option<i64>) -> Option<Duration> {
+    let Some(remaining_ms) = remaining else {
+        return Some(configured);
+    };
+    let remaining = Duration::from_millis(remaining_ms.max(0) as u64);
+    if remaining < MIN_APPLY_BUDGET {
+        return None;
+    }
+    Some(configured.min(remaining))
 }
 
 #[cfg(test)]
@@ -412,6 +455,42 @@ mod tests {
             failure.message.contains("permission denied"),
             "{}",
             failure.message
+        );
+    }
+
+    const CONFIGURED: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn apply_budget_honours_the_remaining_operation_deadline() {
+        assert_eq!(
+            apply_budget(CONFIGURED, Some(2_000)),
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn apply_budget_never_exceeds_the_configured_limit() {
+        assert_eq!(apply_budget(CONFIGURED, Some(90_000)), Some(CONFIGURED));
+        assert_eq!(apply_budget(CONFIGURED, Some(i64::MAX)), Some(CONFIGURED));
+    }
+
+    #[test]
+    fn apply_budget_uses_the_configured_limit_without_a_deadline() {
+        assert_eq!(apply_budget(CONFIGURED, None), Some(CONFIGURED));
+    }
+
+    #[test]
+    fn apply_budget_stops_dispatching_once_the_deadline_passes() {
+        assert_eq!(apply_budget(CONFIGURED, Some(0)), None);
+        assert_eq!(apply_budget(CONFIGURED, Some(-5)), None);
+    }
+
+    #[test]
+    fn apply_budget_treats_a_sub_second_remainder_as_exhausted() {
+        assert_eq!(apply_budget(CONFIGURED, Some(999)), None);
+        assert_eq!(
+            apply_budget(CONFIGURED, Some(1_000)),
+            Some(Duration::from_secs(1))
         );
     }
 }

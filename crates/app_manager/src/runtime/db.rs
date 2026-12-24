@@ -127,12 +127,18 @@ impl ContainerHttpPgRunner {
     /// 入口本身也可能还没就绪：轻量部署（无 url）刚重建容器时 file-server-proxy 的 60000
     /// 晚于容器 Running 几秒才开始监听（带 url 的部署经部署段等待天然就绪）。入口等待的
     /// 重试规则与 rcoder 侧改密/建库通道共用 [`shared_types::wait_entry_ready`]，预算 60s。
-    /// 不把"入口尚未就绪"误报成失败。
+    /// 不把"入口尚未就绪"误报成失败。运行时镜像根本没有 pg-command（老镜像）不是未就绪，
+    /// 重试不会自愈：给出"不支持"的诊断，调用方据此决定是明确失败还是无事可做。
     pub(crate) async fn wait_ready(&self) -> AppResult<()> {
         let entry_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let wait = shared_types::wait_entry_ready(self, entry_deadline)
             .await
             .map_err(|error| {
+                if let Some(failure) =
+                    shared_types::unsupported_pg_channel(&error, "database_readiness")
+                {
+                    return AppOperationError::Diagnostic(failure);
+                }
                 AppOperationError::Diagnostic(shared_types::WakeFailure::new(
                     error.code,
                     "database_readiness",
@@ -199,6 +205,48 @@ impl shared_types::PgCommandRunner for ContainerHttpPgRunner {
     }
 }
 
+/// 运行时镜像不支持 pg-command：入口就绪探测给出了"路由缺失"的诊断。
+/// 这不是临时状态，调用方不能按"PG 未就绪"重试或只进报告。
+pub(crate) fn pg_channel_unsupported(error: &AppOperationError) -> bool {
+    matches!(
+        error,
+        AppOperationError::Diagnostic(failure)
+            if failure.code.as_ref() == shared_types::ERR_PROTOCOL_UNSUPPORTED
+    )
+}
+
+/// 包内 SQL 的一个文件结果未知时的错误：带上它之前已经跑完、已经失败和没再派发的文件，
+/// 调用方据此对账。重新部署会把这些文件再跑一遍，所以对账之前不要重试。
+fn package_sql_outcome_unknown(
+    app_id: &str,
+    file: &str,
+    error: &shared_types::PgCommandError,
+    report: &DatabaseSqlReport,
+    not_dispatched: &[String],
+) -> AppOperationError {
+    AppOperationError::Diagnostic(shared_types::WakeFailure::new(
+        shared_types::ERR_OPERATION_OUTCOME_UNKNOWN,
+        "database_sql",
+        format!(
+            "package database SQL outcome is unknown for app {app_id}: {file} was dispatched \
+             but returned no result ({error}). Completed before it: {}. Failed before it: {}. \
+             Not dispatched: {}. Check the database before deploying again: re-running these \
+             files can apply them twice.",
+            list_files(&report.executed),
+            list_files(&report.failed),
+            list_files(not_dispatched),
+        ),
+    ))
+}
+
+fn list_files(files: &[String]) -> String {
+    if files.is_empty() {
+        "none".to_owned()
+    } else {
+        files.join(", ")
+    }
+}
+
 impl AppService {
     /// PG 凭据对齐（Userapp 运行容器内，prod 环境）：验证传入密码与账号当前密码
     /// 是否一致（TCP scram），不一致则本地 trust ALTER USER 重置并复验。
@@ -227,7 +275,7 @@ impl AppService {
         Ok(outcome)
     }
 
-    /// database 目录 SQL 自动执行（部署就绪后调用；失败仅收集不阻断）。
+    /// database 目录 SQL 自动执行（部署就绪后调用）。
     ///
     /// 目录列举经容器内 `find`、过滤时读文件经 `cat`（都是文件系统操作，RBD 卷 rcoder
     /// 不可挂载；SQL 执行本就在容器内，同侧天然一致）：
@@ -243,6 +291,14 @@ impl AppService {
     ///
     /// find 输出逐段过 `is_shell_safe_path_component` 白名单（与 `RunSqlFile` 契约的
     /// 路径校验同一规则）。
+    ///
+    /// "失败只进报告"有两个例外，都返回错误：
+    /// - 运行时镜像没有 pg-command（老镜像）而包里有 database SQL：一条都没跑，
+    ///   不是成功；包里没有 SQL 时照常是空报告。
+    /// - 某个文件已发出但结果未知：写可能已经生效，后面的文件不再派发。
+    ///
+    /// # Errors
+    /// 目录列举失败、运行时不支持且有文件要跑、某个文件的结果未知。
     pub async fn execute_database_sql(
         &self,
         app_id: &str,
@@ -258,6 +314,31 @@ impl AppService {
                 .await
             {
                 Ok(runner) => runner,
+                Err(error) if pg_channel_unsupported(&error) => {
+                    // 不是"未就绪"，重试不会自愈。先看包里有没有 database SQL：
+                    // 没有无事可做，有就一条都跑不了。
+                    let (files, scan_errors) = self.scan_database_sql_files(app_id).await?;
+                    return match (files.is_empty(), scan_errors.is_empty()) {
+                        (true, true) => Ok(DatabaseSqlReport::default()),
+                        (true, false) => Ok(DatabaseSqlReport {
+                            executed: Vec::new(),
+                            failed: scan_errors,
+                            filtered: Vec::new(),
+                        }),
+                        (false, _) => Err(AppOperationError::Diagnostic(
+                            shared_types::WakeFailure::new(
+                                shared_types::ERR_PROTOCOL_UNSUPPORTED,
+                                "database_sql",
+                                format!(
+                                    "package database SQL could not run: the application runtime \
+                                     image has no pg-command route. Not run: {}. Upgrade the \
+                                     application runtime image and deploy again",
+                                    list_files(&files)
+                                ),
+                            ),
+                        )),
+                    };
+                }
                 Err(error) => {
                     let reason = error.to_string();
                     tracing::warn!(
@@ -270,6 +351,69 @@ impl AppService {
                     });
                 }
             };
+        let (files, scan_errors) = self.scan_database_sql_files(app_id).await?;
+
+        let filter_enabled = policy.filter_schema_ddl;
+        if filter_enabled && !policy.sync_converged && !policy.fallback_on_sync_failure {
+            // 一律过滤（缺省）：对齐没收敛时 prod 不会从包内 SQL 得到结构——日志显式标注
+            tracing::warn!(
+                app_id,
+                "database sql runs with structural DDL filtered while schema sync did not converge; \
+                 set schema_sync.strict=true or database_sql_fallback=true to avoid missing schema"
+            );
+        }
+        let mut report = DatabaseSqlReport {
+            executed: Vec::new(),
+            failed: scan_errors,
+            filtered: Vec::new(),
+        };
+        use shared_types::PgCommandRunner as _;
+        for (index, rel) in files.iter().enumerate() {
+            // rel 已过 is_shell_safe_path_component 白名单（收集时过滤），
+            // 与 RunSqlFile 契约的路径校验同一规则（容器侧再校验一次）
+            let (command, record): (shared_types::PgCommand, Option<DatabaseSqlFilter>) = match self
+                .decide_database_sql(app_id, rel, policy, filter_enabled)
+                .await
+            {
+                Ok(decision) => decision,
+                Err(error) => {
+                    report
+                        .failed
+                        .push(format!("{rel}: dispatch failed: {error}"));
+                    continue;
+                }
+            };
+            if let Some(record) = record {
+                report.filtered.push(record);
+            }
+            let r = runner.run_pg(&command).await;
+            match r {
+                Ok(r) if r.exit_code == 0 => report.executed.push(rel.clone()),
+                Ok(r) => {
+                    report
+                        .failed
+                        .push(format!("{rel}: exit {}: {}", r.exit_code, r.stderr.trim()))
+                }
+                // 命令已发出但没有带回结果：写可能已经生效。后面的文件不再派发，错误原样
+                // 上抛——收进报告会让这次部署显示成功。
+                Err(error) if error.evidence == shared_types::PgCommandEvidence::OutcomeUnknown => {
+                    return Err(package_sql_outcome_unknown(
+                        app_id,
+                        rel,
+                        &error,
+                        &report,
+                        &files[index + 1..],
+                    ));
+                }
+                Err(e) => report.failed.push(format!("{rel}: dispatch failed: {e}")),
+            }
+        }
+        Ok(report)
+    }
+
+    /// 列出包里的 database SQL：根 `database/` 先、各一级子项目后。返回相对代码根的
+    /// 路径和扫描错误。目录枚举经容器内 exec `find`，是文件系统操作，不依赖 pg-command。
+    async fn scan_database_sql_files(&self, app_id: &str) -> AppResult<(Vec<String>, Vec<String>)> {
         // 容器内代码根（workspace 压平挂载 /home/user/{app_id} 之下）
         let code_root = shared_types::paths::app_code_root(app_id);
         // 根 database 先、子项目后（-mindepth 3 排除根目录自身）
@@ -309,52 +453,7 @@ impl AppService {
                 }
             }
         }
-
-        let filter_enabled = policy.filter_schema_ddl;
-        if filter_enabled && !policy.sync_converged && !policy.fallback_on_sync_failure {
-            // 一律过滤（缺省）：对齐没收敛时 prod 不会从包内 SQL 得到结构——日志显式标注
-            tracing::warn!(
-                app_id,
-                "database sql runs with structural DDL filtered while schema sync did not converge; \
-                 set schema_sync.strict=true or database_sql_fallback=true to avoid missing schema"
-            );
-        }
-        let mut report = DatabaseSqlReport {
-            executed: Vec::new(),
-            failed: scan_errors,
-            filtered: Vec::new(),
-        };
-        use shared_types::PgCommandRunner as _;
-        for rel in files {
-            // rel 已过 is_shell_safe_path_component 白名单（收集时过滤），
-            // 与 RunSqlFile 契约的路径校验同一规则（容器侧再校验一次）
-            let (command, record): (shared_types::PgCommand, Option<DatabaseSqlFilter>) = match self
-                .decide_database_sql(app_id, &rel, policy, filter_enabled)
-                .await
-            {
-                Ok(decision) => decision,
-                Err(error) => {
-                    report
-                        .failed
-                        .push(format!("{rel}: dispatch failed: {error}"));
-                    continue;
-                }
-            };
-            if let Some(record) = record {
-                report.filtered.push(record);
-            }
-            let r = runner.run_pg(&command).await;
-            match r {
-                Ok(r) if r.exit_code == 0 => report.executed.push(rel),
-                Ok(r) => {
-                    report
-                        .failed
-                        .push(format!("{rel}: exit {}: {}", r.exit_code, r.stderr.trim()))
-                }
-                Err(e) => report.failed.push(format!("{rel}: dispatch failed: {e}")),
-            }
-        }
-        Ok(report)
+        Ok((files, scan_errors))
     }
 
     /// 单个文件的执行方式：原文（`RunSqlFile`）还是过滤后（`ApplySqlScript`）。

@@ -200,7 +200,8 @@ async fn deploy_schema_sync_download_failure_is_reported_not_fatal_by_default() 
 }
 
 /// 老镜像的 prod 容器没有 pg-command：入口返回 404（或被归一成无 data 的校验信封），
-/// rcoder 识别为"未派发"的明确拒绝并给出原因，不静默回退到 exec。
+/// rcoder 识别为"运行时不支持"并给出明确的原因，不静默回退到 exec。
+/// 库表对齐的契约不变：非 strict 时只进报告、不阻断部署。
 #[tokio::test]
 async fn deploy_schema_sync_reports_containers_without_pg_command_support() {
     restart_image_env();
@@ -217,11 +218,16 @@ async fn deploy_schema_sync_reports_containers_without_pg_command_support() {
         .expect("non-strict failure must not fail the deploy");
     let report = result.schema_sync.expect("report");
     assert!(report.failed());
+    assert_eq!(
+        report.error_code.as_deref(),
+        Some(shared_types::ERR_PROTOCOL_UNSUPPORTED),
+        "an old image is reported as unsupported, not as not-ready: {report:?}"
+    );
     assert!(
         report
             .error
             .as_deref()
-            .is_some_and(|e| e.contains("code=ERR_VALIDATION")),
+            .is_some_and(|e| e.contains("does not support typed PostgreSQL commands")),
         "{report:?}"
     );
     assert!(
@@ -772,6 +778,11 @@ async fn deploy_schema_sync_non_json_404_is_a_definitive_rejection() {
     let report = result.schema_sync.expect("report");
     assert!(report.failed(), "{report:?}");
     assert_eq!(report.stage, Some(SchemaSyncStage::Export), "{report:?}");
+    assert_eq!(
+        report.error_code.as_deref(),
+        Some(shared_types::ERR_PROTOCOL_UNSUPPORTED),
+        "{report:?}"
+    );
     assert!(
         report
             .error
@@ -786,5 +797,317 @@ async fn deploy_schema_sync_non_json_404_is_a_definitive_rejection() {
     assert!(
         runtime.exec_commands.lock().unwrap().is_empty(),
         "no exec fallback"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 复审修复的反例（specs/prod-release-fix-plan-20261224）：预算耗尽、apply 结果未知、
+// 包内 SQL 结果未知、运行时不支持 pg-command。
+// ---------------------------------------------------------------------------
+
+fn find_reply(app_id: &str, files: &[&str]) -> container_runtime_api::ExecResult {
+    let root = shared_types::paths::app_code_root(app_id);
+    let stdout = files
+        .iter()
+        .map(|file| format!("{root}/{file}\n"))
+        .collect::<String>();
+    container_runtime_api::ExecResult {
+        exit_code: 0,
+        stdout,
+        stderr: String::new(),
+    }
+}
+
+fn push_find_reply(runtime: &Arc<MockRuntime>, reply: container_runtime_api::ExecResult) {
+    runtime.exec_replies.lock().unwrap().push_back(Ok(reply));
+}
+
+const TARGET: &str = "CREATE TABLE public.t (a int, b text);";
+
+const CURRENT: &str = "CREATE TABLE public.t (a int);";
+
+fn push_prepare_responses(fixture: &PgCommandFixture) {
+    for response in [
+        READY(),
+        pg_ok(0, TARGET, ""),
+        READY(),
+        pg_ok(0, CURRENT, ""),
+        CURRENT_DB(),
+    ] {
+        fixture.push(response);
+    }
+}
+
+async fn operation_of(
+    service: &AppService,
+    app_id: &str,
+    error: &AppOperationError,
+) -> shared_types::UserAppOperationRecord {
+    let operation_id = error
+        .operation_id()
+        .expect("a failed admitted operation carries its identity");
+    service
+        .metadata
+        .store
+        .get_operation(app_id, operation_id)
+        .await
+        .expect("operation query")
+        .expect("operation record")
+}
+
+/// 操作绑定的 deadline 已经用完：apply 不再派发。旧逻辑会带着 1 秒预算把这条写发出去，
+/// 然后以"结果未知"收场。
+#[tokio::test]
+async fn schema_apply_is_not_dispatched_once_the_operation_budget_is_exhausted() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (mut service, _runtime) = created_app_service(directory.path(), "schemaexhausted").await;
+    service.config.deploy_budget.absolute_budget_secs = 0;
+    let fixture = PgCommandFixture::start().await;
+    push_prepare_responses(&fixture);
+    // 旧逻辑会继续派发的 apply 和核对：这里一个都不该出现
+    fixture.push(pg_ok(0, APPLIED, ""));
+    let result = service
+        .start_app_enhanced(
+            "schemaexhausted",
+            sync_request("https://files.example/dev.sql", None),
+        )
+        .await
+        .expect("without strict an exhausted budget is reported, not fatal");
+    let report = result.schema_sync.expect("schema sync report");
+    assert_eq!(
+        report.error_code.as_deref(),
+        Some(shared_types::ERR_RUNTIME_TIMEOUT),
+        "{report:?}"
+    );
+    assert!(!report.applied, "{report:?}");
+    assert_eq!(
+        fixture.ops(),
+        [
+            "wait_ready",
+            "download_snapshot",
+            "wait_ready",
+            "dump_schema",
+            "current_database"
+        ],
+        "apply_schema must not be dispatched once the budget is exhausted"
+    );
+}
+
+/// apply 已经发出但没有带回结果：写可能已经生效。这时不能按"失败不阻断"放行部署，
+/// `strict=false` 也一样；操作停在需要恢复的状态，后面的步骤不再派发。
+#[tokio::test]
+async fn schema_apply_with_an_unknown_outcome_fails_the_deploy_even_without_strict() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, _runtime) = created_app_service(directory.path(), "schemaunknown").await;
+    let fixture = PgCommandFixture::start().await;
+    push_prepare_responses(&fixture);
+    // 容器侧脚本在报告结果之前就退出了：没有任何 RCODER_APPLY_* 标记
+    fixture.push(pg_ok(0, "", ""));
+    // 旧逻辑会继续派发的核对导出：这里不该出现
+    fixture.push(pg_ok(0, TARGET, ""));
+
+    let error = service
+        .start_app_enhanced(
+            "schemaunknown",
+            sync_request("https://files.example/dev.sql", None),
+        )
+        .await
+        .expect_err("an unknown write outcome must not be reported as a successful deployment");
+    assert_eq!(
+        error.code(),
+        shared_types::ERR_OPERATION_OUTCOME_UNKNOWN,
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .to_lowercase()
+            .contains("export the current schema"),
+        "the caller is told how to reconcile: {error}"
+    );
+    assert_eq!(
+        fixture.ops(),
+        [
+            "wait_ready",
+            "download_snapshot",
+            "wait_ready",
+            "dump_schema",
+            "current_database",
+            "apply_schema"
+        ],
+        "nothing may be dispatched after an apply with an unknown outcome"
+    );
+    let operation = operation_of(&service, "schemaunknown", &error).await;
+    assert_eq!(
+        operation.state,
+        shared_types::UserAppOperationState::RecoveryRequired,
+        "the write fence stays in place"
+    );
+    assert_eq!(operation.step, "schema_sync_result");
+    assert_eq!(
+        operation.checkpoint["error_code"],
+        shared_types::ERR_OPERATION_OUTCOME_UNKNOWN
+    );
+}
+
+/// 包内 SQL 的一个文件结果未知：后面的文件不再派发，错误原样返回而不是收进报告。
+#[tokio::test]
+async fn execute_database_sql_stops_dispatching_after_an_outcome_unknown_file() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "pkgunknownwrite").await;
+    let fixture = PgCommandFixture::start().await;
+    push_find_reply(
+        &runtime,
+        find_reply(
+            "pkgunknownwrite",
+            &["database/001.sql", "database/002.sql", "database/003.sql"],
+        ),
+    );
+    for response in [
+        READY(),
+        pg_ok(0, "", ""),
+        // 成功信封里没有退出状态：命令已发出，结果无从判断
+        serde_json::json!({
+            "success": true,
+            "code": "0000",
+            "message": "Operation successful",
+            "data": {"stdout": "", "stderr": ""}
+        }),
+    ] {
+        fixture.push(response);
+    }
+    let error = service
+        .execute_database_sql("pkgunknownwrite", DatabaseSqlPolicy::original())
+        .await
+        .expect_err("an unknown write outcome must not be collected as a report entry");
+    assert_eq!(
+        error.code(),
+        shared_types::ERR_OPERATION_OUTCOME_UNKNOWN,
+        "{error}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("database/002.sql"), "{message}");
+    assert!(message.contains("database/001.sql"), "{message}");
+    assert!(message.contains("database/003.sql"), "{message}");
+    assert_eq!(
+        fixture.ops(),
+        ["wait_ready", "run_sql_file", "run_sql_file"],
+        "003.sql must not be dispatched after 002.sql reported no outcome"
+    );
+}
+
+/// 老镜像的 prod 容器没有 pg-command，包里又有 database SQL：一条都没跑，
+/// 不能记成"部署成功、SQL 进报告"。
+#[tokio::test]
+async fn execute_database_sql_on_a_runtime_without_pg_command_fails_instead_of_skipping_the_files()
+{
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "pkgoldruntime").await;
+    let fixture = PgCommandFixture::start().await;
+    // 老镜像的入口把未知路由归一成"无 data 的校验信封"
+    fixture.push(pg_envelope_error("ERR_VALIDATION", "Path not found"));
+    push_find_reply(
+        &runtime,
+        find_reply("pkgoldruntime", &["database/001_init.sql"]),
+    );
+    let error = service
+        .execute_database_sql("pkgoldruntime", DatabaseSqlPolicy::original())
+        .await
+        .expect_err("requested SQL that could not run at all is not a success");
+    assert_eq!(
+        error.code(),
+        shared_types::ERR_PROTOCOL_UNSUPPORTED,
+        "{error}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("database/001_init.sql"), "{message}");
+    assert!(
+        runtime
+            .exec_commands
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|command| command[2].starts_with("find ")),
+        "only the directory listing may run: no shell fallback for SQL"
+    );
+}
+
+/// 老镜像上包里没有 database SQL：无事可做，照常是空报告。
+#[tokio::test]
+async fn execute_database_sql_on_a_runtime_without_pg_command_is_a_no_op_without_package_sql() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "pkgoldempty").await;
+    let fixture = PgCommandFixture::start().await;
+    fixture.push(pg_envelope_error("ERR_VALIDATION", "Path not found"));
+    push_find_reply(&runtime, find_reply("pkgoldempty", &[]));
+    let report = service
+        .execute_database_sql("pkgoldempty", DatabaseSqlPolicy::original())
+        .await
+        .expect("nothing to run is not a failure");
+    assert!(report.executed.is_empty(), "{report:?}");
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert!(report.filtered.is_empty(), "{report:?}");
+}
+
+/// 对照：PG 只是还没就绪（临时状态）时维持"失败不阻断"的既有契约。
+#[tokio::test]
+async fn execute_database_sql_keeps_reporting_when_postgres_is_only_not_ready() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "pkgnotready").await;
+    let fixture = PgCommandFixture::start().await;
+    fixture.push(pg_ok(1, "", "postgres or business db appdb not ready"));
+    push_find_reply(&runtime, find_reply("pkgnotready", &["database/001.sql"]));
+    let report = service
+        .execute_database_sql("pkgnotready", DatabaseSqlPolicy::original())
+        .await
+        .expect("not ready is not fatal");
+    assert!(report.executed.is_empty(), "{report:?}");
+    assert!(
+        report.failed[0].starts_with("postgres not ready:"),
+        "{:?}",
+        report.failed
+    );
+}
+
+/// 入口直接回文本 404（网关/旧镜像）：同样是"运行时不支持"，不是"PG 未就绪"。
+#[tokio::test]
+async fn execute_database_sql_treats_a_text_404_entry_as_an_unsupported_runtime() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    restart_image_env();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind raw stub");
+    let base = format!("http://{}", listener.local_addr().expect("stub address"));
+    let stub = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ignored = socket.read(&mut buf).await;
+            let _ignored = socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 9\r\nconnection: close\r\n\r\nnot found",
+                )
+                .await;
+        }
+    });
+    crate::runtime::db::set_pg_command_base_override(Some(base));
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "pkgroute404").await;
+    push_find_reply(&runtime, find_reply("pkgroute404", &["database/001.sql"]));
+    let outcome = service
+        .execute_database_sql("pkgroute404", DatabaseSqlPolicy::original())
+        .await;
+    crate::runtime::db::set_pg_command_base_override(None);
+    stub.abort();
+    let error = outcome.expect_err("a missing route is not a successful SQL run");
+    assert_eq!(
+        error.code(),
+        shared_types::ERR_PROTOCOL_UNSUPPORTED,
+        "{error}"
     );
 }

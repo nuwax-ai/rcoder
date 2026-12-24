@@ -110,6 +110,38 @@ fn control_request(request: &StartAppRequest) -> shared_types::UserAppControlReq
     }
 }
 
+/// 包内 SQL 因"结果未知"或"运行时不支持"让部署失败时写的 step。
+const PACKAGE_SQL_BLOCKED_STEP: &str = "database_sql_blocked";
+
+/// 上一次执行留下的、可能仍在生效的写：显式库凭据、热部署、结果未知的库表 apply、
+/// 结果未知的包内 SQL。最近一次 checkpoint 带这些证据的操作不能直接重放，要先对账。
+fn replay_requires_reconciliation(step: &str, checkpoint: &serde_json::Value) -> bool {
+    checkpoint.get("explicit_pg_target").is_some()
+        || checkpoint.get("hot_execution").is_some()
+        || unknown_outcome_recorded(step, checkpoint)
+}
+
+/// 最近一次 checkpoint 记的是不是"写已发出、结果未知"。
+fn unknown_outcome_recorded(step: &str, checkpoint: &serde_json::Value) -> bool {
+    let code = if step == super::deploy_schema_sync::SCHEMA_SYNC_RESULT_STEP {
+        checkpoint.get("error_code")
+    } else if step == PACKAGE_SQL_BLOCKED_STEP {
+        checkpoint.pointer("/database_sql_blocked/code")
+    } else {
+        return false;
+    };
+    code.and_then(serde_json::Value::as_str) == Some(shared_types::ERR_OPERATION_OUTCOME_UNKNOWN)
+}
+
+/// 包内 SQL 的错误里必须让部署失败的两类：写已发出但结果未知（可能仍在生效），
+/// 以及运行时根本不支持（一条都没跑）。其余维持"失败只进报告"的契约。
+fn package_sql_failure_blocks_deploy(error: &AppOperationError) -> bool {
+    matches!(
+        error.code(),
+        shared_types::ERR_OPERATION_OUTCOME_UNKNOWN | shared_types::ERR_PROTOCOL_UNSUPPORTED
+    )
+}
+
 /// 回放已成功操作的持久化完整响应（deployment_completed checkpoint）。
 fn decode_stored_deploy_result(
     previous: &shared_types::UserAppOperationRecord,
@@ -723,14 +755,12 @@ impl AppService {
             .store
             .get_operation(app_id, &context.operation_id)
             .await?
-            .is_some_and(|record| {
-                record.checkpoint.get("explicit_pg_target").is_some()
-                    || record.checkpoint.get("hot_execution").is_some()
-            })
+            .is_some_and(|record| replay_requires_reconciliation(&record.step, &record.checkpoint))
         {
             guard.mark_mutating()?;
             return Err(AppOperationError::InvalidState(
-                "Original database or hot deployment write requires reconciliation before deployment replay"
+                "Original database, hot deployment or unknown-outcome schema/SQL write requires \
+                 reconciliation before deployment replay"
                     .into(),
             ));
         }
@@ -911,7 +941,7 @@ impl AppService {
                 })?;
         }
         // 库表结构对齐（dev 快照 → prod）：部署段完成后、包内 database SQL 之前。
-        // 缺省失败只进报告不阻断（见 lifecycle/deploy_schema_sync.rs）。
+        // 缺省失败只进报告不阻断（见 lifecycle/deploy_schema_sync.rs）；apply 结果未知除外。
         let schema_sync = self
             .sync_schema_during_deploy(app_id, &request, operation, &guard)
             .await?;
@@ -932,6 +962,22 @@ impl AppService {
             };
             match self.execute_database_sql(app_id, sql_policy).await {
                 Ok(report) => Some(report),
+                Err(error) if package_sql_failure_blocks_deploy(&error) => {
+                    // 写已发出但结果未知，或者运行时根本不支持：不能记成"部署成功、SQL 进报告"。
+                    // 原因留成最近一次证据，重放守卫据此拒绝自动重放。
+                    operation
+                        .checkpoint(
+                            PACKAGE_SQL_BLOCKED_STEP,
+                            serde_json::json!({
+                                "database_sql_blocked": {
+                                    "code": error.code(),
+                                    "message": error.to_string(),
+                                }
+                            }),
+                        )
+                        .await?;
+                    return Err(error);
+                }
                 Err(error) => {
                     tracing::warn!(app_id, %error, "Deployment SQL execution failed");
                     None
@@ -1097,5 +1143,95 @@ mod default_recovery_tests {
                 .await
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod write_fence_tests {
+    use super::*;
+    use serde_json::json;
+
+    const SCHEMA_SYNC_RESULT: &str = super::super::deploy_schema_sync::SCHEMA_SYNC_RESULT_STEP;
+
+    #[test]
+    fn explicit_database_and_hot_deployment_evidence_still_require_reconciliation() {
+        let checkpoint = json!({"explicit_pg_target": {"deployment_generation": "g1"}});
+        assert!(replay_requires_reconciliation(
+            "explicit_pg_applying",
+            &checkpoint
+        ));
+        let checkpoint = json!({"hot_execution": {"phase": "submit"}});
+        assert!(replay_requires_reconciliation("hot_execution", &checkpoint));
+    }
+
+    #[test]
+    fn a_write_whose_outcome_is_unknown_requires_reconciliation() {
+        let checkpoint = json!({
+            "stage": "Apply",
+            "error_code": "ERR_OPERATION_OUTCOME_UNKNOWN",
+            "applied": false
+        });
+        assert!(replay_requires_reconciliation(
+            SCHEMA_SYNC_RESULT,
+            &checkpoint
+        ));
+        let checkpoint = json!({"database_sql_blocked": {
+            "code": "ERR_OPERATION_OUTCOME_UNKNOWN",
+            "message": "package database SQL outcome is unknown"
+        }});
+        assert!(replay_requires_reconciliation(
+            PACKAGE_SQL_BLOCKED_STEP,
+            &checkpoint
+        ));
+    }
+
+    #[test]
+    fn known_outcomes_do_not_require_reconciliation() {
+        // 库表对齐在写之前失败，或 psql 明确报错：结果已知
+        let checkpoint =
+            json!({"stage": "Download", "error_code": "ERR_PG_SCHEMA_DOWNLOAD_FAILED"});
+        assert!(!replay_requires_reconciliation(
+            SCHEMA_SYNC_RESULT,
+            &checkpoint
+        ));
+        let checkpoint = json!({"stage": "Apply", "error_code": "ERR_DATABASE_COMMAND_FAILED"});
+        assert!(!replay_requires_reconciliation(
+            SCHEMA_SYNC_RESULT,
+            &checkpoint
+        ));
+        // 运行时不支持：一条都没发出
+        let checkpoint = json!({"database_sql_blocked": {
+            "code": "ERR_PROTOCOL_UNSUPPORTED",
+            "message": "the application runtime image has no pg-command route"
+        }});
+        assert!(!replay_requires_reconciliation(
+            PACKAGE_SQL_BLOCKED_STEP,
+            &checkpoint
+        ));
+        // 同一个码记在别的 step 下不算
+        let checkpoint = json!({"error_code": "ERR_OPERATION_OUTCOME_UNKNOWN"});
+        assert!(!replay_requires_reconciliation(
+            "deployment_completed",
+            &checkpoint
+        ));
+    }
+
+    #[test]
+    fn only_unknown_outcomes_and_unsupported_runtimes_block_the_deploy() {
+        let diagnostic = |code: &'static str| {
+            AppOperationError::Diagnostic(shared_types::WakeFailure::new(code, "database_sql", "x"))
+        };
+        assert!(package_sql_failure_blocks_deploy(&diagnostic(
+            shared_types::ERR_OPERATION_OUTCOME_UNKNOWN
+        )));
+        assert!(package_sql_failure_blocks_deploy(&diagnostic(
+            shared_types::ERR_PROTOCOL_UNSUPPORTED
+        )));
+        assert!(!package_sql_failure_blocks_deploy(&diagnostic(
+            shared_types::ERR_DATABASE_COMMAND_FAILED
+        )));
+        assert!(!package_sql_failure_blocks_deploy(
+            &AppOperationError::Backend("database scan failed".into())
+        ));
     }
 }
