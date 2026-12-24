@@ -15,7 +15,7 @@
 //! hook 配置是 schemaless 的嵌套 JSON, 用 `serde_json::Value` 透传处理。
 //!
 //! 子模块: `claude` (Claude Code settings/scripts) / `parse` (hooks 解析) /
-//! `harness` (nuwax-harness 转换 + shell 辅助) /
+//! `harness` (nuwax-harness 转换 + shell 辅助) / `mcp_env` (MCP 环境变量占位符改写) /
 //! `opencode` (vendored 插件) / `scripts` (外挂脚本) / `staging` (staging 预生成) /
 //! `io_util` (原子写) / `types` (输入类型)。
 
@@ -29,6 +29,7 @@ use crate::error::AppResult;
 mod claude;
 mod harness;
 mod io_util;
+mod mcp_env;
 mod opencode;
 mod parse;
 mod scripts;
@@ -39,6 +40,7 @@ pub use types::{HookConfigInput, HookScript};
 
 use claude::{SettingsUpdate, apply_settings, replace_hook_scripts};
 use io_util::write_json_file_atomic;
+use mcp_env::rewrite_mcp_env_placeholders;
 use opencode::{has_platform_env_script, install_opencode_platform_env_plugin};
 use parse::parse_hooks_config_with_status;
 use staging::{
@@ -80,7 +82,10 @@ pub async fn write_agent_hook_configs(workspace: &Path, opts: HookConfigInput) -
 
     let (mcp_servers, should_update_mcp) = if has_mcp_input {
         match serde_json::from_str::<Value>(mcp_servers_config.as_deref().unwrap_or("")) {
-            Ok(v) => (Some(v), true),
+            Ok(mut v) => {
+                rewrite_mcp_env_placeholders(&mut v);
+                (Some(v), true)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "Failed to parse mcpServersConfig, keeping existing .mcp.json");
                 (None, false)
