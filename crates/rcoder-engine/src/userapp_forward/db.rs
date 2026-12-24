@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use tracing::info;
 
 use shared_types::UserappStage;
@@ -29,6 +29,32 @@ use shared_types::PgCommandRunner as _;
 use crate::app_state::AppState;
 use crate::userapp_builder::ensure_userapp_builder_probed;
 use crate::{AppError, HttpResult};
+
+/// Userapp 双态数据库族共用的可选 query 参数。
+///
+/// `user_id` 当前不参与定位（按 app_id 定位 dev builder / prod 运行容器），
+/// 作为 Docker Compose 宿主目录分区与后续场景的预留入参；给出即过标识符白名单，
+/// 缺失或空白按未指定处理（向后兼容存量调用方）。
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct DbAccessQuery {
+    pub user_id: Option<String>,
+}
+
+impl DbAccessQuery {
+    pub(crate) fn validate(&self) -> Result<(), AppError> {
+        if let Some(user_id) = self
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            shared_types::validate_identifier(user_id, "user_id")
+                .map_err(|error| AppError::bad_request(&error))?;
+        }
+        Ok(())
+    }
+}
 
 /// rcoder 侧 PG 命令执行通道：dev / prod 都走目标容器内常驻 file-server 的类型化
 /// `pg-command` 接口（HTTP，容器间网络；载荷走请求体，容器侧不经 shell）。
@@ -226,7 +252,8 @@ fn db_admin_app_error(error: shared_types::DbAdminError) -> AppError {
     path = "/api/v1/userapp/db/{app_stage}/reset-password",
     request_body = shared_types::UserappDbResetPasswordRequest,
     params(
-        ("app_stage" = String, Path, description = "目标环境：`dev`=开发容器（UserappBuilder）内的 PG；`prod`=运行容器（Userapp）内的 PG")
+        ("app_stage" = String, Path, description = "目标环境：`dev`=开发容器（UserappBuilder）内的 PG；`prod`=运行容器（Userapp）内的 PG"),
+        ("user_id" = Option<String>, Query, description = "可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）")
     ),
     responses(
         (status = 200, description = "HttpResult：成功表示密码已设置且 TCP 验证成功；失败检查 code/message/operation_id，非法输入 ERR_VALIDATION、身份或操作冲突 ERR_CONFLICT、后端失败 ERR_BACKEND_ERROR。未知结果保持保护", body = HttpResult<String>)
@@ -254,8 +281,10 @@ request_id 用于原请求重放，lifecycle_id 用于拒绝已换代应用；�
 pub(crate) async fn reset_password(
     State(state): State<Arc<AppState>>,
     Path(app_stage): Path<String>,
+    Query(query): Query<DbAccessQuery>,
     Json(body): Json<shared_types::UserappDbResetPasswordRequest>,
 ) -> Result<HttpResult<String>, AppError> {
+    query.validate()?;
     let app_stage = UserappStage::parse(&app_stage)
         .ok_or_else(|| AppError::bad_request(&shared_types::invalid_app_stage_error(&app_stage)))?;
     body.validate().map_err(|e| AppError::bad_request(&e))?;
@@ -270,7 +299,10 @@ pub(crate) async fn reset_password(
     post,
     path = "/api/v1/userapp/db/{app_stage}/reset-password/recover",
     request_body = shared_types::UserappDbPasswordRecoveryRequest,
-    params(("app_stage" = String, Path, description = "Original environment: dev or prod")),
+    params(
+        ("app_stage" = String, Path, description = "Original environment: dev or prod"),
+        ("user_id" = Option<String>, Query, description = "可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）")
+    ),
     responses(
         (status = 200, description = "HttpResult：成功时检查 data.state 和 lease_cleanup_pending；失败时检查 ERR_VALIDATION、ERR_CONFLICT 或 ERR_BACKEND_ERROR。身份、回执或 TCP 验证未确认时保持保护", body = HttpResult<shared_types::UserappDbPasswordRecoveryResponse>)
     ),
@@ -282,8 +314,10 @@ pub(crate) async fn reset_password(
 pub(crate) async fn recover_password(
     State(state): State<Arc<AppState>>,
     Path(app_stage): Path<String>,
+    Query(query): Query<DbAccessQuery>,
     Json(body): Json<shared_types::UserappDbPasswordRecoveryRequest>,
 ) -> Result<HttpResult<shared_types::UserappDbPasswordRecoveryResponse>, AppError> {
+    query.validate()?;
     let stage = UserappStage::parse(&app_stage)
         .ok_or_else(|| AppError::bad_request(&shared_types::invalid_app_stage_error(&app_stage)))?;
     super::db_password::recover(state, stage, body)
@@ -296,6 +330,9 @@ pub(crate) async fn recover_password(
     post,
     path = "/api/v1/userapp/deploy-pg/recover",
     request_body = shared_types::UserappDeployPgRecoveryRequest,
+    params(
+        ("user_id" = Option<String>, Query, description = "可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）")
+    ),
     responses(
         (status = 200, description = "HttpResult：成功时检查 data.state/data.stage；失败时检查 ERR_VALIDATION、ERR_CONFLICT 或 ERR_BACKEND_ERROR。回执未确认、物理目标被替换或 TCP 验证失败时保持保护", body = HttpResult<shared_types::UserappDeployPgRecoveryResponse>)
     ),
@@ -306,8 +343,10 @@ pub(crate) async fn recover_password(
 )]
 pub(crate) async fn recover_deploy_pg(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<DbAccessQuery>,
     Json(body): Json<shared_types::UserappDeployPgRecoveryRequest>,
 ) -> Result<HttpResult<shared_types::UserappDeployPgRecoveryResponse>, AppError> {
+    query.validate()?;
     super::db_password::recover_deploy_pg(state, body)
         .await
         .map(HttpResult::success)
@@ -319,7 +358,8 @@ pub(crate) async fn recover_deploy_pg(
     path = "/api/v1/userapp/db/{app_stage}/create-database",
     request_body = shared_types::UserappDbCreateDatabaseRequest,
     params(
-        ("app_stage" = String, Path, description = "目标环境：`dev`=开发容器（UserappBuilder）内的 PG；`prod`=运行容器（Userapp）内的 PG")
+        ("app_stage" = String, Path, description = "目标环境：`dev`=开发容器（UserappBuilder）内的 PG；`prod`=运行容器（Userapp）内的 PG"),
+        ("user_id" = Option<String>, Query, description = "可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）")
     ),
     responses(
         (status = 200, description = "HttpResult：成功表示数据库已创建；非法输入 ERR_VALIDATION、已有数据库 ERR_CONFLICT、执行失败 ERR_DATABASE_COMMAND_FAILED，未知写入 ERR_OPERATION_OUTCOME_UNKNOWN。错误通过 code/message 返回", body = HttpResult<String>)
@@ -342,8 +382,10 @@ pub(crate) async fn recover_deploy_pg(
 pub(crate) async fn create_database(
     State(state): State<Arc<AppState>>,
     Path(app_stage): Path<String>,
+    Query(query): Query<DbAccessQuery>,
     Json(body): Json<shared_types::UserappDbCreateDatabaseRequest>,
 ) -> Result<HttpResult<String>, AppError> {
+    query.validate()?;
     let app_stage = UserappStage::parse(&app_stage)
         .ok_or_else(|| AppError::bad_request(&shared_types::invalid_app_stage_error(&app_stage)))?;
     body.validate().map_err(|e| AppError::bad_request(&e))?;
@@ -740,5 +782,46 @@ mod command_diagnostic_tests {
                 .is_err(),
             "no request may be dispatched"
         );
+    }
+}
+
+#[cfg(test)]
+mod db_access_query_tests {
+    use super::*;
+
+    #[test]
+    fn optional_user_id_is_whitelisted_when_present() {
+        assert!(DbAccessQuery::default().validate().is_ok());
+        assert!(
+            DbAccessQuery {
+                user_id: Some("u-1".into()),
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            DbAccessQuery {
+                user_id: Some("   ".into()),
+            }
+            .validate()
+            .is_ok()
+        );
+        let bad_ids = [
+            "../evil".to_owned(),
+            "u/1".to_owned(),
+            "u 1".to_owned(),
+            "a;b".to_owned(),
+            "u".repeat(65),
+        ];
+        for bad in bad_ids {
+            assert!(
+                DbAccessQuery {
+                    user_id: Some(bad.clone()),
+                }
+                .validate()
+                .is_err(),
+                "user_id should be rejected: {bad}"
+            );
+        }
     }
 }

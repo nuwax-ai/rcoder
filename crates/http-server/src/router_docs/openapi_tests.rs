@@ -1524,3 +1524,27 @@ fn overview_params_are_complete() {
         );
     }
 }
+
+#[test]
+fn userapp_db_endpoints_document_optional_query_user_id() {
+    let document = serde_json::to_value(primary_document()).unwrap();
+    for path in [
+        "/api/v1/userapp/db/schema/diff",
+        "/api/v1/userapp/db/{app_stage}/create-database",
+        "/api/v1/userapp/db/{app_stage}/reset-password",
+        "/api/v1/userapp/db/{app_stage}/reset-password/recover",
+        "/api/v1/userapp/db/{app_stage}/schema/apply",
+        "/api/v1/userapp/db/{app_stage}/schema/export",
+        "/api/v1/userapp/deploy-pg/recover",
+    ] {
+        let params = document["paths"][path]["post"]["parameters"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{path}: parameters missing"));
+        let user_id = params
+            .iter()
+            .find(|p| p["name"] == "user_id")
+            .unwrap_or_else(|| panic!("{path}: user_id query parameter missing: {params:?}"));
+        assert_eq!(user_id["in"], "query", "{path}");
+        assert_eq!(user_id["required"], false, "{path}");
+    }
+}

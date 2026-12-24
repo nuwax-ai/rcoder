@@ -17,13 +17,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use pg_schema_diff::sync::{self as pipeline, SyncError};
 use shared_types::*;
 use tracing::info;
 
 use crate::app_state::AppState;
-use crate::userapp_forward::db::{resolve_exec_target, resolve_exec_target_with_timeout};
+use crate::userapp_forward::db::{
+    DbAccessQuery, resolve_exec_target, resolve_exec_target_with_timeout,
+};
 use crate::userapp_forward::db_password::read_before;
 use crate::{AppError, HttpResult};
 
@@ -90,7 +92,8 @@ fn export_stage(
     path = "/api/v1/userapp/db/{app_stage}/schema/export",
     request_body = UserappDbSchemaExportRequest,
     params(
-        ("app_stage" = String, Path, description = "目标环境：`dev`=开发容器（UserappBuilder）内的 PG；`prod`=运行容器（Userapp）内的 PG")
+        ("app_stage" = String, Path, description = "目标环境：`dev`=开发容器（UserappBuilder）内的 PG；`prod`=运行容器（Userapp）内的 PG"),
+        ("user_id" = Option<String>, Query, description = "可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）")
     ),
     responses(
         (status = 200, description = "HttpResult：成功时 data.sql 为 `pg_dump --schema-only` 原文；导出失败 ERR_DATABASE_COMMAND_FAILED，快照无效或超大小 ERR_PG_SCHEMA_SNAPSHOT_INVALID", body = HttpResult<UserappDbSchemaExportResponse>)
@@ -108,8 +111,10 @@ prod 环境未运行时自动唤醒并等待 PG 就绪；不修改任何数据�
 pub(crate) async fn export_schema(
     State(state): State<Arc<AppState>>,
     Path(app_stage): Path<String>,
+    Query(query): Query<DbAccessQuery>,
     Json(body): Json<UserappDbSchemaExportRequest>,
 ) -> Result<HttpResult<UserappDbSchemaExportResponse>, AppError> {
+    query.validate()?;
     let stage = UserappStage::parse(&app_stage)
         .ok_or_else(|| AppError::bad_request(&invalid_app_stage_error(&app_stage)))?;
     body.validate().map_err(|e| AppError::bad_request(&e))?;
@@ -137,6 +142,9 @@ pub(crate) async fn export_schema(
     post,
     path = "/api/v1/userapp/db/schema/diff",
     request_body = UserappDbSchemaDiffRequest,
+    params(
+        ("user_id" = Option<String>, Query, description = "可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）")
+    ),
     responses(
         (status = 200, description = "HttpResult：纯计算，不修改任何数据库；changes 按执行顺序排列，transactional=false 的语句（CREATE INDEX CONCURRENTLY）单独执行。快照含 DROP/RENAME、语法错误或超大小返回 ERR_PG_SCHEMA_SNAPSHOT_INVALID", body = HttpResult<UserappDbSchemaDiffResponse>)
     ),
@@ -155,8 +163,10 @@ export 源需带 `app_id` 且两源环境一致），生成把 current 变成 ta
 )]
 pub(crate) async fn diff_schema(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<DbAccessQuery>,
     Json(body): Json<UserappDbSchemaDiffRequest>,
 ) -> Result<HttpResult<UserappDbSchemaDiffResponse>, AppError> {
+    query.validate()?;
     body.validate().map_err(|e| AppError::bad_request(&e))?;
     let max = state.config.userapp_storage.schema_max_snapshot_bytes;
     let needs_export = body.current.requires_app_id() || body.target.requires_app_id();
@@ -206,7 +216,8 @@ pub(crate) async fn diff_schema(
     path = "/api/v1/userapp/db/{app_stage}/schema/apply",
     request_body = UserappDbSchemaApplyRequest,
     params(
-        ("app_stage" = String, Path, description = "执行目标环境（典型为 `prod`）；current/target 若为 export 源须与之一致")
+        ("app_stage" = String, Path, description = "执行目标环境（典型为 `prod`）；current/target 若为 export 源须与之一致"),
+        ("user_id" = Option<String>, Query, description = "可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）")
     ),
     responses(
         (status = 200, description = "HttpResult：data.applied=true 表示计划全部执行；事务组失败时 applied=false、failure 指向失败语句且事务已回滚；concurrent 组逐条生效，concurrent_failure 记录停止位置。verification 为执行后重新导出的核对结果，converged=false 时 remaining_changes 列出未对齐项。计划与 expected_plan_hash 不一致 ERR_CONFLICT；exec 结果未知 ERR_OPERATION_OUTCOME_UNKNOWN（重新导出再 diff 对账）", body = HttpResult<UserappDbSchemaApplyResponse>)
@@ -227,8 +238,10 @@ pub(crate) async fn diff_schema(
 pub(crate) async fn apply_schema(
     State(state): State<Arc<AppState>>,
     Path(app_stage): Path<String>,
+    Query(query): Query<DbAccessQuery>,
     Json(body): Json<UserappDbSchemaApplyRequest>,
 ) -> Result<HttpResult<UserappDbSchemaApplyResponse>, AppError> {
+    query.validate()?;
     let stage = UserappStage::parse(&app_stage)
         .ok_or_else(|| AppError::bad_request(&invalid_app_stage_error(&app_stage)))?;
     body.validate().map_err(|e| AppError::bad_request(&e))?;
