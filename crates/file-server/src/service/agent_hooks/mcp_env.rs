@@ -1,4 +1,4 @@
-//! MCP 配置环境变量占位符改写: 将 `{env:VAR}` 转为 Claude Code 兼容的 `${VAR}`。
+//! MCP 配置环境变量占位符改写: 将 `{env:VAR}` 转为 `${VAR}` 模板语法。
 
 use std::collections::BTreeSet;
 
@@ -6,7 +6,7 @@ use serde_json::Value;
 
 const OPENCODE_ENV_PLACEHOLDER_PREFIX: &str = "{env:";
 
-/// 将 MCP 配置字符串值中的 `{env:VAR}` 占位符改写为 Claude Code 支持的 `${VAR}`。
+/// 将 MCP 配置字符串值中的 `{env:VAR}` 占位符改写为 `${VAR}` 模板语法。
 ///
 /// 仅改写模板语法，不展开实际环境变量值；不处理 object key；不改动
 /// `${VAR}` / `${VAR:-default}` / `$VAR` / `${env:VAR}`；非法占位符保持原样并记录 warn。
@@ -19,7 +19,7 @@ pub(super) fn rewrite_mcp_env_placeholders(value: &mut Value) {
         tracing::info!(
             converted_placeholders = converted,
             env_vars = ?env_vars,
-            "Rewrote MCP env placeholders to Claude Code template syntax"
+            "Rewrote MCP env placeholders to template syntax"
         );
     }
 }
@@ -74,7 +74,7 @@ fn rewrite_mcp_env_placeholder_str(
 
     while let Some(offset) = input[cursor..].find(OPENCODE_ENV_PLACEHOLDER_PREFIX) {
         let start = cursor + offset;
-        // 已是 Claude Code 支持的 `${env:VAR}` 写法，原样保留，不误伤内部的 `{env:`。
+        // 带 `$` 前缀的 `${env:VAR}` 保持原样，不误伤内部的 `{env:`。
         if start > 0 && bytes[start - 1] == b'$' {
             let next_cursor = start + OPENCODE_ENV_PLACEHOLDER_PREFIX.len();
             output.push_str(&input[cursor..next_cursor]);
