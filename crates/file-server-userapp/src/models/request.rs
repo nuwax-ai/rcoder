@@ -22,6 +22,32 @@ pub struct BuildUserAppBody {
     pub app_id: String,
 }
 
+/// 构建与 dev 进程管理族共用的可选 query 参数。
+///
+/// `user_id` 当前不参与容器侧定位（按 body `app_id` 定位 workspace/进程），
+/// 作为宿主目录分区与后续场景的预留入参；给出即过标识符白名单，缺省兼容存量调用方。
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(default)]
+pub struct UserappOptionalUserQuery {
+    /// 可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）
+    pub user_id: Option<String>,
+}
+
+impl UserappOptionalUserQuery {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(user_id) = self
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            shared_types::validate_identifier(user_id, "user_id")?;
+        }
+        Ok(())
+    }
+}
+
 /// detect/confirm 门面同构 body（`{app_id}/{app_stage}` 新形态）：**不含
 /// `app_id`**——由路径段提供（handler `Path` 提取）；与 import-project 镜像
 /// 接口的 [`ImportProjectBody`]（body 携 app_id 旧契约）并存。
@@ -463,4 +489,38 @@ fn pg_credential(pg: &Option<shared_types::StartPgCredential>, _: &()) -> garde:
         return Err(garde::Error::new("pg.password must not be empty"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod optional_user_query_tests {
+    use super::*;
+
+    #[test]
+    fn optional_user_id_is_whitelisted_when_present() {
+        assert!(UserappOptionalUserQuery::default().validate().is_ok());
+        assert!(
+            UserappOptionalUserQuery {
+                user_id: Some("u-1".into()),
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            UserappOptionalUserQuery {
+                user_id: Some("  ".into()),
+            }
+            .validate()
+            .is_ok()
+        );
+        for bad in ["../evil", "u/1", "u 1", "a;b"] {
+            assert!(
+                UserappOptionalUserQuery {
+                    user_id: Some(bad.into()),
+                }
+                .validate()
+                .is_err(),
+                "user_id should be rejected: {bad}"
+            );
+        }
+    }
 }

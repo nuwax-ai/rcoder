@@ -1548,3 +1548,30 @@ fn userapp_db_endpoints_document_optional_query_user_id() {
         assert_eq!(user_id["required"], false, "{path}");
     }
 }
+
+#[test]
+fn userapp_dev_build_and_prod_lifecycle_document_optional_query_user_id() {
+    let document = serde_json::to_value(primary_document()).unwrap();
+    for path in [
+        "/api/v1/userapp/build",
+        "/api/v1/userapp/dev/start",
+        "/api/v1/userapp/dev/stop",
+        "/api/v1/userapp/dev/restart",
+        "/api/v1/userapp/{app_id}/start",
+        "/api/v1/userapp/{app_id}/restart",
+    ] {
+        let params = document["paths"][path]["post"]["parameters"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{path}: parameters missing"));
+        let user_id = params
+            .iter()
+            .find(|p| p["name"] == "user_id")
+            .unwrap_or_else(|| panic!("{path}: user_id query parameter missing: {params:?}"));
+        assert_eq!(user_id["in"], "query", "{path}");
+        assert_ne!(
+            user_id.get("required"),
+            Some(&serde_json::json!(true)),
+            "{path}: user_id must be optional"
+        );
+    }
+}
