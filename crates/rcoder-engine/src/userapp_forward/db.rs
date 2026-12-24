@@ -515,9 +515,7 @@ mod execution_key_tests {
                 .await
                 .expect("fixture");
             let base = format!("http://{}", listener.local_addr().expect("address"));
-            let (stop, stopped) = tokio::sync::oneshot::channel();
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.expect("accept");
+            async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
                 let mut input = Vec::new();
                 loop {
                     let mut bytes = [0; 4096];
@@ -542,7 +540,39 @@ mod execution_key_tests {
                         }
                     }
                 }
-                let request = String::from_utf8_lossy(&input);
+                String::from_utf8_lossy(&input).into_owned()
+            }
+
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                if mode == shared_types::PgCommandMode::Write {
+                    // 写命令先查询容器能力；返回完整实例身份后再进入真正的命令超时用例。
+                    let (mut capability_socket, _) =
+                        listener.accept().await.expect("capability accept");
+                    let capability_request = read_request(&mut capability_socket).await;
+                    assert!(
+                        capability_request.starts_with("GET /api/v1/userapp/pg-command/instance"),
+                        "capability request: {capability_request}"
+                    );
+                    let capability_body = serde_json::json!({
+                        "success": true,
+                        "code": shared_types::error_codes::SUCCESS,
+                        "data": {"instance_id": "fixture-instance", "protocol_version": 2}
+                    })
+                    .to_string();
+                    let capability_response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        capability_body.len(),
+                        capability_body
+                    );
+                    capability_socket
+                        .write_all(capability_response.as_bytes())
+                        .await
+                        .expect("capability response");
+                    drop(capability_socket);
+                }
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let request = read_request(&mut socket).await;
                 assert!(request.contains("\"op\""), "typed command body: {request}");
                 assert!(request.contains(op), "typed command body: {request}");
                 socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n{\"success\":true,").await.expect("partial response");
@@ -581,7 +611,7 @@ mod execution_key_tests {
 #[cfg(test)]
 mod command_diagnostic_tests {
     use super::*;
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use axum::{Json, Router};
     use shared_types::{PgCommand, PgCommandEvidence, PgCommandMode};
 
@@ -590,23 +620,34 @@ mod command_diagnostic_tests {
             .await
             .expect("fixture listener");
         let base = format!("http://{}", listener.local_addr().expect("fixture address"));
-        let app = Router::new().route(
-            "/api/v1/userapp/pg-command",
-            post(move || async move {
-                (
-                    status,
+        let app = Router::new()
+            .route(
+                "/api/v1/userapp/pg-command/instance",
+                get(|| async {
                     Json(serde_json::json!({
-                        "success": false, "code": shared_types::ERR_DATABASE_NOT_READY,
-                        "operation_id": "original-db-operation",
-                        "blocker": { "scope":"Prod", "operation_id":"blocking-stop", "kind":"Stop", "state":"Running", "step":"stop" },
-                        "error_detail": { "reason_code":shared_types::ERR_DATABASE_NOT_READY,
-                            "stage":"database_readiness", "detail":"Database startup has not completed; password=private_response_marker",
-                            "hint":"Wait for the original operation", "retryable":true,
-                            "task_id":"original-database-task", "service_id":"postgres" }
-                    })),
-                )
-            }),
-        );
+                        "success": true,
+                        "code": shared_types::error_codes::SUCCESS,
+                        "data": {"instance_id": "fixture-instance", "protocol_version": 2}
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/userapp/pg-command",
+                post(move || async move {
+                    (
+                        status,
+                        Json(serde_json::json!({
+                            "success": false, "code": shared_types::ERR_DATABASE_NOT_READY,
+                            "operation_id": "original-db-operation",
+                            "blocker": { "scope":"Prod", "operation_id":"blocking-stop", "kind":"Stop", "state":"Running", "step":"stop" },
+                            "error_detail": { "reason_code":shared_types::ERR_DATABASE_NOT_READY,
+                                "stage":"database_readiness", "detail":"Database startup has not completed; password=private_response_marker",
+                                "hint":"Wait for the original operation", "retryable":true,
+                                "task_id":"original-database-task", "service_id":"postgres" }
+                        })),
+                    )
+                }),
+            );
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("fixture server");
         });
@@ -714,17 +755,28 @@ mod command_diagnostic_tests {
                 .await
                 .expect("fixture listener");
             let base = format!("http://{}", listener.local_addr().expect("fixture address"));
-            let app = Router::new().route(
-                "/api/v1/userapp/pg-command",
-                post(move || async move {
-                    (
-                        axum::http::StatusCode::OK,
+            let app = Router::new()
+                .route(
+                    "/api/v1/userapp/pg-command/instance",
+                    get(|| async {
                         Json(serde_json::json!({
-                            "success": false, "code": code, "message": "pg command rejected"
-                        })),
-                    )
-                }),
-            );
+                            "success": true,
+                            "code": shared_types::error_codes::SUCCESS,
+                            "data": {"instance_id": "fixture-instance", "protocol_version": 2}
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/v1/userapp/pg-command",
+                    post(move || async move {
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(serde_json::json!({
+                                "success": false, "code": code, "message": "pg command rejected"
+                            })),
+                        )
+                    }),
+                );
             let server = tokio::spawn(async move {
                 axum::serve(listener, app).await.expect("fixture server");
             });
