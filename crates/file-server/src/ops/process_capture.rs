@@ -16,12 +16,16 @@ const MAX_CAPTURE_BYTES: usize = 50 * 1024 * 1024;
 pub enum CaptureError {
     NotDispatched(String),
     OutcomeUnknown(String),
+    /// 进程已经启动，但进程树退出/清理未确认，可能仍在运行。
+    ExitUnconfirmed(String),
 }
 
 impl std::fmt::Display for CaptureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotDispatched(message) | Self::OutcomeUnknown(message) => write!(f, "{message}"),
+            Self::NotDispatched(message)
+            | Self::OutcomeUnknown(message)
+            | Self::ExitUnconfirmed(message) => write!(f, "{message}"),
         }
     }
 }
@@ -32,7 +36,9 @@ impl From<CaptureError> for AppError {
     fn from(error: CaptureError) -> Self {
         match error {
             CaptureError::NotDispatched(message) => AppError::business(message),
-            CaptureError::OutcomeUnknown(message) => AppError::system(message),
+            CaptureError::OutcomeUnknown(message) | CaptureError::ExitUnconfirmed(message) => {
+                AppError::system(message)
+            }
         }
     }
 }
@@ -76,13 +82,13 @@ pub async fn capture_command(
         && let Err(error) = receipt.running(child.id())
     {
         process_utils::command_context::retain_cleanup(Some(child), record);
-        return Err(CaptureError::OutcomeUnknown(format!(
+        return Err(CaptureError::ExitUnconfirmed(format!(
             "persist capture owner: {error}"
         )));
     }
     let (Some(stdout), Some(stderr)) = (child.take_stdout(), child.take_stderr()) else {
         process_utils::command_context::retain_cleanup(Some(child), record);
-        return Err(CaptureError::OutcomeUnknown(format!(
+        return Err(CaptureError::ExitUnconfirmed(format!(
             "{label} output pipe unavailable"
         )));
     };
@@ -102,7 +108,7 @@ pub async fn capture_command(
         process_utils::managed_tree::StopOutcome::Unconfirmed
     ) {
         process_utils::command_context::retain_cleanup(Some(child), record);
-        return Err(CaptureError::OutcomeUnknown(
+        return Err(CaptureError::ExitUnconfirmed(
             "capture process-tree cleanup unconfirmed".into(),
         ));
     }

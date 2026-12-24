@@ -87,12 +87,15 @@ pub struct ProcessResult {
 pub enum ProcessDispatchError {
     NotDispatched(String),
     OutcomeUnknown(String),
+    ExitUnconfirmed(String),
 }
 
 impl std::fmt::Display for ProcessDispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotDispatched(message) | Self::OutcomeUnknown(message) => write!(f, "{message}"),
+            Self::NotDispatched(message)
+            | Self::OutcomeUnknown(message)
+            | Self::ExitUnconfirmed(message) => write!(f, "{message}"),
         }
     }
 }
@@ -105,6 +108,7 @@ pub enum PgCommandExecutionError {
     Validation(String),
     NotDispatched(String),
     OutcomeUnknown(String),
+    ExitUnconfirmed(String),
 }
 
 impl std::fmt::Display for PgCommandExecutionError {
@@ -112,7 +116,8 @@ impl std::fmt::Display for PgCommandExecutionError {
         match self {
             Self::Validation(message)
             | Self::NotDispatched(message)
-            | Self::OutcomeUnknown(message) => write!(f, "{message}"),
+            | Self::OutcomeUnknown(message)
+            | Self::ExitUnconfirmed(message) => write!(f, "{message}"),
         }
     }
 }
@@ -124,6 +129,7 @@ impl From<ProcessDispatchError> for PgCommandExecutionError {
         match error {
             ProcessDispatchError::NotDispatched(message) => Self::NotDispatched(message),
             ProcessDispatchError::OutcomeUnknown(message) => Self::OutcomeUnknown(message),
+            ProcessDispatchError::ExitUnconfirmed(message) => Self::ExitUnconfirmed(message),
         }
     }
 }
@@ -746,6 +752,9 @@ impl PgProcessRunner for CapturingProcessRunner {
                 super::process_capture::CaptureError::OutcomeUnknown(message) => {
                     ProcessDispatchError::OutcomeUnknown(message)
                 }
+                super::process_capture::CaptureError::ExitUnconfirmed(message) => {
+                    ProcessDispatchError::ExitUnconfirmed(message)
+                }
             })?;
         Ok(ProcessResult {
             exit_code: i64::from(result.exit_code),
@@ -1240,9 +1249,9 @@ mod tests {
         );
     }
 
-    /// 进程已启动但退出未确认：必须保留 OutcomeUnknown，不能变成 127，也不能继续并发语句。
+    /// 进程已启动但退出未确认：保留 ExitUnconfirmed，不能变成 127，也不能继续并发语句。
     #[tokio::test]
-    async fn unconfirmed_process_exit_stops_apply_with_outcome_unknown() {
+    async fn unconfirmed_process_exit_stops_apply_with_exit_unconfirmed() {
         struct Unconfirmed;
         #[async_trait::async_trait]
         impl PgProcessRunner for Unconfirmed {
@@ -1251,7 +1260,7 @@ mod tests {
                 _spec: ProcessSpec,
                 _timeout: Duration,
             ) -> Result<ProcessResult, ProcessDispatchError> {
-                Err(ProcessDispatchError::OutcomeUnknown(
+                Err(ProcessDispatchError::ExitUnconfirmed(
                     "capture process-tree cleanup unconfirmed".into(),
                 ))
             }
@@ -1271,7 +1280,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error,
-            PgCommandExecutionError::OutcomeUnknown(
+            PgCommandExecutionError::ExitUnconfirmed(
                 "capture process-tree cleanup unconfirmed".into()
             )
         );

@@ -236,6 +236,7 @@ fn schema_release_note(evidence: &Value) -> String {
 enum ReceiptVerification {
     Terminated(Value),
     Running,
+    ExitUnconfirmed(Value),
     Unavailable(Value),
 }
 
@@ -243,6 +244,16 @@ fn receipt_unavailable() -> AppOperationError {
     AppOperationError::InvalidState(
         "the original database write has no verifiable terminal receipt. A deadline alone \
          cannot prove the container worker exited. Verify the database, then retry with \
+         accept_unknown_database_write=true to release the fence; the retry never replays \
+         the write."
+            .into(),
+    )
+}
+
+fn exit_unconfirmed() -> AppOperationError {
+    AppOperationError::InvalidState(
+        "the original database process exited unconfirmed and may still be running. Verify \
+         that the process has terminated, then retry with \
          accept_unknown_database_write=true to release the fence; the retry never replays \
          the write."
             .into(),
@@ -382,6 +393,14 @@ impl AppService {
                                  the fence stays until the container reports a terminal receipt"
                                     .into(),
                             ));
+                        }
+                        Ok(ReceiptVerification::ExitUnconfirmed(receipt)) => {
+                            evidence["receipt"] = receipt;
+                            if !accept_unknown_database_write {
+                                return Err(exit_unconfirmed());
+                            }
+                            // 运维已确认进程终止；仍保留原始未确认证据，不重放写入。
+                            receipt_verified = true;
                         }
                         Ok(ReceiptVerification::Unavailable(receipt)) => {
                             evidence["receipt"] = receipt;
@@ -525,6 +544,12 @@ impl AppService {
                 })));
             }
             match runner.command_receipt(&tracking.command_id).await? {
+                Some(receipt)
+                    if receipt.state
+                        == shared_types::pg_command::PgCommandReceiptState::ExitUnconfirmed =>
+                {
+                    Ok(ReceiptVerification::ExitUnconfirmed(json!(receipt)))
+                }
                 Some(receipt) if receipt.state.is_terminal() => {
                     Ok(ReceiptVerification::Terminated(json!(receipt)))
                 }
@@ -1910,4 +1935,72 @@ async fn a_missing_receipt_requires_operator_acceptance() {
         .expect("operator acceptance is the explicit fallback");
     assert_eq!(view.state, State::Failed);
     assert_slot_released(store.as_ref(), "schemamissing").await;
+}
+
+/// 进程树退出未确认：不能自动放行；运维确认进程已终止后才收束。
+#[tokio::test]
+async fn an_exit_unconfirmed_receipt_requires_operator_acceptance() {
+    use crate::test_support::{MockRuntime, PgCommandFixture, test_service};
+    use std::sync::atomic::Ordering;
+
+    crate::test_support::restart_image_env();
+    let fixture = PgCommandFixture::start().await;
+    fixture.set_receipt_state("cmd-receipt", "exit_unconfirmed");
+    fixture.push(crate::test_support::pg_ok(0, "", "")); // first presence
+    fixture.push(crate::test_support::pg_ok(0, "", "")); // second presence
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = Arc::new(MockRuntime::default());
+    let service = test_service(directory.path(), runtime.clone()).await;
+    let store = service.metadata.store.clone();
+    let (running, context) =
+        craft_running_deploy(&service, &runtime, "schemaexitunknown", "schema-exit-op").await;
+    let fenced = park_at(
+        store.as_ref(),
+        &running,
+        &context.executor_id,
+        State::RecoveryRequired,
+        SCHEMA_SYNC_RESULT_STEP,
+        tracked_schema_fence_checkpoint(),
+        Some((
+            ERR_OPERATION_OUTCOME_UNKNOWN,
+            "schema apply outcome is unknown",
+        )),
+    )
+    .await;
+    runtime.lease_held.store(false, Ordering::SeqCst);
+
+    let error = service
+        .retry_control_operation(
+            "schemaexitunknown",
+            &fenced.operation_id,
+            retry_request(&fenced, false),
+        )
+        .await
+        .expect_err("unconfirmed process exit cannot be released automatically");
+    assert!(error.to_string().contains("exited unconfirmed"), "{error}");
+    assert_eq!(
+        record(store.as_ref(), "schemaexitunknown", &fenced.operation_id)
+            .await
+            .revision,
+        fenced.revision
+    );
+    let view = service
+        .retry_control_operation(
+            "schemaexitunknown",
+            &fenced.operation_id,
+            retry_request(&fenced, true),
+        )
+        .await
+        .expect("operator confirmation releases an unconfirmed exit");
+    assert_eq!(view.state, State::Failed);
+    let settled = record(store.as_ref(), "schemaexitunknown", &fenced.operation_id).await;
+    assert_eq!(
+        settled.checkpoint["fence_released_evidence"]["receipt"]["state"],
+        "exit_unconfirmed"
+    );
+    assert_eq!(
+        settled.checkpoint["fence_released_evidence"]["replayed"],
+        false
+    );
+    assert_slot_released(store.as_ref(), "schemaexitunknown").await;
 }

@@ -47,12 +47,14 @@ pub enum PgCommandReceiptState {
     Failed,
     Cancelled,
     OutcomeUnknown,
+    /// 命令已返回，但容器进程树退出/清理未确认，可能仍在运行。
+    ExitUnconfirmed,
     NotDispatched,
 }
 
 impl PgCommandReceiptState {
     pub fn is_terminal(self) -> bool {
-        !matches!(self, Self::Running)
+        !matches!(self, Self::Running | Self::ExitUnconfirmed)
     }
 }
 

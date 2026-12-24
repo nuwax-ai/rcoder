@@ -187,6 +187,11 @@ pub(crate) async fn pg_command(
                         None,
                         Some(message.clone()),
                     ),
+                    Err(PgCommandExecutionError::ExitUnconfirmed(message)) => (
+                        PgCommandReceiptState::ExitUnconfirmed,
+                        None,
+                        Some(message.clone()),
+                    ),
                 };
                 worker_receipts.finish(&command_id, state, exit_code, stderr);
             }
@@ -218,7 +223,8 @@ pub(crate) async fn pg_command(
             .map_err(|error| match error {
                 PgCommandExecutionError::Validation(message)
                 | PgCommandExecutionError::NotDispatched(message) => AppError::validation(message),
-                PgCommandExecutionError::OutcomeUnknown(message) => AppError::system(message),
+                PgCommandExecutionError::OutcomeUnknown(message)
+                | PgCommandExecutionError::ExitUnconfirmed(message) => AppError::system(message),
             })?;
         Ok(UserappPgCommandData {
             exit_code: outcome.exit_code,
