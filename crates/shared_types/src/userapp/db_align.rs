@@ -139,6 +139,9 @@ pub struct PgCommandError {
     pub detail: String,
     pub evidence: PgCommandEvidence,
     pub diagnostic: Option<Box<PgCommandDiagnostic>>,
+    /// 入口没有这条路由（老镜像没有 pg-command）：请求被明确拒绝、没有执行。
+    /// 由传输层按 HTTP 状态判定，调用方不解析错误文本。
+    route_missing: bool,
 }
 
 impl PgCommandError {
@@ -149,7 +152,17 @@ impl PgCommandError {
             detail: detail.into(),
             evidence,
             diagnostic: None,
+            route_missing: false,
         }
+    }
+    /// 标记这条错误来自一个不认识该路由的入口。
+    pub fn with_route_missing(mut self) -> Self {
+        self.route_missing = true;
+        self
+    }
+    /// 入口没有这条路由：只有明确的 404/405，或就绪探测被当作无效输入拒绝时为真。
+    pub fn route_missing(&self) -> bool {
+        self.route_missing
     }
     pub fn with_diagnostic(mut self, diagnostic: PgCommandDiagnostic) -> Self {
         self.diagnostic = Some(Box::new(diagnostic));

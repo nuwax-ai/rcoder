@@ -39,7 +39,9 @@ pub use userapp_agent::{UserAppAgentBinding, UserAppAgentSession};
 pub use pg_command::{
     PG_COMMAND_MAX_TIMEOUT_SECS, PgCommand, create_database_sql, database_exists_sql,
 };
-pub use pg_command_http::{PgHttpChannel, pg_command_diagnostic, wait_entry_ready};
+pub use pg_command_http::{
+    PgHttpChannel, pg_command_diagnostic, unsupported_pg_channel, wait_entry_ready,
+};
 pub use userapp::activity::{
     ActivityPersistence, ActivityRow, AppAccessTracker, AppWakeControl, RemoteWakeState,
     WakeFailure, WakeOutcome, WakeSetback, running_workload_present,

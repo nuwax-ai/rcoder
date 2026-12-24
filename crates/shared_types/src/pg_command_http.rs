@@ -13,9 +13,9 @@ use crate::error_codes::SUCCESS;
 use crate::pg_command::{PG_COMMAND_MAX_TIMEOUT_SECS, PgCommand};
 use crate::{
     CommandOutcome, ERR_CONTAINER_EXEC_FAILED, ERR_OPERATION_OUTCOME_UNKNOWN,
-    ERR_RUNTIME_CONFIGURATION, ERR_RUNTIME_TIMEOUT, ERR_RUNTIME_UNAVAILABLE, ERR_VALIDATION,
-    FileServerRequestCredentials, PgCommandDiagnostic, PgCommandError, PgCommandEvidence,
-    PgCommandMode, PgCommandRunner,
+    ERR_PROTOCOL_UNSUPPORTED, ERR_RUNTIME_CONFIGURATION, ERR_RUNTIME_TIMEOUT,
+    ERR_RUNTIME_UNAVAILABLE, ERR_VALIDATION, FileServerRequestCredentials, PgCommandDiagnostic,
+    PgCommandError, PgCommandEvidence, PgCommandMode, PgCommandRunner,
 };
 
 /// 容器间 PG 命令 HTTP 通道。
@@ -74,11 +74,12 @@ impl PgHttpChannel<'_> {
                 // 4xx（408/499 除外）的响应体不是 JSON 时也属明确拒绝：请求被拒、未执行
                 //（如网关/旧镜像对未知路由返回文本 404）——写命令不得按"结果未知"处理
                 if status.is_client_error() && !matches!(status.as_u16(), 408 | 499) {
-                    return Err(PgCommandError::new(
+                    let error = PgCommandError::new(
                         ERR_CONTAINER_EXEC_FAILED,
                         format!("PostgreSQL command rejected: HTTP {status}, non-JSON response"),
                         PgCommandEvidence::DefinitivelyRejected,
-                    ));
+                    );
+                    return Err(mark_route_missing(error, status.as_u16(), true, command));
                 }
                 return Err(PgCommandError::transport(
                     mode,
@@ -120,6 +121,7 @@ impl PgHttpChannel<'_> {
                     PgCommandEvidence::OutcomeUnknown
                 },
             );
+            let error = mark_route_missing(error, status.as_u16(), definitive, command);
             return Err(match diagnostic {
                 Some(diagnostic) => error.with_diagnostic(diagnostic),
                 None => error,
@@ -139,6 +141,48 @@ impl PgHttpChannel<'_> {
             stderr: data["stderr"].as_str().unwrap_or_default().into(),
         })
     }
+}
+
+/// 入口是否明确表示"没有这条路由"：显式的 404/405，或者就绪探测——一条永远合法的
+/// 只读命令——被当作无效输入明确拒绝。其它命令的校验失败是调用方的问题，不算路由缺失。
+fn route_missing(status: u16, definitive: bool, command: &PgCommand) -> bool {
+    matches!(status, 404 | 405)
+        || (definitive
+            && (200..=299).contains(&status)
+            && matches!(command, PgCommand::WaitReady { .. }))
+}
+
+fn mark_route_missing(
+    error: PgCommandError,
+    status: u16,
+    definitive: bool,
+    command: &PgCommand,
+) -> PgCommandError {
+    if route_missing(status, definitive, command) {
+        error.with_route_missing()
+    } else {
+        error
+    }
+}
+
+/// 入口就绪探测发现运行时镜像没有 pg-command 路由（老镜像）时给出的诊断。
+/// 其它错误返回 `None`，由调用方按各自的方式映射。
+pub fn unsupported_pg_channel(
+    error: &PgCommandError,
+    stage: &'static str,
+) -> Option<crate::WakeFailure> {
+    if !error.route_missing() {
+        return None;
+    }
+    Some(crate::WakeFailure::new(
+        ERR_PROTOCOL_UNSUPPORTED,
+        stage,
+        format!(
+            "the application runtime image does not support typed PostgreSQL commands ({}); \
+             upgrade the application runtime image and retry",
+            error.detail
+        ),
+    ))
 }
 
 /// 入口等待里两轮就绪探测的间隔（容器入口通常在容器 Running 后数秒内监听）。

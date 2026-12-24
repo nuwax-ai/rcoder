@@ -366,3 +366,84 @@ async fn time_spent_inside_an_attempt_counts_against_the_budget() {
         "the attempt that crossed the deadline still runs to its end"
     );
 }
+
+// ---------------------------------------------------------------------------
+// "入口没有这条路由"的判定：老镜像不支持 pg-command 时，上层要能和"PG 未就绪"区分开。
+// ---------------------------------------------------------------------------
+
+fn wait_ready() -> PgCommand {
+    PgCommand::WaitReady { timeout_secs: 1 }
+}
+
+fn run_sql_file() -> PgCommand {
+    PgCommand::RunSqlFile {
+        app_id: "app".to_owned(),
+        path: "database/001.sql".to_owned(),
+    }
+}
+
+#[test]
+fn an_explicit_404_or_405_marks_the_route_as_missing_for_any_command() {
+    for status in [404, 405] {
+        assert!(
+            super::route_missing(status, true, &wait_ready()),
+            "{status}"
+        );
+        assert!(
+            super::route_missing(status, true, &run_sql_file()),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn other_client_errors_do_not_mean_a_missing_route() {
+    // 401/403 是凭据问题，408/499 是超时：都不是"入口不认识这条路由"
+    for status in [400, 401, 403, 408, 409, 413, 422, 499] {
+        assert!(
+            !super::route_missing(status, true, &wait_ready()),
+            "{status}"
+        );
+        assert!(
+            !super::route_missing(status, true, &run_sql_file()),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn only_the_readiness_probe_treats_a_validation_envelope_as_a_missing_route() {
+    // 就绪探测永远合法：它被当作无效输入拒绝，只能是入口不认识这条路由
+    assert!(super::route_missing(200, true, &wait_ready()));
+    // 其它命令的校验失败是调用方的问题
+    assert!(!super::route_missing(200, true, &run_sql_file()));
+    // 没有被明确拒绝的 2xx（执行器故障等）是结果未知，不是路由缺失
+    assert!(!super::route_missing(200, false, &wait_ready()));
+    assert!(!super::route_missing(500, true, &wait_ready()));
+}
+
+#[test]
+fn unsupported_pg_channel_reports_only_a_missing_route() {
+    let rejected = || {
+        PgCommandError::new(
+            ERR_CONTAINER_EXEC_FAILED,
+            "PostgreSQL command rejected: HTTP 404 Not Found",
+            PgCommandEvidence::DefinitivelyRejected,
+        )
+    };
+    let failure =
+        super::unsupported_pg_channel(&rejected().with_route_missing(), "database_readiness")
+            .expect("a missing route is reported");
+    assert_eq!(failure.code.as_ref(), crate::ERR_PROTOCOL_UNSUPPORTED);
+    assert_eq!(failure.cause_code.as_ref(), crate::ERR_PROTOCOL_UNSUPPORTED);
+    assert_eq!(failure.stage.as_ref(), "database_readiness");
+    assert!(!failure.retryable);
+    assert!(
+        failure
+            .message
+            .contains("upgrade the application runtime image"),
+        "{}",
+        failure.message
+    );
+    assert!(super::unsupported_pg_channel(&rejected(), "database_readiness").is_none());
+}

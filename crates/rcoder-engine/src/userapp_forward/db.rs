@@ -162,7 +162,13 @@ pub(super) async fn resolve_exec_target_with_timeout(
         tokio::time::Instant::now() + state.activity.wake_timeout(),
     )
     .await
-    .map_err(|error| error.into_app_error("database_readiness"))?;
+    .map_err(|error| {
+        // 老镜像的入口没有 pg-command：报"不支持"，不按"未就绪"报，也不进重试
+        shared_types::unsupported_pg_channel(&error, "database_readiness").map_or_else(
+            || error.into_app_error("database_readiness"),
+            shared_types::WakeFailure::into_app_error,
+        )
+    })?;
     if wait.exit_code != 0 {
         let message = match app_stage {
             UserappStage::Dev => "Development PostgreSQL is not ready after container preparation",
