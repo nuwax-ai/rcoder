@@ -418,6 +418,7 @@ impl AppService {
         let mut runtime_absent = false;
         let mut receipt_verified = false;
         let mut observed_runner = None;
+        let mut receipt_runner = None;
 
         if let Some(tracking) = &tracking {
             // 优先直接命中原目标入口：滚动期间当前入口可能是新 Pod，不能拿新实例
@@ -431,7 +432,12 @@ impl AppService {
                 )
                 .await
                 {
-                    Ok(runner) => self.verify_database_write_receipt(&runner, tracking).await,
+                    Ok(runner) => {
+                        let verification =
+                            self.verify_database_write_receipt(&runner, tracking).await;
+                        receipt_runner = Some(runner);
+                        verification
+                    }
                     Err(error) => Ok(ReceiptVerification::Unavailable(json!({
                         "state": "original_target_unreachable",
                         "detail": error.to_string(),
@@ -442,7 +448,10 @@ impl AppService {
                     .await
                 {
                     Ok(RuntimePresence::Present(runner)) => {
-                        self.verify_database_write_receipt(&runner, tracking).await
+                        let verification =
+                            self.verify_database_write_receipt(&runner, tracking).await;
+                        receipt_runner = Some(runner);
+                        verification
                     }
                     // 有 command-id 的记录不能用“当前没有 IP”证明原执行已结束。
                     Ok(RuntimePresence::Absent(error)) => Ok(ReceiptVerification::Unavailable(
@@ -458,6 +467,8 @@ impl AppService {
                 Ok(ReceiptVerification::Terminated(receipt)) => {
                     evidence["receipt"] = receipt;
                     receipt_verified = true;
+                    // 终态回执只证明原写入已结束；库表是否收敛仍由只读观察补充证据。
+                    observed_runner = receipt_runner.take();
                 }
                 Ok(ReceiptVerification::Running) => {
                     return Err(AppOperationError::Conflict(
@@ -1475,8 +1486,7 @@ async fn an_unobservable_schema_fence_is_released_once_the_original_budget_has_e
 
     crate::test_support::restart_image_env();
     let fixture = PgCommandFixture::start().await;
-    // 观察先等 PG 就绪，再下载一次快照：内容和原计划记录的摘要不一致
-    fixture.push(pg_ok(0, "", ""));
+    // 对账直接命中原目标：只下载一次快照，内容和原计划记录的摘要不一致
     fixture.push(pg_ok(0, "CREATE TABLE public.other (a int);", ""));
     let directory = tempfile::tempdir().expect("directory");
     let runtime = Arc::new(MockRuntime::default());
@@ -1536,7 +1546,7 @@ async fn an_unobservable_schema_fence_is_released_once_the_original_budget_has_e
         "{:?}",
         settled.error_message
     );
-    assert_eq!(fixture.ops(), ["wait_ready", "download_snapshot"]);
+    assert_eq!(fixture.ops(), ["download_snapshot"]);
     assert_slot_released(store.as_ref(), "schemaunseen").await;
 }
 
@@ -1845,7 +1855,6 @@ async fn a_running_container_receipt_keeps_the_schema_fence() {
     crate::test_support::restart_image_env();
     let fixture = PgCommandFixture::start().await;
     fixture.set_receipt_state("cmd-receipt", "running");
-    fixture.push(crate::test_support::pg_ok(0, "", "")); // presence: wait_ready
     let directory = tempfile::tempdir().expect("directory");
     let runtime = Arc::new(MockRuntime::default());
     let service = test_service(directory.path(), runtime.clone()).await;
@@ -1920,7 +1929,6 @@ async fn a_changed_container_instance_releases_the_schema_fence() {
     .await;
     runtime.lease_held.store(false, Ordering::SeqCst);
     fixture.set_instance_id("replacement-instance");
-    fixture.push(crate::test_support::pg_ok(0, "", "")); // observe: wait_ready
     fixture.push(crate::test_support::pg_ok(
         0,
         "CREATE TABLE public.t (a int, b text);",
@@ -1957,9 +1965,7 @@ async fn a_missing_receipt_requires_operator_acceptance() {
     use std::sync::atomic::Ordering;
 
     crate::test_support::restart_image_env();
-    let fixture = PgCommandFixture::start().await;
-    fixture.push(crate::test_support::pg_ok(0, "", "")); // first presence: wait_ready
-    fixture.push(crate::test_support::pg_ok(0, "", "")); // second presence: wait_ready
+    let _fixture = PgCommandFixture::start().await;
     let directory = tempfile::tempdir().expect("directory");
     let runtime = Arc::new(MockRuntime::default());
     let service = test_service(directory.path(), runtime.clone()).await;
@@ -2022,8 +2028,6 @@ async fn an_exit_unconfirmed_receipt_requires_operator_acceptance() {
     crate::test_support::restart_image_env();
     let fixture = PgCommandFixture::start().await;
     fixture.set_receipt_state("cmd-receipt", "exit_unconfirmed");
-    fixture.push(crate::test_support::pg_ok(0, "", "")); // first presence
-    fixture.push(crate::test_support::pg_ok(0, "", "")); // second presence
     let directory = tempfile::tempdir().expect("directory");
     let runtime = Arc::new(MockRuntime::default());
     let service = test_service(directory.path(), runtime.clone()).await;
@@ -2090,7 +2094,6 @@ async fn recovery_reconciler_settles_package_sql_on_terminal_receipt() {
     crate::test_support::restart_image_env();
     let fixture = PgCommandFixture::start().await;
     fixture.set_receipt_state("cmd-receipt", "succeeded");
-    fixture.push(crate::test_support::pg_ok(0, "", "")); // locate: wait_ready
     let directory = tempfile::tempdir().expect("directory");
     let runtime = Arc::new(MockRuntime::default());
     let service = test_service(directory.path(), runtime.clone()).await;
@@ -2137,7 +2140,6 @@ async fn recovery_reconciler_keeps_a_running_receipt() {
     crate::test_support::restart_image_env();
     let fixture = PgCommandFixture::start().await;
     fixture.set_receipt_state("cmd-receipt", "running");
-    fixture.push(crate::test_support::pg_ok(0, "", "")); // locate: wait_ready
     let directory = tempfile::tempdir().expect("directory");
     let runtime = Arc::new(MockRuntime::default());
     let service = test_service(directory.path(), runtime.clone()).await;

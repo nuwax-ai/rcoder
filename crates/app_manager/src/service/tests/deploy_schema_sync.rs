@@ -1354,8 +1354,7 @@ async fn retry_reconciles_a_schema_write_fence_and_frees_the_next_deploy() {
 
     // 模拟原执行者的租约已经消失（K8s Lease 到期 / Docker flock 释放）
     runtime.lease_held.store(false, Ordering::SeqCst);
-    // 对账时重新下载 + 导出：数据库已经与 dev 快照一致
-    fixture.push(READY());
+    // 对账时重新下载 + 导出：数据库已经与 dev 快照一致（locate 不再等待 PG）
     fixture.push(pg_ok(0, TARGET, ""));
     fixture.push(pg_ok(0, TARGET, ""));
     fixture.push(CURRENT_DB());
@@ -1443,7 +1442,6 @@ async fn a_new_deploy_reconciles_a_blocking_schema_fence_and_proceeds() {
     runtime.lease_held.store(false, Ordering::SeqCst);
 
     // 新部署被挡住时，对账器重新下载 + 导出：仍有 1 个差异，收束旧记录、不重放
-    fixture.push(READY());
     fixture.push(pg_ok(0, TARGET, ""));
     fixture.push(pg_ok(0, CURRENT, ""));
     fixture.push(CURRENT_DB());

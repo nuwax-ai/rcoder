@@ -148,7 +148,6 @@ impl ContainerHttpPgRunner {
             command_timeout,
             instance_id: std::sync::Arc::new(tokio::sync::OnceCell::new()),
         };
-        runner.wait_ready().await?;
         Ok(runner)
     }
 
