@@ -217,6 +217,10 @@ pub const ROUTES: &[Route] = &[
     // rcoder dev 通道专用的类型化 PG 命令（取代已下线的 execute-command）：
     // 容器入口放行，但 rcoder 主服务的透传白名单与路由表都没有它，外部经 rcoder 不可达。
     Route::new("/api/v1/userapp/pg-command", Verb::Post),
+    // 写命令前的能力查询与结果未知时的回执查询：rcoder 在任何 PG 写入之前先走这两条，
+    // 漏放行时入口回 404，rcoder 会判成“运行镜像不支持”并让部署明确失败。
+    Route::new("/api/v1/userapp/pg-command/instance", Verb::Get),
+    Route::new("/api/v1/userapp/pg-command/receipt/{command_id}", Verb::Get),
     Route::new(
         "/api/v1/userapp/proxy/app/dev/{user_id}/{app_id}",
         Verb::Get,
@@ -488,6 +492,29 @@ mod tests {
         ));
         assert!(allows(&Method::POST, "/api/build/parse-build-error"));
         assert!(allows(&Method::GET, "/api/build/start-dev"));
+    }
+
+    /// rcoder 发出的每一条 pg-command 请求都要先过这份白名单才到得了容器内的 file-server。
+    /// 2026-12-24 app 312 的部署失败：写命令前的能力查询和回执查询漏在白名单外，入口回
+    /// 404，rcoder 据此判定“运行镜像不支持绝对期限的 PostgreSQL 写入”并让部署失败。
+    #[test]
+    fn every_pg_command_route_rcoder_calls_passes_the_entry() {
+        use crate::pg_command_http::{
+            PG_COMMAND_INSTANCE_PATH, PG_COMMAND_PATH, PG_COMMAND_RECEIPT_PATH_PREFIX,
+        };
+        assert!(allows(&Method::POST, PG_COMMAND_PATH));
+        assert!(allows(&Method::GET, PG_COMMAND_INSTANCE_PATH));
+        assert!(allows(
+            &Method::GET,
+            &format!("{PG_COMMAND_RECEIPT_PATH_PREFIX}3fa85f64-5717-4562-b3fc-2c963f66afa6")
+        ));
+        // 只放行 rcoder 实际使用的方法，不顺带打开别的入口。
+        assert!(!allows(&Method::GET, PG_COMMAND_PATH));
+        assert!(!allows(&Method::POST, PG_COMMAND_INSTANCE_PATH));
+        assert!(!allows(
+            &Method::POST,
+            &format!("{PG_COMMAND_RECEIPT_PATH_PREFIX}cmd-1")
+        ));
     }
 
     #[test]

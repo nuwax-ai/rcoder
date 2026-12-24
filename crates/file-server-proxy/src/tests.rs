@@ -245,6 +245,10 @@ fn all_rust_whitelist_gates_rust_upstream_surface() {
         "/api/version",
         "/api/computer/create-workspace",
         "/api/v1/userapp/dev/start",
+        // pg-command 的能力/回执查询要能过入口到达内嵌 file-server，否则 rcoder 把 404
+        // 判成“运行镜像不支持”，所有 PG 写命令失败
+        "/api/v1/userapp/pg-command/instance",
+        "/api/v1/userapp/pg-command/receipt/3fa85f64-5717-4562-b3fc-2c963f66afa6",
         "/api/project/get-project-content",
         "/api/git/status",
         "/api/build/start-dev",

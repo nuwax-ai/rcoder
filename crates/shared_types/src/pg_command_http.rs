@@ -18,6 +18,16 @@ use crate::{
     PgCommandError, PgCommandEvidence, PgCommandMode, PgCommandRunner,
 };
 
+/// 容器侧 pg-command 的路径：命令派发、写命令前的能力查询、结果未知时的回执查询。
+///
+/// 容器入口（file-server-proxy）先按 [`crate::file_entry_policy`] 放行，再转给内嵌的
+/// file-server。这里新增路由时必须同步登记进那份白名单，否则入口回 404，本模块会把
+/// 404 判成“运行镜像不支持”，所有 PG 写命令在任何写入之前失败。
+pub(crate) const PG_COMMAND_PATH: &str = "/api/v1/userapp/pg-command";
+pub(crate) const PG_COMMAND_INSTANCE_PATH: &str = "/api/v1/userapp/pg-command/instance";
+/// 回执路由的固定前缀，后面直接拼 command-id。
+pub(crate) const PG_COMMAND_RECEIPT_PATH_PREFIX: &str = "/api/v1/userapp/pg-command/receipt/";
+
 /// 容器间 PG 命令 HTTP 通道。
 pub struct PgHttpChannel<'a> {
     pub client: &'a reqwest::Client,
@@ -83,7 +93,7 @@ impl PgHttpChannel<'_> {
         }
         let request = self
             .client
-            .post(format!("{}/api/v1/userapp/pg-command", self.base))
+            .post(format!("{}{PG_COMMAND_PATH}", self.base))
             .json(&payload)
             .timeout(self.command_timeout + Duration::from_secs(10));
         let request = self.credentials.apply(request);
@@ -186,7 +196,7 @@ impl PgHttpChannel<'_> {
     ) -> Result<crate::pg_command::PgCommandCapabilities, PgCommandError> {
         let request = self.credentials.apply(
             self.client
-                .get(format!("{}/api/v1/userapp/pg-command/instance", self.base))
+                .get(format!("{}{PG_COMMAND_INSTANCE_PATH}", self.base))
                 .timeout(Duration::from_secs(10)),
         );
         let response = request.send().await.map_err(|error| {
@@ -236,8 +246,8 @@ impl PgHttpChannel<'_> {
         let request = self.credentials.apply(
             self.client
                 .get(format!(
-                    "{}/api/v1/userapp/pg-command/receipt/{}",
-                    self.base, command_id
+                    "{}{PG_COMMAND_RECEIPT_PATH_PREFIX}{command_id}",
+                    self.base
                 ))
                 .timeout(Duration::from_secs(10)),
         );

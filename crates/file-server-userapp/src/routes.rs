@@ -70,7 +70,12 @@ pub(crate) fn pg_command_router() -> OpenApiRouter<UserAppState> {
         ))
 }
 
-/// 容器内部写协议路由：served by both routers，但不进入对外 OpenAPI/entry policy。
+/// 容器内部写协议路由：两种容器的 router 都装配，不进入对外 OpenAPI。
+///
+/// rcoder 是经容器入口（file-server-proxy）调用它们的，所以每条路由都必须登记在
+/// [`shared_types::file_entry_policy`]：入口先过白名单再到这里，漏登记时入口回 404，
+/// rcoder 会判成“运行镜像不支持”并在任何 PG 写入之前失败。外部不可达由 rcoder 主服务
+/// 的路由表与透传白名单保证，与 [`pg_command_router`] 相同。
 pub(crate) fn pg_command_internal_router() -> OpenApiRouter<UserAppState> {
     OpenApiRouter::new()
         .routes(routes!(userapp_pg::pg_command_instance))
@@ -210,6 +215,48 @@ mod tests {
         push(&mut ops, "patch", &item.patch);
         push(&mut ops, "trace", &item.trace);
         ops
+    }
+
+    /// 路径模板的参数段换成样例值：入口白名单按具体路径判定，参数段要求非空。
+    fn instantiate(template: &str) -> String {
+        template
+            .split('/')
+            .map(|segment| {
+                if segment.starts_with('{') && segment.ends_with('}') {
+                    "sample"
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// pg-command 的每条已注册路由都要能过容器入口（file-server-proxy 先按
+    /// `shared_types::file_entry_policy` 放行，再到这里）。2026-12-24 app 312 的部署失败：
+    /// 能力查询与回执查询注册在这里却没进白名单，入口回 404，rcoder 判成“运行镜像不支持
+    /// 绝对期限的 PostgreSQL 写入”，带 SQL 的部署全部失败。以后在这里新增路由而漏登记，
+    /// 本用例直接报错。
+    #[test]
+    fn pg_command_operations_pass_the_container_entry() {
+        use utoipa::OpenApi as _;
+        let mut document = ApiDoc::openapi();
+        document.merge(pg_command_router().into_openapi());
+        document.merge(pg_command_internal_router().into_openapi());
+        let mut checked = 0usize;
+        for (template, item) in &document.paths.paths {
+            let path = instantiate(template);
+            for (method, _) in operations_of(item) {
+                let method = axum::http::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+                    .unwrap_or_else(|error| panic!("{method} is not a valid HTTP method: {error}"));
+                assert!(
+                    shared_types::file_entry_policy::allows(&method, &path),
+                    "container entry rejects {method} {path}"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 3, "pg-command registers three operations");
     }
 
     /// operation summary 适配文档 UI（Scalar 左侧菜单与详情区标题显示它）：
