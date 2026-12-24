@@ -385,6 +385,39 @@ impl OwnedOperation {
             .await
     }
 
+    /// Whether this executor already recorded a terminal state for the operation.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.record.state.is_terminal()
+    }
+
+    /// The unfinished work is known never to have been dispatched, so nothing
+    /// uncertain remains (for example no database write was sent). End the
+    /// operation as a terminal Failed with evidence instead of a recovery
+    /// fence: the admission slot is released and the next deployment or
+    /// restart of the application is admitted normally. The error is preserved.
+    /// The caller releases its lease only after this CAS succeeds.
+    pub(crate) async fn fail_finalized(
+        &mut self,
+        step: &str,
+        evidence: serde_json::Value,
+        error: &AppOperationError,
+    ) -> AppResult<()> {
+        self.advance(UserAppOperationState::Failed, step, evidence, Some(error))
+            .await
+    }
+
+    /// Same as [`Self::fail_finalized`], keeping the step and evidence that are
+    /// already recorded for this operation.
+    pub(crate) async fn fail_finalized_current(
+        &mut self,
+        error: &AppOperationError,
+    ) -> AppResult<()> {
+        let step = self.record.step.clone();
+        let evidence = self.record.checkpoint.clone();
+        self.advance(UserAppOperationState::Failed, &step, evidence, Some(error))
+            .await
+    }
+
     /// Evidence for this executor's completed wake write, not business readiness.
     pub(crate) fn has_confirmed_wake_write(&self) -> bool {
         if self.record.kind != shared_types::UserAppOperationKind::Start

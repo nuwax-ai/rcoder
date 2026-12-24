@@ -120,13 +120,22 @@ fn replay_requires_reconciliation(step: &str, checkpoint: &serde_json::Value) ->
         || is_unknown_database_write(step, checkpoint)
 }
 
-/// 包内 SQL 的错误里必须让部署失败的两类：写已发出但结果未知（可能仍在生效），
-/// 以及运行时根本不支持（一条都没跑）。其余维持"失败只进报告"的契约。
-fn package_sql_failure_blocks_deploy(error: &AppOperationError) -> bool {
-    matches!(
-        error.code(),
-        shared_types::ERR_OPERATION_OUTCOME_UNKNOWN | shared_types::ERR_PROTOCOL_UNSUPPORTED
-    )
+/// 包内 SQL 让部署失败的两类，以及各自的收尾方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageSqlFailure {
+    /// 运行时根本不支持：一条 SQL 都没有发出，没有任何不确定性。
+    /// 不能留围栏，否则这个应用之后的部署和重启都会被一条无需保护的记录挡住。
+    NotDispatched,
+    /// 写已发出但结果未知（可能仍在生效）：留下围栏等对账。
+    OutcomeUnknown,
+}
+
+fn package_sql_failure(error: &AppOperationError) -> Option<PackageSqlFailure> {
+    match error.code() {
+        shared_types::ERR_PROTOCOL_UNSUPPORTED => Some(PackageSqlFailure::NotDispatched),
+        shared_types::ERR_OPERATION_OUTCOME_UNKNOWN => Some(PackageSqlFailure::OutcomeUnknown),
+        _ => None,
+    }
 }
 
 /// 回放已成功操作的持久化完整响应（deployment_completed checkpoint）。
@@ -525,16 +534,19 @@ impl AppService {
             }
             Err(error) => {
                 let error = operation.correlate_error(error);
-                if guard.has_unfinished_mutation() {
-                    operation
-                        .fail(&error)
-                        .await
-                        .map_err(|error| error.with_operation_id(operation_id.clone()))?;
-                } else {
-                    operation
-                        .reject_without_mutation(&error)
-                        .await
-                        .map_err(|error| error.with_operation_id(operation_id.clone()))?;
+                // 执行者已经用证据记下终态（例如没有任何数据库写被发出）：不再改成需要恢复。
+                if !operation.is_finished() {
+                    if guard.has_unfinished_mutation() {
+                        operation
+                            .fail(&error)
+                            .await
+                            .map_err(|error| error.with_operation_id(operation_id.clone()))?;
+                    } else {
+                        operation
+                            .reject_without_mutation(&error)
+                            .await
+                            .map_err(|error| error.with_operation_id(operation_id.clone()))?;
+                    }
                 }
                 Err(error.with_operation_id(operation_id))
             }
@@ -1019,26 +1031,49 @@ impl AppService {
             };
             match self.execute_database_sql(app_id, sql_policy).await {
                 Ok(report) => Some(report),
-                Err(error) if package_sql_failure_blocks_deploy(&error) => {
-                    // 写已发出但结果未知，或者运行时根本不支持：不能记成"部署成功、SQL 进报告"。
-                    // 原因留成最近一次证据，重放守卫据此拒绝自动重放。
-                    operation
-                        .checkpoint(
-                            PACKAGE_SQL_BLOCKED_STEP,
-                            serde_json::json!({
-                                "database_sql_blocked": {
-                                    "code": error.code(),
-                                    "message": error.to_string(),
-                                }
-                            }),
-                        )
-                        .await?;
-                    return Err(error);
-                }
-                Err(error) => {
-                    tracing::warn!(app_id, %error, "Deployment SQL execution failed");
-                    None
-                }
+                Err(error) => match package_sql_failure(&error) {
+                    Some(PackageSqlFailure::NotDispatched) => {
+                        // 没有任何数据库写被发出：没有需要保护的不确定性。保留证据、
+                        // 以终态失败收尾，不留围栏，下一次部署或重启照常受理。
+                        operation
+                            .fail_finalized(
+                                PACKAGE_SQL_BLOCKED_STEP,
+                                serde_json::json!({
+                                    "database_sql_blocked": {
+                                        "code": error.code(),
+                                        "message": error.to_string(),
+                                        "database_write_dispatched": false,
+                                    }
+                                }),
+                                &error,
+                            )
+                            .await?;
+                        guard.mark_completed();
+                        return Err(error);
+                    }
+                    Some(PackageSqlFailure::OutcomeUnknown) => {
+                        // 写已发出但结果未知：不能记成"部署成功、SQL 进报告"。
+                        // 原因留成最近一次证据，重放守卫据此拒绝自动重放，
+                        // 恢复对账器或运维的显式确认负责解除。
+                        operation
+                            .checkpoint(
+                                PACKAGE_SQL_BLOCKED_STEP,
+                                serde_json::json!({
+                                    "database_sql_blocked": {
+                                        "code": error.code(),
+                                        "message": error.to_string(),
+                                        "database_write_dispatched": true,
+                                    }
+                                }),
+                            )
+                            .await?;
+                        return Err(error);
+                    }
+                    None => {
+                        tracing::warn!(app_id, %error, "Deployment SQL execution failed");
+                        None
+                    }
+                },
             }
         } else {
             None
@@ -1273,21 +1308,152 @@ mod write_fence_tests {
     }
 
     #[test]
-    fn only_unknown_outcomes_and_unsupported_runtimes_block_the_deploy() {
+    fn package_sql_failures_are_finalized_or_fenced_by_whether_a_write_was_dispatched() {
         let diagnostic = |code: &'static str| {
             AppOperationError::Diagnostic(shared_types::WakeFailure::new(code, "database_sql", "x"))
         };
-        assert!(package_sql_failure_blocks_deploy(&diagnostic(
-            shared_types::ERR_OPERATION_OUTCOME_UNKNOWN
-        )));
-        assert!(package_sql_failure_blocks_deploy(&diagnostic(
-            shared_types::ERR_PROTOCOL_UNSUPPORTED
-        )));
-        assert!(!package_sql_failure_blocks_deploy(&diagnostic(
-            shared_types::ERR_DATABASE_COMMAND_FAILED
-        )));
-        assert!(!package_sql_failure_blocks_deploy(
-            &AppOperationError::Backend("database scan failed".into())
+        // 运行时不支持：一条 SQL 都没发出，不能留围栏
+        assert_eq!(
+            package_sql_failure(&diagnostic(shared_types::ERR_PROTOCOL_UNSUPPORTED)),
+            Some(PackageSqlFailure::NotDispatched)
+        );
+        // 写已发出但结果未知：留围栏等对账
+        assert_eq!(
+            package_sql_failure(&diagnostic(shared_types::ERR_OPERATION_OUTCOME_UNKNOWN)),
+            Some(PackageSqlFailure::OutcomeUnknown)
+        );
+        assert_eq!(
+            package_sql_failure(&diagnostic(shared_types::ERR_DATABASE_COMMAND_FAILED)),
+            None
+        );
+        assert_eq!(
+            package_sql_failure(&AppOperationError::Backend("database scan failed".into())),
+            None
+        );
+    }
+
+    /// 没有任何数据库写被发出时，部署以终态失败收尾：保留证据、释放操作位，
+    /// 同一个应用的下一次部署照常受理，不会被一条无需保护的记录挡住。
+    #[tokio::test]
+    async fn an_undispatched_package_sql_failure_leaves_no_fence() {
+        use crate::test_support::{MockRuntime, test_service};
+        use shared_types::{
+            UserAppAdmission, UserAppAdmissionOutcome, UserAppControlCommand, UserAppOperationKind,
+            UserAppOperationState,
+        };
+        use std::sync::Arc;
+
+        crate::test_support::restart_image_env();
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = Arc::new(MockRuntime::default());
+        let service = test_service(directory.path(), runtime.clone()).await;
+        let store = service.metadata.store.clone();
+        let input = UserAppExecutionInput::new(
+            serde_json::to_string(&serde_json::json!({
+                "version": 1,
+                "request": StartAppRequest::default(),
+                "params": null,
+                "previous": null,
+                "restart": false,
+                "restart_image": null
+            }))
+            .expect("encode deployment input"),
+        );
+        let admission = UserAppAdmission {
+            runtime_policy_on_success: None,
+            app_id: "nodispatch".into(),
+            lifecycle_id: None,
+            operation_id: "no-dispatch-operation".into(),
+            request_id: Some("no-dispatch-request".into()),
+            request_fingerprint: "a".repeat(64),
+            kind: UserAppOperationKind::StartDeployment,
+            command: Some(UserAppControlCommand::Deploy {
+                restart: false,
+                input_digest: input.digest(),
+                serving_recovery: false,
+            }),
+            metadata: None,
+        };
+        let mut operation =
+            OwnedOperation::admit_with_input(store.clone(), admission, Some(&input))
+                .await
+                .expect("admit");
+        let error = AppOperationError::Diagnostic(shared_types::WakeFailure::new(
+            shared_types::ERR_PROTOCOL_UNSUPPORTED,
+            "database_sql",
+            "package database SQL could not run: the application runtime image has no \
+             pg-command route. Not run: database/001_init.sql",
+        ));
+        operation
+            .fail_finalized(
+                PACKAGE_SQL_BLOCKED_STEP,
+                json!({
+                    "database_sql_blocked": {
+                        "code": error.code(),
+                        "message": error.to_string(),
+                        "database_write_dispatched": false,
+                    }
+                }),
+                &error,
+            )
+            .await
+            .expect("finalize without a fence");
+        assert!(operation.is_finished());
+
+        let settled = store
+            .get_operation("nodispatch", "no-dispatch-operation")
+            .await
+            .expect("query")
+            .expect("record");
+        assert_eq!(settled.state, UserAppOperationState::Failed);
+        assert_eq!(
+            settled.error_code.as_deref(),
+            Some(shared_types::ERR_PROTOCOL_UNSUPPORTED)
+        );
+        assert_eq!(
+            settled.checkpoint["database_sql_blocked"]["database_write_dispatched"],
+            false
+        );
+        let identity = store
+            .get_application("nodispatch")
+            .await
+            .expect("identity query")
+            .expect("identity");
+        assert!(identity.active_operations.prod.is_none());
+
+        // 操作位已释放：同一应用的新部署被正常受理
+        let next_input = UserAppExecutionInput::new(
+            serde_json::to_string(&serde_json::json!({
+                "version": 1,
+                "request": StartAppRequest::default(),
+                "params": null,
+                "previous": null,
+                "restart": false,
+                "restart_image": null
+            }))
+            .expect("encode deployment input"),
+        );
+        let next = UserAppAdmission {
+            runtime_policy_on_success: None,
+            app_id: "nodispatch".into(),
+            lifecycle_id: Some(identity.lifecycle_id),
+            operation_id: "next-deployment-operation".into(),
+            request_id: Some("next-deployment-request".into()),
+            request_fingerprint: "b".repeat(64),
+            kind: UserAppOperationKind::StartDeployment,
+            command: Some(UserAppControlCommand::Deploy {
+                restart: false,
+                input_digest: next_input.digest(),
+                serving_recovery: false,
+            }),
+            metadata: None,
+        };
+        assert!(matches!(
+            store
+                .admit_with_input(&next, Some(&next_input))
+                .await
+                .expect("the next deployment is admitted"),
+            UserAppAdmissionOutcome::Accepted(_)
         ));
     }
 }

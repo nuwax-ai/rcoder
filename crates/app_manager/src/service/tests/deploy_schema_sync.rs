@@ -197,6 +197,54 @@ async fn deploy_schema_sync_download_failure_is_reported_not_fatal_by_default() 
         },
         other => panic!("expected correlated operation error, got {other:?}"),
     }
+    // 确定性失败不留围栏：终态失败、释放操作位，同一应用的下一次部署照常受理
+    let operation_id = error
+        .operation_id()
+        .expect("admitted operation identity")
+        .to_owned();
+    let settled = strict_service
+        .metadata
+        .store
+        .get_operation("schemastrict", &operation_id)
+        .await
+        .expect("operation query")
+        .expect("operation record");
+    assert_eq!(
+        settled.state,
+        shared_types::UserAppOperationState::Failed,
+        "a definitive schema sync failure must not leave a recovery fence"
+    );
+    let identity = strict_service
+        .metadata
+        .store
+        .get_application("schemastrict")
+        .await
+        .expect("identity query")
+        .expect("identity");
+    assert!(identity.active_operations.prod.is_none());
+    for response in [
+        READY(),
+        pg_ok(0, "CREATE TABLE public.t (a int, b text);", ""),
+        READY(),
+        pg_ok(0, "CREATE TABLE public.t (a int, b text);", ""),
+        CURRENT_DB(),
+    ] {
+        fixture.push(response);
+    }
+    let next = strict_service
+        .start_app_enhanced(
+            "schemastrict",
+            sync_request(
+                "https://files.example/x.sql",
+                Some(SchemaSyncOptions {
+                    strict: true,
+                    ..Default::default()
+                }),
+            ),
+        )
+        .await
+        .expect("a terminal failure must not block the next deployment");
+    assert_eq!(next.schema_sync.expect("report").converged, Some(true));
 }
 
 /// 老镜像的 prod 容器没有 pg-command：入口返回 404（或被归一成无 data 的校验信封），

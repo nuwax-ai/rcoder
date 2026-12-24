@@ -170,7 +170,13 @@ impl AppService {
             return Err(strict_failure(&report));
         }
         if options.strict && report.failed() {
-            return Err(strict_failure(&report));
+            // 走到这里的一定是确定性失败（下载、导出、计划阶段，或 psql 明确报错）：
+            // 没有未知的写需要保护。保留报告作为证据，以终态失败收尾，不留围栏，
+            // 这个应用之后的部署和重启照常受理。
+            let error = strict_failure(&report);
+            operation.fail_finalized_current(&error).await?;
+            guard.mark_completed();
+            return Err(error);
         }
         Ok(Some(report))
     }

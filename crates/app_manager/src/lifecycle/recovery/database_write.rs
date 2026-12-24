@@ -148,7 +148,7 @@ impl AppService {
                 )
             } else {
                 let evidence = tokio::time::timeout(
-                    Duration::from_secs(300),
+                    Duration::from_secs(60),
                     self.observe_schema_sync_fence(snapshot),
                 )
                 .await
@@ -156,7 +156,7 @@ impl AppService {
                     AppOperationError::Diagnostic(shared_types::WakeFailure::new(
                         shared_types::ERR_RUNTIME_TIMEOUT,
                         "schema_sync_reconcile",
-                        "read-only schema observation exceeded 300 seconds; the fence is unchanged",
+                        "read-only schema observation exceeded 60 seconds; the fence is unchanged",
                     ))
                 })??;
                 let remaining = evidence
