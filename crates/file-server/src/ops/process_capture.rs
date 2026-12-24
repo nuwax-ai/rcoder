@@ -10,6 +10,33 @@ use crate::error::{AppError, AppResult};
 
 const MAX_CAPTURE_BYTES: usize = 50 * 1024 * 1024;
 
+/// 进程捕获错误。`NotDispatched` 证明进程从未启动；`OutcomeUnknown` 表示进程已经
+/// 启动，但退出/清理结果无法确认，调用方不得把它当成普通失败继续后续写入。
+#[derive(Debug)]
+pub enum CaptureError {
+    NotDispatched(String),
+    OutcomeUnknown(String),
+}
+
+impl std::fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotDispatched(message) | Self::OutcomeUnknown(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
+impl From<CaptureError> for AppError {
+    fn from(error: CaptureError) -> Self {
+        match error {
+            CaptureError::NotDispatched(message) => AppError::business(message),
+            CaptureError::OutcomeUnknown(message) => AppError::system(message),
+        }
+    }
+}
+
 pub struct CaptureResult {
     pub stdout: String,
     pub stderr: String,
@@ -19,47 +46,55 @@ pub struct CaptureResult {
 pub async fn capture_command(
     mut command: Command,
     label: &str,
-    timeout_secs: u64,
-) -> AppResult<CaptureResult> {
+    timeout: Duration,
+) -> Result<CaptureResult, CaptureError> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let cancellation = process_utils::command_context::CommandContext::current()
         .map(|c| c.cancellation)
         .unwrap_or_default();
     if cancellation.is_cancelled() {
-        return Err(AppError::business("command cancelled before spawn"));
+        return Err(CaptureError::NotDispatched(
+            "command cancelled before spawn".into(),
+        ));
     }
     let record = process_utils::command_context::CommandRecord::prepare()
-        .map_err(|e| AppError::system(format!("persist capture intent: {e}")))?;
+        .map_err(|e| CaptureError::NotDispatched(format!("persist capture intent: {e}")))?;
     let mut child = match process_utils::guardian::spawn_owned(command, record.as_ref()).await {
         Ok(child) => child,
         Err(error) => {
             if let Some(record) = record {
-                record
-                    .quiescent()
-                    .map_err(|e| AppError::system(format!("persist spawn failure: {e}")))?;
+                record.quiescent().map_err(|e| {
+                    CaptureError::NotDispatched(format!("persist spawn failure: {e}"))
+                })?;
             }
-            return Err(AppError::system(format!("spawn {label} failed: {error}")));
+            return Err(CaptureError::NotDispatched(format!(
+                "spawn {label} failed: {error}"
+            )));
         }
     };
     if let Some(receipt) = &record
         && let Err(error) = receipt.running(child.id())
     {
         process_utils::command_context::retain_cleanup(Some(child), record);
-        return Err(AppError::system(format!("persist capture owner: {error}")));
+        return Err(CaptureError::OutcomeUnknown(format!(
+            "persist capture owner: {error}"
+        )));
     }
     let (Some(stdout), Some(stderr)) = (child.take_stdout(), child.take_stderr()) else {
         process_utils::command_context::retain_cleanup(Some(child), record);
-        return Err(AppError::system(format!("{label} output pipe unavailable")));
+        return Err(CaptureError::OutcomeUnknown(format!(
+            "{label} output pipe unavailable"
+        )));
     };
     let stdout_task = tokio::spawn(read_bounded(stdout));
     let stderr_task = tokio::spawn(read_bounded(stderr));
 
     let outcome = tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_root()) => match result {
-            Ok(result) => result.map(Some).map_err(|e| AppError::system(format!("{label} wait failed: {e}"))),
+        result = tokio::time::timeout(timeout, child.wait_root()) => match result {
+            Ok(result) => result.map(Some).map_err(|e| CaptureError::OutcomeUnknown(format!("{label} wait failed: {e}"))),
             Err(_) => Ok(None),
         },
-        () = cancellation.cancelled() => Err(AppError::business("owned capture command cancelled")),
+        () = cancellation.cancelled() => Err(CaptureError::OutcomeUnknown("owned capture command cancelled after spawn".into())),
     };
     let cleanup = child.stop(Duration::from_secs(1)).await;
     if matches!(
@@ -67,20 +102,26 @@ pub async fn capture_command(
         process_utils::managed_tree::StopOutcome::Unconfirmed
     ) {
         process_utils::command_context::retain_cleanup(Some(child), record);
-        return Err(AppError::system("capture process-tree cleanup unconfirmed"));
+        return Err(CaptureError::OutcomeUnknown(
+            "capture process-tree cleanup unconfirmed".into(),
+        ));
     }
     if let Some(record) = record
         && let Err(error) = record.quiescent()
     {
         process_utils::command_context::retain_cleanup(None, Some(record));
-        return Err(AppError::system(format!(
+        return Err(CaptureError::OutcomeUnknown(format!(
             "persist capture cleanup: {error}"
         )));
     }
     let status = outcome?;
 
-    let stdout = join_reader(stdout_task, label, "stdout").await?;
-    let mut stderr = join_reader(stderr_task, label, "stderr").await?;
+    let stdout = join_reader(stdout_task, label, "stdout")
+        .await
+        .map_err(|error| CaptureError::OutcomeUnknown(error.to_string()))?;
+    let mut stderr = join_reader(stderr_task, label, "stderr")
+        .await
+        .map_err(|error| CaptureError::OutcomeUnknown(error.to_string()))?;
     let exit_code = status
         .as_ref()
         .and_then(std::process::ExitStatus::code)
@@ -89,7 +130,7 @@ pub async fn capture_command(
         if !stderr.is_empty() && !stderr.ends_with(b"\n") {
             stderr.push(b'\n');
         }
-        stderr.extend_from_slice(format!("timed out after {timeout_secs}s").as_bytes());
+        stderr.extend_from_slice(format!("timed out after {}s", timeout.as_secs_f64()).as_bytes());
     }
     Ok(CaptureResult {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -116,7 +157,7 @@ pub async fn run_capture(
         .env_remove("CI")
         .env_remove("NPM_CONFIG_PRODUCTION")
         .env("NODE_ENV", "development");
-    let result = capture_command(command, program, timeout_secs).await?;
+    let result = capture_command(command, program, Duration::from_secs(timeout_secs)).await?;
     Ok((result.stdout, result.stderr, result.exit_code))
 }
 

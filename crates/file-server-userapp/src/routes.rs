@@ -70,6 +70,16 @@ pub(crate) fn pg_command_router() -> OpenApiRouter<UserAppState> {
         ))
 }
 
+/// 容器内部写协议路由：served by both routers，但不进入对外 OpenAPI/entry policy。
+pub(crate) fn pg_command_internal_router() -> OpenApiRouter<UserAppState> {
+    OpenApiRouter::new()
+        .routes(routes!(userapp_pg::pg_command_instance))
+        .routes(routes!(userapp_pg::pg_command_receipt))
+        .layer(axum::middleware::from_fn(
+            shared_types::userapp_http::envelope_errors,
+        ))
+}
+
 /// userApp 域顶层：nest `/api/v1/userapp` 前缀（路径注解为相对路径，文档收集时
 /// 自动带前缀——与 file-server 侧原组织一致）。
 pub(crate) fn userapp_top_router() -> OpenApiRouter<UserAppState> {

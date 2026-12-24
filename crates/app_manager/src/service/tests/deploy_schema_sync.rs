@@ -1617,3 +1617,53 @@ async fn package_sql_during_deploy_marks_the_stage_completed() {
     assert_eq!(stored.checkpoint["database_sql_completed"]["executed"], 1);
     assert_eq!(fixture.ops(), ["wait_ready", "run_sql_file"]);
 }
+
+/// 容器进程树退出未确认：HTTP 200 + ERR_INTERNAL_SERVER_ERROR 必须一路保持
+/// OutcomeUnknown，Schema Apply 不能进入确定性失败分支。
+#[tokio::test]
+async fn schema_apply_unconfirmed_process_exit_keeps_the_write_fence() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (mut service, _runtime) = created_app_service(directory.path(), "schemaunconfirmed").await;
+    fast_write_settle(&mut service);
+    let fixture = PgCommandFixture::start().await;
+    push_prepare_responses(&fixture);
+    fixture.push(pg_envelope_error(
+        "ERR_INTERNAL_SERVER_ERROR",
+        "capture process-tree cleanup unconfirmed",
+    ));
+    // 期限过去后的只读观察：仍有差异，不重放
+    fixture.push(READY());
+    fixture.push(pg_ok(0, CURRENT, ""));
+    fixture.push(CURRENT_DB());
+
+    let error = service
+        .start_app_enhanced(
+            "schemaunconfirmed",
+            sync_request("https://files.example/dev.sql", None),
+        )
+        .await
+        .expect_err("unconfirmed process exit must not be a normal schema failure");
+    assert_eq!(error.code(), shared_types::ERR_OPERATION_OUTCOME_UNKNOWN);
+    let operation = operation_of(&service, "schemaunconfirmed", &error).await;
+    assert_eq!(
+        operation.state,
+        shared_types::UserAppOperationState::RecoveryRequired
+    );
+    assert_eq!(operation.step, "schema_sync_result");
+    assert!(
+        operation.checkpoint["apply"]["command_id"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert_eq!(
+        fixture
+            .ops()
+            .iter()
+            .filter(|op| op.as_str() == "apply_schema")
+            .count(),
+        1,
+        "the apply must not be replayed: {:?}",
+        fixture.ops()
+    );
+}

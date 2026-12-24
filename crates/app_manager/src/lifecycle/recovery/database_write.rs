@@ -113,8 +113,29 @@ pub(crate) fn database_write_deadline_ms(step: &str, checkpoint: &Value) -> Opti
         _ => return None,
     };
     let intent_at_ms = field(write, "intent_at_ms")?;
+    if let Some(deadline) = write?.get("deadline_unix_ms").and_then(Value::as_i64) {
+        return Some(deadline);
+    }
     let budget_ms = field(write, budget_key)?.checked_mul(1000)?;
     intent_at_ms.checked_add(budget_ms)
+}
+
+/// 从派发前/结果未知检查点读取写命令身份。旧记录没有这些字段时返回 None。
+pub(crate) fn database_write_tracking(
+    step: &str,
+    checkpoint: &Value,
+) -> Option<shared_types::pg_command::PgCommandTracking> {
+    let write = match step {
+        SCHEMA_SYNC_APPLYING_STEP | SCHEMA_SYNC_RESULT_STEP => checkpoint.get("apply"),
+        DATABASE_SQL_APPLYING_STEP => checkpoint.get("database_sql_applying"),
+        PACKAGE_SQL_BLOCKED_STEP => checkpoint.get("database_sql_blocked"),
+        _ => return None,
+    }?;
+    Some(shared_types::pg_command::PgCommandTracking {
+        command_id: write.get("command_id")?.as_str()?.to_owned(),
+        deadline_unix_ms: write.get("deadline_unix_ms")?.as_i64()?,
+        instance_id: write.get("instance_id")?.as_str()?.to_owned(),
+    })
 }
 
 /// 原始写入的期限（含宽限）是否已经过去；没有期限证据时是 `None`。
@@ -212,6 +233,22 @@ fn schema_release_note(evidence: &Value) -> String {
     }
 }
 
+enum ReceiptVerification {
+    Terminated(Value),
+    Running,
+    Unavailable(Value),
+}
+
+fn receipt_unavailable() -> AppOperationError {
+    AppOperationError::InvalidState(
+        "the original database write has no verifiable terminal receipt. A deadline alone \
+         cannot prove the container worker exited. Verify the database, then retry with \
+         accept_unknown_database_write=true to release the fence; the retry never replays \
+         the write."
+            .into(),
+    )
+}
+
 impl AppService {
     /// 对账并解除围栏。返回 `Ok(false)` = 现在还不能收束（记录已变化、原执行者的租约
     /// 仍在等），调用方保留原来的阻塞错误；`Ok(true)` = 已收束为失败并释放操作位。
@@ -307,6 +344,8 @@ impl AppService {
             return Err(deadline_not_reached(step, checkpoint));
         }
 
+        let tracking = database_write_tracking(step, checkpoint);
+        let is_schema = matches!(step, SCHEMA_SYNC_APPLYING_STEP | SCHEMA_SYNC_RESULT_STEP);
         let mut evidence = json!({
             "stage": format!("{stage:?}"),
             "write_deadline_ms": deadline,
@@ -314,24 +353,89 @@ impl AppService {
             "lease_binding": binding.is_some(),
             "replayed": false,
         });
-        let release_note = if matches!(step, SCHEMA_SYNC_APPLYING_STEP | SCHEMA_SYNC_RESULT_STEP) {
-            // 库表对齐：原命令只可能在应用容器里执行。容器已经不在，它就不可能还在跑，
-            // 也就不需要期限证据；容器还在，则期限已过才走到这里。两种情况都放行，
-            // 只读观察只是尽力补充证据。
-            let observation = self.observe_schema_fence_bounded(snapshot).await;
-            let runtime_absent = observation
-                .pointer("/runtime/state")
-                .and_then(Value::as_str)
-                == Some("absent");
-            if let (Some(object), Some(fields)) =
-                (evidence.as_object_mut(), observation.as_object())
-            {
-                for (key, value) in fields {
-                    object.insert(key.clone(), value.clone());
+        if let Some(tracking) = &tracking {
+            evidence["command_id"] = json!(tracking.command_id);
+            evidence["instance_id"] = json!(tracking.instance_id);
+        }
+        let mut runtime_absent = false;
+        let mut receipt_verified = false;
+        let mut observed_runner = None;
+        match ContainerHttpPgRunner::presence(self, &snapshot.app_id, Duration::from_secs(60)).await
+        {
+            Ok(RuntimePresence::Absent(error)) => {
+                runtime_absent = true;
+                evidence["runtime"] = json!({
+                    "state": "absent",
+                    "detail": error.to_string(),
+                });
+            }
+            Ok(RuntimePresence::Present(runner)) => {
+                if let Some(tracking) = &tracking {
+                    match self.verify_database_write_receipt(&runner, tracking).await {
+                        Ok(ReceiptVerification::Terminated(receipt)) => {
+                            evidence["receipt"] = receipt;
+                            receipt_verified = true;
+                        }
+                        Ok(ReceiptVerification::Running) => {
+                            return Err(AppOperationError::Conflict(
+                                "the original database write is still running in its container; \
+                                 the fence stays until the container reports a terminal receipt"
+                                    .into(),
+                            ));
+                        }
+                        Ok(ReceiptVerification::Unavailable(receipt)) => {
+                            evidence["receipt"] = receipt;
+                            if !accept_unknown_database_write {
+                                return Err(receipt_unavailable());
+                            }
+                        }
+                        Err(error) => {
+                            evidence["receipt"] = json!({
+                                "state": "unavailable",
+                                "detail": error.to_string(),
+                            });
+                            if !accept_unknown_database_write {
+                                return Err(receipt_unavailable());
+                            }
+                        }
+                    }
+                }
+                observed_runner = Some(runner);
+            }
+            Err(error) => {
+                evidence["runtime"] = json!({
+                    "state": "unresolved",
+                    "detail": error.to_string(),
+                });
+                if tracking.is_some() && !accept_unknown_database_write {
+                    return Err(AppOperationError::InvalidState(
+                        "the original database write cannot be verified because the runtime is \
+                         unavailable. Verify the database, then retry with \
+                         accept_unknown_database_write=true to release the fence; the retry \
+                         never replays the write."
+                            .into(),
+                    ));
                 }
             }
-            if deadline.is_none() && !runtime_absent && !accept_unknown_database_write {
+        }
+
+        let release_note = if is_schema {
+            if deadline.is_none()
+                && !runtime_absent
+                && !receipt_verified
+                && !accept_unknown_database_write
+            {
                 return Err(no_deadline_evidence());
+            }
+            if !accept_unknown_database_write && let Some(runner) = observed_runner.as_ref() {
+                let observation = self.observe_schema_fence_bounded(runner, snapshot).await;
+                if let (Some(object), Some(fields)) =
+                    (evidence.as_object_mut(), observation.as_object())
+                {
+                    for (key, value) in fields {
+                        object.insert(key.clone(), value.clone());
+                    }
+                }
             }
             if accept_unknown_database_write {
                 evidence["kind"] = json!("schema_sync_operator_acknowledged");
@@ -404,28 +508,56 @@ impl AppService {
         Ok(true)
     }
 
-    /// 一次完整的只读对账（解析运行环境 + 导出核对）共用 60 秒上限。解析通道本身也会
-    /// 做 PG 就绪等待，不能把它放在上限之外。超时或观察失败只影响证据，不影响
-    /// "原命令期限已过"这个放行依据。
-    async fn observe_schema_fence_bounded(&self, snapshot: &UserAppOperationRecord) -> Value {
-        let observed = tokio::time::timeout(Duration::from_secs(60), async {
-            match ContainerHttpPgRunner::presence(self, &snapshot.app_id, Duration::from_secs(60))
-                .await
-            {
-                Ok(RuntimePresence::Absent(error)) => Ok(json!({
-                    "runtime": {
-                        "state": "absent",
-                        "detail": error.to_string(),
-                    }
-                })),
-                Ok(RuntimePresence::Present(runner)) => {
-                    self.observe_schema_sync_fence(&runner, snapshot).await
+    /// 原写命令的容器回执核验。Running 是阻塞证据；终态、实例已更换是收敛证据；
+    /// 查不到/协议不支持只是“无法证明”，不能自动放行。
+    async fn verify_database_write_receipt(
+        &self,
+        runner: &ContainerHttpPgRunner,
+        tracking: &shared_types::pg_command::PgCommandTracking,
+    ) -> AppResult<ReceiptVerification> {
+        let verified = tokio::time::timeout(Duration::from_secs(15), async {
+            let current_instance = runner.current_instance_id().await?;
+            if current_instance != tracking.instance_id {
+                return Ok(ReceiptVerification::Terminated(json!({
+                    "state": "instance_changed",
+                    "original_instance_id": tracking.instance_id,
+                    "current_instance_id": current_instance,
+                })));
+            }
+            match runner.command_receipt(&tracking.command_id).await? {
+                Some(receipt) if receipt.state.is_terminal() => {
+                    Ok(ReceiptVerification::Terminated(json!(receipt)))
                 }
-                Err(error) => Err(error),
+                Some(_receipt) => Ok(ReceiptVerification::Running),
+                None => Ok(ReceiptVerification::Unavailable(json!({
+                    "state": "missing",
+                    "command_id": tracking.command_id,
+                    "instance_id": tracking.instance_id,
+                }))),
             }
         })
         .await;
-        match observed {
+        match verified {
+            Ok(verified) => verified,
+            Err(_) => Ok(ReceiptVerification::Unavailable(json!({
+                "state": "timeout",
+                "command_id": tracking.command_id,
+            }))),
+        }
+    }
+
+    /// 只读导出核对共用 60 秒上限；运行环境已由调用方解析并核验过回执。
+    async fn observe_schema_fence_bounded(
+        &self,
+        runner: &ContainerHttpPgRunner,
+        snapshot: &UserAppOperationRecord,
+    ) -> Value {
+        match tokio::time::timeout(
+            Duration::from_secs(60),
+            self.observe_schema_sync_fence(runner, snapshot),
+        )
+        .await
+        {
             Ok(Ok(observation)) => observation,
             Ok(Err(error)) => json!({"observation_error": error.to_string()}),
             Err(_) => json!({
@@ -1592,4 +1724,190 @@ fn the_schema_release_note_tells_what_was_and_was_not_observed() {
     for evidence in [&converged, &remaining, &unobserved, &absent] {
         assert!(schema_release_note(evidence).contains("no write was replayed"));
     }
+}
+
+#[cfg(test)]
+fn tracked_schema_fence_checkpoint() -> Value {
+    let mut checkpoint = schema_fence_checkpoint(Some(expired_schema_apply()));
+    checkpoint["apply"]["command_id"] = json!("cmd-receipt");
+    checkpoint["apply"]["deadline_unix_ms"] = json!(now_epoch_ms() - 60_000);
+    checkpoint["apply"]["instance_id"] = json!("fixture-instance");
+    checkpoint
+}
+
+/// 期限虽过，但容器回执明确 Running：不能放行，运维确认也不能覆盖真实在跑的原写入。
+#[tokio::test]
+async fn a_running_container_receipt_keeps_the_schema_fence() {
+    use crate::test_support::{MockRuntime, PgCommandFixture, test_service};
+    use std::sync::atomic::Ordering;
+
+    crate::test_support::restart_image_env();
+    let fixture = PgCommandFixture::start().await;
+    fixture.set_receipt_state("cmd-receipt", "running");
+    fixture.push(crate::test_support::pg_ok(0, "", "")); // presence: wait_ready
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = Arc::new(MockRuntime::default());
+    let service = test_service(directory.path(), runtime.clone()).await;
+    let store = service.metadata.store.clone();
+    let (running, context) =
+        craft_running_deploy(&service, &runtime, "schemarunning", "schema-running-op").await;
+    let fenced = park_at(
+        store.as_ref(),
+        &running,
+        &context.executor_id,
+        State::RecoveryRequired,
+        SCHEMA_SYNC_RESULT_STEP,
+        tracked_schema_fence_checkpoint(),
+        Some((
+            ERR_OPERATION_OUTCOME_UNKNOWN,
+            "schema apply outcome is unknown",
+        )),
+    )
+    .await;
+    runtime.lease_held.store(false, Ordering::SeqCst);
+
+    let error = service
+        .retry_control_operation(
+            "schemarunning",
+            &fenced.operation_id,
+            retry_request(&fenced, true),
+        )
+        .await
+        .expect_err("a running receipt is stronger than the deadline");
+    assert!(error.to_string().contains("still running"), "{error}");
+    assert_eq!(
+        record(store.as_ref(), "schemarunning", &fenced.operation_id)
+            .await
+            .revision,
+        fenced.revision
+    );
+    assert!(
+        store
+            .get_operation_lease("schemarunning", &fenced.operation_id)
+            .await
+            .expect("lease query")
+            .is_some()
+    );
+}
+
+/// 容器实例已经更换：旧进程不可能继续执行，围栏自动收束。
+#[tokio::test]
+async fn a_changed_container_instance_releases_the_schema_fence() {
+    use crate::test_support::{MockRuntime, PgCommandFixture, test_service};
+    use std::sync::atomic::Ordering;
+
+    crate::test_support::restart_image_env();
+    let fixture = PgCommandFixture::start().await;
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = Arc::new(MockRuntime::default());
+    let service = test_service(directory.path(), runtime.clone()).await;
+    let store = service.metadata.store.clone();
+    let (running, context) =
+        craft_running_deploy(&service, &runtime, "schemachanged", "schema-changed-op").await;
+    let fenced = park_at(
+        store.as_ref(),
+        &running,
+        &context.executor_id,
+        State::RecoveryRequired,
+        SCHEMA_SYNC_RESULT_STEP,
+        tracked_schema_fence_checkpoint(),
+        Some((
+            ERR_OPERATION_OUTCOME_UNKNOWN,
+            "schema apply outcome is unknown",
+        )),
+    )
+    .await;
+    runtime.lease_held.store(false, Ordering::SeqCst);
+    fixture.set_instance_id("replacement-instance");
+    fixture.push(crate::test_support::pg_ok(0, "", "")); // observe: wait_ready
+    fixture.push(crate::test_support::pg_ok(
+        0,
+        "CREATE TABLE public.t (a int, b text);",
+        "",
+    ));
+    fixture.push(crate::test_support::pg_ok(
+        0,
+        "CREATE TABLE public.t (a int, b text);",
+        "",
+    ));
+    fixture.push(crate::test_support::pg_ok(0, "appdb\n", ""));
+
+    let view = service
+        .retry_control_operation(
+            "schemachanged",
+            &fenced.operation_id,
+            retry_request(&fenced, false),
+        )
+        .await
+        .expect("instance change proves the old worker is gone");
+    assert_eq!(view.state, State::Failed);
+    let settled = record(store.as_ref(), "schemachanged", &fenced.operation_id).await;
+    assert_eq!(
+        settled.checkpoint["fence_released_evidence"]["receipt"]["state"],
+        "instance_changed"
+    );
+    assert_slot_released(store.as_ref(), "schemachanged").await;
+}
+
+/// 回执缺失不能仅凭期限自动放行；运维显式确认后按既有出口收束。
+#[tokio::test]
+async fn a_missing_receipt_requires_operator_acceptance() {
+    use crate::test_support::{MockRuntime, PgCommandFixture, test_service};
+    use std::sync::atomic::Ordering;
+
+    crate::test_support::restart_image_env();
+    let fixture = PgCommandFixture::start().await;
+    fixture.push(crate::test_support::pg_ok(0, "", "")); // first presence: wait_ready
+    fixture.push(crate::test_support::pg_ok(0, "", "")); // second presence: wait_ready
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = Arc::new(MockRuntime::default());
+    let service = test_service(directory.path(), runtime.clone()).await;
+    let store = service.metadata.store.clone();
+    let (running, context) =
+        craft_running_deploy(&service, &runtime, "schemamissing", "schema-missing-op").await;
+    let fenced = park_at(
+        store.as_ref(),
+        &running,
+        &context.executor_id,
+        State::RecoveryRequired,
+        SCHEMA_SYNC_RESULT_STEP,
+        tracked_schema_fence_checkpoint(),
+        Some((
+            ERR_OPERATION_OUTCOME_UNKNOWN,
+            "schema apply outcome is unknown",
+        )),
+    )
+    .await;
+    runtime.lease_held.store(false, Ordering::SeqCst);
+
+    let error = service
+        .retry_control_operation(
+            "schemamissing",
+            &fenced.operation_id,
+            retry_request(&fenced, false),
+        )
+        .await
+        .expect_err("missing receipt is not proof of termination");
+    assert!(
+        error
+            .to_string()
+            .contains("accept_unknown_database_write=true"),
+        "{error}"
+    );
+    assert_eq!(
+        record(store.as_ref(), "schemamissing", &fenced.operation_id)
+            .await
+            .revision,
+        fenced.revision
+    );
+    let view = service
+        .retry_control_operation(
+            "schemamissing",
+            &fenced.operation_id,
+            retry_request(&fenced, true),
+        )
+        .await
+        .expect("operator acceptance is the explicit fallback");
+    assert_eq!(view.state, State::Failed);
+    assert_slot_released(store.as_ref(), "schemamissing").await;
 }

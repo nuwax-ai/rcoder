@@ -1611,37 +1611,105 @@ pub(crate) fn pg_envelope_error(code: &str, message: &str) -> serde_json::Value 
 pub(crate) struct PgCommandFixture {
     scripted: Arc<std::sync::Mutex<std::collections::VecDeque<serde_json::Value>>>,
     pub requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    receipts: Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
+    instance_id: Arc<std::sync::Mutex<String>>,
     server: tokio::task::JoinHandle<()>,
 }
 
 impl PgCommandFixture {
     pub(crate) async fn start() -> Self {
-        use axum::{Json, Router, routing::post};
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
         let scripted = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let receipts = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let instance_id = Arc::new(std::sync::Mutex::new("fixture-instance".to_owned()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind pg-command fixture");
         let base = format!("http://{}", listener.local_addr().expect("address"));
         let scripted_for_route = scripted.clone();
         let requests_for_route = requests.clone();
-        let router = Router::new().route(
-            "/api/v1/userapp/pg-command",
-            post(move |Json(body): Json<serde_json::Value>| {
-                let scripted = scripted_for_route.clone();
-                let requests = requests_for_route.clone();
-                async move {
-                    requests.lock().unwrap().push(body);
-                    match scripted.lock().unwrap().pop_front() {
-                        Some(response) => Json(response),
-                        None => Json(pg_envelope_error(
-                            "ERR_INTERNAL_SERVER_ERROR",
-                            "pg-command fixture has no scripted response",
-                        )),
+        let receipts_for_route = receipts.clone();
+        let instance_for_post = instance_id.clone();
+        let instance_for_get = instance_id.clone();
+        let receipts_for_get = receipts.clone();
+        let router = Router::new()
+            .route(
+                "/api/v1/userapp/pg-command",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let scripted = scripted_for_route.clone();
+                    let requests = requests_for_route.clone();
+                    let receipts = receipts_for_route.clone();
+                    let instance_id = instance_for_post.clone();
+                    async move {
+                        requests.lock().unwrap().push(body.clone());
+                        let response = match scripted.lock().unwrap().pop_front() {
+                            Some(response) => response,
+                            None => pg_envelope_error(
+                                "ERR_INTERNAL_SERVER_ERROR",
+                                "pg-command fixture has no scripted response",
+                            ),
+                        };
+                        if let Some(command_id) = body["command_id"].as_str() {
+                            let now = chrono::Utc::now().timestamp_millis();
+                            let state = if response["success"].as_bool() == Some(true) {
+                                "succeeded"
+                            } else {
+                                "outcome_unknown"
+                            };
+                            let receipt = serde_json::json!({
+                                "command_id": command_id,
+                                "instance_id": instance_id.lock().unwrap().clone(),
+                                "state": state,
+                                "started_at_unix_ms": now,
+                                "finished_at_unix_ms": now,
+                                "exit_code": response["data"]["exit_code"].as_i64(),
+                                "stderr": response["data"]["stderr"].as_str(),
+                            });
+                            receipts
+                                .lock()
+                                .unwrap()
+                                .insert(command_id.to_owned(), receipt);
+                        }
+                        Json(response)
                     }
-                }
-            }),
-        );
+                }),
+            )
+            .route(
+                "/api/v1/userapp/pg-command/instance",
+                get(move || {
+                    let instance_id = instance_for_get.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "success": true,
+                            "code": "0000",
+                            "data": {
+                                "instance_id": instance_id.lock().unwrap().clone(),
+                                "protocol_version": 2,
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/userapp/pg-command/receipt/{command_id}",
+                get(
+                    move |axum::extract::Path(command_id): axum::extract::Path<String>| {
+                        let receipts = receipts_for_get.clone();
+                        async move {
+                            let receipt = receipts.lock().unwrap().get(&command_id).cloned();
+                            Json(serde_json::json!({
+                                "success": true,
+                                "code": "0000",
+                                "data": receipt,
+                            }))
+                        }
+                    },
+                ),
+            );
         let server = tokio::spawn(async move {
             axum::serve(listener, router)
                 .await
@@ -1651,12 +1719,36 @@ impl PgCommandFixture {
         Self {
             scripted,
             requests,
+            receipts,
+            instance_id,
             server,
         }
     }
 
     pub(crate) fn push(&self, response: serde_json::Value) {
         self.scripted.lock().unwrap().push_back(response);
+    }
+
+    /// 测试核验“原实例已更换”或“回执仍 Running”。
+    pub(crate) fn set_instance_id(&self, instance_id: &str) {
+        *self.instance_id.lock().unwrap() = instance_id.to_owned();
+    }
+
+    pub(crate) fn set_receipt_state(&self, command_id: &str, state: &str) {
+        let now = chrono::Utc::now().timestamp_millis();
+        let receipt = serde_json::json!({
+            "command_id": command_id,
+            "instance_id": self.instance_id.lock().unwrap().clone(),
+            "state": state,
+            "started_at_unix_ms": now - 1_000,
+            "finished_at_unix_ms": if state == "running" { serde_json::Value::Null } else { serde_json::json!(now) },
+            "exit_code": if state == "running" { serde_json::Value::Null } else { serde_json::json!(0) },
+            "stderr": serde_json::Value::Null,
+        });
+        self.receipts
+            .lock()
+            .unwrap()
+            .insert(command_id.to_owned(), receipt);
     }
 
     /// 已收到的命令类型（`command.op`），按调用顺序。

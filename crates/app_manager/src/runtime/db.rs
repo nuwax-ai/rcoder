@@ -30,6 +30,7 @@ pub(crate) struct ContainerHttpPgRunner {
     app_id: String,
     credentials: shared_types::FileServerRequestCredentials,
     command_timeout: Duration,
+    instance_id: std::sync::Arc<tokio::sync::OnceCell<String>>,
 }
 
 impl ContainerHttpPgRunner {
@@ -129,6 +130,7 @@ impl ContainerHttpPgRunner {
             app_id: app_id.to_string(),
             credentials,
             command_timeout,
+            instance_id: std::sync::Arc::new(tokio::sync::OnceCell::new()),
         };
         runner.wait_ready().await?;
         Ok(runner)
@@ -154,7 +156,51 @@ impl ContainerHttpPgRunner {
             app_id: self.app_id.clone(),
             credentials: self.credentials.clone(),
             command_timeout,
+            instance_id: self.instance_id.clone(),
         }
+    }
+
+    /// 写命令派发前取得容器实例身份，并把 command-id/绝对期限绑定到该实例。
+    /// 旧镜像没有能力路由时在 checkpoint/写入之前失败，不会静默退回相对预算。
+    pub(crate) async fn prepare_tracking(
+        &self,
+        command_id: String,
+        deadline_unix_ms: i64,
+    ) -> AppResult<shared_types::pg_command::PgCommandTracking> {
+        let instance_id = self.current_instance_id().await?;
+        Ok(shared_types::pg_command::PgCommandTracking {
+            command_id,
+            deadline_unix_ms,
+            instance_id,
+        })
+    }
+
+    pub(crate) async fn current_instance_id(&self) -> AppResult<String> {
+        if let Some(instance_id) = self.instance_id.get() {
+            return Ok(instance_id.clone());
+        }
+        let capabilities = self.http().capabilities().await.map_err(|error| {
+            AppOperationError::Diagnostic(shared_types::WakeFailure::new(
+                error.code,
+                "pg_command_capabilities",
+                error.detail,
+            ))
+        })?;
+        let _unused = self.instance_id.set(capabilities.instance_id.clone());
+        Ok(capabilities.instance_id)
+    }
+
+    pub(crate) async fn command_receipt(
+        &self,
+        command_id: &str,
+    ) -> AppResult<Option<shared_types::pg_command::PgCommandReceipt>> {
+        self.http().receipt(command_id).await.map_err(|error| {
+            AppOperationError::Diagnostic(shared_types::WakeFailure::new(
+                error.code,
+                "pg_command_receipt",
+                error.detail,
+            ))
+        })
     }
 
     /// 容器内 PG 就绪等待（唤醒后 initdb/PG 启动窗口内 psql 会撞竞态）；
@@ -239,6 +285,14 @@ impl shared_types::PgCommandRunner for ContainerHttpPgRunner {
     ) -> Result<shared_types::CommandOutcome, shared_types::PgCommandError> {
         self.http().dispatch(command).await
     }
+
+    async fn run_pg_tracked(
+        &self,
+        command: &shared_types::PgCommand,
+        tracking: &shared_types::pg_command::PgCommandTracking,
+    ) -> Result<shared_types::CommandOutcome, shared_types::PgCommandError> {
+        self.http().dispatch_tracked(command, tracking).await
+    }
 }
 
 /// 运行时镜像不支持 pg-command：入口就绪探测给出了"路由缺失"的诊断。
@@ -280,6 +334,7 @@ pub(crate) struct PackageSqlUnknown {
     pub error: shared_types::PgCommandError,
     /// 结果未知的那条命令的派发时间；原命令的期限从它起算。
     pub intent_at_ms: i64,
+    pub tracking: shared_types::pg_command::PgCommandTracking,
     pub executed: Vec<String>,
     pub failed: Vec<String>,
     pub not_dispatched: Vec<String>,
@@ -293,6 +348,9 @@ impl PackageSqlUnknown {
             "completed_before": self.executed,
             "failed_before": self.failed,
             "not_dispatched": self.not_dispatched,
+            "command_id": self.tracking.command_id,
+            "deadline_unix_ms": self.tracking.deadline_unix_ms,
+            "instance_id": self.tracking.instance_id,
         })
     }
 
@@ -453,6 +511,9 @@ impl AppService {
                                 "per_command_timeout_secs":
                                     PACKAGE_SQL_COMMAND_TIMEOUT.as_secs(),
                                 "evidence": unknown.evidence(),
+                                "command_id": unknown.tracking.command_id,
+                                "deadline_unix_ms": unknown.tracking.deadline_unix_ms,
+                                "instance_id": unknown.tracking.instance_id,
                             }
                         }),
                     )
@@ -559,6 +620,21 @@ impl AppService {
             }
             let intent_at_ms = now_epoch_ms();
             let deadline_ms = intent_at_ms.saturating_add(120_000);
+            let command_id = uuid::Uuid::new_v4().to_string();
+            let tracking = match runner.prepare_tracking(command_id, deadline_ms).await {
+                Ok(tracking) => tracking,
+                Err(error) if error.code() == shared_types::ERR_PROTOCOL_UNSUPPORTED => {
+                    // 老镜像有 pg-command 路由但没有绝对期限/回执协议：任何 SQL 都不能
+                    // 静默跳过，按“运行时不支持”上抛，让部署明确失败。
+                    return Err(error);
+                }
+                Err(error) => {
+                    report
+                        .failed
+                        .push(format!("{rel}: dispatch failed: {error}"));
+                    continue;
+                }
+            };
             let mut bounded_timeout = None;
             if let Some(operation) = operation.as_deref_mut()
                 && let Err(error) = operation
@@ -572,6 +648,9 @@ impl AppService {
                                 "intent_at_ms": intent_at_ms,
                                 "per_command_timeout_secs":
                                     PACKAGE_SQL_COMMAND_TIMEOUT.as_secs(),
+                                "command_id": tracking.command_id,
+                                "deadline_unix_ms": tracking.deadline_unix_ms,
+                                "instance_id": tracking.instance_id,
                             }
                         }),
                     )
@@ -596,8 +675,13 @@ impl AppService {
                 bounded_timeout = Some(effective_timeout);
             }
             let r = match bounded_timeout {
-                Some(timeout) => runner.with_command_timeout(timeout).run_pg(&command).await,
-                None => runner.run_pg(&command).await,
+                Some(timeout) => {
+                    runner
+                        .with_command_timeout(timeout)
+                        .run_pg_tracked(&command, &tracking)
+                        .await
+                }
+                None => runner.run_pg_tracked(&command, &tracking).await,
             };
             match r {
                 Ok(r) if r.exit_code == 0 => report.executed.push(rel.clone()),
@@ -613,6 +697,7 @@ impl AppService {
                         file: rel.clone(),
                         error,
                         intent_at_ms,
+                        tracking,
                         executed: std::mem::take(&mut report.executed),
                         failed: std::mem::take(&mut report.failed),
                         not_dispatched: files[index + 1..].to_vec(),

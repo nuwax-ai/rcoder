@@ -156,6 +156,19 @@ pub struct UserappPgCommandBody {
     /// 汇报，调用方按结果未知处理
     #[garde(range(min = 1, max = 7200))]
     pub timeout_secs: u64,
+    /// 写命令协议：command-id / 绝对期限 / 期望容器实例必须同时提供。
+    #[serde(default)]
+    #[garde(skip)]
+    /// 本次写命令的唯一身份；用于查询容器执行回执。
+    pub command_id: Option<String>,
+    #[serde(default)]
+    #[garde(skip)]
+    /// rcoder 墙钟下的绝对截止时间（Unix 毫秒）；容器转成单调期限，调度不重新计时。
+    pub deadline_unix_ms: Option<i64>,
+    #[serde(default)]
+    #[garde(skip)]
+    /// 派发前取得的容器进程代次；容器实例变化时拒绝写入。
+    pub instance_id: Option<String>,
     /// 类型化 PostgreSQL 命令（`op` 取值：wait_ready / current_database / dump_schema /
     /// apply_schema / database_exists / create_database / download_snapshot / run_sql_file /
     /// apply_sql_script / verify_credentials / role_exists / alter_password / create_role；

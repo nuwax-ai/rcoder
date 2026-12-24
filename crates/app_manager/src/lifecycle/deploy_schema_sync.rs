@@ -372,9 +372,25 @@ async fn run_schema_sync(
         report.error = Some(format!("mark schema sync mutation: {error}"));
         return report;
     }
-    // 派发前先把这次写入的身份落盘：计划指纹、目标快照摘要、意图记录时间和预算上界。
-    // 进程在写发出之后、结果记下之前被杀，记录就停在 schema_sync_applying；
-    // 对账器据此等原命令的期限，而不是凭 rcoder 的租约消失就放行。
+    // 派发前先把这次写入的身份落盘：计划指纹、目标快照摘要、command-id、容器实例和
+    // 绝对期限。进程在写发出之后、结果记下之前被杀，记录就停在 schema_sync_applying。
+    let intent_at_ms = now_epoch_ms();
+    let deadline_ms = intent_at_ms.saturating_add(
+        i64::try_from(timeout.as_secs())
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1000),
+    );
+    let command_id = uuid::Uuid::new_v4().to_string();
+    let tracking = match runner.prepare_tracking(command_id, deadline_ms).await {
+        Ok(tracking) => tracking,
+        Err(error) => {
+            let mut report = planned.clone();
+            report.stage = Some(SchemaSyncStage::Apply);
+            report.error_code = Some(error.code().to_owned());
+            report.error = Some(format!("schema apply was not dispatched: {}", error));
+            return report;
+        }
+    };
     let identity = serde_json::json!({
         "reconcile": {
             "dev_schema_sql_url": url,
@@ -383,12 +399,13 @@ async fn run_schema_sync(
         "apply": {
             "plan_hash": planned.plan_hash,
             "target_sha256": sha256_hex(target_sql.as_bytes()),
-            "intent_at_ms": now_epoch_ms(),
+            "intent_at_ms": intent_at_ms,
             "timeout_secs": timeout.as_secs(),
+            "command_id": tracking.command_id,
+            "deadline_unix_ms": tracking.deadline_unix_ms,
+            "instance_id": tracking.instance_id,
         }
     });
-    let deadline_ms =
-        database_write_deadline_ms(SCHEMA_SYNC_APPLYING_STEP, &identity).unwrap_or_default();
     if let Err(error) = operation
         .checkpoint(SCHEMA_SYNC_APPLYING_STEP, identity.clone())
         .await
@@ -400,9 +417,8 @@ async fn run_schema_sync(
         report.error = Some(format!("persist schema apply intent: {error}"));
         return report;
     }
-    // checkpoint 本身可能耗时。真正的命令预算从"意图记录时间 + 预算上界"这个绝对
-    // 期限倒算，不能把 checkpoint 的耗时额外送给容器里的 worker：否则记录的期限
-    // 会早于 worker 实际的退出时间，对账可能提前放行。
+    // checkpoint 本身可能耗时。真正的命令预算从持久化的绝对期限倒算，不能把
+    // checkpoint 的耗时额外送给容器里的 worker。
     let effective_timeout =
         Duration::from_millis(deadline_ms.saturating_sub(now_epoch_ms()).max(0) as u64);
     if effective_timeout < MIN_APPLY_BUDGET {
@@ -417,15 +433,14 @@ async fn run_schema_sync(
         return report;
     }
     *apply = Some(identity["apply"].clone());
-    // 容器端按同一个绝对期限终止命令：调用方等多久，worker 就只跑多久，
-    // 不会拿着通道原来的长预算在调用方超时之后继续执行。
     let bounded = runner.with_command_timeout(effective_timeout);
-    match pg_schema_diff::sync::execute_sync(
+    match pg_schema_diff::sync::execute_sync_tracked(
         &bounded,
         options.database.as_deref(),
         prepared,
         config.max_snapshot_bytes,
         effective_timeout,
+        &tracking,
     )
     .await
     {

@@ -247,6 +247,32 @@ pub async fn apply_snapshot_detailed(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<ApplyOutcome, SyncError> {
+    apply_snapshot_detailed_inner(
+        runner,
+        database,
+        current,
+        target,
+        expected_plan_hash,
+        options,
+        max_bytes,
+        timeout,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_snapshot_detailed_inner(
+    runner: &dyn PgCommandRunner,
+    database: Option<&str>,
+    current: &str,
+    target: &str,
+    expected_plan_hash: Option<&str>,
+    options: SchemaDiffOptions,
+    max_bytes: usize,
+    timeout: Duration,
+    tracking: Option<&shared_types::pg_command::PgCommandTracking>,
+) -> Result<ApplyOutcome, SyncError> {
     check_size(current, "current snapshot", max_bytes)?;
     check_size(target, "target snapshot", max_bytes)?;
     let comparison = compare(current, target, options)?;
@@ -293,7 +319,14 @@ pub async fn apply_snapshot_detailed(
     let command = PgCommand::apply_schema(database, &plan.transactional_sql, &concurrent_sql)
         .map_err(invalid)?;
     let started = Instant::now();
-    let outcome = match tokio::time::timeout(timeout, runner.run_pg(&command)).await {
+    let dispatch = async {
+        if let Some(tracking) = tracking {
+            runner.run_pg_tracked(&command, tracking).await
+        } else {
+            runner.run_pg(&command).await
+        }
+    };
+    let outcome = match tokio::time::timeout(timeout, dispatch).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(error)) => return Err(error.into()),
         Err(_) => {
@@ -636,6 +669,37 @@ pub async fn execute_sync(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<SchemaSyncReport, (SchemaSyncStage, SyncError)> {
+    execute_sync_inner(runner, database, prepared, max_bytes, timeout, None).await
+}
+
+/// 带持久化 command-id/绝对期限的 apply。容器回执与 rcoder 围栏使用同一个身份。
+pub async fn execute_sync_tracked(
+    runner: &dyn PgCommandRunner,
+    database: Option<&str>,
+    prepared: PreparedSync,
+    max_bytes: usize,
+    timeout: Duration,
+    tracking: &shared_types::pg_command::PgCommandTracking,
+) -> Result<SchemaSyncReport, (SchemaSyncStage, SyncError)> {
+    execute_sync_inner(
+        runner,
+        database,
+        prepared,
+        max_bytes,
+        timeout,
+        Some(tracking),
+    )
+    .await
+}
+
+async fn execute_sync_inner(
+    runner: &dyn PgCommandRunner,
+    database: Option<&str>,
+    prepared: PreparedSync,
+    max_bytes: usize,
+    timeout: Duration,
+    tracking: Option<&shared_types::pg_command::PgCommandTracking>,
+) -> Result<SchemaSyncReport, (SchemaSyncStage, SyncError)> {
     let PreparedSync {
         current_sql,
         target_sql,
@@ -643,7 +707,7 @@ pub async fn execute_sync(
         executable: _,
         mut report,
     } = prepared;
-    let outcome = apply_snapshot_detailed(
+    let outcome = apply_snapshot_detailed_inner(
         runner,
         database,
         &current_sql,
@@ -652,6 +716,7 @@ pub async fn execute_sync(
         options,
         max_bytes,
         timeout,
+        tracking,
     )
     .await
     .map_err(|error| (SchemaSyncStage::Apply, error))?;

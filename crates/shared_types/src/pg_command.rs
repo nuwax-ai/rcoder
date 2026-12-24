@@ -25,6 +25,55 @@ use crate::pg_utils::{
 /// 否则溢出会让容器进程 panic。
 pub const PG_COMMAND_MAX_TIMEOUT_SECS: u64 = 7200;
 
+/// 写命令协议版本。旧运行时不支持这些字段时会在派发前拒绝，不会静默退化。
+pub const PG_COMMAND_PROTOCOL_VERSION: u64 = 2;
+/// 容器与 rcoder 的墙钟偏差余量；容器会提前这么久停止，恢复器再留同样量级的宽限。
+pub const PG_COMMAND_CLOCK_SKEW_MS: i64 = 30_000;
+
+/// 一次写命令的持久化身份。`deadline_unix_ms` 是 rcoder 墙钟下的绝对期限，
+/// `instance_id` 把命令绑定到实际执行它的容器进程代次。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PgCommandTracking {
+    pub command_id: String,
+    pub deadline_unix_ms: i64,
+    pub instance_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PgCommandReceiptState {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    OutcomeUnknown,
+    NotDispatched,
+}
+
+impl PgCommandReceiptState {
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
+/// 容器内命令回执。终态回执是“原写入已经结束”的直接证据；Running 不能释放围栏。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PgCommandReceipt {
+    pub command_id: String,
+    pub instance_id: String,
+    pub state: PgCommandReceiptState,
+    pub started_at_unix_ms: i64,
+    pub finished_at_unix_ms: Option<i64>,
+    pub exit_code: Option<i64>,
+    pub stderr: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PgCommandCapabilities {
+    pub instance_id: String,
+    pub protocol_version: u64,
+}
+
 /// 快照下载的退出码契约（HTTP 执行器与 shell 形态共用，rcoder 按码归类）。
 /// 97 = 容器内下载器自身故障（临时文件/请求构造）；98 = 下载完成后发现超过大小上限；
 /// 63 = 已知长度超限、传输中途停止；22 = HTTP 状态错误（404 等）；28 = 超时；7 = 连接/传输失败。

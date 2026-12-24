@@ -35,18 +35,56 @@ impl PgHttpChannel<'_> {
     /// - 4xx（408/499 除外）或 `200 + ERR_VALIDATION` 信封 → 明确拒绝（命令未执行）；
     /// - 其余失败、响应体不完整 → 结果未知（写命令 → `ERR_OPERATION_OUTCOME_UNKNOWN`）。
     pub async fn dispatch(&self, command: &PgCommand) -> Result<CommandOutcome, PgCommandError> {
+        if command.mode() == PgCommandMode::Write {
+            // 所有写命令都走绝对期限协议；需要持久化身份的部署链使用 dispatch_tracked，
+            // 其它调用方在这里自动生成身份，避免任何写路径退回相对预算。
+            let capabilities = self.capabilities().await?;
+            let tracking = crate::pg_command::PgCommandTracking {
+                command_id: uuid::Uuid::new_v4().to_string(),
+                deadline_unix_ms: chrono::Utc::now().timestamp_millis()
+                    + i64::try_from(self.command_timeout.as_secs())
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(1000),
+                instance_id: capabilities.instance_id,
+            };
+            self.dispatch_tracked(command, &tracking).await
+        } else {
+            self.dispatch_inner(command, None).await
+        }
+    }
+
+    /// 写命令的绝对期限 + command-id 派发。`tracking` 由调用方在 checkpoint 前生成并持久化。
+    pub async fn dispatch_tracked(
+        &self,
+        command: &PgCommand,
+        tracking: &crate::pg_command::PgCommandTracking,
+    ) -> Result<CommandOutcome, PgCommandError> {
+        self.dispatch_inner(command, Some(tracking)).await
+    }
+
+    async fn dispatch_inner(
+        &self,
+        command: &PgCommand,
+        tracking: Option<&crate::pg_command::PgCommandTracking>,
+    ) -> Result<CommandOutcome, PgCommandError> {
         let mode: PgCommandMode = command.mode();
+        let mut payload = serde_json::json!({
+            "app_id": self.app_id,
+            "timeout_secs": self
+                .command_timeout
+                .as_secs()
+                .clamp(1, PG_COMMAND_MAX_TIMEOUT_SECS),
+            "command": command,
+        });
+        if let Some(tracking) = tracking {
+            payload["command_id"] = serde_json::json!(tracking.command_id);
+            payload["deadline_unix_ms"] = serde_json::json!(tracking.deadline_unix_ms);
+            payload["instance_id"] = serde_json::json!(tracking.instance_id);
+        }
         let request = self
             .client
             .post(format!("{}/api/v1/userapp/pg-command", self.base))
-            .json(&serde_json::json!({
-                "app_id": self.app_id,
-                "timeout_secs": self
-                    .command_timeout
-                    .as_secs()
-                    .clamp(1, PG_COMMAND_MAX_TIMEOUT_SECS),
-                "command": command,
-            }))
+            .json(&payload)
             .timeout(self.command_timeout + Duration::from_secs(10));
         let request = self.credentials.apply(request);
         let resp = request.send().await.map_err(|error| {
@@ -140,6 +178,106 @@ impl PgHttpChannel<'_> {
             stdout: data["stdout"].as_str().unwrap_or_default().into(),
             stderr: data["stderr"].as_str().unwrap_or_default().into(),
         })
+    }
+    /// 查询容器写命令协议能力。旧镜像没有该路由时返回 NotDispatched + route_missing，
+    /// 调用方会在任何写入之前失败，不会静默退回只有相对预算的协议。
+    pub async fn capabilities(
+        &self,
+    ) -> Result<crate::pg_command::PgCommandCapabilities, PgCommandError> {
+        let request = self.credentials.apply(
+            self.client
+                .get(format!("{}/api/v1/userapp/pg-command/instance", self.base))
+                .timeout(Duration::from_secs(10)),
+        );
+        let response = request.send().await.map_err(|error| {
+            PgCommandError::new(
+                ERR_RUNTIME_UNAVAILABLE,
+                format!("PostgreSQL command capability query failed: {error}"),
+                PgCommandEvidence::NotDispatched,
+            )
+        })?;
+        let status = response.status();
+        if matches!(status.as_u16(), 404 | 405) {
+            return Err(PgCommandError::new(
+                ERR_PROTOCOL_UNSUPPORTED,
+                "the application runtime image does not support absolute-deadline PostgreSQL writes",
+                PgCommandEvidence::NotDispatched,
+            )
+            .with_route_missing());
+        }
+        let body: Value = response.json().await.map_err(|error| {
+            PgCommandError::new(
+                ERR_RUNTIME_UNAVAILABLE,
+                format!("PostgreSQL command capability response is invalid: {error}"),
+                PgCommandEvidence::NotDispatched,
+            )
+        })?;
+        if !status.is_success() || body["success"].as_bool() != Some(true) {
+            return Err(PgCommandError::new(
+                ERR_RUNTIME_UNAVAILABLE,
+                format!("PostgreSQL command capability query failed: HTTP {status}"),
+                PgCommandEvidence::NotDispatched,
+            ));
+        }
+        serde_json::from_value(body["data"].clone()).map_err(|error| {
+            PgCommandError::new(
+                ERR_RUNTIME_UNAVAILABLE,
+                format!("PostgreSQL command capability response is invalid: {error}"),
+                PgCommandEvidence::NotDispatched,
+            )
+        })
+    }
+
+    /// 查询原命令回执。`Ok(None)` 只表示当前实例没有这条记录，不能单独证明命令已结束。
+    pub async fn receipt(
+        &self,
+        command_id: &str,
+    ) -> Result<Option<crate::pg_command::PgCommandReceipt>, PgCommandError> {
+        let request = self.credentials.apply(
+            self.client
+                .get(format!(
+                    "{}/api/v1/userapp/pg-command/receipt/{}",
+                    self.base, command_id
+                ))
+                .timeout(Duration::from_secs(10)),
+        );
+        let response = request.send().await.map_err(|error| {
+            PgCommandError::new(
+                ERR_RUNTIME_UNAVAILABLE,
+                format!("PostgreSQL command receipt query failed: {error}"),
+                PgCommandEvidence::OutcomeUnknown,
+            )
+        })?;
+        let status = response.status();
+        if matches!(status.as_u16(), 404 | 405) {
+            return Ok(None);
+        }
+        let body: Value = response.json().await.map_err(|error| {
+            PgCommandError::new(
+                ERR_RUNTIME_UNAVAILABLE,
+                format!("PostgreSQL command receipt response is invalid: {error}"),
+                PgCommandEvidence::OutcomeUnknown,
+            )
+        })?;
+        if !status.is_success() || body["success"].as_bool() != Some(true) {
+            return Err(PgCommandError::new(
+                ERR_RUNTIME_UNAVAILABLE,
+                format!("PostgreSQL command receipt query failed: HTTP {status}"),
+                PgCommandEvidence::OutcomeUnknown,
+            ));
+        }
+        if body["data"].is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(body["data"].clone())
+            .map(Some)
+            .map_err(|error| {
+                PgCommandError::new(
+                    ERR_RUNTIME_UNAVAILABLE,
+                    format!("PostgreSQL command receipt response is invalid: {error}"),
+                    PgCommandEvidence::OutcomeUnknown,
+                )
+            })
     }
 }
 
@@ -292,6 +430,14 @@ impl PgCommandRunner for PgHttpChannel<'_> {
 
     async fn run_pg(&self, command: &PgCommand) -> Result<CommandOutcome, PgCommandError> {
         self.dispatch(command).await
+    }
+
+    async fn run_pg_tracked(
+        &self,
+        command: &PgCommand,
+        tracking: &crate::pg_command::PgCommandTracking,
+    ) -> Result<CommandOutcome, PgCommandError> {
+        self.dispatch_tracked(command, tracking).await
     }
 }
 

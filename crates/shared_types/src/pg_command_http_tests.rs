@@ -447,3 +447,98 @@ fn unsupported_pg_channel_reports_only_a_missing_route() {
     );
     assert!(super::unsupported_pg_channel(&rejected(), "database_readiness").is_none());
 }
+
+/// 写命令协议：绝对期限/command-id/实例身份进入请求，能力与回执可解析。
+#[tokio::test]
+async fn tracked_write_protocol_sends_identity_and_reads_receipts() {
+    use crate::FileServerRequestCredentials;
+    use crate::pg_command::{
+        PgCommandCapabilities, PgCommandReceipt, PgCommandReceiptState, PgCommandTracking,
+    };
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    let captured = Arc::new(Mutex::new(Value::Null));
+    let captured_for_route = captured.clone();
+    let app = Router::new()
+        .route(
+            "/api/v1/userapp/pg-command",
+            post(move |Json(body): Json<Value>| {
+                let captured = captured_for_route.clone();
+                async move {
+                    *captured.lock().unwrap() = body;
+                    Json(json!({
+                        "success": true,
+                        "code": "0000",
+                        "data": {"exit_code": 0, "stdout": "", "stderr": ""}
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/userapp/pg-command/instance",
+            get(|| async {
+                Json(json!({
+                    "success": true,
+                    "code": "0000",
+                    "data": {"instance_id": "instance-a", "protocol_version": 2}
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/userapp/pg-command/receipt/{command_id}",
+            get(|| async {
+                Json(json!({
+                    "success": true,
+                    "code": "0000",
+                    "data": {
+                        "command_id": "cmd-1",
+                        "instance_id": "instance-a",
+                        "state": "succeeded",
+                        "started_at_unix_ms": 1,
+                        "finished_at_unix_ms": 2,
+                        "exit_code": 0,
+                        "stderr": null
+                    }
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let channel = crate::PgHttpChannel {
+        client: &reqwest::Client::new(),
+        base: &base,
+        app_id: "app",
+        credentials: &FileServerRequestCredentials::default(),
+        command_timeout: Duration::from_secs(30),
+    };
+    let tracking = PgCommandTracking {
+        command_id: "cmd-1".into(),
+        deadline_unix_ms: 123_456,
+        instance_id: "instance-a".into(),
+    };
+    let outcome = channel
+        .dispatch_tracked(&PgCommand::CurrentDatabase, &tracking)
+        .await
+        .unwrap();
+    assert_eq!(outcome.exit_code, 0);
+    let body = captured.lock().unwrap().clone();
+    assert_eq!(body["command_id"], "cmd-1");
+    assert_eq!(body["deadline_unix_ms"], 123_456);
+    assert_eq!(body["instance_id"], "instance-a");
+
+    let capabilities: PgCommandCapabilities = channel.capabilities().await.unwrap();
+    assert_eq!(capabilities.instance_id, "instance-a");
+    assert_eq!(capabilities.protocol_version, 2);
+    let receipt: Option<PgCommandReceipt> = channel.receipt("cmd-1").await.unwrap();
+    let receipt = receipt.unwrap();
+    assert_eq!(receipt.state, PgCommandReceiptState::Succeeded);
+    assert_eq!(receipt.instance_id, "instance-a");
+    server.abort();
+}

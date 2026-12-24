@@ -274,6 +274,16 @@ pub trait PgCommandRunner: Send + Sync {
     async fn run_pg(&self, command: &PgCommand) -> Result<CommandOutcome, PgCommandError> {
         self.run(&command.shell(), command.mode()).await
     }
+
+    /// 带持久化身份的写命令。平台 exec/测试替身默认忽略身份；容器 HTTP 通道覆写为
+    /// 绝对期限 + command-id 协议。读写模式取命令自带的 [`PgCommand::mode`]。
+    async fn run_pg_tracked(
+        &self,
+        command: &PgCommand,
+        _tracking: &crate::pg_command::PgCommandTracking,
+    ) -> Result<CommandOutcome, PgCommandError> {
+        self.run_pg(command).await
+    }
 }
 
 /// 凭据对齐流程错误（类型化——调用方按 variant 映射 HTTP 错误码，

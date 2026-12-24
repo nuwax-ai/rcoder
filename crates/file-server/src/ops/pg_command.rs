@@ -82,12 +82,62 @@ pub struct ProcessResult {
     pub stderr: String,
 }
 
+/// 进程派发结果中的错误证据：未启动与已启动但退出未确认必须分开。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessDispatchError {
+    NotDispatched(String),
+    OutcomeUnknown(String),
+}
+
+impl std::fmt::Display for ProcessDispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotDispatched(message) | Self::OutcomeUnknown(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for ProcessDispatchError {}
+
+/// PG 命令执行错误。HTTP handler 据此选择“明确拒绝”与“结果未知”信封。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PgCommandExecutionError {
+    Validation(String),
+    NotDispatched(String),
+    OutcomeUnknown(String),
+}
+
+impl std::fmt::Display for PgCommandExecutionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Validation(message)
+            | Self::NotDispatched(message)
+            | Self::OutcomeUnknown(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for PgCommandExecutionError {}
+
+impl From<ProcessDispatchError> for PgCommandExecutionError {
+    fn from(error: ProcessDispatchError) -> Self {
+        match error {
+            ProcessDispatchError::NotDispatched(message) => Self::NotDispatched(message),
+            ProcessDispatchError::OutcomeUnknown(message) => Self::OutcomeUnknown(message),
+        }
+    }
+}
+
 /// 进程派发抽象：生产实现走 [`super::process_capture::capture_command`]（超时终止
 /// 进程树、输出有界读取）；测试用替身编排结果，不依赖真实 PostgreSQL。
 #[async_trait::async_trait]
 pub trait PgProcessRunner: Send + Sync {
     /// `timeout` 为本次进程的执行上限；超时由实现负责终止并以非零退出码汇报。
-    async fn run(&self, spec: ProcessSpec, timeout: Duration) -> Result<ProcessResult, String>;
+    async fn run(
+        &self,
+        spec: ProcessSpec,
+        timeout: Duration,
+    ) -> Result<ProcessResult, ProcessDispatchError>;
 }
 
 /// 容器内 PG 身份（镜像 ENV `POSTGRES_USER`/`POSTGRES_DB`）。
@@ -114,8 +164,6 @@ impl PgContainerEnv {
     }
 }
 
-/// `psql` 找不到等派发失败时与 shell 一致的退出码（`sh: psql: not found` → 127）。
-const EXIT_NOT_FOUND: i64 = 127;
 /// 预算耗尽时整个命令的退出码（进程被终止的约定值，区别于 psql 自身的 0/1/3）。
 const EXIT_TIMED_OUT: i64 = -1;
 
@@ -128,14 +176,44 @@ pub async fn execute_pg_command(
     runner: &dyn PgProcessRunner,
     fetcher: &dyn SnapshotFetcher,
 ) -> Result<PgCommandOutcome, String> {
-    command.validate()?;
-    // 两个预算都夹在契约上限内再参与 Instant + Duration 运算：本函数是公共入口，
-    // 不假设调用方已经校验过数值范围（越界值会让 Instant 加法溢出 panic）。
+    execute_pg_command_typed(command, env, timeout_secs, runner, fetcher)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// 结构化错误入口：调用方需要区分“未派发”和“已派发但退出未确认”。
+pub async fn execute_pg_command_typed(
+    command: &PgCommand,
+    env: &PgContainerEnv,
+    timeout_secs: u64,
+    runner: &dyn PgProcessRunner,
+    fetcher: &dyn SnapshotFetcher,
+) -> Result<PgCommandOutcome, PgCommandExecutionError> {
     let timeout_secs = timeout_secs.clamp(1, PG_COMMAND_MAX_TIMEOUT_SECS);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    execute_pg_command_until(command, env, timeout_secs, deadline, runner, fetcher).await
+}
+
+/// 使用调用方给定的单调期限执行命令。HTTP handler 在收到请求时把绝对 wall-clock
+/// 期限转成单调期限，worker 调度延迟不会重新延长它。
+pub async fn execute_pg_command_until(
+    command: &PgCommand,
+    env: &PgContainerEnv,
+    timeout_secs: u64,
+    deadline: tokio::time::Instant,
+    runner: &dyn PgProcessRunner,
+    fetcher: &dyn SnapshotFetcher,
+) -> Result<PgCommandOutcome, PgCommandExecutionError> {
+    command
+        .validate()
+        .map_err(PgCommandExecutionError::Validation)?;
     let now = tokio::time::Instant::now();
-    let deadline = now + Duration::from_secs(timeout_secs);
-    // 就绪轮询的上限取"命令自带的 timeout_secs"与请求预算的较小者，与 shell 版
-    // `for i in $(seq 1 N)` 的语义一致（请求预算只是整条命令的硬上限）。
+    if now >= deadline {
+        return Err(PgCommandExecutionError::NotDispatched(
+            "command deadline expired before dispatch".into(),
+        ));
+    }
+    let timeout_secs = timeout_secs.clamp(1, PG_COMMAND_MAX_TIMEOUT_SECS);
     let wait_deadline = match command {
         PgCommand::WaitReady { timeout_secs } => Some(
             now + Duration::from_secs((*timeout_secs as u64).clamp(1, PG_COMMAND_MAX_TIMEOUT_SECS)),
@@ -154,16 +232,11 @@ pub async fn execute_pg_command(
         | PgCommand::CreateRole { .. } => None,
     };
     let deadline = wait_deadline.map_or(deadline, |wait| deadline.min(wait));
+    let budget = || -> Duration { deadline.saturating_duration_since(tokio::time::Instant::now()) };
     let database = |requested: Option<&str>| {
         requested
             .map(str::to_owned)
             .unwrap_or_else(|| env.database.clone())
-    };
-    let budget = || -> Duration {
-        deadline
-            .checked_duration_since(tokio::time::Instant::now())
-            .unwrap_or_default()
-            .max(Duration::from_secs(1))
     };
     let user = env.user.clone();
     match command {
@@ -387,7 +460,7 @@ pub async fn execute_pg_command(
                 },
                 budget(),
             )
-            .await;
+            .await?;
             Ok(outcome.into())
         }
         PgCommand::VerifyCredentials { username, password } => {
@@ -476,6 +549,11 @@ pub async fn execute_pg_command(
             let db = database(requested.as_deref());
             let mut stdout = String::new();
             let mut stderr = String::new();
+            if tokio::time::Instant::now() >= deadline {
+                return Err(PgCommandExecutionError::NotDispatched(
+                    "apply deadline expired before the first write".into(),
+                ));
+            }
             if transactional_sql.trim().is_empty() {
                 // 必须输出标记行：解析端以它区分"事务组已跳过"与"脚本未报告结果"。
                 stdout.push_str(&format!("{PG_APPLY_TX_RC_PREFIX}0\n"));
@@ -528,7 +606,7 @@ pub async fn execute_pg_command(
                     },
                     budget(),
                 )
-                .await;
+                .await?;
                 stdout.push_str(&result.stdout);
                 stderr.push_str(&result.stderr);
                 stdout.push_str(&format!("{PG_APPLY_TX_RC_PREFIX}{}\n", result.exit_code));
@@ -568,7 +646,7 @@ pub async fn execute_pg_command(
                     },
                     budget(),
                 )
-                .await;
+                .await?;
                 stdout.push_str(&result.stdout);
                 stderr.push_str(&result.stderr);
                 if result.exit_code != 0 {
@@ -593,28 +671,26 @@ pub async fn execute_pg_command(
     }
 }
 
-/// 派发一次进程；派发失败（找不到程序等）按 shell 的 127 语义作为命令结果汇报。
+/// 派发一次进程；未启动与已启动但退出未确认保持结构化证据，不能伪装成 shell 127。
 async fn dispatch(
     runner: &dyn PgProcessRunner,
     spec: ProcessSpec,
     timeout: Duration,
-) -> ProcessResult {
-    runner
-        .run(spec, timeout)
-        .await
-        .unwrap_or_else(|error| ProcessResult {
-            exit_code: EXIT_NOT_FOUND,
-            stdout: String::new(),
-            stderr: error,
-        })
+) -> Result<ProcessResult, ProcessDispatchError> {
+    if timeout.is_zero() {
+        return Err(ProcessDispatchError::NotDispatched(
+            "command deadline expired before process dispatch".into(),
+        ));
+    }
+    runner.run(spec, timeout).await
 }
 
 async fn run_single(
     runner: &dyn PgProcessRunner,
     spec: ProcessSpec,
     timeout: Duration,
-) -> Result<PgCommandOutcome, String> {
-    Ok(dispatch(runner, spec, timeout).await.into())
+) -> Result<PgCommandOutcome, PgCommandExecutionError> {
+    Ok(dispatch(runner, spec, timeout).await?.into())
 }
 
 fn timed_out(timeout_secs: u64, stdout: String, stderr: String) -> PgCommandOutcome {
@@ -647,7 +723,11 @@ pub struct CapturingProcessRunner;
 
 #[async_trait::async_trait]
 impl PgProcessRunner for CapturingProcessRunner {
-    async fn run(&self, spec: ProcessSpec, timeout: Duration) -> Result<ProcessResult, String> {
+    async fn run(
+        &self,
+        spec: ProcessSpec,
+        timeout: Duration,
+    ) -> Result<ProcessResult, ProcessDispatchError> {
         use std::process::Stdio;
         let mut command = tokio::process::Command::new(spec.program);
         command.args(&spec.args).stdin(Stdio::null());
@@ -657,10 +737,16 @@ impl PgProcessRunner for CapturingProcessRunner {
         for key in &spec.env_remove {
             command.env_remove(key);
         }
-        let result =
-            super::process_capture::capture_command(command, spec.label, timeout.as_secs().max(1))
-                .await
-                .map_err(|error| error.to_string())?;
+        let result = super::process_capture::capture_command(command, spec.label, timeout)
+            .await
+            .map_err(|error| match error {
+                super::process_capture::CaptureError::NotDispatched(message) => {
+                    ProcessDispatchError::NotDispatched(message)
+                }
+                super::process_capture::CaptureError::OutcomeUnknown(message) => {
+                    ProcessDispatchError::OutcomeUnknown(message)
+                }
+            })?;
         Ok(ProcessResult {
             exit_code: i64::from(result.exit_code),
             stdout: result.stdout,
@@ -776,7 +862,7 @@ mod tests {
             &self,
             spec: ProcessSpec,
             _timeout: Duration,
-        ) -> Result<ProcessResult, String> {
+        ) -> Result<ProcessResult, ProcessDispatchError> {
             self.specs.lock().unwrap().push(spec);
             let mut results = self.results.lock().unwrap();
             Ok(if results.is_empty() {
@@ -1117,9 +1203,9 @@ mod tests {
         );
     }
 
-    /// 派发失败（psql 不在 PATH）与 shell 的 127 一致；非法输入执行前被拒绝。
+    /// 未派发（psql 不在 PATH）保持结构化证据；非法输入执行前被拒绝。
     #[tokio::test]
-    async fn dispatch_failure_and_validation_match_shell_semantics() {
+    async fn dispatch_failure_and_validation_keep_structured_evidence() {
         struct NotFound;
         #[async_trait::async_trait]
         impl PgProcessRunner for NotFound {
@@ -1127,18 +1213,21 @@ mod tests {
                 &self,
                 _spec: ProcessSpec,
                 _timeout: Duration,
-            ) -> Result<ProcessResult, String> {
-                Err("spawn psql failed: No such file or directory".into())
+            ) -> Result<ProcessResult, ProcessDispatchError> {
+                Err(ProcessDispatchError::NotDispatched(
+                    "spawn psql failed: No such file or directory".into(),
+                ))
             }
         }
-        let outcome =
-            execute_pg_command(&PgCommand::CurrentDatabase, &env(), 30, &NotFound, &NoFetch)
+        let error =
+            execute_pg_command_typed(&PgCommand::CurrentDatabase, &env(), 30, &NotFound, &NoFetch)
                 .await
-                .unwrap();
-        assert_eq!(outcome.exit_code, 127);
+                .unwrap_err();
         assert_eq!(
-            outcome.stderr,
-            "spawn psql failed: No such file or directory"
+            error,
+            PgCommandExecutionError::NotDispatched(
+                "spawn psql failed: No such file or directory".into()
+            )
         );
 
         let injection = PgCommand::DatabaseExists {
@@ -1149,6 +1238,73 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// 进程已启动但退出未确认：必须保留 OutcomeUnknown，不能变成 127，也不能继续并发语句。
+    #[tokio::test]
+    async fn unconfirmed_process_exit_stops_apply_with_outcome_unknown() {
+        struct Unconfirmed;
+        #[async_trait::async_trait]
+        impl PgProcessRunner for Unconfirmed {
+            async fn run(
+                &self,
+                _spec: ProcessSpec,
+                _timeout: Duration,
+            ) -> Result<ProcessResult, ProcessDispatchError> {
+                Err(ProcessDispatchError::OutcomeUnknown(
+                    "capture process-tree cleanup unconfirmed".into(),
+                ))
+            }
+        }
+        let error = execute_pg_command_typed(
+            &PgCommand::ApplySchema {
+                database: None,
+                transactional_sql: "CREATE TABLE public.t (a int);".into(),
+                concurrent_sql: vec!["CREATE INDEX CONCURRENTLY t_a_idx ON public.t (a);".into()],
+            },
+            &env(),
+            30,
+            &Unconfirmed,
+            &NoFetch,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            PgCommandExecutionError::OutcomeUnknown(
+                "capture process-tree cleanup unconfirmed".into()
+            )
+        );
+    }
+
+    /// 绝对期限已经过去：worker 再晚启动也不能派发进程。
+    #[tokio::test]
+    async fn expired_absolute_deadline_never_dispatches() {
+        struct MustNotRun(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl PgProcessRunner for MustNotRun {
+            async fn run(
+                &self,
+                _spec: ProcessSpec,
+                _timeout: Duration,
+            ) -> Result<ProcessResult, ProcessDispatchError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(ProcessResult::ok())
+            }
+        }
+        let runner = MustNotRun(std::sync::atomic::AtomicUsize::new(0));
+        let error = execute_pg_command_until(
+            &PgCommand::CurrentDatabase,
+            &env(),
+            30,
+            tokio::time::Instant::now() - Duration::from_secs(1),
+            &runner,
+            &NoFetch,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, PgCommandExecutionError::NotDispatched(_)));
+        assert_eq!(runner.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// 预算耗尽：以 -1 结束并在 stderr 说明，rcoder 侧按结果未知处理。
