@@ -1,126 +1,25 @@
-//! MCP 配置环境变量占位符改写: 将 `{env:VAR}` 转为 `${VAR}` 模板语法。
-
-use std::collections::BTreeSet;
+//! MCP 配置环境变量占位符改写（`{env:VAR}` → `${VAR}`）在 `.mcp.json` 上的接入点。
+//!
+//! 实现在 [`shared_types::mcp_env`]，与 agent_abstraction 把 stdio MCP 服务交给 agent 之前的
+//! 改写共用同一份；这里只负责在写 `.mcp.json` 时记一条汇总日志（只有变量名，没有值）。
 
 use serde_json::Value;
 
-const OPENCODE_ENV_PLACEHOLDER_PREFIX: &str = "{env:";
-
-/// 将 MCP 配置字符串值中的 `{env:VAR}` 占位符改写为 `${VAR}` 模板语法。
-///
-/// 仅改写模板语法，不展开实际环境变量值；不处理 object key；不改动
-/// `${VAR}` / `${VAR:-default}` / `$VAR` / `${env:VAR}`；非法占位符保持原样并记录 warn。
 pub(super) fn rewrite_mcp_env_placeholders(value: &mut Value) {
-    let mut converted = 0usize;
-    let mut env_vars = BTreeSet::new();
-    rewrite_mcp_env_placeholders_inner(value, &mut converted, &mut env_vars);
-    if converted > 0 {
-        let env_vars: Vec<String> = env_vars.into_iter().collect();
+    let rewrite = shared_types::mcp_env::rewrite_mcp_env_placeholders(value);
+    if !rewrite.is_empty() {
+        let env_vars: Vec<String> = rewrite.env_vars.into_iter().collect();
         tracing::info!(
-            converted_placeholders = converted,
+            converted_placeholders = rewrite.converted,
             env_vars = ?env_vars,
             "Rewrote MCP env placeholders to template syntax"
         );
     }
 }
 
-fn rewrite_mcp_env_placeholders_inner(
-    value: &mut Value,
-    converted: &mut usize,
-    env_vars: &mut BTreeSet<String>,
-) {
-    match value {
-        Value::String(text) => {
-            if let Some(rewritten) = rewrite_mcp_env_placeholder_str(text, converted, env_vars) {
-                *text = rewritten;
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                rewrite_mcp_env_placeholders_inner(item, converted, env_vars);
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values_mut() {
-                rewrite_mcp_env_placeholders_inner(item, converted, env_vars);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-fn is_valid_mcp_env_var_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn rewrite_mcp_env_placeholder_str(
-    input: &str,
-    converted: &mut usize,
-    env_vars: &mut BTreeSet<String>,
-) -> Option<String> {
-    if !input.contains(OPENCODE_ENV_PLACEHOLDER_PREFIX) {
-        return None;
-    }
-
-    let bytes = input.as_bytes();
-    let mut output = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-    let mut changed = false;
-
-    while let Some(offset) = input[cursor..].find(OPENCODE_ENV_PLACEHOLDER_PREFIX) {
-        let start = cursor + offset;
-        // 带 `$` 前缀的 `${env:VAR}` 保持原样，不误伤内部的 `{env:`。
-        if start > 0 && bytes[start - 1] == b'$' {
-            let next_cursor = start + OPENCODE_ENV_PLACEHOLDER_PREFIX.len();
-            output.push_str(&input[cursor..next_cursor]);
-            cursor = next_cursor;
-            continue;
-        }
-
-        output.push_str(&input[cursor..start]);
-        let name_start = start + OPENCODE_ENV_PLACEHOLDER_PREFIX.len();
-        let Some(close_offset) = input[name_start..].find('}') else {
-            tracing::warn!("Invalid MCP env placeholder without closing brace, keeping as-is");
-            output.push_str(&input[start..]);
-            cursor = input.len();
-            break;
-        };
-        let close = name_start + close_offset;
-        let name = &input[name_start..close];
-        if is_valid_mcp_env_var_name(name) {
-            output.push_str("${");
-            output.push_str(name);
-            output.push('}');
-            *converted += 1;
-            env_vars.insert(name.to_string());
-            changed = true;
-        } else {
-            let placeholder = &input[start..=close];
-            tracing::warn!(
-                placeholder = %placeholder,
-                "Invalid MCP env placeholder, keeping as-is"
-            );
-            // 仅保留前缀并继续扫描，避免畸形占位符吞掉后续合法占位符。
-            output.push_str(OPENCODE_ENV_PLACEHOLDER_PREFIX);
-            cursor = name_start;
-            continue;
-        }
-        cursor = close + 1;
-    }
-    output.push_str(&input[cursor..]);
-
-    changed.then_some(output)
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{HookConfigInput, write_agent_hook_configs};
-    use super::rewrite_mcp_env_placeholders;
     use serde_json::{Value, json};
     use tokio::fs;
 
@@ -257,16 +156,6 @@ mod tests {
                 .await
                 .expect("read preserved .mcp.json"),
             old_content
-        );
-    }
-
-    #[test]
-    fn rewrite_mcp_env_placeholders_handles_nested_invalid_placeholder() {
-        let mut value = json!({"args": ["{env: {env:OK}", "prefix-{env:BAD.-suffix"]});
-        rewrite_mcp_env_placeholders(&mut value);
-        assert_eq!(
-            value,
-            json!({"args": ["{env: ${OK}", "prefix-{env:BAD.-suffix"]})
         );
     }
 }

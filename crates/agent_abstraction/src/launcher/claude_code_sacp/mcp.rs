@@ -6,6 +6,7 @@ use agent_client_protocol::schema::v1::{McpServer, McpServerStdio};
 use agent_config::ContextServerConfig;
 use anyhow::{Context, Result};
 use mcp_proxy_args::{RewriteOptions, is_mcp_proxy_convert, rewrite_convert_import_args_to_files};
+use shared_types::mcp_env::McpEnvPlaceholderRewrite;
 use tracing::{debug, info};
 
 use super::env::build_mcp_server_path_env;
@@ -197,7 +198,14 @@ pub(crate) fn convert_context_servers_sacp_with_options(
                 .command
                 .as_ref()
                 .with_context(|| format!("enabled MCP server {name} is missing command"))?;
-            let mut server = McpServerStdio::new(name, PathBuf::from(command));
+            // 平台配置里的 `{env:VAR}` 改成 agent 认识的 `${VAR}`，agent 启动 MCP 进程时按实际
+            // 环境展开。只改写交给 agent 的三处字符串；下面的 mcp-proxy 识别与参数整理仍按
+            // 原始配置进行。
+            let mut placeholders = McpEnvPlaceholderRewrite::default();
+            let launch_command = placeholders
+                .rewrite_str(command)
+                .unwrap_or_else(|| command.to_owned());
+            let mut server = McpServerStdio::new(name, PathBuf::from(launch_command));
 
             // 固定顺序：先将内联 fallback JSON 原子改写为文件，再增强诊断参数。
             let original_args = c.args.clone().unwrap_or_default();
@@ -206,7 +214,12 @@ pub(crate) fn convert_context_servers_sacp_with_options(
                     .with_context(|| {
                         format!("failed to rewrite MCP fallback arguments for {name}")
                     })?;
-            let final_args = enhance_mcp_proxy_args(command, rewritten.args);
+            let mut final_args = enhance_mcp_proxy_args(command, rewritten.args);
+            for arg in &mut final_args {
+                if let Some(rewritten) = placeholders.rewrite_str(arg) {
+                    *arg = rewritten;
+                }
+            }
 
             if !final_args.is_empty() {
                 server = server.args(final_args);
@@ -225,6 +238,19 @@ pub(crate) fn convert_context_servers_sacp_with_options(
                 } else {
                     Vec::new()
                 };
+            for variable in &mut env_vars {
+                if let Some(rewritten) = placeholders.rewrite_str(&variable.value) {
+                    variable.value = rewritten;
+                }
+            }
+            if !placeholders.is_empty() {
+                info!(
+                    server = %name,
+                    converted_placeholders = placeholders.converted,
+                    env_vars = ?placeholders.env_vars,
+                    "Rewrote MCP env placeholders to template syntax for the agent"
+                );
+            }
 
             // 注入 D-Bus 会话地址
             if let Some(ref addr) = dbus_address
