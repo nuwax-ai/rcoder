@@ -1,5 +1,7 @@
 //! MCP 配置环境变量占位符改写: 将 `{env:VAR}` 转为 Claude Code 兼容的 `${VAR}`。
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 const OPENCODE_ENV_PLACEHOLDER_PREFIX: &str = "{env:";
@@ -9,20 +11,38 @@ const OPENCODE_ENV_PLACEHOLDER_PREFIX: &str = "{env:";
 /// 仅改写模板语法，不展开实际环境变量值；不处理 object key；不改动
 /// `${VAR}` / `${VAR:-default}` / `$VAR` / `${env:VAR}`；非法占位符保持原样并记录 warn。
 pub(super) fn rewrite_mcp_env_placeholders(value: &mut Value) {
+    let mut converted = 0usize;
+    let mut env_vars = BTreeSet::new();
+    rewrite_mcp_env_placeholders_inner(value, &mut converted, &mut env_vars);
+    if converted > 0 {
+        let env_vars: Vec<String> = env_vars.into_iter().collect();
+        tracing::info!(
+            converted_placeholders = converted,
+            env_vars = ?env_vars,
+            "Rewrote MCP env placeholders to Claude Code template syntax"
+        );
+    }
+}
+
+fn rewrite_mcp_env_placeholders_inner(
+    value: &mut Value,
+    converted: &mut usize,
+    env_vars: &mut BTreeSet<String>,
+) {
     match value {
         Value::String(text) => {
-            if let Some(rewritten) = rewrite_mcp_env_placeholder_str(text) {
+            if let Some(rewritten) = rewrite_mcp_env_placeholder_str(text, converted, env_vars) {
                 *text = rewritten;
             }
         }
         Value::Array(items) => {
             for item in items {
-                rewrite_mcp_env_placeholders(item);
+                rewrite_mcp_env_placeholders_inner(item, converted, env_vars);
             }
         }
         Value::Object(map) => {
             for item in map.values_mut() {
-                rewrite_mcp_env_placeholders(item);
+                rewrite_mcp_env_placeholders_inner(item, converted, env_vars);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
@@ -38,7 +58,11 @@ fn is_valid_mcp_env_var_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn rewrite_mcp_env_placeholder_str(input: &str) -> Option<String> {
+fn rewrite_mcp_env_placeholder_str(
+    input: &str,
+    converted: &mut usize,
+    env_vars: &mut BTreeSet<String>,
+) -> Option<String> {
     if !input.contains(OPENCODE_ENV_PLACEHOLDER_PREFIX) {
         return None;
     }
@@ -72,6 +96,8 @@ fn rewrite_mcp_env_placeholder_str(input: &str) -> Option<String> {
             output.push_str("${");
             output.push_str(name);
             output.push('}');
+            *converted += 1;
+            env_vars.insert(name.to_string());
             changed = true;
         } else {
             let placeholder = &input[start..=close];
