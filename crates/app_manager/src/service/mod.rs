@@ -299,6 +299,17 @@ impl super::AppServiceTrait for AppService {
     ) -> AppResult<bool> {
         self.resume_pending_control(operation).await
     }
+
+    fn is_database_write_fence(&self, record: &shared_types::UserAppOperationRecord) -> bool {
+        AppService::is_database_write_fence(self, record)
+    }
+
+    async fn reconcile_database_write_for_recovery(
+        &self,
+        snapshot: &shared_types::UserAppOperationRecord,
+    ) -> AppResult<bool> {
+        AppService::reconcile_database_write_for_recovery(self, snapshot).await
+    }
     async fn reconcile_created_runtime_configuration(
         &self,
         operation: &shared_types::UserAppOperationRecord,

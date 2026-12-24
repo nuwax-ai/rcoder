@@ -138,6 +138,21 @@ pub(crate) fn database_write_tracking(
     })
 }
 
+/// 从派发前/结果未知检查点读取原目标入口地址。回执查询直接命中原 Pod，不经过当前入口。
+pub(crate) fn database_write_target_base(step: &str, checkpoint: &Value) -> Option<String> {
+    let write = match step {
+        SCHEMA_SYNC_APPLYING_STEP | SCHEMA_SYNC_RESULT_STEP => checkpoint.get("apply"),
+        DATABASE_SQL_APPLYING_STEP => checkpoint.get("database_sql_applying"),
+        PACKAGE_SQL_BLOCKED_STEP => checkpoint.get("database_sql_blocked"),
+        _ => return None,
+    }?;
+    write
+        .get("target_base")
+        .and_then(Value::as_str)
+        .filter(|base| !base.is_empty())
+        .map(str::to_owned)
+}
+
 /// 原始写入的期限（含宽限）是否已经过去；没有期限证据时是 `None`。
 pub(crate) fn write_deadline_passed(step: &str, checkpoint: &Value, now_ms: i64) -> Option<bool> {
     database_write_deadline_ms(step, checkpoint).map(|deadline| {
@@ -279,13 +294,44 @@ impl AppService {
         snapshot: &UserAppOperationRecord,
         accept_unknown_database_write: bool,
     ) -> AppResult<bool> {
+        self.reconcile_database_write(snapshot, accept_unknown_database_write, false)
+            .await
+    }
+
+    /// 供后台扫描和计算排干使用：先核对原命令回执，终态/实例更换才收束；
+    /// 仍在运行、退出未确认或回执不可用一律保持围栏（Ok(false)），不要求运维确认，
+    /// 也不让通用运行相位结算它。
+    pub async fn reconcile_database_write_for_recovery(
+        &self,
+        snapshot: &UserAppOperationRecord,
+    ) -> AppResult<bool> {
+        match self.reconcile_database_write(snapshot, false, true).await {
+            Ok(settled) => Ok(settled),
+            Err(AppOperationError::Conflict(_) | AppOperationError::InvalidState(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 记录是否停在数据库写入的派发前/结果未知阶段。
+    pub fn is_database_write_fence(&self, record: &UserAppOperationRecord) -> bool {
+        is_database_write_fence(record)
+    }
+
+    async fn reconcile_database_write(
+        &self,
+        snapshot: &UserAppOperationRecord,
+        accept_unknown_database_write: bool,
+        recovery: bool,
+    ) -> AppResult<bool> {
         let Some(stage) = is_database_write_fence(snapshot)
             .then(|| database_write_stage(&snapshot.step, &snapshot.checkpoint))
             .flatten()
         else {
             return Ok(false);
         };
-        require_sql_acceptance(&snapshot.step, accept_unknown_database_write)?;
+        if !recovery {
+            require_sql_acceptance(&snapshot.step, accept_unknown_database_write)?;
+        }
 
         let lock = self
             .release_locks
@@ -368,72 +414,102 @@ impl AppService {
             evidence["command_id"] = json!(tracking.command_id);
             evidence["instance_id"] = json!(tracking.instance_id);
         }
+        let target_base = database_write_target_base(step, checkpoint);
         let mut runtime_absent = false;
         let mut receipt_verified = false;
         let mut observed_runner = None;
-        match ContainerHttpPgRunner::presence(self, &snapshot.app_id, Duration::from_secs(60)).await
-        {
-            Ok(RuntimePresence::Absent(error)) => {
-                runtime_absent = true;
-                evidence["runtime"] = json!({
-                    "state": "absent",
-                    "detail": error.to_string(),
-                });
-            }
-            Ok(RuntimePresence::Present(runner)) => {
-                if let Some(tracking) = &tracking {
-                    match self.verify_database_write_receipt(&runner, tracking).await {
-                        Ok(ReceiptVerification::Terminated(receipt)) => {
-                            evidence["receipt"] = receipt;
-                            receipt_verified = true;
-                        }
-                        Ok(ReceiptVerification::Running) => {
-                            return Err(AppOperationError::Conflict(
-                                "the original database write is still running in its container; \
-                                 the fence stays until the container reports a terminal receipt"
-                                    .into(),
-                            ));
-                        }
-                        Ok(ReceiptVerification::ExitUnconfirmed(receipt)) => {
-                            evidence["receipt"] = receipt;
-                            if !accept_unknown_database_write {
-                                return Err(exit_unconfirmed());
-                            }
-                            // 运维已确认进程终止；仍保留原始未确认证据，不重放写入。
-                            receipt_verified = true;
-                        }
-                        Ok(ReceiptVerification::Unavailable(receipt)) => {
-                            evidence["receipt"] = receipt;
-                            if !accept_unknown_database_write {
-                                return Err(receipt_unavailable());
-                            }
-                        }
-                        Err(error) => {
-                            evidence["receipt"] = json!({
-                                "state": "unavailable",
-                                "detail": error.to_string(),
-                            });
-                            if !accept_unknown_database_write {
-                                return Err(receipt_unavailable());
-                            }
-                        }
-                    }
+
+        if let Some(tracking) = &tracking {
+            // 优先直接命中原目标入口：滚动期间当前入口可能是新 Pod，不能拿新实例
+            // 的回执代表旧写入。原目标不可达时保留未知，不回退到当前入口猜测。
+            let verification = if let Some(base) = &target_base {
+                match ContainerHttpPgRunner::at_base(
+                    self,
+                    &snapshot.app_id,
+                    base.clone(),
+                    Duration::from_secs(15),
+                )
+                .await
+                {
+                    Ok(runner) => self.verify_database_write_receipt(&runner, tracking).await,
+                    Err(error) => Ok(ReceiptVerification::Unavailable(json!({
+                        "state": "original_target_unreachable",
+                        "detail": error.to_string(),
+                    }))),
                 }
-                observed_runner = Some(runner);
-            }
-            Err(error) => {
-                evidence["runtime"] = json!({
-                    "state": "unresolved",
-                    "detail": error.to_string(),
-                });
-                if tracking.is_some() && !accept_unknown_database_write {
-                    return Err(AppOperationError::InvalidState(
-                        "the original database write cannot be verified because the runtime is \
-                         unavailable. Verify the database, then retry with \
-                         accept_unknown_database_write=true to release the fence; the retry \
-                         never replays the write."
+            } else {
+                match ContainerHttpPgRunner::locate(self, &snapshot.app_id, Duration::from_secs(15))
+                    .await
+                {
+                    Ok(RuntimePresence::Present(runner)) => {
+                        self.verify_database_write_receipt(&runner, tracking).await
+                    }
+                    // 有 command-id 的记录不能用“当前没有 IP”证明原执行已结束。
+                    Ok(RuntimePresence::Absent(error)) => Ok(ReceiptVerification::Unavailable(
+                        json!({ "state": "absent", "detail": error.to_string() }),
+                    )),
+                    Err(error) => Ok(ReceiptVerification::Unavailable(json!({
+                        "state": "unresolved",
+                        "detail": error.to_string(),
+                    }))),
+                }
+            };
+            match verification {
+                Ok(ReceiptVerification::Terminated(receipt)) => {
+                    evidence["receipt"] = receipt;
+                    receipt_verified = true;
+                }
+                Ok(ReceiptVerification::Running) => {
+                    return Err(AppOperationError::Conflict(
+                        "the original database write is still running in its container; the \
+                         fence stays until the container reports a terminal receipt"
                             .into(),
                     ));
+                }
+                Ok(ReceiptVerification::ExitUnconfirmed(receipt)) => {
+                    evidence["receipt"] = receipt;
+                    if !accept_unknown_database_write {
+                        return Err(exit_unconfirmed());
+                    }
+                    receipt_verified = true;
+                }
+                Ok(ReceiptVerification::Unavailable(receipt)) => {
+                    evidence["receipt"] = receipt;
+                    if !accept_unknown_database_write {
+                        return Err(receipt_unavailable());
+                    }
+                }
+                Err(error) => {
+                    evidence["receipt"] = json!({
+                        "state": "unavailable",
+                        "detail": error.to_string(),
+                    });
+                    if !accept_unknown_database_write {
+                        return Err(receipt_unavailable());
+                    }
+                }
+            }
+        } else {
+            // 旧记录没有 command-id/目标身份：沿用期限与容器缺席规则。
+            match ContainerHttpPgRunner::locate(self, &snapshot.app_id, Duration::from_secs(60))
+                .await
+            {
+                Ok(RuntimePresence::Absent(error)) => {
+                    runtime_absent = true;
+                    evidence["runtime"] = json!({
+                        "state": "absent",
+                        "detail": error.to_string(),
+                    });
+                }
+                Ok(RuntimePresence::Present(runner)) => observed_runner = Some(runner),
+                Err(error) => {
+                    evidence["runtime"] = json!({
+                        "state": "unresolved",
+                        "detail": error.to_string(),
+                    });
+                    if !accept_unknown_database_write {
+                        return Err(receipt_unavailable());
+                    }
                 }
             }
         }
@@ -2003,4 +2079,96 @@ async fn an_exit_unconfirmed_receipt_requires_operator_acceptance() {
         false
     );
     assert_slot_released(store.as_ref(), "schemaexitunknown").await;
+}
+
+/// 后台恢复器不要求运维确认：包内 SQL 的回执已终态时可以直接收束。
+#[tokio::test]
+async fn recovery_reconciler_settles_package_sql_on_terminal_receipt() {
+    use crate::test_support::{MockRuntime, PgCommandFixture, test_service};
+    use std::sync::atomic::Ordering;
+
+    crate::test_support::restart_image_env();
+    let fixture = PgCommandFixture::start().await;
+    fixture.set_receipt_state("cmd-receipt", "succeeded");
+    fixture.push(crate::test_support::pg_ok(0, "", "")); // locate: wait_ready
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = Arc::new(MockRuntime::default());
+    let service = test_service(directory.path(), runtime.clone()).await;
+    let store = service.metadata.store.clone();
+    let (running, context) =
+        craft_running_deploy(&service, &runtime, "sqlrecovery", "sql-recovery-op").await;
+    let mut checkpoint = tracked_schema_fence_checkpoint();
+    checkpoint["database_sql_blocked"] = checkpoint["apply"].clone();
+    checkpoint["database_sql_blocked"]["code"] = json!(ERR_OPERATION_OUTCOME_UNKNOWN);
+    let fenced = park_at(
+        store.as_ref(),
+        &running,
+        &context.executor_id,
+        State::RecoveryRequired,
+        PACKAGE_SQL_BLOCKED_STEP,
+        checkpoint,
+        Some((ERR_OPERATION_OUTCOME_UNKNOWN, "package SQL outcome unknown")),
+    )
+    .await;
+    runtime.lease_held.store(false, Ordering::SeqCst);
+
+    assert!(
+        service
+            .reconcile_database_write_for_recovery(&fenced)
+            .await
+            .expect("terminal receipt is enough for the background reconciler")
+    );
+    assert!(
+        store
+            .get_operation_lease("sqlrecovery", &fenced.operation_id)
+            .await
+            .expect("lease query")
+            .is_none()
+    );
+    assert_slot_released(store.as_ref(), "sqlrecovery").await;
+}
+
+/// 后台恢复器看到 Running 回执时保持围栏，不抛错也不要求确认。
+#[tokio::test]
+async fn recovery_reconciler_keeps_a_running_receipt() {
+    use crate::test_support::{MockRuntime, PgCommandFixture, test_service};
+    use std::sync::atomic::Ordering;
+
+    crate::test_support::restart_image_env();
+    let fixture = PgCommandFixture::start().await;
+    fixture.set_receipt_state("cmd-receipt", "running");
+    fixture.push(crate::test_support::pg_ok(0, "", "")); // locate: wait_ready
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = Arc::new(MockRuntime::default());
+    let service = test_service(directory.path(), runtime.clone()).await;
+    let store = service.metadata.store.clone();
+    let (running, context) =
+        craft_running_deploy(&service, &runtime, "sqlrunning", "sql-running-op").await;
+    let fenced = park_at(
+        store.as_ref(),
+        &running,
+        &context.executor_id,
+        State::RecoveryRequired,
+        SCHEMA_SYNC_RESULT_STEP,
+        tracked_schema_fence_checkpoint(),
+        Some((
+            ERR_OPERATION_OUTCOME_UNKNOWN,
+            "schema apply outcome is unknown",
+        )),
+    )
+    .await;
+    runtime.lease_held.store(false, Ordering::SeqCst);
+
+    assert!(
+        !service
+            .reconcile_database_write_for_recovery(&fenced)
+            .await
+            .expect("a running receipt keeps the fence without an error")
+    );
+    assert_eq!(
+        record(store.as_ref(), "sqlrunning", &fenced.operation_id)
+            .await
+            .revision,
+        fenced.revision
+    );
 }

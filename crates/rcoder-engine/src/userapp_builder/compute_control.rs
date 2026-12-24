@@ -894,6 +894,45 @@ pub(super) async fn drain_previous_once(
                 old.lifecycle_id == record.lifecycle_id,
                 "Interrupted business lifecycle differs from compute control"
             );
+            if state.app_service.is_database_write_fence(&old) {
+                // 计算替换本身就是恢复动作：旧容器会被本次 stop/restart 停掉，原 SQL
+                // 的效果继续保留为未知，围栏留给专用恢复器/运维确认，不阻塞重启。
+                match state
+                    .app_service
+                    .reconcile_database_write_for_recovery(&old)
+                    .await
+                {
+                    Ok(true) => {
+                        if let Some(settled) = state
+                            .userapp_store
+                            .get_operation(&record.app_id, id)
+                            .await?
+                        {
+                            old = settled;
+                        }
+                    }
+                    Ok(false) => {
+                        tracing::warn!(
+                            operation_id = %old.operation_id,
+                            app_id = %old.app_id,
+                            step = %old.step,
+                            "Database write fence kept; compute replacement takes over the old container"
+                        );
+                        drained &= true;
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            operation_id = %old.operation_id,
+                            app_id = %old.app_id,
+                            %error,
+                            "Database write receipt check failed; compute replacement takes over"
+                        );
+                        drained &= true;
+                        continue;
+                    }
+                }
+            }
             if !old.state.is_terminal()
                 && userapp_operation_has_drain_evidence(&old)
                 && !old.kind.ends_lifecycle()

@@ -404,6 +404,7 @@ async fn run_schema_sync(
             "command_id": tracking.command_id,
             "deadline_unix_ms": tracking.deadline_unix_ms,
             "instance_id": tracking.instance_id,
+            "target_base": runner.base(),
         }
     });
     if let Err(error) = operation

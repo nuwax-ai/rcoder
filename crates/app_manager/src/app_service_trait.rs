@@ -51,6 +51,15 @@ pub trait AppServiceTrait: Send + Sync {
         &self,
         operation: &shared_types::UserAppOperationRecord,
     ) -> AppResult<bool>;
+
+    /// 记录是否停在数据库写入的派发前/结果未知阶段。
+    fn is_database_write_fence(&self, record: &shared_types::UserAppOperationRecord) -> bool;
+
+    /// 后台扫描/计算排干使用：核对原命令回执，终态或实例更换才收束；否则保持围栏。
+    async fn reconcile_database_write_for_recovery(
+        &self,
+        snapshot: &shared_types::UserAppOperationRecord,
+    ) -> AppResult<bool>;
     /// Confirm an original compute-only creation and repair its private
     /// configuration without replaying any application resource write.
     async fn reconcile_created_runtime_configuration(

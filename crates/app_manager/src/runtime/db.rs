@@ -65,9 +65,25 @@ impl ContainerHttpPgRunner {
         }
     }
 
-    /// 部署链内的运行环境定位，把"容器不在"和"查询失败"分开：前者是运行时的权威回答，
+    /// 部署链内的运行环境定位，把“容器不在”和“查询失败”分开：前者是运行时的权威回答，
     /// 后者只是暂时观察不到。不唤醒、不登记操作。
     pub(crate) async fn presence(
+        service: &AppService,
+        app_id: &str,
+        command_timeout: Duration,
+    ) -> AppResult<RuntimePresence> {
+        match Self::locate(service, app_id, command_timeout).await? {
+            RuntimePresence::Present(runner) => {
+                runner.wait_ready().await?;
+                Ok(RuntimePresence::Present(runner))
+            }
+            RuntimePresence::Absent(error) => Ok(RuntimePresence::Absent(error)),
+        }
+    }
+
+    /// 只定位容器入口，不等待 PG 就绪。回执核验独立于数据库 readiness：
+    /// PG 起不来时仍应能读到原命令回执，而不是直接落到人工出口。
+    pub(crate) async fn locate(
         service: &AppService,
         app_id: &str,
         command_timeout: Duration,
@@ -144,6 +160,20 @@ impl ContainerHttpPgRunner {
             credentials: &self.credentials,
             command_timeout: self.command_timeout,
         }
+    }
+
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// 直接使用持久化的原目标地址查询回执；不经过当前入口定位，也不等待 PG 就绪。
+    pub(crate) async fn at_base(
+        service: &AppService,
+        app_id: &str,
+        base: String,
+        command_timeout: Duration,
+    ) -> AppResult<Self> {
+        Self::with_base(service, app_id, base, command_timeout).await
     }
 
     /// 同一条通道，但把容器端的命令预算换成 `command_timeout`。
@@ -335,6 +365,7 @@ pub(crate) struct PackageSqlUnknown {
     /// 结果未知的那条命令的派发时间；原命令的期限从它起算。
     pub intent_at_ms: i64,
     pub tracking: shared_types::pg_command::PgCommandTracking,
+    pub target_base: String,
     pub executed: Vec<String>,
     pub failed: Vec<String>,
     pub not_dispatched: Vec<String>,
@@ -351,6 +382,7 @@ impl PackageSqlUnknown {
             "command_id": self.tracking.command_id,
             "deadline_unix_ms": self.tracking.deadline_unix_ms,
             "instance_id": self.tracking.instance_id,
+            "target_base": self.target_base,
         })
     }
 
@@ -514,6 +546,7 @@ impl AppService {
                                 "command_id": unknown.tracking.command_id,
                                 "deadline_unix_ms": unknown.tracking.deadline_unix_ms,
                                 "instance_id": unknown.tracking.instance_id,
+                                "target_base": unknown.target_base,
                             }
                         }),
                     )
@@ -651,6 +684,7 @@ impl AppService {
                                 "command_id": tracking.command_id,
                                 "deadline_unix_ms": tracking.deadline_unix_ms,
                                 "instance_id": tracking.instance_id,
+                                "target_base": runner.base(),
                             }
                         }),
                     )
@@ -698,6 +732,7 @@ impl AppService {
                         error,
                         intent_at_ms,
                         tracking,
+                        target_base: runner.base().to_owned(),
                         executed: std::mem::take(&mut report.executed),
                         failed: std::mem::take(&mut report.failed),
                         not_dispatched: files[index + 1..].to_vec(),

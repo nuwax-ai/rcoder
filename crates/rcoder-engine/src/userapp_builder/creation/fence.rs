@@ -459,6 +459,10 @@ pub(crate) async fn reconcile_fenced_ensure(
     if snapshot.state != UserAppOperationState::RecoveryRequired {
         return Ok(());
     }
+    if state.app_service.is_database_write_fence(snapshot) {
+        // 通用运行相位/超龄证据不能结算数据库写围栏；由专用恢复器核对原命令回执。
+        return Ok(());
+    }
     if matches!(
         snapshot.kind,
         UserAppOperationKind::DeleteCompute
