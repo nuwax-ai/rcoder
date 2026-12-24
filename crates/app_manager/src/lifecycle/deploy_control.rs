@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use shared_types::{UserAppControlCommand, UserAppExecutionInput, UserAppOperationKind};
 use std::sync::Arc;
 
-use super::recovery::database_write::{PACKAGE_SQL_BLOCKED_STEP, is_unknown_database_write};
+use super::recovery::database_write::{
+    PACKAGE_SQL_BLOCKED_STEP, SCHEMA_SYNC_APPLYING_STEP, database_write_stage,
+};
 
 /// Preparation for an explicit deployment or for serving an existing application.
 /// The latter never creates an application identity or guesses an empty runtime.
@@ -112,12 +114,13 @@ fn control_request(request: &StartAppRequest) -> shared_types::UserAppControlReq
     }
 }
 
-/// 上一次执行留下的、可能仍在生效的写：显式库凭据、热部署、结果未知的库表 apply、
-/// 结果未知的包内 SQL。最近一次 checkpoint 带这些证据的操作不能直接重放，要先对账。
+/// 上一次执行留下的、可能仍在生效的写：显式库凭据、热部署，以及数据库写入的四个 step
+/// （派发前写入身份的两个、结果未知的两个）。最近一次 checkpoint 带这些证据的操作不能
+/// 直接重放：恢复器遇到"正在写"的记录只会停车，等对账。
 fn replay_requires_reconciliation(step: &str, checkpoint: &serde_json::Value) -> bool {
     checkpoint.get("explicit_pg_target").is_some()
         || checkpoint.get("hot_execution").is_some()
-        || is_unknown_database_write(step, checkpoint)
+        || database_write_stage(step, checkpoint).is_some()
 }
 
 /// 包内 SQL 让部署失败的两类，以及各自的收尾方式。
@@ -299,7 +302,11 @@ impl AppService {
                 _ => None,
             };
             if let Some(blocker) = database_write_blocker
-                && blocker.state == shared_types::UserAppOperationState::RecoveryRequired
+                && matches!(
+                    blocker.state,
+                    shared_types::UserAppOperationState::Running
+                        | shared_types::UserAppOperationState::RecoveryRequired
+                )
                 && matches!(
                     blocker.kind,
                     UserAppOperationKind::StartDeployment | UserAppOperationKind::RestartDeployment
@@ -309,35 +316,38 @@ impl AppService {
                     .store
                     .get_operation(app_id, &blocker.operation_id)
                     .await?
-                && is_unknown_database_write(&blocking.step, &blocking.checkpoint)
+                && database_write_stage(&blocking.step, &blocking.checkpoint).is_some()
             {
-                let hint = if blocking.step == super::deploy_schema_sync::SCHEMA_SYNC_RESULT_STEP {
-                    // 库表对齐可以只读对账：收束旧记录后继续受理这一次新部署。
-                    if self
-                        .reconcile_unknown_database_write(&blocking, false)
-                        .await?
-                    {
-                        continue;
+                let is_schema = matches!(
+                    blocking.step.as_str(),
+                    SCHEMA_SYNC_APPLYING_STEP | super::deploy_schema_sync::SCHEMA_SYNC_RESULT_STEP
+                );
+                // 试一次对账：库表对齐在原执行者退出、原命令期限过去后自动收束，收束了
+                // 就继续受理这一次新部署。没收束时，对账器给出的原因（原命令的期限
+                // 还没到、需要运维确认）比笼统的"操作进行中"有用，原样交给调用方。
+                let hint = match self
+                    .reconcile_unknown_database_write(&blocking, false)
+                    .await
+                {
+                    Ok(true) => continue,
+                    Err(error) => error.to_string(),
+                    Ok(false) if is_schema => {
+                        ("A schema apply for this application is in progress and its executor \
+                         may still be running. Retry once it has ended; after the original \
+                         command's budget expires the fence is reconciled automatically on \
+                         the next deployment, restart or retry. Nothing is replayed.")
+                            .to_owned()
                     }
-                    Some(
-                        "Schema apply outcome is unknown and automatic reconciliation is not \
-                         finished (the original lease may still be held, or the runtime may \
-                         be unavailable). Verify the database, then retry the blocking \
-                         operation with accept_unknown_database_write=true to release the \
-                         fence; the retry never replays the write.",
-                    )
-                } else if blocking.step == PACKAGE_SQL_BLOCKED_STEP {
-                    // 任意 SQL 的效果不能自动观察：给出可执行的下一步，不静默卡死。
-                    Some(
-                        "Package database SQL outcome is unknown: verify the affected files, \
-                         then retry the blocking operation with \
-                         accept_unknown_database_write=true to release the fence; the retry \
-                         never replays SQL.",
-                    )
-                } else {
-                    None
+                    Ok(false) => {
+                        ("A package database SQL write for this application is in progress and \
+                         its executor may still be running. Retry once it has ended; verify \
+                         the affected files, then retry the blocking operation with \
+                         accept_unknown_database_write=true to release the fence. The retry \
+                         never replays SQL.")
+                            .to_owned()
+                    }
                 };
-                if let Some(hint) = hint {
+                {
                     let message = format!("Application operation is in progress. {hint}");
                     return Err(match &result {
                         Err(AppOperationError::ConflictBlocked { blocker, .. }) => {
@@ -1029,7 +1039,10 @@ impl AppService {
             } else {
                 DatabaseSqlPolicy::original()
             };
-            match self.execute_database_sql(app_id, sql_policy).await {
+            match self
+                .execute_database_sql_during_deploy(app_id, sql_policy, operation)
+                .await
+            {
                 Ok(report) => Some(report),
                 Err(error) => match package_sql_failure(&error) {
                     Some(PackageSqlFailure::NotDispatched) => {
@@ -1053,20 +1066,9 @@ impl AppService {
                     }
                     Some(PackageSqlFailure::OutcomeUnknown) => {
                         // 写已发出但结果未知：不能记成"部署成功、SQL 进报告"。
-                        // 原因留成最近一次证据，重放守卫据此拒绝自动重放，
-                        // 恢复对账器或运维的显式确认负责解除。
-                        operation
-                            .checkpoint(
-                                PACKAGE_SQL_BLOCKED_STEP,
-                                serde_json::json!({
-                                    "database_sql_blocked": {
-                                        "code": error.code(),
-                                        "message": error.to_string(),
-                                        "database_write_dispatched": true,
-                                    }
-                                }),
-                            )
-                            .await?;
+                        // 派发前的身份和这次的证据已经由执行方落盘（文件清单、开始时间、
+                        // 单条预算）；重放守卫据此拒绝自动重放，恢复对账器等原命令的
+                        // 期限过去后再收束，包内 SQL 需要运维显式确认。
                         return Err(error);
                     }
                     None => {

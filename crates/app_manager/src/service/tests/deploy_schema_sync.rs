@@ -874,6 +874,18 @@ const TARGET: &str = "CREATE TABLE public.t (a int, b text);";
 
 const CURRENT: &str = "CREATE TABLE public.t (a int);";
 
+/// 让"原始写入的期限加宽限"很快过去：apply 预算 5 秒，宽限 0。
+/// 调用端的等待预算同时也是容器端 worker 的命令预算；留几秒余量给 checkpoint
+/// 和测试调度，同一次部署里的只读观察最多等 5 秒。
+fn fast_write_settle(service: &mut AppService) {
+    // 豁免仅限测试 helper：edition-2024 env 变异是 unsafe；nextest 每个用例独立进程
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var("RCODER_WRITE_SETTLE_GRACE_MS", "0");
+    }
+    service.config.schema_sync.apply_timeout_secs = 5;
+}
+
 fn push_prepare_responses(fixture: &PgCommandFixture) {
     for response in [
         READY(),
@@ -948,7 +960,8 @@ async fn schema_apply_is_not_dispatched_once_the_operation_budget_is_exhausted()
 async fn schema_apply_with_an_unknown_outcome_fails_the_deploy_even_without_strict() {
     restart_image_env();
     let directory = tempfile::tempdir().expect("directory");
-    let (service, _runtime) = created_app_service(directory.path(), "schemaunknown").await;
+    let (mut service, _runtime) = created_app_service(directory.path(), "schemaunknown").await;
+    fast_write_settle(&mut service);
     let fixture = PgCommandFixture::start().await;
     push_prepare_responses(&fixture);
     // 容器侧脚本在报告结果之前就退出了：没有任何 RCODER_APPLY_* 标记
@@ -989,6 +1002,16 @@ async fn schema_apply_with_an_unknown_outcome_fails_the_deploy_even_without_stri
         ],
         "no write may be dispatched after the unknown apply; only the read-only observation runs"
     );
+    let apply = fixture
+        .bodies()
+        .into_iter()
+        .find(|body| body["command"]["op"] == "apply_schema")
+        .expect("apply request");
+    let budget = apply["timeout_secs"].as_u64().expect("command budget");
+    assert!(
+        (1..=5).contains(&budget),
+        "the container receives the bounded command budget, not the channel default: {apply}"
+    );
     let operation = operation_of(&service, "schemaunknown", &error).await;
     assert_eq!(
         operation.state,
@@ -996,6 +1019,12 @@ async fn schema_apply_with_an_unknown_outcome_fails_the_deploy_even_without_stri
         "the write fence stays in place"
     );
     assert_eq!(operation.step, "schema_sync_result");
+    assert_eq!(operation.checkpoint["apply"]["timeout_secs"], 5);
+    assert!(
+        operation.checkpoint["apply"]["intent_at_ms"]
+            .as_i64()
+            .is_some()
+    );
     assert_eq!(
         operation.checkpoint["report"]["error_code"],
         shared_types::ERR_OPERATION_OUTCOME_UNKNOWN
@@ -1168,7 +1197,8 @@ async fn execute_database_sql_treats_a_text_404_entry_as_an_unsupported_runtime(
 async fn schema_apply_unknown_outcome_is_verified_by_read_only_reexport() {
     restart_image_env();
     let directory = tempfile::tempdir().expect("directory");
-    let (service, _runtime) = created_app_service(directory.path(), "schemaobserveok").await;
+    let (mut service, _runtime) = created_app_service(directory.path(), "schemaobserveok").await;
+    fast_write_settle(&mut service);
     let fixture = PgCommandFixture::start().await;
     push_prepare_responses(&fixture);
     fixture.push(pg_ok(0, "", "")); // apply 没有带回结果
@@ -1214,7 +1244,8 @@ async fn schema_apply_unknown_outcome_is_verified_by_read_only_reexport() {
 async fn schema_apply_unknown_outcome_with_remaining_changes_is_not_replayed() {
     restart_image_env();
     let directory = tempfile::tempdir().expect("directory");
-    let (service, _runtime) = created_app_service(directory.path(), "schemaobserveleft").await;
+    let (mut service, _runtime) = created_app_service(directory.path(), "schemaobserveleft").await;
+    fast_write_settle(&mut service);
     let fixture = PgCommandFixture::start().await;
     push_prepare_responses(&fixture);
     fixture.push(pg_ok(0, "", ""));
@@ -1265,7 +1296,8 @@ async fn schema_apply_unknown_outcome_with_remaining_changes_is_not_replayed() {
 async fn retry_reconciles_a_schema_write_fence_and_frees_the_next_deploy() {
     restart_image_env();
     let directory = tempfile::tempdir().expect("directory");
-    let (service, runtime) = created_app_service(directory.path(), "schemaretry").await;
+    let (mut service, runtime) = created_app_service(directory.path(), "schemaretry").await;
+    fast_write_settle(&mut service);
     let fixture = PgCommandFixture::start().await;
     push_prepare_responses(&fixture);
     fixture.push(pg_ok(0, "", "")); // apply 结果未知
@@ -1289,7 +1321,10 @@ async fn retry_reconciles_a_schema_write_fence_and_frees_the_next_deploy() {
         shared_types::UserAppOperationState::RecoveryRequired
     );
 
-    // 原执行者的租约还在：不能收束，也不能观察后放行
+    // 原执行者的租约还在：不能收束，也不能观察后放行。
+    // MockRuntime 的 lease_held 是进程级开关，会被部署链路里的其他租约操作影响，
+    // 这里显式模拟原执行者仍然存活。
+    runtime.lease_held.store(true, Ordering::SeqCst);
     let live_lease_retry = service
         .retry_control_operation(
             "schemaretry",
@@ -1386,7 +1421,8 @@ async fn retry_reconciles_a_schema_write_fence_and_frees_the_next_deploy() {
 async fn a_new_deploy_reconciles_a_blocking_schema_fence_and_proceeds() {
     restart_image_env();
     let directory = tempfile::tempdir().expect("directory");
-    let (service, runtime) = created_app_service(directory.path(), "schemablocked").await;
+    let (mut service, runtime) = created_app_service(directory.path(), "schemablocked").await;
+    fast_write_settle(&mut service);
     let fixture = PgCommandFixture::start().await;
     push_prepare_responses(&fixture);
     fixture.push(pg_ok(0, "", ""));
@@ -1453,4 +1489,131 @@ async fn a_new_deploy_reconciles_a_blocking_schema_fence_and_proceeds() {
         settled.checkpoint["fence_released_evidence"]["replayed"],
         false
     );
+}
+
+/// 为包内 SQL 的部署链入口受理一个操作，直接检查派发前/结果未知后的持久化证据。
+async fn admitted_package_sql_operation(service: &AppService, app_id: &str) -> OwnedOperation {
+    let input = shared_types::UserAppExecutionInput::new(
+        serde_json::to_string(&serde_json::json!({
+            "version": 1,
+            "request": StartAppRequest::default(),
+            "params": null,
+            "previous": null,
+            "restart": false,
+            "restart_image": null
+        }))
+        .expect("encode deployment input"),
+    );
+    let admission = shared_types::UserAppAdmission {
+        runtime_policy_on_success: None,
+        app_id: app_id.into(),
+        lifecycle_id: None,
+        operation_id: format!("{app_id}-operation"),
+        request_id: Some(format!("{app_id}-request")),
+        request_fingerprint: "a".repeat(64),
+        kind: shared_types::UserAppOperationKind::StartDeployment,
+        command: Some(shared_types::UserAppControlCommand::Deploy {
+            restart: false,
+            input_digest: input.digest(),
+            serving_recovery: false,
+        }),
+        metadata: None,
+    };
+    OwnedOperation::admit_with_input(service.metadata.store.clone(), admission, Some(&input))
+        .await
+        .expect("admit")
+}
+
+/// 包内 SQL 每个文件派发前都留下身份和期限；结果未知时证据指向那个文件。
+/// 容器端收到的预算不超过持久化的期限，checkpoint 的耗时不会额外送给 worker。
+#[tokio::test]
+async fn package_sql_during_deploy_records_each_files_intent_and_bounds_the_budget() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "pkgintent").await;
+    let fixture = PgCommandFixture::start().await;
+    push_find_reply(
+        &runtime,
+        find_reply("pkgintent", &["database/001.sql", "database/002.sql"]),
+    );
+    for response in [
+        READY(),
+        pg_ok(0, "", ""),
+        pg_envelope_error("ERR_INTERNAL_SERVER_ERROR", "worker failed after dispatch"),
+    ] {
+        fixture.push(response);
+    }
+    let mut operation = admitted_package_sql_operation(&service, "pkgintent").await;
+    let error = service
+        .execute_database_sql_during_deploy(
+            "pkgintent",
+            DatabaseSqlPolicy::original(),
+            &mut operation,
+        )
+        .await
+        .expect_err("the second file has an unknown outcome");
+    assert_eq!(error.code(), shared_types::ERR_OPERATION_OUTCOME_UNKNOWN);
+
+    let stored = service
+        .metadata
+        .store
+        .get_operation("pkgintent", &operation.execution_context().operation_id)
+        .await
+        .expect("query")
+        .expect("record");
+    assert_eq!(stored.step, "database_sql_blocked");
+    let blocked = &stored.checkpoint["database_sql_blocked"];
+    assert_eq!(blocked["database_write_dispatched"], true);
+    assert_eq!(blocked["per_command_timeout_secs"], 120);
+    assert!(blocked["intent_at_ms"].as_i64().is_some());
+    assert_eq!(blocked["evidence"]["file"], "database/002.sql");
+    assert_eq!(
+        blocked["evidence"]["completed_before"],
+        serde_json::json!(["database/001.sql"])
+    );
+    assert_eq!(
+        fixture.ops(),
+        ["wait_ready", "run_sql_file", "run_sql_file"]
+    );
+    for body in fixture.bodies() {
+        if body["command"]["op"] == "run_sql_file" {
+            let budget = body["timeout_secs"].as_u64().expect("command budget");
+            assert!(
+                (1..=120).contains(&budget),
+                "budget must be bounded: {body}"
+            );
+        }
+    }
+}
+
+/// 包内 SQL 正常结束后记录 `database_sql_completed`，不再停在"正在写"。
+#[tokio::test]
+async fn package_sql_during_deploy_marks_the_stage_completed() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "pkgdone").await;
+    let fixture = PgCommandFixture::start().await;
+    push_find_reply(&runtime, find_reply("pkgdone", &["database/001.sql"]));
+    fixture.push(READY());
+    fixture.push(pg_ok(0, "", ""));
+    let mut operation = admitted_package_sql_operation(&service, "pkgdone").await;
+    let report = service
+        .execute_database_sql_during_deploy(
+            "pkgdone",
+            DatabaseSqlPolicy::original(),
+            &mut operation,
+        )
+        .await
+        .expect("package SQL runs");
+    assert_eq!(report.executed, vec!["database/001.sql"]);
+    let stored = service
+        .metadata
+        .store
+        .get_operation("pkgdone", &operation.execution_context().operation_id)
+        .await
+        .expect("query")
+        .expect("record");
+    assert_eq!(stored.step, "database_sql_completed");
+    assert_eq!(stored.checkpoint["database_sql_completed"]["executed"], 1);
+    assert_eq!(fixture.ops(), ["wait_ready", "run_sql_file"]);
 }

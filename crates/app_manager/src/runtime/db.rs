@@ -14,6 +14,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tracing::info;
 
+use crate::lifecycle::recovery::database_write::{
+    DATABASE_SQL_APPLYING_STEP, PACKAGE_SQL_BLOCKED_STEP,
+};
 use crate::models::*;
 use crate::service::AppService;
 use crate::utils::*;
@@ -55,23 +58,41 @@ impl ContainerHttpPgRunner {
         app_id: &str,
         command_timeout: Duration,
     ) -> AppResult<Self> {
+        match Self::presence(service, app_id, command_timeout).await? {
+            RuntimePresence::Present(runner) => Ok(runner),
+            RuntimePresence::Absent(error) => Err(error),
+        }
+    }
+
+    /// 部署链内的运行环境定位，把"容器不在"和"查询失败"分开：前者是运行时的权威回答，
+    /// 后者只是暂时观察不到。不唤醒、不登记操作。
+    pub(crate) async fn presence(
+        service: &AppService,
+        app_id: &str,
+        command_timeout: Duration,
+    ) -> AppResult<RuntimePresence> {
         let base = match test_base_override() {
             Some(base) => base,
             None => {
-                let runtime = service.get_app(app_id).await?;
-                let ip = runtime
-                    .running_instance_ip()
-                    .ok_or_else(|| {
-                        AppOperationError::InvalidState(format!(
-                            "app {app_id} has no ready runtime IP for PostgreSQL commands"
-                        ))
-                    })?
-                    .to_owned();
+                let runtime = match service.get_app(app_id).await {
+                    Ok(runtime) => runtime,
+                    // 只有运行时明确回答"这个应用没有物理工作负载"才算容器不在；
+                    // 查询超时、后端故障等一律原样上抛，不能当成缺席。
+                    Err(error) if error.code() == shared_types::ERR_CONTAINER_NOT_FOUND => {
+                        return Ok(RuntimePresence::Absent(error));
+                    }
+                    Err(error) => return Err(error),
+                };
+                let Some(ip) = runtime.running_instance_ip() else {
+                    return Ok(RuntimePresence::Absent(AppOperationError::InvalidState(
+                        format!("app {app_id} has no ready runtime IP for PostgreSQL commands"),
+                    )));
+                };
                 // deploy-host 形态经 published 注册表拨 127.0.0.1:{host_port}；
                 // 容器 / K8s 形态容器 IP 直拨
                 let address = crate::lifecycle::prod_entry_address(
                     &runtime,
-                    &ip,
+                    ip,
                     shared_types::AGENT_FILE_SERVER_PORT,
                 )
                 .map_err(|error| {
@@ -84,7 +105,9 @@ impl ContainerHttpPgRunner {
                 format!("http://{address}")
             }
         };
-        Self::with_base(service, app_id, base, command_timeout).await
+        Self::with_base(service, app_id, base, command_timeout)
+            .await
+            .map(RuntimePresence::Present)
     }
 
     async fn with_base(
@@ -118,6 +141,19 @@ impl ContainerHttpPgRunner {
             app_id: &self.app_id,
             credentials: &self.credentials,
             command_timeout: self.command_timeout,
+        }
+    }
+
+    /// 同一条通道，但把容器端的命令预算换成 `command_timeout`。
+    /// 容器里的 worker 按请求里的预算终止命令；调用方等待多久，worker 就只跑多久，
+    /// 不会拿着通道原来的长预算在调用方超时之后继续执行。
+    pub(crate) fn with_command_timeout(&self, command_timeout: Duration) -> Self {
+        Self {
+            client: self.client,
+            base: self.base.clone(),
+            app_id: self.app_id.clone(),
+            credentials: self.credentials.clone(),
+            command_timeout,
         }
     }
 
@@ -215,28 +251,72 @@ pub(crate) fn pg_channel_unsupported(error: &AppOperationError) -> bool {
     )
 }
 
-/// 包内 SQL 的一个文件结果未知时的错误：带上它之前已经跑完、已经失败和没再派发的文件，
+/// 包内 SQL 每条命令的预算，也是容器端 worker 的终止期限。
+pub(crate) const PACKAGE_SQL_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 包内 SQL 的通道解析结果：可用，或者按"失败不阻断"直接给出报告。
+enum PackageSqlChannel {
+    Ready(ContainerHttpPgRunner),
+    Skipped(DatabaseSqlReport),
+}
+
+/// 部署链内的运行环境定位结果。原始命令只可能在应用容器里执行，所以"容器在不在"
+/// 直接决定它还有没有可能仍在运行。
+pub(crate) enum RuntimePresence {
+    /// 有运行中的容器，通道已定位。
+    Present(ContainerHttpPgRunner),
+    /// 运行时权威地报告没有物理工作负载，或者容器已停止、没有实例地址。
+    /// 带着原本要返回的错误。
+    Absent(AppOperationError),
+}
+
+/// 包内 SQL 阶段正常结束时写的 step：记录不再停在"正在写"。
+pub(crate) const DATABASE_SQL_COMPLETED_STEP: &str = "database_sql_completed";
+
+/// 包内 SQL 的一个文件已发出但结果未知。带上它之前已经跑完、已经失败和没再派发的文件，
 /// 调用方据此对账。重新部署会把这些文件再跑一遍，所以对账之前不要重试。
-fn package_sql_outcome_unknown(
-    app_id: &str,
-    file: &str,
-    error: &shared_types::PgCommandError,
-    report: &DatabaseSqlReport,
-    not_dispatched: &[String],
-) -> AppOperationError {
-    AppOperationError::Diagnostic(shared_types::WakeFailure::new(
-        shared_types::ERR_OPERATION_OUTCOME_UNKNOWN,
-        "database_sql",
-        format!(
-            "package database SQL outcome is unknown for app {app_id}: {file} was dispatched \
-             but returned no result ({error}). Completed before it: {}. Failed before it: {}. \
-             Not dispatched: {}. Check the database before deploying again: re-running these \
-             files can apply them twice.",
-            list_files(&report.executed),
-            list_files(&report.failed),
-            list_files(not_dispatched),
-        ),
-    ))
+pub(crate) struct PackageSqlUnknown {
+    pub file: String,
+    pub error: shared_types::PgCommandError,
+    /// 结果未知的那条命令的派发时间；原命令的期限从它起算。
+    pub intent_at_ms: i64,
+    pub executed: Vec<String>,
+    pub failed: Vec<String>,
+    pub not_dispatched: Vec<String>,
+}
+
+impl PackageSqlUnknown {
+    /// 留在检查点里的证据：哪个文件结果未知，其余文件各自的状态。
+    pub fn evidence(&self) -> serde_json::Value {
+        serde_json::json!({
+            "file": self.file,
+            "completed_before": self.executed,
+            "failed_before": self.failed,
+            "not_dispatched": self.not_dispatched,
+        })
+    }
+
+    pub fn into_app_error(self, app_id: &str) -> AppOperationError {
+        AppOperationError::Diagnostic(shared_types::WakeFailure::new(
+            shared_types::ERR_OPERATION_OUTCOME_UNKNOWN,
+            "database_sql",
+            format!(
+                "package database SQL outcome is unknown for app {app_id}: {} was dispatched \
+                 but returned no result ({}). Completed before it: {}. Failed before it: {}. \
+                 Not dispatched: {}. Check the database before deploying again: re-running these \
+                 files can apply them twice.",
+                self.file,
+                self.error,
+                list_files(&self.executed),
+                list_files(&self.failed),
+                list_files(&self.not_dispatched),
+            ),
+        ))
+    }
+}
+
+pub(crate) fn now_epoch_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
 }
 
 fn list_files(files: &[String]) -> String {
@@ -305,54 +385,145 @@ impl AppService {
         policy: DatabaseSqlPolicy,
     ) -> AppResult<DatabaseSqlReport> {
         validate_app_id(app_id)?;
-        // PG 就绪前置：部署链的同步等待点已前移到部署段完成（编排刚启动），
-        // 此时容器内 PG 可能仍在启动窗口——显式等待（与容器内编排并行，多数
-        // 首轮即过）。通道解析失败/未就绪按"失败不阻断"契约收集进 report 提前返回
-        // （PG 不可连时 psql 必然全失败，继续只会产出噪音）。
-        let runner =
-            match ContainerHttpPgRunner::resolve_running(self, app_id, Duration::from_secs(120))
-                .await
-            {
-                Ok(runner) => runner,
-                Err(error) if pg_channel_unsupported(&error) => {
-                    // 不是"未就绪"，重试不会自愈。先看包里有没有 database SQL：
-                    // 没有无事可做，有就一条都跑不了。
-                    let (files, scan_errors) = self.scan_database_sql_files(app_id).await?;
-                    return match (files.is_empty(), scan_errors.is_empty()) {
-                        (true, true) => Ok(DatabaseSqlReport::default()),
-                        (true, false) => Ok(DatabaseSqlReport {
-                            executed: Vec::new(),
-                            failed: scan_errors,
-                            filtered: Vec::new(),
-                        }),
-                        (false, _) => Err(AppOperationError::Diagnostic(
-                            shared_types::WakeFailure::new(
-                                shared_types::ERR_PROTOCOL_UNSUPPORTED,
-                                "database_sql",
-                                format!(
-                                    "package database SQL could not run: the application runtime \
-                                     image has no pg-command route. Not run: {}. Upgrade the \
-                                     application runtime image and deploy again",
-                                    list_files(&files)
-                                ),
-                            ),
-                        )),
-                    };
-                }
-                Err(error) => {
-                    let reason = error.to_string();
-                    tracing::warn!(
-                        "[APP] database sql skipped, postgres channel unavailable: {reason}"
-                    );
-                    return Ok(DatabaseSqlReport {
-                        executed: Vec::new(),
-                        failed: vec![format!("postgres not ready: {reason}")],
-                        filtered: Vec::new(),
-                    });
-                }
-            };
+        let runner = match self.resolve_package_sql_channel(app_id).await? {
+            PackageSqlChannel::Skipped(report) => return Ok(report),
+            PackageSqlChannel::Ready(runner) => runner,
+        };
         let (files, scan_errors) = self.scan_database_sql_files(app_id).await?;
+        self.run_database_sql_files(app_id, policy, &runner, files, scan_errors, None)
+            .await?
+            .map_err(|unknown| unknown.into_app_error(app_id))
+    }
 
+    /// 部署链里的包内 SQL：与 [`Self::execute_database_sql`] 同一套执行，但把写入身份持久化。
+    /// 每个文件派发前记下它是哪一个、什么时候派出、单条命令预算多少（`database_sql_applying`）；
+    /// 某个文件的结果未知时再记 `database_sql_blocked`。进程在两步之间被杀，记录就停在
+    /// "正在写"的那个文件上，恢复对账器据此等原命令的期限。
+    pub(crate) async fn execute_database_sql_during_deploy(
+        &self,
+        app_id: &str,
+        policy: DatabaseSqlPolicy,
+        operation: &mut crate::service::OwnedOperation,
+    ) -> AppResult<DatabaseSqlReport> {
+        validate_app_id(app_id)?;
+        let runner = match self.resolve_package_sql_channel(app_id).await? {
+            PackageSqlChannel::Skipped(report) => return Ok(report),
+            PackageSqlChannel::Ready(runner) => runner,
+        };
+        let (files, scan_errors) = self.scan_database_sql_files(app_id).await?;
+        match self
+            .run_database_sql_files(app_id, policy, &runner, files, scan_errors, Some(operation))
+            .await?
+        {
+            Ok(report) => {
+                // 阶段结束：记录不再停在"正在写"。这个记账 checkpoint 失败不丢掉已经
+                // 执行的报告；最坏情况下记录停在"正在写"，对账器会保守地要求确认。
+                if let Err(error) = operation
+                    .checkpoint(
+                        DATABASE_SQL_COMPLETED_STEP,
+                        serde_json::json!({
+                            "database_sql_completed": {
+                                "executed": report.executed.len(),
+                                "failed": report.failed.len(),
+                                "filtered": report.filtered.len(),
+                            }
+                        }),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        app_id,
+                        %error,
+                        "failed to persist package SQL completion; keeping the execution report"
+                    );
+                }
+                Ok(report)
+            }
+            Err(unknown) => {
+                // 先把证据落盘再返回错误：落盘失败时记录停在"正在写"，对账器同样认得。
+                operation
+                    .checkpoint(
+                        PACKAGE_SQL_BLOCKED_STEP,
+                        serde_json::json!({
+                            "database_sql_blocked": {
+                                "code": unknown.error.code,
+                                "message": unknown.error.to_string(),
+                                "database_write_dispatched": true,
+                                "intent_at_ms": unknown.intent_at_ms,
+                                "per_command_timeout_secs":
+                                    PACKAGE_SQL_COMMAND_TIMEOUT.as_secs(),
+                                "evidence": unknown.evidence(),
+                            }
+                        }),
+                    )
+                    .await?;
+                Err(unknown.into_app_error(app_id))
+            }
+        }
+    }
+
+    /// PG 就绪前置：部署链的同步等待点已前移到部署段完成（编排刚启动），
+    /// 此时容器内 PG 可能仍在启动窗口——显式等待（与容器内编排并行，多数
+    /// 首轮即过）。通道解析失败/未就绪按"失败不阻断"契约收集进 report 提前返回
+    /// （PG 不可连时 psql 必然全失败，继续只会产出噪音）。
+    async fn resolve_package_sql_channel(&self, app_id: &str) -> AppResult<PackageSqlChannel> {
+        match ContainerHttpPgRunner::resolve_running(self, app_id, PACKAGE_SQL_COMMAND_TIMEOUT)
+            .await
+        {
+            Ok(runner) => Ok(PackageSqlChannel::Ready(runner)),
+            Err(error) if pg_channel_unsupported(&error) => {
+                // 不是"未就绪"，重试不会自愈。先看包里有没有 database SQL：
+                // 没有无事可做，有就一条都跑不了。
+                let (files, scan_errors) = self.scan_database_sql_files(app_id).await?;
+                match (files.is_empty(), scan_errors.is_empty()) {
+                    (true, true) => Ok(PackageSqlChannel::Skipped(DatabaseSqlReport::default())),
+                    (true, false) => Ok(PackageSqlChannel::Skipped(DatabaseSqlReport {
+                        executed: Vec::new(),
+                        failed: scan_errors,
+                        filtered: Vec::new(),
+                    })),
+                    (false, _) => Err(AppOperationError::Diagnostic(
+                        shared_types::WakeFailure::new(
+                            shared_types::ERR_PROTOCOL_UNSUPPORTED,
+                            "database_sql",
+                            format!(
+                                "package database SQL could not run: the application runtime \
+                                 image has no pg-command route. Not run: {}. Upgrade the \
+                                 application runtime image and deploy again",
+                                list_files(&files)
+                            ),
+                        ),
+                    )),
+                }
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                tracing::warn!(
+                    "[APP] database sql skipped, postgres channel unavailable: {reason}"
+                );
+                Ok(PackageSqlChannel::Skipped(DatabaseSqlReport {
+                    executed: Vec::new(),
+                    failed: vec![format!("postgres not ready: {reason}")],
+                    filtered: Vec::new(),
+                }))
+            }
+        }
+    }
+
+    /// 逐文件执行包内 SQL。某个文件的结果未知时停止派发，并把"之前已完成、已失败、
+    /// 未派发"的文件连同原始错误一起交给调用方。
+    ///
+    /// `operation` 存在时（部署链内），每个文件派发前先把它的写入身份落盘；落不下来
+    /// 就不派发这个文件，按"派发失败"进报告——没有写出去，所以没有不确定性。
+    async fn run_database_sql_files(
+        &self,
+        app_id: &str,
+        policy: DatabaseSqlPolicy,
+        runner: &ContainerHttpPgRunner,
+        files: Vec<String>,
+        scan_errors: Vec<String>,
+        mut operation: Option<&mut crate::service::OwnedOperation>,
+    ) -> AppResult<Result<DatabaseSqlReport, PackageSqlUnknown>> {
         let filter_enabled = policy.filter_schema_ddl;
         if filter_enabled && !policy.sync_converged && !policy.fallback_on_sync_failure {
             // 一律过滤（缺省）：对齐没收敛时 prod 不会从包内 SQL 得到结构——日志显式标注
@@ -386,7 +557,48 @@ impl AppService {
             if let Some(record) = record {
                 report.filtered.push(record);
             }
-            let r = runner.run_pg(&command).await;
+            let intent_at_ms = now_epoch_ms();
+            let deadline_ms = intent_at_ms.saturating_add(120_000);
+            let mut bounded_timeout = None;
+            if let Some(operation) = operation.as_deref_mut()
+                && let Err(error) = operation
+                    .checkpoint(
+                        DATABASE_SQL_APPLYING_STEP,
+                        serde_json::json!({
+                            "database_sql_applying": {
+                                "files": files,
+                                "index": index,
+                                "file": rel,
+                                "intent_at_ms": intent_at_ms,
+                                "per_command_timeout_secs":
+                                    PACKAGE_SQL_COMMAND_TIMEOUT.as_secs(),
+                            }
+                        }),
+                    )
+                    .await
+            {
+                report
+                    .failed
+                    .push(format!("{rel}: dispatch failed: {error}"));
+                continue;
+            }
+            if operation.is_some() {
+                // 与库表 apply 同一规则：checkpoint 的耗时不能额外送给 worker。
+                let effective_timeout =
+                    Duration::from_millis(deadline_ms.saturating_sub(now_epoch_ms()).max(0) as u64);
+                if effective_timeout < Duration::from_secs(1) {
+                    report.failed.push(format!(
+                        "{rel}: dispatch failed: the command budget was exhausted while \
+                         persisting the apply intent"
+                    ));
+                    continue;
+                }
+                bounded_timeout = Some(effective_timeout);
+            }
+            let r = match bounded_timeout {
+                Some(timeout) => runner.with_command_timeout(timeout).run_pg(&command).await,
+                None => runner.run_pg(&command).await,
+            };
             match r {
                 Ok(r) if r.exit_code == 0 => report.executed.push(rel.clone()),
                 Ok(r) => {
@@ -397,18 +609,19 @@ impl AppService {
                 // 命令已发出但没有带回结果：写可能已经生效。后面的文件不再派发，错误原样
                 // 上抛——收进报告会让这次部署显示成功。
                 Err(error) if error.evidence == shared_types::PgCommandEvidence::OutcomeUnknown => {
-                    return Err(package_sql_outcome_unknown(
-                        app_id,
-                        rel,
-                        &error,
-                        &report,
-                        &files[index + 1..],
-                    ));
+                    return Ok(Err(PackageSqlUnknown {
+                        file: rel.clone(),
+                        error,
+                        intent_at_ms,
+                        executed: std::mem::take(&mut report.executed),
+                        failed: std::mem::take(&mut report.failed),
+                        not_dispatched: files[index + 1..].to_vec(),
+                    }));
                 }
                 Err(e) => report.failed.push(format!("{rel}: dispatch failed: {e}")),
             }
         }
-        Ok(report)
+        Ok(Ok(report))
     }
 
     /// 列出包里的 database SQL：根 `database/` 先、各一级子项目后。返回相对代码根的

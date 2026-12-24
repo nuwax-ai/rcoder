@@ -742,10 +742,14 @@ impl AppService {
                     Ok(true)
                 }
                 Err(error) => {
-                    if guard.has_unfinished_mutation() {
-                        operation.fail(&error).await?;
-                    } else {
-                        operation.reject_without_mutation(&error).await?;
+                    // 执行者可能已经用证据记下终态（确定性失败、没有任何数据库写被发出）：
+                    // 不再改成需要恢复，也不重复写终态。
+                    if !operation.is_finished() {
+                        if guard.has_unfinished_mutation() {
+                            operation.fail(&error).await?;
+                        } else {
+                            operation.reject_without_mutation(&error).await?;
+                        }
                     }
                     Err(error)
                 }

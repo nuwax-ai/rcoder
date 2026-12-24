@@ -28,9 +28,13 @@ use tracing::{info, warn};
 use crate::config::SchemaSyncConfig;
 use crate::error::{AppOperationError, AppResult};
 use crate::models::{SchemaSyncOptions, StartAppRequest};
-use crate::runtime::db::ContainerHttpPgRunner;
+use crate::runtime::db::{ContainerHttpPgRunner, now_epoch_ms};
 use crate::service::{AppOperationGuard, AppService, OwnedOperation};
 use pg_schema_diff::sync::MAX_ERROR_BRIEF_CHARS;
+
+use super::recovery::database_write::{
+    SCHEMA_SYNC_APPLYING_STEP, database_write_deadline_ms, sha256_hex, write_settle_grace_ms,
+};
 
 fn brief(text: &str) -> String {
     let trimmed = text.trim();
@@ -113,6 +117,7 @@ impl AppService {
         let options = request.schema_sync.clone().unwrap_or_default();
         let config = self.config.schema_sync.clone();
         let started = Instant::now();
+        let mut apply = None;
         // 通道解析失败（唤醒/定位/容器内 PG 未就绪/老镜像无 pg-command）也只进报告，
         // 由 strict 决定是否阻断——与后续下载/执行失败同一契约。
         let mut report =
@@ -121,7 +126,7 @@ impl AppService {
             {
                 Ok(runner) => {
                     run_schema_sync(
-                        self, app_id, &runner, url, &options, &config, operation, guard,
+                        self, app_id, &runner, url, &options, &config, operation, guard, &mut apply,
                     )
                     .await
                 }
@@ -150,18 +155,19 @@ impl AppService {
                 options.strict
             );
         }
+        // 对账只需要这两项；持久化在检查点里，不依赖私有执行输入
+        let mut evidence = serde_json::json!({
+            "report": &report,
+            "reconcile": {
+                "dev_schema_sql_url": request.dev_schema_sql_url,
+                "schema_sync": request.schema_sync.clone().unwrap_or_default(),
+            }
+        });
+        if let Some(apply) = apply {
+            evidence["apply"] = apply;
+        }
         operation
-            .checkpoint(
-                SCHEMA_SYNC_RESULT_STEP,
-                serde_json::json!({
-                    "report": &report,
-                    // 对账只需要这两项；持久化在检查点里，不依赖私有执行输入
-                    "reconcile": {
-                        "dev_schema_sql_url": request.dev_schema_sql_url,
-                        "schema_sync": request.schema_sync.clone().unwrap_or_default(),
-                    }
-                }),
-            )
+            .checkpoint(SCHEMA_SYNC_RESULT_STEP, evidence)
             .await?;
         if schema_write_outcome_unknown(&report) {
             // 写已经发出、结果无从判断：可能仍在生效。这不属于"失败只进报告"的范围，
@@ -213,6 +219,7 @@ fn channel_failure(error: &AppOperationError) -> SchemaSyncReport {
 }
 
 /// 主流程：下载 → PG 就绪 → 预备（导出 + 计划）→ checkpoint → 授权 → 执行 → 报告。
+/// `apply` 在派发前被设成这次写入的身份（派发时间、预算），调用方把它并入结果检查点。
 #[allow(clippy::too_many_arguments)]
 async fn run_schema_sync(
     service: &AppService,
@@ -223,6 +230,7 @@ async fn run_schema_sync(
     config: &SchemaSyncConfig,
     operation: &mut OwnedOperation,
     guard: &AppOperationGuard,
+    apply: &mut Option<serde_json::Value>,
 ) -> SchemaSyncReport {
     // 1) 容器内下载 dev 快照（只读；类型化下载，退出码契约见 PgCommand::DownloadSnapshot）
     let target_sql = match runner
@@ -364,12 +372,60 @@ async fn run_schema_sync(
         report.error = Some(format!("mark schema sync mutation: {error}"));
         return report;
     }
+    // 派发前先把这次写入的身份落盘：计划指纹、目标快照摘要、意图记录时间和预算上界。
+    // 进程在写发出之后、结果记下之前被杀，记录就停在 schema_sync_applying；
+    // 对账器据此等原命令的期限，而不是凭 rcoder 的租约消失就放行。
+    let identity = serde_json::json!({
+        "reconcile": {
+            "dev_schema_sql_url": url,
+            "schema_sync": options,
+        },
+        "apply": {
+            "plan_hash": planned.plan_hash,
+            "target_sha256": sha256_hex(target_sql.as_bytes()),
+            "intent_at_ms": now_epoch_ms(),
+            "timeout_secs": timeout.as_secs(),
+        }
+    });
+    let deadline_ms =
+        database_write_deadline_ms(SCHEMA_SYNC_APPLYING_STEP, &identity).unwrap_or_default();
+    if let Err(error) = operation
+        .checkpoint(SCHEMA_SYNC_APPLYING_STEP, identity.clone())
+        .await
+    {
+        // 身份没落下来就不派发：没有写出去，这是确定性失败。
+        let mut report = planned.clone();
+        report.stage = Some(SchemaSyncStage::Apply);
+        report.error_code = Some(ERR_INTERNAL_SERVER_ERROR.to_owned());
+        report.error = Some(format!("persist schema apply intent: {error}"));
+        return report;
+    }
+    // checkpoint 本身可能耗时。真正的命令预算从"意图记录时间 + 预算上界"这个绝对
+    // 期限倒算，不能把 checkpoint 的耗时额外送给容器里的 worker：否则记录的期限
+    // 会早于 worker 实际的退出时间，对账可能提前放行。
+    let effective_timeout =
+        Duration::from_millis(deadline_ms.saturating_sub(now_epoch_ms()).max(0) as u64);
+    if effective_timeout < MIN_APPLY_BUDGET {
+        let mut report = planned.clone();
+        report.stage = Some(SchemaSyncStage::Apply);
+        report.error_code = Some(ERR_RUNTIME_TIMEOUT.to_owned());
+        report.error = Some(
+            "schema apply was not dispatched: the operation time budget was exhausted \
+             while persisting the apply intent"
+                .into(),
+        );
+        return report;
+    }
+    *apply = Some(identity["apply"].clone());
+    // 容器端按同一个绝对期限终止命令：调用方等多久，worker 就只跑多久，
+    // 不会拿着通道原来的长预算在调用方超时之后继续执行。
+    let bounded = runner.with_command_timeout(effective_timeout);
     match pg_schema_diff::sync::execute_sync(
-        runner,
+        &bounded,
         options.database.as_deref(),
         prepared,
         config.max_snapshot_bytes,
-        timeout,
+        effective_timeout,
     )
     .await
     {
@@ -382,45 +438,68 @@ async fn run_schema_sync(
             if stage == SchemaSyncStage::Apply
                 && report.error_code.as_deref() == Some(shared_types::ERR_OPERATION_OUTCOME_UNKNOWN)
             {
-                // 写已发出但结果未知：再做一次只读的导出 + diff。没有剩余差异就说明
-                // 那次 apply 已经生效，这是观察确认的结果，不是盲判成功；仍有差异则
-                // 保留原错误，绝不自动重放。
-                match observe_remaining_changes(
-                    runner,
-                    options.database.as_deref(),
-                    &target_sql,
-                    options,
-                    config.max_snapshot_bytes,
+                // 写已发出但结果未知。只有在原命令的期限加宽限已经过去时才做只读观察：
+                // worker 还在跑的时候，重新导出看到的一致不代表它已经结束。期限还远
+                // 就不让这次部署干等，保留结果未知，交给对账器之后处理。绝不自动重放。
+                let deadline_ms = database_write_deadline_ms(
+                    SCHEMA_SYNC_RESULT_STEP,
+                    &serde_json::json!({"apply": identity["apply"].clone()}),
                 )
-                .await
-                {
-                    Some(prepared) if prepared.report.changes_total == 0 => {
-                        report.stage = Some(SchemaSyncStage::Verify);
-                        report.error_code = None;
-                        report.error = Some(format!(
-                            "{error}; a read-only re-export found no remaining changes, \
-                             so the apply outcome is verified as applied"
-                        ));
-                        report.applied = true;
-                        report.converged = Some(true);
-                        report.failure = None;
-                        report.concurrent_failure = None;
+                .unwrap_or(0);
+                let remaining_ms = deadline_ms
+                    .saturating_add(write_settle_grace_ms())
+                    .saturating_sub(now_epoch_ms())
+                    .max(0);
+                if remaining_ms <= EAGER_OBSERVATION_WAIT_CAP_MS {
+                    tokio::time::sleep(Duration::from_millis(remaining_ms as u64)).await;
+                    match observe_remaining_changes(
+                        runner,
+                        options.database.as_deref(),
+                        &target_sql,
+                        options,
+                        config.max_snapshot_bytes,
+                    )
+                    .await
+                    {
+                        Some(prepared) if prepared.report.changes_total == 0 => {
+                            report.stage = Some(SchemaSyncStage::Verify);
+                            report.error_code = None;
+                            report.error = Some(format!(
+                                "{error}; after the original command's budget ended, a \
+                                 read-only re-export found no remaining changes, so the apply \
+                                 outcome is verified as applied"
+                            ));
+                            report.applied = true;
+                            report.converged = Some(true);
+                            report.failure = None;
+                            report.concurrent_failure = None;
+                        }
+                        Some(prepared) => {
+                            let remaining = prepared.report.changes_total;
+                            report.converged = Some(false);
+                            report.error = Some(format!(
+                                "{error}; a read-only re-export found {remaining} remaining \
+                                 changes; the apply was not replayed"
+                            ));
+                        }
+                        None => {}
                     }
-                    Some(prepared) => {
-                        let remaining = prepared.report.changes_total;
-                        report.converged = Some(false);
-                        report.error = Some(format!(
-                            "{error}; a read-only re-export found {remaining} remaining \
-                             changes; the apply was not replayed"
-                        ));
-                    }
-                    None => {}
+                } else {
+                    report.converged = Some(false);
+                    report.error = Some(format!(
+                        "{error}; the original apply may still be running until its budget \
+                         ends, so it was not observed here. The fence is reconciled after that; \
+                         nothing was replayed"
+                    ));
                 }
             }
             report
         }
     }
 }
+
+/// 同一次部署里为"期限加宽限"最多等多久。更久就不让部署干等，保留围栏交给对账器。
+const EAGER_OBSERVATION_WAIT_CAP_MS: i64 = 30_000;
 
 /// apply 结果未知后的只读观察：重新导出当前库表并 diff。观察本身失败时返回 `None`，
 /// 保留原来的"结果未知"错误，不把观察失败当成写失败或写成功。

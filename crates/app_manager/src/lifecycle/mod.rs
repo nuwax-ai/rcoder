@@ -13,7 +13,7 @@ mod ops;
 mod policy;
 mod query;
 mod readiness;
-mod recovery;
+pub(crate) mod recovery;
 mod start;
 mod stats;
 mod status;
