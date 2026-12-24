@@ -1174,6 +1174,7 @@ pub(crate) async fn uncertain_retry_refusal_carries_readonly_observation() {
                 shared_types::UserAppRetryRequest {
                     lifecycle_id: operation.lifecycle_id.clone(),
                     expected_revision: operation.revision,
+                    accept_unknown_database_write: false,
                 },
             )
             .await
@@ -3697,6 +3698,7 @@ async fn explicit_retry_checks_owner_lifecycle_and_revision_before_execution() {
     let request = shared_types::UserAppRetryRequest {
         lifecycle_id: pending.lifecycle_id.clone(),
         expected_revision: pending.revision,
+        accept_unknown_database_write: false,
     };
     for invalid in [
         shared_types::UserAppRetryRequest {
@@ -3764,6 +3766,7 @@ async fn explicit_retry_cannot_take_over_a_claimed_operation() {
             shared_types::UserAppRetryRequest {
                 lifecycle_id: pending.lifecycle_id,
                 expected_revision: before.revision,
+                accept_unknown_database_write: false,
             },
         )
         .await;

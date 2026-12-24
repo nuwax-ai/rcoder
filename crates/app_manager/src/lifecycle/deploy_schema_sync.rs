@@ -3,8 +3,9 @@
 //! 触发：`StartAppRequest.dev_schema_sql_url`。缺省 `strict=false`：任何失败只进
 //! `StartAppResult.schema_sync` 报告，不影响部署结果（与 `sql_report` 同契约）；
 //! `strict=true` 时按 [`SchemaSyncReport::failed`] 让部署失败（错误码按阶段映射）。
-//! 例外：apply 已发出但结果未知时，无论 strict 都让部署失败——写可能仍在生效，
-//! 不能记成部署成功（`schema_write_outcome_unknown`）。
+//! 例外：apply 已发出但结果未知时，先做一次只读的重新导出 + diff：没有剩余差异就由观察
+//! 确认写已生效，部署继续；仍有差异才无论 strict 让部署失败，围栏交给
+//! [`super::recovery::database_write`] 对账解除。绝不自动重放。
 //! 执行点在 `deploy_control::execute_deploy_input`：部署段完成之后、包内 database SQL 之前。
 //! apply 的执行预算取配置上限和操作剩余预算的较小者；预算耗尽就不派发。
 //!
@@ -91,9 +92,9 @@ pub(super) fn strict_failure(report: &SchemaSyncReport) -> AppOperationError {
 impl AppService {
     /// 部署链里的库表结构对齐步骤。返回 `None` = 未请求。
     ///
-    /// 失败是否阻断由 `schema_sync.strict` 决定，有一个例外：apply 已发出但结果未知时
-    /// 无论 strict 都让部署失败（见 [`schema_write_outcome_unknown`]）。无论哪种，报告都写入
-    /// `schema_sync_result` checkpoint。
+    /// 失败是否阻断由 `schema_sync.strict` 决定。apply 已发出但结果未知时先做只读观察：
+    /// 已经一致就继续；仍有差异才无论 strict 返回错误，围栏由恢复对账器解除。
+    /// 无论哪种，报告都写入 `schema_sync_result` checkpoint。
     pub(super) async fn sync_schema_during_deploy(
         &self,
         app_id: &str,
@@ -152,9 +153,14 @@ impl AppService {
         operation
             .checkpoint(
                 SCHEMA_SYNC_RESULT_STEP,
-                serde_json::to_value(&report).map_err(|error| {
-                    AppOperationError::Backend(format!("Encode schema sync report: {error}"))
-                })?,
+                serde_json::json!({
+                    "report": &report,
+                    // 对账只需要这两项；持久化在检查点里，不依赖私有执行输入
+                    "reconcile": {
+                        "dev_schema_sql_url": request.dev_schema_sql_url,
+                        "schema_sync": request.schema_sync.clone().unwrap_or_default(),
+                    }
+                }),
             )
             .await?;
         if schema_write_outcome_unknown(&report) {
@@ -367,7 +373,84 @@ async fn run_schema_sync(
             report.stage = Some(stage);
             report.error_code = Some(error.code().to_owned());
             report.error = Some(error.to_string());
+            if stage == SchemaSyncStage::Apply
+                && report.error_code.as_deref() == Some(shared_types::ERR_OPERATION_OUTCOME_UNKNOWN)
+            {
+                // 写已发出但结果未知：再做一次只读的导出 + diff。没有剩余差异就说明
+                // 那次 apply 已经生效，这是观察确认的结果，不是盲判成功；仍有差异则
+                // 保留原错误，绝不自动重放。
+                match observe_remaining_changes(
+                    runner,
+                    options.database.as_deref(),
+                    &target_sql,
+                    options,
+                    config.max_snapshot_bytes,
+                )
+                .await
+                {
+                    Some(prepared) if prepared.report.changes_total == 0 => {
+                        report.stage = Some(SchemaSyncStage::Verify);
+                        report.error_code = None;
+                        report.error = Some(format!(
+                            "{error}; a read-only re-export found no remaining changes, \
+                             so the apply outcome is verified as applied"
+                        ));
+                        report.applied = true;
+                        report.converged = Some(true);
+                        report.failure = None;
+                        report.concurrent_failure = None;
+                    }
+                    Some(prepared) => {
+                        let remaining = prepared.report.changes_total;
+                        report.converged = Some(false);
+                        report.error = Some(format!(
+                            "{error}; a read-only re-export found {remaining} remaining \
+                             changes; the apply was not replayed"
+                        ));
+                    }
+                    None => {}
+                }
+            }
             report
+        }
+    }
+}
+
+/// apply 结果未知后的只读观察：重新导出当前库表并 diff。观察本身失败时返回 `None`，
+/// 保留原来的"结果未知"错误，不把观察失败当成写失败或写成功。
+async fn observe_remaining_changes(
+    runner: &ContainerHttpPgRunner,
+    database: Option<&str>,
+    target_sql: &str,
+    options: &SchemaSyncOptions,
+    max_snapshot_bytes: usize,
+) -> Option<pg_schema_diff::sync::PreparedSync> {
+    match tokio::time::timeout(
+        Duration::from_secs(120),
+        pg_schema_diff::sync::prepare_sync(
+            runner,
+            database,
+            target_sql,
+            options,
+            max_snapshot_bytes,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(prepared)) => Some(prepared),
+        Ok(Err((stage, error))) => {
+            warn!(
+                ?stage,
+                error = %error,
+                "schema apply outcome observation failed; keeping the original unknown outcome"
+            );
+            None
+        }
+        Err(_) => {
+            warn!(
+                "schema apply outcome observation timed out; keeping the original unknown outcome"
+            );
+            None
         }
     }
 }

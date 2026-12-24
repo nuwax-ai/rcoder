@@ -935,9 +935,11 @@ async fn schema_apply_with_an_unknown_outcome_fails_the_deploy_even_without_stri
             "wait_ready",
             "dump_schema",
             "current_database",
-            "apply_schema"
+            "apply_schema",
+            "dump_schema",
+            "current_database"
         ],
-        "nothing may be dispatched after an apply with an unknown outcome"
+        "no write may be dispatched after the unknown apply; only the read-only observation runs"
     );
     let operation = operation_of(&service, "schemaunknown", &error).await;
     assert_eq!(
@@ -947,7 +949,7 @@ async fn schema_apply_with_an_unknown_outcome_fails_the_deploy_even_without_stri
     );
     assert_eq!(operation.step, "schema_sync_result");
     assert_eq!(
-        operation.checkpoint["error_code"],
+        operation.checkpoint["report"]["error_code"],
         shared_types::ERR_OPERATION_OUTCOME_UNKNOWN
     );
 }
@@ -1109,5 +1111,298 @@ async fn execute_database_sql_treats_a_text_404_entry_as_an_unsupported_runtime(
         error.code(),
         shared_types::ERR_PROTOCOL_UNSUPPORTED,
         "{error}"
+    );
+}
+
+/// apply 已发出但结果未知：rcoder 再做一次只读导出 + diff。没有剩余差异时，写的结果
+/// 由观察确认，部署继续，不报失败，也不把结果当成"盲判成功"。
+#[tokio::test]
+async fn schema_apply_unknown_outcome_is_verified_by_read_only_reexport() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, _runtime) = created_app_service(directory.path(), "schemaobserveok").await;
+    let fixture = PgCommandFixture::start().await;
+    push_prepare_responses(&fixture);
+    fixture.push(pg_ok(0, "", "")); // apply 没有带回结果
+    fixture.push(pg_ok(0, TARGET, "")); // 只读重新导出：已经一致
+    fixture.push(CURRENT_DB());
+
+    let result = service
+        .start_app_enhanced(
+            "schemaobserveok",
+            sync_request("https://files.example/dev.sql", None),
+        )
+        .await
+        .expect("a converged read-only observation resolves the unknown outcome");
+    let report = result.schema_sync.expect("report");
+    assert!(report.applied, "{report:?}");
+    assert_eq!(report.converged, Some(true), "{report:?}");
+    assert_eq!(report.error_code, None, "{report:?}");
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("read-only re-export")),
+        "{report:?}"
+    );
+    assert_eq!(
+        fixture.ops(),
+        [
+            "wait_ready",
+            "download_snapshot",
+            "wait_ready",
+            "dump_schema",
+            "current_database",
+            "apply_schema",
+            "dump_schema",
+            "current_database"
+        ],
+        "the apply is never replayed; only export + database name are observed"
+    );
+}
+
+/// 观察发现仍有差异：保留原来的结果未知错误，不自动重放，并把剩余差异留在报告里。
+#[tokio::test]
+async fn schema_apply_unknown_outcome_with_remaining_changes_is_not_replayed() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, _runtime) = created_app_service(directory.path(), "schemaobserveleft").await;
+    let fixture = PgCommandFixture::start().await;
+    push_prepare_responses(&fixture);
+    fixture.push(pg_ok(0, "", ""));
+    fixture.push(pg_ok(0, CURRENT, ""));
+    fixture.push(CURRENT_DB());
+
+    let error = service
+        .start_app_enhanced(
+            "schemaobserveleft",
+            sync_request("https://files.example/dev.sql", None),
+        )
+        .await
+        .expect_err("remaining changes keep the unknown outcome fenced");
+    assert_eq!(
+        error.code(),
+        shared_types::ERR_OPERATION_OUTCOME_UNKNOWN,
+        "{error}"
+    );
+    let operation = operation_of(&service, "schemaobserveleft", &error).await;
+    assert_eq!(
+        operation.state,
+        shared_types::UserAppOperationState::RecoveryRequired
+    );
+    assert_eq!(operation.step, "schema_sync_result");
+    assert_eq!(operation.checkpoint["report"]["converged"], false);
+    assert!(
+        operation.checkpoint["report"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("found 1 remaining changes")),
+        "{}",
+        operation.checkpoint
+    );
+    assert_eq!(
+        fixture
+            .ops()
+            .iter()
+            .filter(|op| op.as_str() == "apply_schema")
+            .count(),
+        1,
+        "apply_schema must not be replayed: {:?}",
+        fixture.ops()
+    );
+}
+
+/// 第一次部署结果未知并留下围栏；执行者租约消失后，重试接口只读对账，把原操作收束为
+/// 失败并释放操作位。之后的新部署可以正常受理。
+#[tokio::test]
+async fn retry_reconciles_a_schema_write_fence_and_frees_the_next_deploy() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "schemaretry").await;
+    let fixture = PgCommandFixture::start().await;
+    push_prepare_responses(&fixture);
+    fixture.push(pg_ok(0, "", "")); // apply 结果未知
+    fixture.push(pg_ok(0, CURRENT, "")); // 当场观察：仍有差异
+    fixture.push(CURRENT_DB());
+
+    let error = service
+        .start_app_enhanced(
+            "schemaretry",
+            StartAppRequest {
+                request_id: Some("schema-unknown-1".into()),
+                ..sync_request("https://files.example/dev.sql", None)
+            },
+        )
+        .await
+        .expect_err("unknown apply must fail the deployment");
+    assert_eq!(error.code(), shared_types::ERR_OPERATION_OUTCOME_UNKNOWN);
+    let fenced = operation_of(&service, "schemaretry", &error).await;
+    assert_eq!(
+        fenced.state,
+        shared_types::UserAppOperationState::RecoveryRequired
+    );
+
+    // 原执行者的租约还在：不能收束，也不能观察后放行
+    let live_lease_retry = service
+        .retry_control_operation(
+            "schemaretry",
+            &fenced.operation_id,
+            shared_types::UserAppRetryRequest {
+                lifecycle_id: fenced.lifecycle_id.clone(),
+                expected_revision: fenced.revision,
+                accept_unknown_database_write: false,
+            },
+        )
+        .await;
+    assert!(
+        live_lease_retry.is_err(),
+        "a live executor lease must keep the fence"
+    );
+    assert_eq!(
+        service
+            .metadata
+            .store
+            .get_operation("schemaretry", &fenced.operation_id)
+            .await
+            .expect("query")
+            .expect("record")
+            .state,
+        shared_types::UserAppOperationState::RecoveryRequired
+    );
+
+    // 模拟原执行者的租约已经消失（K8s Lease 到期 / Docker flock 释放）
+    runtime.lease_held.store(false, Ordering::SeqCst);
+    // 对账时重新下载 + 导出：数据库已经与 dev 快照一致
+    fixture.push(READY());
+    fixture.push(pg_ok(0, TARGET, ""));
+    fixture.push(pg_ok(0, TARGET, ""));
+    fixture.push(CURRENT_DB());
+    let view = service
+        .retry_control_operation(
+            "schemaretry",
+            &fenced.operation_id,
+            shared_types::UserAppRetryRequest {
+                lifecycle_id: fenced.lifecycle_id.clone(),
+                expected_revision: fenced.revision,
+                accept_unknown_database_write: false,
+            },
+        )
+        .await
+        .expect("retry reconciles the fence without replaying the write");
+    assert_eq!(view.state, shared_types::UserAppOperationState::Failed);
+    let settled = service
+        .metadata
+        .store
+        .get_operation("schemaretry", &fenced.operation_id)
+        .await
+        .expect("query")
+        .expect("record");
+    assert_eq!(
+        settled.checkpoint["fence_released_evidence"]["kind"],
+        "schema_sync_reconciled"
+    );
+    assert_eq!(
+        settled.checkpoint["fence_released_evidence"]["remaining_changes"],
+        0
+    );
+    assert_eq!(
+        settled.checkpoint["fence_released_evidence"]["replayed"],
+        false
+    );
+
+    // 操作位已经释放：同一个应用的新部署可以正常进来
+    for response in [
+        READY(),
+        pg_ok(0, TARGET, ""),
+        READY(),
+        pg_ok(0, TARGET, ""),
+        CURRENT_DB(),
+    ] {
+        fixture.push(response);
+    }
+    let next = service
+        .start_app_enhanced(
+            "schemaretry",
+            StartAppRequest {
+                request_id: Some("schema-unknown-2".into()),
+                ..sync_request("https://files.example/dev.sql", None)
+            },
+        )
+        .await
+        .expect("the reconciled fence must not block the next deployment");
+    assert_eq!(next.schema_sync.expect("report").converged, Some(true));
+}
+
+/// 新部署到来时被旧的库表对齐围栏挡住：rcoder 自动只读对账并收束旧记录，然后继续受理
+/// 这一次新部署，而不是把"操作进行中"原样甩给用户。
+#[tokio::test]
+async fn a_new_deploy_reconciles_a_blocking_schema_fence_and_proceeds() {
+    restart_image_env();
+    let directory = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(directory.path(), "schemablocked").await;
+    let fixture = PgCommandFixture::start().await;
+    push_prepare_responses(&fixture);
+    fixture.push(pg_ok(0, "", ""));
+    fixture.push(pg_ok(0, CURRENT, ""));
+    fixture.push(CURRENT_DB());
+
+    let error = service
+        .start_app_enhanced(
+            "schemablocked",
+            StartAppRequest {
+                request_id: Some("schema-blocked-1".into()),
+                ..sync_request("https://files.example/dev.sql", None)
+            },
+        )
+        .await
+        .expect_err("first deployment is fenced");
+    let fenced = operation_of(&service, "schemablocked", &error).await;
+    runtime.lease_held.store(false, Ordering::SeqCst);
+
+    // 新部署被挡住时，对账器重新下载 + 导出：仍有 1 个差异，收束旧记录、不重放
+    fixture.push(READY());
+    fixture.push(pg_ok(0, TARGET, ""));
+    fixture.push(pg_ok(0, CURRENT, ""));
+    fixture.push(CURRENT_DB());
+    // 继续受理的新部署：按当前库表重新计划并执行
+    for response in [
+        READY(),
+        pg_ok(0, TARGET, ""),
+        READY(),
+        pg_ok(0, CURRENT, ""),
+        CURRENT_DB(),
+        pg_ok(0, APPLIED, ""),
+        pg_ok(0, TARGET, ""),
+        CURRENT_DB(),
+    ] {
+        fixture.push(response);
+    }
+
+    let next = service
+        .start_app_enhanced(
+            "schemablocked",
+            StartAppRequest {
+                request_id: Some("schema-blocked-2".into()),
+                ..sync_request("https://files.example/dev.sql", None)
+            },
+        )
+        .await
+        .expect("the new deploy reconciles the old fence and proceeds");
+    assert!(next.schema_sync.expect("report").applied);
+
+    let settled = service
+        .metadata
+        .store
+        .get_operation("schemablocked", &fenced.operation_id)
+        .await
+        .expect("query")
+        .expect("record");
+    assert_eq!(settled.state, shared_types::UserAppOperationState::Failed);
+    assert_eq!(
+        settled.checkpoint["fence_released_evidence"]["remaining_changes"],
+        1
+    );
+    assert_eq!(
+        settled.checkpoint["fence_released_evidence"]["replayed"],
+        false
     );
 }

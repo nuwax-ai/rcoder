@@ -404,6 +404,7 @@ pub(crate) async fn recover_expired_wake_observation(
             shared_types::UserAppRetryRequest {
                 lifecycle_id: operation.lifecycle_id,
                 expected_revision: operation.revision,
+                accept_unknown_database_write: false,
             },
         )
         .await?;
@@ -1284,6 +1285,7 @@ mod tests {
                     UserAppRetryRequest {
                         lifecycle_id: f.app.lifecycle_id.clone(),
                         expected_revision: terminal.revision,
+                        accept_unknown_database_write: false,
                     },
                 )
                 .await

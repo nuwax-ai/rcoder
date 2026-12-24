@@ -242,6 +242,20 @@ impl AppService {
             return Err(shared_types::UserAppStoreError::VersionConflict.into());
         }
         if self
+            .reconcile_unknown_database_write(&operation, request.accept_unknown_database_write)
+            .await?
+        {
+            return self
+                .get_control_operation(app_id, Some(operation_id))
+                .await?
+                .ok_or_else(|| {
+                    AppOperationError::OperationNotFound(
+                        "Reconciled database write operation disappeared".into(),
+                    )
+                    .with_operation_id(operation_id.to_owned())
+                });
+        }
+        if self
             .reconcile_created_runtime_configuration(&operation)
             .await?
         {

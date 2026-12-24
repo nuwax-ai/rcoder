@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use shared_types::{UserAppControlCommand, UserAppExecutionInput, UserAppOperationKind};
 use std::sync::Arc;
 
+use super::recovery::database_write::{PACKAGE_SQL_BLOCKED_STEP, is_unknown_database_write};
+
 /// Preparation for an explicit deployment or for serving an existing application.
 /// The latter never creates an application identity or guesses an empty runtime.
 #[derive(Clone)]
@@ -110,27 +112,12 @@ fn control_request(request: &StartAppRequest) -> shared_types::UserAppControlReq
     }
 }
 
-/// 包内 SQL 因"结果未知"或"运行时不支持"让部署失败时写的 step。
-const PACKAGE_SQL_BLOCKED_STEP: &str = "database_sql_blocked";
-
 /// 上一次执行留下的、可能仍在生效的写：显式库凭据、热部署、结果未知的库表 apply、
 /// 结果未知的包内 SQL。最近一次 checkpoint 带这些证据的操作不能直接重放，要先对账。
 fn replay_requires_reconciliation(step: &str, checkpoint: &serde_json::Value) -> bool {
     checkpoint.get("explicit_pg_target").is_some()
         || checkpoint.get("hot_execution").is_some()
-        || unknown_outcome_recorded(step, checkpoint)
-}
-
-/// 最近一次 checkpoint 记的是不是"写已发出、结果未知"。
-fn unknown_outcome_recorded(step: &str, checkpoint: &serde_json::Value) -> bool {
-    let code = if step == super::deploy_schema_sync::SCHEMA_SYNC_RESULT_STEP {
-        checkpoint.get("error_code")
-    } else if step == PACKAGE_SQL_BLOCKED_STEP {
-        checkpoint.pointer("/database_sql_blocked/code")
-    } else {
-        return false;
-    };
-    code.and_then(serde_json::Value::as_str) == Some(shared_types::ERR_OPERATION_OUTCOME_UNKNOWN)
+        || is_unknown_database_write(step, checkpoint)
 }
 
 /// 包内 SQL 的错误里必须让部署失败的两类：写已发出但结果未知（可能仍在生效），
@@ -292,6 +279,76 @@ impl AppService {
                     guard.finish_unadmitted(deadline).await.map_err(correlate)?;
                 } else {
                     guard.finish().await.map_err(correlate)?;
+                }
+            }
+            let database_write_blocker = match &result {
+                Err(AppOperationError::ConflictBlocked { blocker, .. }) => Some(blocker),
+                Err(AppOperationError::OperationInProgress {
+                    blocker: Some(blocker),
+                    ..
+                }) => Some(blocker.as_ref()),
+                _ => None,
+            };
+            if let Some(blocker) = database_write_blocker
+                && blocker.state == shared_types::UserAppOperationState::RecoveryRequired
+                && matches!(
+                    blocker.kind,
+                    UserAppOperationKind::StartDeployment | UserAppOperationKind::RestartDeployment
+                )
+                && let Some(blocking) = self
+                    .metadata
+                    .store
+                    .get_operation(app_id, &blocker.operation_id)
+                    .await?
+                && is_unknown_database_write(&blocking.step, &blocking.checkpoint)
+            {
+                let hint = if blocking.step == super::deploy_schema_sync::SCHEMA_SYNC_RESULT_STEP {
+                    // 库表对齐可以只读对账：收束旧记录后继续受理这一次新部署。
+                    if self
+                        .reconcile_unknown_database_write(&blocking, false)
+                        .await?
+                    {
+                        continue;
+                    }
+                    Some(
+                        "Schema apply outcome is unknown and automatic reconciliation is not \
+                         finished (the original lease may still be held, or the runtime may \
+                         be unavailable). Verify the database, then retry the blocking \
+                         operation with accept_unknown_database_write=true to release the \
+                         fence; the retry never replays the write.",
+                    )
+                } else if blocking.step == PACKAGE_SQL_BLOCKED_STEP {
+                    // 任意 SQL 的效果不能自动观察：给出可执行的下一步，不静默卡死。
+                    Some(
+                        "Package database SQL outcome is unknown: verify the affected files, \
+                         then retry the blocking operation with \
+                         accept_unknown_database_write=true to release the fence; the retry \
+                         never replays SQL.",
+                    )
+                } else {
+                    None
+                };
+                if let Some(hint) = hint {
+                    let message = format!("Application operation is in progress. {hint}");
+                    return Err(match &result {
+                        Err(AppOperationError::ConflictBlocked { blocker, .. }) => {
+                            AppOperationError::ConflictBlocked {
+                                message,
+                                blocker: blocker.clone(),
+                            }
+                        }
+                        Err(AppOperationError::OperationInProgress {
+                            blocker: Some(blocker),
+                            data,
+                            ..
+                        }) => AppOperationError::OperationInProgress {
+                            message,
+                            blocker: Some(blocker.clone()),
+                            data: data.clone(),
+                        },
+                        _ => AppOperationError::InvalidState(message),
+                    }
+                    .with_operation_id(blocker.operation_id.clone()));
                 }
             }
             if let (Some(deadline), Err(error)) = (wait_deadline, &result)
@@ -1167,8 +1224,7 @@ mod write_fence_tests {
     #[test]
     fn a_write_whose_outcome_is_unknown_requires_reconciliation() {
         let checkpoint = json!({
-            "stage": "Apply",
-            "error_code": "ERR_OPERATION_OUTCOME_UNKNOWN",
+            "report": {"error_code": "ERR_OPERATION_OUTCOME_UNKNOWN"},
             "applied": false
         });
         assert!(replay_requires_reconciliation(

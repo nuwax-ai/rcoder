@@ -2086,6 +2086,12 @@ pub struct UserAppRetryRequest {
     pub lifecycle_id: String,
     #[garde(range(min = 1))]
     pub expected_revision: i64,
+    /// 调用方已人工核对数据库写入的结果未知记录，确认可以释放围栏。
+    /// 包内 SQL 必须显式确认；库表对齐在自动观察不可用时使用。
+    /// 无论真假，重试都不会重放写入。
+    #[serde(default)]
+    #[garde(skip)]
+    pub accept_unknown_database_write: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, garde::Validate)]
