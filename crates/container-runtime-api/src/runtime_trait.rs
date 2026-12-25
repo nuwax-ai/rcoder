@@ -14,10 +14,10 @@ use shared_types::{ContainerBasicInfo, ServiceType};
 
 use super::container_params::ContainerCreateParams;
 use super::types::{
-    AgentPodDiagnostic, AppEventInfo, ContainerLogEntry, ContainerRuntimeError,
-    ContainerRuntimeResult, ContainerRuntimeStatus, ContainerSpecSnapshot, DeploymentStatus,
-    ExecResult, LogDirectoryMounts, ReclaimPermit, ReclaimRefused, RemovedContainerInfo,
-    ResourceUsage, RuntimeContainerInfo, StorageResizeOutcome,
+    AgentPodDiagnostic, AgentWorkloadObservation, AppEventInfo, ContainerLogEntry,
+    ContainerRuntimeError, ContainerRuntimeResult, ContainerRuntimeStatus, ContainerSpecSnapshot,
+    DeploymentStatus, ExecResult, LogDirectoryMounts, ReclaimPermit, ReclaimRefused,
+    RemovedContainerInfo, ResourceUsage, RuntimeContainerInfo, StorageResizeOutcome,
 };
 
 // mpsc 仍在 lib.rs re-export（`container_runtime_api::mpsc::Receiver` 被 docker_manager /
@@ -727,6 +727,38 @@ pub trait AgentContainerRuntime: Send + Sync {
         service_type: &ServiceType,
     ) -> ContainerRuntimeResult<Option<RuntimeContainerInfo>> {
         self.find_container(identifier, service_type).await
+    }
+
+    /// Observe a Computer workload without creating or changing it.
+    ///
+    /// K8s overrides this to distinguish an absent controller from a live STS
+    /// whose Pod has not appeared yet. The default is sufficient for runtimes
+    /// where container creation is synchronous (Docker).
+    async fn observe_computer_workload(
+        &self,
+        identifier: &str,
+        service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<AgentWorkloadObservation> {
+        let Some(info) = self
+            .find_container_for_ensure(identifier, service_type)
+            .await?
+        else {
+            return Ok(AgentWorkloadObservation::Absent);
+        };
+        Ok(match info.status {
+            ContainerRuntimeStatus::Running => AgentWorkloadObservation::Running(info),
+            ContainerRuntimeStatus::Pending => AgentWorkloadObservation::Starting {
+                workload_uid: info.workload_uid,
+            },
+            ContainerRuntimeStatus::Succeeded | ContainerRuntimeStatus::Failed => {
+                AgentWorkloadObservation::Terminal(info)
+            }
+            ContainerRuntimeStatus::Unknown(reason) => {
+                return Err(ContainerRuntimeError::ConfigurationError(format!(
+                    "Computer workload state is unknown: {reason}"
+                )));
+            }
+        })
     }
 
     /// Host paths currently claimed by some container as a bind mount source,

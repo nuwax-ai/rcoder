@@ -688,6 +688,15 @@ impl AgentContainerRuntime for KubernetesRuntime {
         }
     }
 
+    async fn observe_computer_workload(
+        &self,
+        identifier: &str,
+        service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<container_runtime_api::AgentWorkloadObservation> {
+        self.observe_computer_workload_inner(identifier, service_type)
+            .await
+    }
+
     async fn stop_container(&self, project_id: &str) -> ContainerRuntimeResult<()> {
         // First check if pod exists with either service type to avoid unnecessary 404
         // Try both service types - one of them should have the pod

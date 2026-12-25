@@ -986,6 +986,124 @@ impl AgentContainerRuntime for DockerRuntime {
         }
     }
 
+    async fn observe_computer_workload(
+        &self,
+        identifier: &str,
+        service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<container_runtime_api::AgentWorkloadObservation> {
+        use container_runtime_api::AgentWorkloadObservation;
+
+        let name = self.agent_retirement_name(identifier, service_type)?;
+        let details = match self
+            .inner
+            .inspect_with_timeout(
+                &name,
+                Duration::from_secs(self.inner.config.api_timeout_quick_seconds),
+            )
+            .await
+        {
+            Ok(details) => details,
+            Err(crate::DockerError::BollardError(
+                bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                },
+            )) => return Ok(AgentWorkloadObservation::Absent),
+            Err(error) => {
+                return Err(ContainerRuntimeError::ConnectionError(error.to_string()));
+            }
+        };
+        let container_id = details
+            .id
+            .clone()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                ContainerRuntimeError::ConfigurationError(
+                    "Docker Computer inspect returned no physical container identity".into(),
+                )
+            })?;
+        let container_name = details
+            .name
+            .clone()
+            .map(|value| value.trim_start_matches('/').to_owned())
+            .unwrap_or_else(|| name.clone());
+        let paused = details
+            .state
+            .as_ref()
+            .and_then(|state| state.status.as_ref())
+            .is_some_and(|status| {
+                matches!(status, bollard::models::ContainerStateStatusEnum::PAUSED)
+            });
+        let status = details
+            .state
+            .and_then(|state| state.status)
+            .map(|status| {
+                map_container_status(&crate::types::ContainerStatus::from(status.to_string()))
+            })
+            .unwrap_or_else(|| ContainerRuntimeStatus::Unknown("no status".to_owned()));
+        let created_at = details
+            .created
+            .as_deref()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.with_timezone(&chrono::Utc))
+            .unwrap_or_else(chrono::Utc::now);
+        let mut container_ip = String::new();
+        if let Some(networks) = details
+            .network_settings
+            .and_then(|settings| settings.networks)
+        {
+            let main_network = self.inner.get_main_network_name().await;
+            container_ip = networks
+                .get(&main_network)
+                .and_then(|network| network.ip_address.clone())
+                .filter(|ip| !ip.is_empty())
+                .or_else(|| {
+                    networks.values().find_map(|network| {
+                        network
+                            .ip_address
+                            .as_ref()
+                            .filter(|ip| !ip.is_empty())
+                            .cloned()
+                    })
+                })
+                .unwrap_or_default();
+        }
+        let slots = container_runtime_api::slots_from_identifier(service_type, identifier);
+        let info = RuntimeContainerInfo {
+            container_id,
+            container_name,
+            container_ip,
+            status: status.clone(),
+            created_at,
+            env_vars: None,
+            service_type: Some(*service_type),
+            project_id: slots.project_id,
+            user_id: slots.user_id,
+            pod_id: slots.pod_id,
+            app_id: slots.app_id,
+            workload_uid: None,
+        };
+        Ok(match status {
+            ContainerRuntimeStatus::Running if info.container_ip.trim().is_empty() => {
+                AgentWorkloadObservation::Starting { workload_uid: None }
+            }
+            ContainerRuntimeStatus::Running => AgentWorkloadObservation::Running(info),
+            ContainerRuntimeStatus::Pending => {
+                AgentWorkloadObservation::Starting { workload_uid: None }
+            }
+            ContainerRuntimeStatus::Succeeded | ContainerRuntimeStatus::Failed => {
+                AgentWorkloadObservation::Terminal(info)
+            }
+            ContainerRuntimeStatus::Unknown(_) if paused => {
+                AgentWorkloadObservation::Terminal(info)
+            }
+            ContainerRuntimeStatus::Unknown(reason) => {
+                return Err(ContainerRuntimeError::ConfigurationError(format!(
+                    "Docker Computer workload state is unknown: {reason}"
+                )));
+            }
+        })
+    }
+
     async fn find_container(
         &self,
         project_id: &str,

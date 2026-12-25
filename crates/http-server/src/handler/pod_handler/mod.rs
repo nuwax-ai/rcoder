@@ -37,6 +37,7 @@ mod helpers;
 mod keepalive;
 mod overview;
 mod queries;
+mod resource_wait;
 mod resources;
 mod restart;
 mod restart_all;

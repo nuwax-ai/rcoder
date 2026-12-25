@@ -85,6 +85,12 @@ impl ComputerContainerManager {
         let deadline = tokio::time::Instant::now() + creation::WAITER_BUDGET;
         creation::acquire(&ServiceType::ComputerAgentRunner, user_id, deadline).await
     }
+
+    /// Read-side hint for resource queries: a local ensure/chat creation flight
+    /// is live. It never authorizes creation, dispatch or replacement.
+    pub async fn is_creation_active(service_type: &ServiceType, identifier: &str) -> bool {
+        creation::is_active(service_type, identifier).await
+    }
 }
 
 impl ComputerContainerManager {

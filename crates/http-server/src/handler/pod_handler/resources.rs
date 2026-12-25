@@ -302,7 +302,12 @@ fn first_detail_absent(container_id: &str) -> bool {
         ),
         (
             status = 404,
-            description = "找不到指定的容器",
+            description = "找不到指定的容器(user_id 维度 Computer 查询等待 5 秒仍无容器)",
+            body = HttpResult<String>
+        ),
+        (
+            status = 503,
+            description = "Computer 容器正在创建且 25 秒总预算内未就绪；ERR_CONTAINER_ADDRESS_NOT_READY 可重试",
             body = HttpResult<String>
         ),
         (
@@ -350,7 +355,12 @@ pub async fn computer_pod_resources(
     };
 
     // 2. 定位容器
-    let container_info = locate_container(&state, &target, params.user_id.as_deref()).await?;
+    let container_info = super::resource_wait::locate_container_with_startup_wait(
+        &state,
+        &target,
+        params.user_id.as_deref(),
+    )
+    .await?;
 
     let Some(container_info) = container_info else {
         warn!(
@@ -627,7 +637,12 @@ use std::convert::Infallible;
         ),
         (
             status = 404,
-            description = "找不到指定的容器(连接建立前定位失败)",
+            description = "找不到指定的容器(连接建立前定位失败；user_id 维度 Computer 查询等待 5 秒仍无容器)",
+            body = HttpResult<String>
+        ),
+        (
+            status = 503,
+            description = "Computer 容器正在创建且 25 秒总预算内未就绪；ERR_CONTAINER_ADDRESS_NOT_READY 可重试",
             body = HttpResult<String>
         )
     ),
@@ -657,7 +672,12 @@ pub async fn computer_pod_resources_stream(
         ))
     })?;
 
-    let container_info = locate_container(&state, &target, params.user_id.as_deref()).await?;
+    let container_info = super::resource_wait::locate_container_with_startup_wait(
+        &state,
+        &target,
+        params.user_id.as_deref(),
+    )
+    .await?;
 
     let Some(container_info) = container_info else {
         warn!(

@@ -533,6 +533,47 @@ async fn other_agent_families_keep_the_existing_cached_find_path() {
     assert!(f.requests.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn computer_observation_uses_authoritative_inspect_and_keeps_paused_terminal() {
+    let paused = inspect(OLD_ID, "paused");
+    let f = fixture(
+        ServiceType::ComputerAgentRunner,
+        vec![(200, paused.clone()), (200, paused)],
+    )
+    .await;
+    let observed = f
+        .runtime
+        .observe_computer_workload(APP, &ServiceType::ComputerAgentRunner)
+        .await
+        .unwrap();
+    assert!(matches!(
+        observed,
+        container_runtime_api::AgentWorkloadObservation::Terminal(info)
+            if info.container_id == OLD_ID
+    ));
+    let requests = f.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests.iter().all(|request| request.starts_with("GET ")));
+}
+
+#[tokio::test]
+async fn computer_observation_uses_this_inspects_network_not_the_network_cache() {
+    let mut running = inspect(OLD_ID, "running");
+    running["NetworkSettings"]["Networks"]["test"]["IPAddress"] = json!("192.0.2.55");
+    let f = fixture(ServiceType::ComputerAgentRunner, vec![(200, running)]).await;
+    let observed = f
+        .runtime
+        .observe_computer_workload(APP, &ServiceType::ComputerAgentRunner)
+        .await
+        .unwrap();
+    assert!(matches!(
+        observed,
+        container_runtime_api::AgentWorkloadObservation::Running(info)
+            if info.container_ip == "192.0.2.55"
+    ));
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
+}
+
 /// rcoder 重启之后内存注册表是空的，web agent 容器还在。只查注册表的话，升级之后它对任务
 /// 状态查询、停止和取消都是"没有登记"。注册表里没有时按名字问 Docker。
 #[tokio::test]

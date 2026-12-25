@@ -741,6 +741,18 @@ pub enum ContainerRuntimeStatus {
     Unknown(String),
 }
 
+/// Read-only Computer workload observation for interactive resource queries.
+///
+/// `Starting` is evidence of live creation/reconciliation, not readiness and not
+/// permission to dispatch. Callers must re-observe before using any identity.
+#[derive(Debug, Clone)]
+pub enum AgentWorkloadObservation {
+    Absent,
+    Starting { workload_uid: Option<String> },
+    Running(RuntimeContainerInfo),
+    Terminal(RuntimeContainerInfo),
+}
+
 /// Basic container info returned by runtime
 #[derive(Debug, Clone)]
 pub struct RuntimeContainerInfo {
