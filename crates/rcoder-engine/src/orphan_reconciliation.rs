@@ -179,14 +179,46 @@ struct Scanner {
     registration_gaps: RegistrationGapTracker,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RegistrationGapKey {
+    workload: WorkloadKey,
+    /// 可证实的物理代次；resourceVersion 会因状态更新变化，不能作为代次。
+    physical_identity: String,
+}
+
+impl RegistrationGapKey {
+    fn new(namespace: &str, logical_name: &str, snapshot: &AgentStopSnapshot) -> Result<Self> {
+        let workload = WorkloadKey::new(namespace, snapshot.service_type, logical_name)?;
+        let physical_identity = if let Some(controller) = snapshot.controller.as_ref() {
+            format!("controller:{}", controller.uid)
+        } else if let Some(container) = snapshot.container.as_ref() {
+            format!("container:{}", container.uid)
+        } else if snapshot.pods.is_empty() {
+            String::new()
+        } else {
+            let mut pod_uids = snapshot
+                .pods
+                .iter()
+                .map(|pod| pod.uid.as_str())
+                .collect::<Vec<_>>();
+            pod_uids.sort_unstable();
+            format!("pods:{}", pod_uids.join(","))
+        };
+        Ok(Self {
+            workload,
+            physical_identity,
+        })
+    }
+}
+
 #[derive(Default)]
 struct RegistrationGapTracker {
-    gaps: HashMap<WorkloadKey, RegistrationGap>,
+    gaps: HashMap<RegistrationGapKey, RegistrationGap>,
 }
 
 impl RegistrationGapTracker {
-    /// 返回缺口集合是否发生变化。相同身份、相同原因不算变化。
-    fn observe(&mut self, key: WorkloadKey, gap: RegistrationGap) -> bool {
+    /// 返回缺口集合是否发生变化。相同工作负载、相同物理代次和原因不算变化。
+    fn observe(&mut self, key: RegistrationGapKey, gap: RegistrationGap) -> bool {
         match self.gaps.insert(key, gap) {
             None => true,
             Some(previous) => previous != gap,
@@ -194,13 +226,13 @@ impl RegistrationGapTracker {
     }
 
     /// 已恢复、已登记或不再属于登记缺口时调用。
-    fn resolve(&mut self, key: &WorkloadKey) -> bool {
+    fn resolve(&mut self, key: &RegistrationGapKey) -> bool {
         self.gaps.remove(key).is_some()
     }
 
     /// 仅在完整 inventory 中确认不存在时清理；未访问但仍在 inventory
-    /// 中的缺口必须保留。
-    fn retain_inventory(&mut self, inventory_keys: &HashSet<WorkloadKey>) -> bool {
+    /// 中的缺口必须保留。同名新物理代次不会匹配旧条目。
+    fn retain_inventory(&mut self, inventory_keys: &HashSet<RegistrationGapKey>) -> bool {
         let before = self.gaps.len();
         self.gaps.retain(|key, _| inventory_keys.contains(key));
         before != self.gaps.len()
@@ -586,11 +618,11 @@ impl Scanner {
             })
             .collect::<Result<Vec<_>>>()?;
         inventory.sort_by(|left, right| left.0.cmp(&right.0));
-        let inventory_keys = inventory
+        let inventory_gap_keys = inventory
             .iter()
-            .map(|(_, key, _)| key.clone())
-            .collect::<HashSet<_>>();
-        let mut gap_state_changed = self.registration_gaps.retain_inventory(&inventory_keys);
+            .map(|(name, _, snapshot)| RegistrationGapKey::new(&namespace, name, snapshot))
+            .collect::<Result<HashSet<_>>>()?;
+        let mut gap_state_changed = self.registration_gaps.retain_inventory(&inventory_gap_keys);
         if let Some(cursor) = &self.next_workload {
             let offset = inventory
                 .iter()
@@ -632,6 +664,7 @@ impl Scanner {
                     "Inventory namespace differs from admission scope; preserving resources");
                 continue;
             }
+            let gap_key = RegistrationGapKey::new(&namespace, name, snapshot)?;
             // Close a missing canonical registration before evaluating this
             // workload, so a recovered builder is judged by its registration
             // (and enters the ordinary scanner) instead of being protected
@@ -646,17 +679,17 @@ impl Scanner {
             match recovery {
                 Ok(Ok((Some(Classification::RegistrationRecovered), _))) => {
                     registrations += 1;
-                    gap_state_changed |= self.registration_gaps.resolve(key);
+                    gap_state_changed |= self.registration_gaps.resolve(&gap_key);
                 }
                 Ok(Ok((Some(Classification::RegistrationUnconfirmed), gap))) => {
                     unconfirmed += 1;
                     if let Some(gap) = gap {
                         observed_gaps += 1;
-                        gap_state_changed |= self.registration_gaps.observe(key.clone(), gap);
+                        gap_state_changed |= self.registration_gaps.observe(gap_key.clone(), gap);
                     }
                 }
                 Ok(Ok((Some(_), _))) | Ok(Ok((None, _))) => {
-                    gap_state_changed |= self.registration_gaps.resolve(key);
+                    gap_state_changed |= self.registration_gaps.resolve(&gap_key);
                 }
                 Ok(Err(error)) => {
                     failed += 1;
