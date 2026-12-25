@@ -16,7 +16,7 @@ test-group = 'userapp-http-protocol'
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = 'package(rcoder-proxy) & test(proxy_client_disconnect_tests::dbx_)'
+filter = 'package(rcoder-proxy) & (test(proxy_client_disconnect_tests::dbx_) | test(proxy_client_disconnect_tests::prod_dbx_))'
 test-group = 'rcoder-proxy-dbx-4224'
 
 # The default-mode forwarding pipeline uses its real file-peer port 60000.

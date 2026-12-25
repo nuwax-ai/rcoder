@@ -305,41 +305,17 @@ impl PortProxy {
         true
     }
 
-    /// 返回 UserApp app/dbx 的取消诊断上下文。仅使用已捕获的路由或原始
-    /// 路径匹配，不读取 query，避免把临时凭据写入日志。
-    fn client_cancel_route_context(
-        &self,
-        session: &Session,
-        ctx: &TrackingCtx,
-    ) -> Option<(String, &'static str)> {
-        if let Some(route) = ctx.userapp_route.as_ref() {
-            return Some((route.app_id.clone(), route.stage));
-        }
-        if ctx.streaming_route != Some("dbx") {
-            return None;
-        }
-        let matched = self.router.at(session.req_header().uri.path()).ok()?;
-        let stage = match matched.value {
-            RouteType::DevDbxProxy => "dev",
-            RouteType::ProdDbxProxy => "prod",
-            RouteType::VncProxy
-            | RouteType::PortProxy
-            | RouteType::PreviewForward
-            | RouteType::DevTtydProxy
-            | RouteType::DevVncProxy
-            | RouteType::DevAudioProxy
-            | RouteType::DevImeProxy
-            | RouteType::RuntimeTtydProxy
-            | RouteType::DevAppProxy
-            | RouteType::ProdAppProxy
-            | RouteType::HealthCheck
-            | RouteType::ApiProxy
-            | RouteType::AudioProxy
-            | RouteType::ImeProxy
-            | RouteType::TtydProxy
-            | RouteType::WebTtydProxy => return None,
-        };
-        Some((matched.params.get("app_id")?.to_string(), stage))
+    /// 返回 UserApp app/dbx 的取消诊断上下文。路由在请求入口按归一化
+    /// 路径一次捕获，取消时直接复用，不读取原始 query。
+    fn client_cancel_route_context(ctx: &TrackingCtx) -> Option<(String, &'static str)> {
+        ctx.userapp_route
+            .as_ref()
+            .map(|route| (route.app_id.clone(), route.stage))
+            .or_else(|| {
+                ctx.dbx_route
+                    .as_ref()
+                    .map(|route| (route.app_id.clone(), route.stage))
+            })
     }
 }
 
@@ -425,12 +401,21 @@ impl ProxyHttp for PortProxy {
         // 须在 classify_wake_target 的 dev 早退之前捕获。
         if path.starts_with("/api/v1/userapp/proxy/dbx/")
             && let Ok(matched) = self.router.at(path)
-            && matches!(
-                matched.value,
-                RouteType::DevDbxProxy | RouteType::ProdDbxProxy
-            )
         {
-            ctx.streaming_route = Some("dbx");
+            let stage = match matched.value {
+                RouteType::DevDbxProxy => Some("dev"),
+                RouteType::ProdDbxProxy => Some("prod"),
+                _ => None,
+            };
+            if let Some(stage) = stage
+                && let Some(app_id) = matched.params.get("app_id")
+            {
+                ctx.dbx_route = Some(crate::service::types::UserAppRouteCtx {
+                    app_id: app_id.to_string(),
+                    stage,
+                });
+                ctx.streaming_route = Some("dbx");
+            }
         }
         if let Some((app_id, touch, stage)) = classify_wake_target(&self.router, path) {
             // ① 访问追踪（仅 prod 业务流量）
@@ -895,7 +880,7 @@ impl ProxyHttp for PortProxy {
                     !written.status.is_informational() || written.status.as_u16() == 101
                 });
         if !response_established {
-            let Some((app_id, stage)) = self.client_cancel_route_context(session, ctx) else {
+            let Some((app_id, stage)) = Self::client_cancel_route_context(ctx) else {
                 return false;
             };
             let cancelled_total = self.metrics.note_client_cancelled_before_response();

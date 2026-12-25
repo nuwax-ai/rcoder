@@ -314,6 +314,9 @@ pub struct TrackingCtx {
     pub preview_origin_port: Option<u16>,
     /// UserApp app 代理路由（request_filter 阶段捕获；错误页/来源识别只覆盖该域）
     pub userapp_route: Option<UserAppRouteCtx>,
+    /// DBX 代理路由（request_filter 阶段捕获）；仅用于客户端取消诊断，
+    /// 不复用 app 错误页/唤醒语义。
+    pub dbx_route: Option<UserAppRouteCtx>,
     /// 已知流式路由标记（request_filter 阶段捕获）：`"app"`（UserApp app
     /// dev/prod 预览，含 HMR/WS/SSE）或 `"dbx"`（数据库流式接口——生产
     /// 431 条 Downstream ConnectionClosed 的来源族）。客户端断开日志分类
@@ -354,6 +357,7 @@ impl TrackingCtx {
         Self {
             start: std::time::Instant::now(),
             userapp_route: None,
+            dbx_route: None,
             streaming_route: None,
             wake_failure: None,
             failure_hint: None,

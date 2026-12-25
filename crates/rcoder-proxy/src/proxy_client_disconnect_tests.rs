@@ -51,6 +51,46 @@ impl shared_types::UserappDevEnsure for FixedDevEnsure {
     }
 }
 
+struct FixedRuntimeLookup;
+
+impl shared_types::ContainerLookup for FixedRuntimeLookup {
+    fn find_by_user_id(
+        &self,
+        _user_id: &str,
+        _service_type: &shared_types::ServiceType,
+    ) -> Option<String> {
+        None
+    }
+
+    fn find_by_project_id(
+        &self,
+        _project_id: &str,
+        _service_type: &shared_types::ServiceType,
+    ) -> Option<String> {
+        None
+    }
+
+    fn find_app_runtime_addr(&self, _app_id: &str) -> Option<String> {
+        Some("::1".into())
+    }
+
+    fn find_by_pod_id(
+        &self,
+        _pod_id: &str,
+        _service_type: &shared_types::ServiceType,
+    ) -> Option<String> {
+        None
+    }
+
+    fn find_project_scope(
+        &self,
+        _project_id: &str,
+        _service_type: &shared_types::ServiceType,
+    ) -> Option<shared_types::ProjectScope> {
+        None
+    }
+}
+
 struct RunningWakeControl;
 
 #[async_trait::async_trait]
@@ -129,15 +169,75 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogWriter {
     }
 }
 
-fn assert_single_cancellation_error(text: &str) {
+fn assert_cancellation_errors(text: &str, expected: usize) {
     let lines = text
         .lines()
         .filter(|line| line.contains("Fail to proxy: client cancelled before response"))
         .collect::<Vec<_>>();
-    assert_eq!(lines.len(), 1, "每次取消必须且只能输出一条 ERROR：\n{text}");
+    assert_eq!(
+        lines.len(),
+        expected,
+        "每次取消必须且只能输出一条 ERROR：\n{text}"
+    );
+    for line in lines {
+        assert!(
+            line.contains(" ERROR "),
+            "取消日志必须保持 ERROR 级别：\n{text}"
+        );
+    }
+}
+
+async fn send_dbx_root_cancellation(proxy_port: u16, stage: &str) {
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("connect proxy");
+    client
+        .write_all(
+            format!(
+                "GET /api/v1/userapp/proxy/dbx/{stage}/u1/dbxapp/?token=must-not-be-logged HTTP/1.1\r\nHost: localhost\r\nUser-Agent: dbx-cancellation-fixture\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send request");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+}
+
+fn assert_dbx_root_cancellations(
+    text: &str,
+    stage: &str,
+    metrics: &crate::service::ProxyMetrics,
+    requests: &AtomicUsize,
+) {
+    assert_cancellation_errors(text, 2);
     assert!(
-        lines[0].contains(" ERROR "),
-        "取消日志必须保持 ERROR 级别：\n{text}"
+        text.contains("classification=\"client_cancelled_before_response\""),
+        "{text}"
+    );
+    assert!(text.contains("app_id=dbxapp"), "{text}");
+    assert!(text.contains(&format!("stage=\"{stage}\"")), "{text}");
+    assert!(
+        text.contains("user_agent=dbx-cancellation-fixture"),
+        "{text}"
+    );
+    assert!(text.contains("cancelled_total=1"), "{text}");
+    assert!(text.contains("cancelled_total=2"), "{text}");
+    assert!(
+        !text.contains("must-not-be-logged"),
+        "query 不得进入取消日志：{text}"
+    );
+    assert_eq!(
+        metrics
+            .client_cancelled_before_response
+            .load(Ordering::SeqCst),
+        2
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        2,
+        "客户端取消不得重试上游请求"
     );
 }
 
@@ -387,46 +487,50 @@ async fn dbx_disconnect_before_response_keeps_error_with_route_context() {
     let proxy_task = tokio::spawn(async move { manager.start(shutdown_rx).await.unwrap() });
     wait_listening(proxy_port).await;
 
-    let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
-        .await
-        .expect("connect proxy");
-    client
-        .write_all(
-            b"GET /api/v1/userapp/proxy/dbx/dev/u1/dbxapp/api/stream?token=must-not-be-logged HTTP/1.1\r\nHost: localhost\r\nUser-Agent: dbx-cancellation-fixture\r\n\r\n",
-        )
-        .await
-        .expect("send request");
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    drop(client);
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    send_dbx_root_cancellation(proxy_port, "dev").await;
+    send_dbx_root_cancellation(proxy_port, "dev").await;
 
     let text = logs.text();
-    assert_single_cancellation_error(&text);
-    assert!(
-        text.contains("classification=\"client_cancelled_before_response\""),
-        "{text}"
+    assert_dbx_root_cancellations(&text, "dev", &metrics, &requests);
+
+    stop.send(()).expect("stop isolated proxy");
+    tokio::time::timeout(Duration::from_secs(10), proxy_task)
+        .await
+        .expect("proxy shutdown deadline")
+        .expect("join proxy task");
+}
+
+/// prod DBX 根路径带尾斜杠时同样复用入口上下文，连续取消逐条输出 ERROR。
+#[tokio::test]
+async fn prod_dbx_root_disconnect_before_response_keeps_error_with_route_context() {
+    let logs = SharedLogWriter::install();
+    let backend_addr: std::net::SocketAddr = format!("[::1]:{}", shared_types::DBX_PORT)
+        .parse()
+        .expect("parse IPv6 loopback backend addr");
+    let backend = TcpListener::bind(backend_addr)
+        .await
+        .expect("isolated backend on [::1]:DBX_PORT");
+    let (_live, requests) = spawn_backend_counted(backend, BackendBehavior::Hang).await;
+
+    let proxy_port = reserve_port();
+    let mut manager = PingoraServerManager::new(ProxyConfig::with_listen_port(proxy_port))
+        .with_wake_control(Arc::new(RunningWakeControl))
+        .with_container_lookup(Arc::new(FixedRuntimeLookup));
+    #[cfg(feature = "deploy-host")]
+    shared_types::published::register_direct(
+        "::1",
+        "::1".parse::<std::net::IpAddr>().expect("IPv6 loopback"),
     );
-    assert!(text.contains("app_id=dbxapp"), "{text}");
-    assert!(text.contains("stage=\"dev\""), "{text}");
-    assert!(
-        text.contains("user_agent=dbx-cancellation-fixture"),
-        "{text}"
-    );
-    assert!(
-        !text.contains("must-not-be-logged"),
-        "query 不得进入取消日志：{text}"
-    );
-    assert_eq!(
-        metrics
-            .client_cancelled_before_response
-            .load(Ordering::SeqCst),
-        1
-    );
-    assert_eq!(
-        requests.load(Ordering::SeqCst),
-        1,
-        "客户端取消不得重试上游请求"
-    );
+    let metrics = manager.service().metrics.clone();
+    let (stop, shutdown_rx) = oneshot::channel();
+    let proxy_task = tokio::spawn(async move { manager.start(shutdown_rx).await.unwrap() });
+    wait_listening(proxy_port).await;
+
+    send_dbx_root_cancellation(proxy_port, "prod").await;
+    send_dbx_root_cancellation(proxy_port, "prod").await;
+
+    let text = logs.text();
+    assert_dbx_root_cancellations(&text, "prod", &metrics, &requests);
 
     stop.send(()).expect("stop isolated proxy");
     tokio::time::timeout(Duration::from_secs(10), proxy_task)
@@ -585,7 +689,7 @@ async fn disconnect_before_response_established_still_logs_error() {
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     let text = logs.text();
-    assert_single_cancellation_error(&text);
+    assert_cancellation_errors(&text, 1);
     assert!(
         text.contains("classification=\"client_cancelled_before_response\""),
         "{text}"
