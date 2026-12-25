@@ -56,6 +56,9 @@ pub struct ProxyMetrics {
     /// 单调 u64，不按用户/项目/operation ID 展开标签）。日志采样节奏由
     /// [`Self::note_client_disconnected`] 决定（首条 + 每 100 条采样）。
     pub client_disconnected_suppressed: AtomicU64,
+    /// UserApp app/dbx 客户端在响应头建立前取消的计数。每次取消仍完整
+    /// 输出 ERROR；该 counter 只用于诊断，不控制采样或日志级别。
+    pub client_cancelled_before_response: AtomicU64,
 }
 
 impl Default for ProxyMetrics {
@@ -69,6 +72,7 @@ impl Default for ProxyMetrics {
             port_map: DashMap::new(),
             active_connections: AtomicU64::new(0),
             client_disconnected_suppressed: AtomicU64::new(0),
+            client_cancelled_before_response: AtomicU64::new(0),
         }
     }
 }
@@ -160,6 +164,14 @@ impl ProxyMetrics {
             .fetch_add(1, Ordering::Relaxed)
             + 1;
         count == 1 || count.is_multiple_of(100)
+    }
+
+    /// 记录一次 UserApp 客户端在响应头建立前取消。返回累计次数，仅用于
+    /// 结构化 ERROR 的诊断字段；不采样、不改变日志级别。
+    pub fn note_client_cancelled_before_response(&self) -> u64 {
+        self.client_cancelled_before_response
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
     }
 
     /// 获取或创建端口指标

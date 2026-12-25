@@ -171,6 +171,17 @@ struct Scanner {
     activity_probe: Arc<dyn ContainerActivityProbe>,
     seen: HashMap<WorkloadKey, Candidate>,
     next_workload: Option<String>,
+    /// 上一轮登记缺口聚合摘要；相同摘要重复出现时只输出 DEBUG。
+    last_gap_summary: Option<String>,
+}
+
+fn gap_summary_changed(previous: &mut Option<String>, summary: String) -> bool {
+    if previous.as_deref() == Some(summary.as_str()) {
+        false
+    } else {
+        *previous = Some(summary);
+        true
+    }
 }
 
 fn resources(snapshot: &AgentStopSnapshot) -> impl Iterator<Item = &AgentResourceIdentity> {
@@ -696,10 +707,10 @@ impl Scanner {
             }
         }
         if unconfirmed > 0 {
-            // One bounded anomaly line per round: a live builder whose canonical
-            // registration is still missing stays protected and invisible to the
-            // ordinary scanner, so the reason must stay visible without per-app
-            // spam. Each reason names the controlled entry that can close it.
+            // One bounded anomaly line per changed summary: a live builder whose
+            // canonical registration is still missing stays protected and invisible
+            // to the ordinary scanner. Repeated identical summaries remain visible
+            // at DEBUG and in scan coverage, without per-round WARN spam.
             let by_reason = RegistrationGap::ALL
                 .iter()
                 .zip(gaps)
@@ -707,8 +718,16 @@ impl Scanner {
                 .map(|(gap, count)| format!("{}={count}", gap.as_str()))
                 .collect::<Vec<_>>()
                 .join(",");
-            warn!(unconfirmed, by_reason = %by_reason,
-                "[ORPHAN_RECONCILIATION] builder registration gaps remain open; resources retained");
+            let summary = format!("{unconfirmed}:{by_reason}");
+            if gap_summary_changed(&mut self.last_gap_summary, summary) {
+                warn!(unconfirmed, by_reason = %by_reason,
+                    "[ORPHAN_RECONCILIATION] builder registration gaps remain open; resources retained");
+            } else {
+                debug!(unconfirmed, by_reason = %by_reason,
+                    "[ORPHAN_RECONCILIATION] builder registration gaps unchanged; resources retained");
+            }
+        } else {
+            self.last_gap_summary = None;
         }
         info!(discovered, visited, classified, failed, registrations, unconfirmed,
             deferred = discovered.saturating_sub(visited),
@@ -749,6 +768,7 @@ pub(crate) fn start(
             activity_probe,
             seen: HashMap::new(),
             next_workload: None,
+            last_gap_summary: None,
         };
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

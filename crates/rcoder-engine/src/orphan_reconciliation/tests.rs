@@ -34,6 +34,27 @@ fn service() -> AgentStopSnapshot {
 }
 
 #[test]
+fn registration_gap_summary_warns_only_on_change() {
+    let mut previous = None;
+    assert!(gap_summary_changed(
+        &mut previous,
+        "2:not_observed=2".into()
+    ));
+    assert!(!gap_summary_changed(
+        &mut previous,
+        "2:not_observed=2".into()
+    ));
+    assert!(gap_summary_changed(
+        &mut previous,
+        "3:not_observed=2,binding_missing=1".into()
+    ));
+    assert!(!gap_summary_changed(
+        &mut previous,
+        "3:not_observed=2,binding_missing=1".into()
+    ));
+}
+
+#[test]
 fn candidate_requires_two_separated_successful_observations_and_resets_on_identity_change() {
     let snapshot = service();
     let now = Instant::now();
@@ -511,6 +532,7 @@ async fn fixture() -> (Scanner, Arc<Runtime>, Arc<ScriptedProbe>, tempfile::Temp
             activity_probe: probe.clone(),
             seen: HashMap::new(),
             next_workload: None,
+            last_gap_summary: None,
         },
         runtime,
         probe,

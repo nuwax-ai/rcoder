@@ -304,6 +304,43 @@ impl PortProxy {
         );
         true
     }
+
+    /// 返回 UserApp app/dbx 的取消诊断上下文。仅使用已捕获的路由或原始
+    /// 路径匹配，不读取 query，避免把临时凭据写入日志。
+    fn client_cancel_route_context(
+        &self,
+        session: &Session,
+        ctx: &TrackingCtx,
+    ) -> Option<(String, &'static str)> {
+        if let Some(route) = ctx.userapp_route.as_ref() {
+            return Some((route.app_id.clone(), route.stage));
+        }
+        if ctx.streaming_route != Some("dbx") {
+            return None;
+        }
+        let matched = self.router.at(session.req_header().uri.path()).ok()?;
+        let stage = match matched.value {
+            RouteType::DevDbxProxy => "dev",
+            RouteType::ProdDbxProxy => "prod",
+            RouteType::VncProxy
+            | RouteType::PortProxy
+            | RouteType::PreviewForward
+            | RouteType::DevTtydProxy
+            | RouteType::DevVncProxy
+            | RouteType::DevAudioProxy
+            | RouteType::DevImeProxy
+            | RouteType::RuntimeTtydProxy
+            | RouteType::DevAppProxy
+            | RouteType::ProdAppProxy
+            | RouteType::HealthCheck
+            | RouteType::ApiProxy
+            | RouteType::AudioProxy
+            | RouteType::ImeProxy
+            | RouteType::TtydProxy
+            | RouteType::WebTtydProxy => return None,
+        };
+        Some((matched.params.get("app_id")?.to_string(), stage))
+    }
 }
 
 #[async_trait]
@@ -831,11 +868,10 @@ impl ProxyHttp for PortProxy {
     /// 打印），代之以降级 debug（每条）+ 首条/每 100 条采样 info，计数入
     /// 有界 counter `ProxyMetrics::client_disconnected_suppressed`。
     ///
-    /// 不降级（返回 false 保持 ERROR 可诊断性）：Upstream 错误、其他
-    /// etype（含 ReadTimedout——下游空闲截断是批次一已根因修复的缺陷
-    /// 签名，不得藏进静默）、响应未建立前的断开、非流式路由。
-    /// hook 内 ctx 为共享引用——计数与采样 gate 必须走 `&self.metrics`，
-    /// 不能写 TrackingCtx。
+    /// 响应头建立前的客户端取消不属于上述“已建立流”分类：仍逐条输出
+    /// ERROR，但改由本 hook 输出带受控诊断字段的单条日志，避免 Pingora
+    /// 默认摘要缺少 app/stage/counter 信息。不采样、不降级、不重试。
+    /// Upstream 错误、其他 etype 和非 UserApp 路由保持 Pingora 原日志。
     fn suppress_error_log(
         &self,
         session: &Session,
@@ -859,7 +895,34 @@ impl ProxyHttp for PortProxy {
                     !written.status.is_informational() || written.status.as_u16() == 101
                 });
         if !response_established {
-            return false;
+            let Some((app_id, stage)) = self.client_cancel_route_context(session, ctx) else {
+                return false;
+            };
+            let cancelled_total = self.metrics.note_client_cancelled_before_response();
+            let user_agent = session
+                .req_header()
+                .headers
+                .get(http::header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            tracing::error!(
+                family,
+                classification = "client_cancelled_before_response",
+                app_id = %app_id,
+                stage,
+                method = session.req_header().method.as_str(),
+                duration_ms = u64::try_from(ctx.start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                response_written = false,
+                downstream_sent_bytes = session.as_downstream().body_bytes_sent(),
+                upstream_bytes_received = session.upstream_body_bytes_received(),
+                upstream_bytes_sent = ?session.upstream_body_bytes_sent(),
+                remote_addr = ?session.as_downstream().client_addr(),
+                user_agent = %user_agent,
+                cancelled_total,
+                error = %error,
+                "Fail to proxy: client cancelled before response"
+            );
+            return true;
         }
         let sampled = self.metrics.note_client_disconnected();
         let uri = session
