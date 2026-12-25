@@ -33,25 +33,51 @@ fn service() -> AgentStopSnapshot {
     }
 }
 
+fn builder_key(name: &str) -> WorkloadKey {
+    WorkloadKey::new("isolated", ServiceType::UserappBuilder, name).unwrap()
+}
+
 #[test]
-fn registration_gap_summary_warns_only_on_change() {
-    let mut previous = None;
-    assert!(gap_summary_changed(
-        &mut previous,
-        "2:not_observed=2".into()
-    ));
-    assert!(!gap_summary_changed(
-        &mut previous,
-        "2:not_observed=2".into()
-    ));
-    assert!(gap_summary_changed(
-        &mut previous,
-        "3:not_observed=2,binding_missing=1".into()
-    ));
-    assert!(!gap_summary_changed(
-        &mut previous,
-        "3:not_observed=2,binding_missing=1".into()
-    ));
+fn registration_gap_tracker_detects_same_count_different_workloads() {
+    let mut tracker = RegistrationGapTracker::default();
+    let a = builder_key("a");
+    let b = builder_key("b");
+
+    assert!(tracker.observe(a.clone(), RegistrationGap::NotObserved));
+    assert!(!tracker.observe(a.clone(), RegistrationGap::NotObserved));
+    assert!(tracker.resolve(&a));
+    assert!(tracker.observe(b.clone(), RegistrationGap::NotObserved));
+    assert!(!tracker.observe(b, RegistrationGap::NotObserved));
+    assert_eq!(tracker.summary().0, 1);
+}
+
+#[test]
+fn registration_gap_tracker_detects_reason_changes() {
+    let mut tracker = RegistrationGapTracker::default();
+    let key = builder_key("builder");
+
+    assert!(tracker.observe(key.clone(), RegistrationGap::NotObserved));
+    assert!(tracker.observe(key.clone(), RegistrationGap::BindingMissing));
+    assert!(!tracker.observe(key, RegistrationGap::BindingMissing));
+    assert_eq!(tracker.summary().1, "binding_missing=1");
+}
+
+#[test]
+fn registration_gap_tracker_retains_unvisited_gaps_until_inventory_proves_absence() {
+    let mut tracker = RegistrationGapTracker::default();
+    let a = builder_key("a");
+    let b = builder_key("b");
+    assert!(tracker.observe(a.clone(), RegistrationGap::NotObserved));
+    assert!(tracker.observe(b.clone(), RegistrationGap::BindingMissing));
+
+    let inventory = HashSet::from([a.clone(), b.clone()]);
+    assert!(!tracker.retain_inventory(&inventory));
+    assert!(tracker.resolve(&a));
+    assert!(!tracker.retain_inventory(&inventory));
+    assert_eq!(tracker.summary().0, 1, "未访问的 b 必须继续保留");
+
+    assert!(tracker.retain_inventory(&HashSet::from([a])));
+    assert_eq!(tracker.summary().0, 0, "完整 inventory 确认不存在后才清理");
 }
 
 #[test]
@@ -532,7 +558,7 @@ async fn fixture() -> (Scanner, Arc<Runtime>, Arc<ScriptedProbe>, tempfile::Temp
             activity_probe: probe.clone(),
             seen: HashMap::new(),
             next_workload: None,
-            last_gap_summary: None,
+            registration_gaps: RegistrationGapTracker::default(),
         },
         runtime,
         probe,

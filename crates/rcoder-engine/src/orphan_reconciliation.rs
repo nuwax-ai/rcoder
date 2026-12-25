@@ -2,7 +2,11 @@
 //! Discovery never adopts business identity. Candidate
 //! continuity is local to one leader generation and is never a startup gate.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -171,16 +175,53 @@ struct Scanner {
     activity_probe: Arc<dyn ContainerActivityProbe>,
     seen: HashMap<WorkloadKey, Candidate>,
     next_workload: Option<String>,
-    /// 上一轮登记缺口聚合摘要；相同摘要重复出现时只输出 DEBUG。
-    last_gap_summary: Option<String>,
+    /// 按工作负载身份跟踪登记缺口；预算分段扫描时保留未访问项。
+    registration_gaps: RegistrationGapTracker,
 }
 
-fn gap_summary_changed(previous: &mut Option<String>, summary: String) -> bool {
-    if previous.as_deref() == Some(summary.as_str()) {
-        false
-    } else {
-        *previous = Some(summary);
-        true
+#[derive(Default)]
+struct RegistrationGapTracker {
+    gaps: HashMap<WorkloadKey, RegistrationGap>,
+}
+
+impl RegistrationGapTracker {
+    /// 返回缺口集合是否发生变化。相同身份、相同原因不算变化。
+    fn observe(&mut self, key: WorkloadKey, gap: RegistrationGap) -> bool {
+        match self.gaps.insert(key, gap) {
+            None => true,
+            Some(previous) => previous != gap,
+        }
+    }
+
+    /// 已恢复、已登记或不再属于登记缺口时调用。
+    fn resolve(&mut self, key: &WorkloadKey) -> bool {
+        self.gaps.remove(key).is_some()
+    }
+
+    /// 仅在完整 inventory 中确认不存在时清理；未访问但仍在 inventory
+    /// 中的缺口必须保留。
+    fn retain_inventory(&mut self, inventory_keys: &HashSet<WorkloadKey>) -> bool {
+        let before = self.gaps.len();
+        self.gaps.retain(|key, _| inventory_keys.contains(key));
+        before != self.gaps.len()
+    }
+
+    fn summary(&self) -> (usize, String) {
+        let total = self.gaps.len();
+        let mut counts = [0usize; RegistrationGap::ALL.len()];
+        for gap in self.gaps.values() {
+            if let Some(index) = RegistrationGap::ALL.iter().position(|known| known == gap) {
+                counts[index] += 1;
+            }
+        }
+        let by_reason = RegistrationGap::ALL
+            .iter()
+            .zip(counts)
+            .filter(|(_, count)| *count > 0)
+            .map(|(gap, count)| format!("{}={count}", gap.as_str()))
+            .collect::<Vec<_>>()
+            .join(",");
+        (total, by_reason)
     }
 }
 
@@ -545,6 +586,11 @@ impl Scanner {
             })
             .collect::<Result<Vec<_>>>()?;
         inventory.sort_by(|left, right| left.0.cmp(&right.0));
+        let inventory_keys = inventory
+            .iter()
+            .map(|(_, key, _)| key.clone())
+            .collect::<HashSet<_>>();
+        let mut gap_state_changed = self.registration_gaps.retain_inventory(&inventory_keys);
         if let Some(cursor) = &self.next_workload {
             let offset = inventory
                 .iter()
@@ -567,9 +613,7 @@ impl Scanner {
         let mut failed = 0usize;
         let mut registrations = 0usize;
         let mut unconfirmed = 0usize;
-        // Bounded per-reason tally of registration gaps that could not be
-        // closed this round: controlled enum only, never per-app cardinality.
-        let mut gaps = [0usize; RegistrationGap::ALL.len()];
+        let mut observed_gaps = 0usize;
         self.next_workload = None;
         for (index, (name, key, snapshot)) in inventory.iter().enumerate() {
             if Instant::now() >= deadline {
@@ -600,17 +644,20 @@ impl Scanner {
             )
             .await;
             match recovery {
-                Ok(Ok((Some(Classification::RegistrationRecovered), _))) => registrations += 1,
+                Ok(Ok((Some(Classification::RegistrationRecovered), _))) => {
+                    registrations += 1;
+                    gap_state_changed |= self.registration_gaps.resolve(key);
+                }
                 Ok(Ok((Some(Classification::RegistrationUnconfirmed), gap))) => {
                     unconfirmed += 1;
-                    if let Some(gap) = gap
-                        && let Some(slot) =
-                            RegistrationGap::ALL.iter().position(|known| *known == gap)
-                    {
-                        gaps[slot] += 1;
+                    if let Some(gap) = gap {
+                        observed_gaps += 1;
+                        gap_state_changed |= self.registration_gaps.observe(key.clone(), gap);
                     }
                 }
-                Ok(Ok((Some(_), _))) | Ok(Ok((None, _))) => {}
+                Ok(Ok((Some(_), _))) | Ok(Ok((None, _))) => {
+                    gap_state_changed |= self.registration_gaps.resolve(key);
+                }
                 Ok(Err(error)) => {
                     failed += 1;
                     warn!(workload = %name, error = %format!("{error:#}"),
@@ -706,28 +753,21 @@ impl Scanner {
                 }
             }
         }
-        if unconfirmed > 0 {
-            // One bounded anomaly line per changed summary: a live builder whose
-            // canonical registration is still missing stays protected and invisible
-            // to the ordinary scanner. Repeated identical summaries remain visible
-            // at DEBUG and in scan coverage, without per-round WARN spam.
-            let by_reason = RegistrationGap::ALL
-                .iter()
-                .zip(gaps)
-                .filter(|(_, count)| *count > 0)
-                .map(|(gap, count)| format!("{}={count}", gap.as_str()))
-                .collect::<Vec<_>>()
-                .join(",");
-            let summary = format!("{unconfirmed}:{by_reason}");
-            if gap_summary_changed(&mut self.last_gap_summary, summary) {
-                warn!(unconfirmed, by_reason = %by_reason,
-                    "[ORPHAN_RECONCILIATION] builder registration gaps remain open; resources retained");
+        let (open_gaps, by_reason) = self.registration_gaps.summary();
+        if open_gaps > 0 {
+            // Aggregate only known-open gaps. `unconfirmed` is the current
+            // visited subset; the remainder was retained from earlier partial
+            // scans and must not be treated as resolved or compared by count.
+            let retained_gaps = open_gaps.saturating_sub(observed_gaps);
+            if gap_state_changed {
+                warn!(open_gaps, observed_unconfirmed = unconfirmed, retained_gaps,
+                    by_reason = %by_reason,
+                    "[ORPHAN_RECONCILIATION] builder registration gaps changed; resources retained");
             } else {
-                debug!(unconfirmed, by_reason = %by_reason,
+                debug!(open_gaps, observed_unconfirmed = unconfirmed, retained_gaps,
+                    by_reason = %by_reason,
                     "[ORPHAN_RECONCILIATION] builder registration gaps unchanged; resources retained");
             }
-        } else {
-            self.last_gap_summary = None;
         }
         info!(discovered, visited, classified, failed, registrations, unconfirmed,
             deferred = discovered.saturating_sub(visited),
@@ -768,7 +808,7 @@ pub(crate) fn start(
             activity_probe,
             seen: HashMap::new(),
             next_workload: None,
-            last_gap_summary: None,
+            registration_gaps: RegistrationGapTracker::default(),
         };
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
