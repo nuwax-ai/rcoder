@@ -49,6 +49,19 @@ fn pod_workload_observation(
     })
 }
 
+fn pod_ready_for_resources(pod: &Pod, controller_deleting: bool) -> bool {
+    if controller_deleting || pod.metadata.deletion_timestamp.is_some() {
+        return false;
+    }
+    pod.status.as_ref().is_some_and(|status| {
+        status.conditions.as_ref().is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+        })
+    })
+}
+
 fn controller_workload_observation(
     workload_uid: Option<String>,
     replicas: Option<i32>,
@@ -249,6 +262,7 @@ impl KubernetesRuntime {
                     .as_ref()
                     .and_then(|owners| owners.iter().find(|owner| owner.controller == Some(true)))
                     .map(|owner| owner.uid.as_str());
+                let mut controller_deleting = false;
                 if let Some(controller_uid) = controller_uid {
                     let controller = self
                         .statefulsets()
@@ -269,34 +283,32 @@ impl KubernetesRuntime {
                             "Computer Pod owner StatefulSet UID no longer matches".into(),
                         ));
                     }
+                    controller_deleting = controller.metadata.deletion_timestamp.is_some();
                 }
-                let ready = pod.status.as_ref().is_some_and(|status| {
-                    status.conditions.as_ref().is_some_and(|conditions| {
-                        conditions.iter().any(|condition| {
-                            condition.type_ == "Ready" && condition.status == "True"
-                        })
-                    })
-                });
+                let ready = pod_ready_for_resources(&pod, controller_deleting);
                 pod_workload_observation(*info, ready)
             }
             super::k8s_resolution::PodResolution::Absent { .. } => {
                 Ok(container_runtime_api::AgentWorkloadObservation::Absent)
             }
             super::k8s_resolution::PodResolution::WorkloadWithoutPod { workload_name } => {
-                let workload = self
-                    .statefulsets()
-                    .get_opt(&workload_name)
-                    .await
-                    .map_err(|error| {
-                        ContainerRuntimeError::K8sError(format!(
-                            "Inspect Computer controller without Pod: {error}"
-                        ))
-                    })?
-                    .ok_or_else(|| {
-                        ContainerRuntimeError::K8sError(format!(
-                            "Computer controller {workload_name} disappeared during observation"
-                        ))
-                    })?;
+                let Some(workload) =
+                    self.statefulsets()
+                        .get_opt(&workload_name)
+                        .await
+                        .map_err(|error| {
+                            ContainerRuntimeError::K8sError(format!(
+                                "Inspect Computer controller without Pod: {error}"
+                            ))
+                        })?
+                else {
+                    // resolve_pod observed the controller and then it was
+                    // deleted before this read. This is a replacement window,
+                    // not an API error; keep waiting within the caller budget.
+                    return Ok(container_runtime_api::AgentWorkloadObservation::Starting {
+                        workload_uid: None,
+                    });
+                };
                 let labels = super::k8s_service::build_selector_labels(identifier, service_type);
                 if workload.metadata.namespace.as_deref() != Some(self.namespace.as_str())
                     || workload.metadata.name.as_deref() != Some(workload_name.as_str())

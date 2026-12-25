@@ -327,6 +327,7 @@ pub use model::{
     SessionPromptEnd,
     SessionPromptError,
     SessionPromptStart,
+    StructuredErrorDetail,
     TextAttachment,
     UnifiedSessionMessage,
     VersionResponse,

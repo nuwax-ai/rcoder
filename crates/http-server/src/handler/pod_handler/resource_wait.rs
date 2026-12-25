@@ -4,12 +4,12 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use container_runtime_api::AgentWorkloadObservation;
 use shared_types::{ContainerBasicInfo, ErrorDetail, ServiceType, error_codes};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -21,8 +21,75 @@ const TOTAL_BUDGET: Duration = Duration::from_secs(25);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 type WorkloadKey = (String, String);
-static OBSERVATION_WAITS: LazyLock<Mutex<HashMap<WorkloadKey, Weak<Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type FlightMap = std::sync::Mutex<HashMap<WorkloadKey, Arc<ObservationFlight>>>;
+
+#[derive(Clone)]
+struct SharedError {
+    code: String,
+    internal_message: Option<String>,
+    i18n_key: Option<String>,
+    retryable: bool,
+    error_detail: Option<ErrorDetail>,
+    operation_id: Option<String>,
+    blocker: Option<shared_types::UserAppOperationBlocker>,
+    operation_in_progress_data: Option<shared_types::OperationInProgressData>,
+}
+
+#[derive(Clone)]
+enum FlightResult {
+    Done(Box<AgentWorkloadObservation>),
+    Failed(Box<SharedError>),
+    Cancelled,
+}
+
+struct ObservationFlight {
+    tx: watch::Sender<Option<FlightResult>>,
+}
+
+static OBSERVATION_FLIGHTS: LazyLock<FlightMap> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+enum FlightRole {
+    Leader(Arc<ObservationFlight>),
+    Follower(Arc<ObservationFlight>),
+}
+
+struct FlightGuard {
+    map: &'static FlightMap,
+    key: WorkloadKey,
+    flight: Arc<ObservationFlight>,
+    completed: bool,
+}
+
+impl FlightGuard {
+    fn retire(&self) {
+        let mut flights = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if flights
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+        {
+            flights.remove(&self.key);
+        }
+    }
+
+    fn complete(&mut self, result: FlightResult) {
+        self.completed = true;
+        self.flight.tx.send_replace(Some(result));
+        self.retire();
+    }
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.flight.tx.send_replace(Some(FlightResult::Cancelled));
+            self.retire();
+        }
+    }
+}
 
 fn not_ready(message: &str) -> AppError {
     AppError::with_message(error_codes::ERR_CONTAINER_ADDRESS_NOT_READY, message).with_error_detail(
@@ -35,24 +102,215 @@ fn not_ready(message: &str) -> AppError {
     )
 }
 
-async fn acquire_observation(
+fn acquire_flight_role(key: WorkloadKey) -> FlightRole {
+    let mut flights = OBSERVATION_FLIGHTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(flight) = flights.get(&key) {
+        return FlightRole::Follower(flight.clone());
+    }
+    let (tx, _) = watch::channel(None);
+    let flight = Arc::new(ObservationFlight { tx });
+    flights.insert(key, flight.clone());
+    FlightRole::Leader(flight)
+}
+
+fn flight_error(error: &AppError) -> SharedError {
+    match error {
+        AppError::Structured(detail) => SharedError {
+            code: detail.code.clone(),
+            internal_message: detail.internal_message.clone(),
+            i18n_key: detail.i18n_key.clone(),
+            retryable: detail
+                .error_detail
+                .as_ref()
+                .is_some_and(|detail| detail.retryable),
+            error_detail: detail.error_detail.clone(),
+            operation_id: detail.operation_id.clone(),
+            blocker: detail.blocker.clone(),
+            operation_in_progress_data: detail.operation_in_progress_data.clone(),
+        },
+        _ => SharedError {
+            code: error_codes::ERR_INTERNAL_SERVER_ERROR.to_owned(),
+            internal_message: Some(format!("{error:#}")),
+            i18n_key: None,
+            retryable: false,
+            error_detail: None,
+            operation_id: None,
+            blocker: None,
+            operation_in_progress_data: None,
+        },
+    }
+}
+
+fn restore_flight_error(error: SharedError) -> AppError {
+    AppError::Structured(Box::new(shared_types::StructuredErrorDetail {
+        code: error.code,
+        internal_message: error.internal_message,
+        i18n_key: error.i18n_key,
+        operation_id: error.operation_id,
+        blocker: error.blocker,
+        error_detail: error.error_detail,
+        operation_in_progress_data: error.operation_in_progress_data,
+    }))
+}
+
+async fn pause_before_flight_retry(deadline: Instant) -> Result<(), AppError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(not_ready(
+            "Timed out waiting for another resource observation",
+        ));
+    }
+    tokio::time::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(now))).await;
+    Ok(())
+}
+
+async fn run_shared<F, Fut>(
     key: WorkloadKey,
     deadline: Instant,
-) -> Result<OwnedMutexGuard<()>, AppError> {
-    let lock = {
-        let mut waits = OBSERVATION_WAITS.lock().await;
-        waits.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = waits.get(&key).and_then(Weak::upgrade) {
-            lock
-        } else {
-            let lock = Arc::new(Mutex::new(()));
-            waits.insert(key, Arc::downgrade(&lock));
-            lock
+    mut operation: F,
+) -> Result<AgentWorkloadObservation, AppError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<AgentWorkloadObservation, AppError>>,
+{
+    loop {
+        if Instant::now() >= deadline {
+            return Err(not_ready(
+                "Timed out waiting for another resource observation",
+            ));
         }
-    };
-    tokio::time::timeout_at(deadline, lock.lock_owned())
-        .await
-        .map_err(|_| not_ready("Timed out waiting for another resource observation"))
+        match acquire_flight_role(key.clone()) {
+            FlightRole::Leader(flight) => {
+                let mut guard = FlightGuard {
+                    map: &OBSERVATION_FLIGHTS,
+                    key,
+                    flight,
+                    completed: false,
+                };
+                let result = match tokio::time::timeout_at(deadline, operation()).await {
+                    Ok(result) => result,
+                    Err(_) => Err(not_ready("Resource observation timed out")),
+                };
+                let shared = match &result {
+                    Ok(outcome) => FlightResult::Done(Box::new(outcome.clone())),
+                    Err(error) => FlightResult::Failed(Box::new(flight_error(error))),
+                };
+                guard.complete(shared);
+                return result;
+            }
+            FlightRole::Follower(flight) => {
+                let mut rx = flight.tx.subscribe();
+                let current = rx.borrow().clone();
+                if let Some(result) = current {
+                    match result {
+                        FlightResult::Done(outcome) => return Ok(*outcome),
+                        FlightResult::Failed(error) if error.retryable => {
+                            if Instant::now() >= deadline {
+                                return Err(restore_flight_error(*error));
+                            }
+                            pause_before_flight_retry(deadline).await?;
+                            continue;
+                        }
+                        FlightResult::Failed(error) => return Err(restore_flight_error(*error)),
+                        FlightResult::Cancelled => {
+                            pause_before_flight_retry(deadline).await?;
+                            continue;
+                        }
+                    }
+                }
+                let changed = tokio::time::timeout_at(deadline, rx.changed()).await;
+                let result = match changed {
+                    Ok(Ok(())) => rx.borrow().clone(),
+                    Ok(Err(_)) => Some(FlightResult::Cancelled),
+                    Err(_) => {
+                        return Err(not_ready(
+                            "Timed out waiting for another resource observation",
+                        ));
+                    }
+                };
+                match result {
+                    Some(FlightResult::Done(outcome)) => {
+                        if Instant::now() >= deadline {
+                            return Err(not_ready(
+                                "Timed out waiting for another resource observation",
+                            ));
+                        }
+                        return Ok(*outcome);
+                    }
+                    Some(FlightResult::Failed(error)) if error.retryable => {
+                        if Instant::now() >= deadline {
+                            return Err(restore_flight_error(*error));
+                        }
+                        pause_before_flight_retry(deadline).await?;
+                        continue;
+                    }
+                    Some(FlightResult::Failed(error)) => return Err(restore_flight_error(*error)),
+                    Some(FlightResult::Cancelled) | None => {
+                        pause_before_flight_retry(deadline).await?;
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ObservedOutcome {
+    container: Option<ContainerBasicInfo>,
+    cold_start: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WorkloadIdentity(String, Option<String>, String);
+
+fn workload_identity(info: &ContainerBasicInfo) -> WorkloadIdentity {
+    WorkloadIdentity(
+        info.container_id.clone(),
+        info.workload_uid.clone(),
+        info.container_ip.clone(),
+    )
+}
+
+enum ProjectionDecision {
+    Accept(ContainerBasicInfo),
+    AcceptObserved(ContainerBasicInfo),
+    Reobserve,
+}
+
+fn decide_projection(
+    observed: ContainerBasicInfo,
+    current: Option<ContainerBasicInfo>,
+    last_mismatch: &mut Option<(WorkloadIdentity, WorkloadIdentity)>,
+) -> ProjectionDecision {
+    match current {
+        Some(current)
+            if same_workload_identity(&observed, &current)
+                && super::is_container_running(&current.status) =>
+        {
+            ProjectionDecision::Accept(current)
+        }
+        Some(current) if super::is_container_running(&current.status) => {
+            let mismatch = (workload_identity(&observed), workload_identity(&current));
+            if last_mismatch.as_ref() == Some(&mismatch) {
+                // The authoritative observation still proves `observed`; the
+                // repeated different projection is a stale cache.
+                ProjectionDecision::AcceptObserved(observed)
+            } else {
+                // This may be a real replacement. Re-observe before using any
+                // address or returning an identity to the caller.
+                *last_mismatch = Some(mismatch);
+                ProjectionDecision::Reobserve
+            }
+        }
+        _ => ProjectionDecision::Reobserve,
+    }
+}
+
+fn same_workload_identity(observed: &ContainerBasicInfo, current: &ContainerBasicInfo) -> bool {
+    workload_identity(observed) == workload_identity(current)
 }
 
 /// Locate a user-scoped Computer container, waiting through a bounded
@@ -67,87 +325,223 @@ pub(super) async fn locate_container_with_startup_wait(
     };
     let started = Instant::now();
     let deadline = started + TOTAL_BUDGET;
-    let key = (
-        target.service_type.container_family_key().to_owned(),
-        target.identifier.clone(),
-    );
-    let _observation = acquire_observation(key, deadline).await?;
-    let observed = wait_for_container(
+    let initial = observe_container(state, target, user_id, started).await?;
+    settle_observation(
+        initial,
+        deadline,
+        |starting_seen| {
+            observe_container_from_state(state, target, user_id, started, starting_seen)
+        },
+        || verify_container_once(state, target),
+        || locate_container(state, target, Some(user_id)),
+        |selected| async move { probe_grpc_once(state, &selected, deadline).await },
+    )
+    .await
+}
+
+async fn observe_once(
+    state: &Arc<AppState>,
+    target: &ResourceTarget,
+) -> Result<AgentWorkloadObservation, AppError> {
+    let local_creation = crate::service::ComputerContainerManager::is_creation_active(
+        &target.service_type,
+        &target.identifier,
+    )
+    .await;
+    let observation = state
+        .runtime()
+        .observe_computer_workload(&target.identifier, &target.service_type)
+        .await
+        .map_err(|error| {
+            AppError::internal_server_error(&format!("Failed to observe container info: {error}"))
+        })?;
+    Ok(
+        if local_creation && matches!(observation, AgentWorkloadObservation::Absent) {
+            AgentWorkloadObservation::Starting { workload_uid: None }
+        } else {
+            observation
+        },
+    )
+}
+
+async fn observe_container(
+    state: &Arc<AppState>,
+    target: &ResourceTarget,
+    user_id: &str,
+    started: Instant,
+) -> Result<ObservedOutcome, AppError> {
+    wait_for_container(
         user_id,
         target.service_type,
         &target.identifier,
         started,
-        || async {
-            let local_creation = crate::service::ComputerContainerManager::is_creation_active(
-                &target.service_type,
-                &target.identifier,
-            )
-            .await;
-            let observation = state
-                .runtime()
-                .observe_computer_workload(&target.identifier, &target.service_type)
-                .await
-                .map_err(|error| {
-                    AppError::internal_server_error(&format!(
-                        "Failed to observe container info: {error}"
-                    ))
-                })?;
-            Ok(
-                if local_creation && matches!(observation, AgentWorkloadObservation::Absent) {
-                    AgentWorkloadObservation::Starting { workload_uid: None }
-                } else {
-                    observation
-                },
-            )
-        },
+        || observe_once(state, target),
     )
-    .await?;
-    let Some(observed) = observed else {
-        return Ok(None);
-    };
-    if !super::is_container_running(&observed.status) {
-        return Ok(Some(observed));
-    }
+    .await
+}
+
+async fn observe_container_from_state(
+    state: &Arc<AppState>,
+    target: &ResourceTarget,
+    user_id: &str,
+    started: Instant,
+    starting_seen: bool,
+) -> Result<ObservedOutcome, AppError> {
+    wait_for_container_state(
+        user_id,
+        target.service_type,
+        &target.identifier,
+        started,
+        starting_seen,
+        || observe_once(state, target),
+    )
+    .await
+}
+
+async fn probe_grpc_once(
+    state: &Arc<AppState>,
+    selected: &ContainerBasicInfo,
+    deadline: Instant,
+) -> Result<bool, AppError> {
     let grpc_addr = shared_types::build_grpc_addr(
-        &observed.container_name,
-        &observed.container_ip,
+        &selected.container_name,
+        &selected.container_ip,
         &state.config.app_manager.namespace,
         &state.cluster_domain,
     )
     .map_err(|error| {
         AppError::internal_server_error(&format!("Failed to build resource gRPC address: {error}"))
     })?;
-    wait_for_grpc_address(&grpc_addr, deadline).await?;
-
-    // Preserve the existing management projection (including K8s Service
-    // self-heal), but never return a cached older generation in place of the
-    // authoritative observation above.
-    let current = tokio::time::timeout_at(deadline, locate_container(state, target, Some(user_id)))
-        .await
-        .map_err(|_| not_ready("Container resource projection timed out"))??;
-    resolve_projection(observed, current).map(Some)
-}
-
-fn resolve_projection(
-    observed: ContainerBasicInfo,
-    current: Option<ContainerBasicInfo>,
-) -> Result<ContainerBasicInfo, AppError> {
-    match current {
-        Some(current)
-            if same_workload_identity(&observed, &current)
-                && super::is_container_running(&current.status) =>
-        {
-            Ok(current)
-        }
-        Some(current) if super::is_container_running(&current.status) => Ok(observed),
-        _ => Err(not_ready("Container changed during resource projection")),
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Ok(false);
     }
+    let connected = tokio::time::timeout(
+        POLL_INTERVAL.min(remaining),
+        tokio::net::TcpStream::connect(grpc_addr),
+    )
+    .await;
+    Ok(matches!(connected, Ok(Ok(_))))
 }
 
-fn same_workload_identity(observed: &ContainerBasicInfo, current: &ContainerBasicInfo) -> bool {
-    observed.container_id == current.container_id
-        && observed.workload_uid == current.workload_uid
-        && observed.container_ip == current.container_ip
+async fn verify_container_once(
+    state: &Arc<AppState>,
+    target: &ResourceTarget,
+) -> Result<Option<ContainerBasicInfo>, AppError> {
+    Ok(match observe_once(state, target).await? {
+        AgentWorkloadObservation::Running(info) | AgentWorkloadObservation::Terminal(info) => {
+            Some(project_observed_container(info, &target.identifier))
+        }
+        AgentWorkloadObservation::Starting { .. } | AgentWorkloadObservation::Absent => None,
+    })
+}
+
+async fn settle_observation<O, OF, V, VF, L, LF, D, DF>(
+    mut observed: ObservedOutcome,
+    deadline: Instant,
+    mut reobserve: O,
+    mut verify: V,
+    mut locate: L,
+    mut probe: D,
+) -> Result<Option<ContainerBasicInfo>, AppError>
+where
+    O: FnMut(bool) -> OF,
+    OF: Future<Output = Result<ObservedOutcome, AppError>>,
+    V: FnMut() -> VF,
+    VF: Future<Output = Result<Option<ContainerBasicInfo>, AppError>>,
+    L: FnMut() -> LF,
+    LF: Future<Output = Result<Option<ContainerBasicInfo>, AppError>>,
+    D: FnMut(ContainerBasicInfo) -> DF,
+    DF: Future<Output = Result<bool, AppError>>,
+{
+    let mut cold_start = observed.cold_start;
+    let mut last_mismatch = None;
+    loop {
+        cold_start |= observed.cold_start;
+        let Some(observed_info) = observed.container else {
+            return Ok(None);
+        };
+        if !super::is_container_running(&observed_info.status) {
+            return Ok(Some(observed_info));
+        }
+
+        // Run the existing management projection before dialing. On K8s this
+        // is the Service self-heal boundary; a missing Service must not consume
+        // the whole startup budget first.
+        let current = tokio::time::timeout_at(deadline, locate())
+            .await
+            .map_err(|_| not_ready("Container resource projection timed out"))??;
+        let selected = match decide_projection(observed_info, current, &mut last_mismatch) {
+            ProjectionDecision::Accept(current) => current,
+            ProjectionDecision::AcceptObserved(observed) => observed,
+            ProjectionDecision::Reobserve => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(not_ready("Container changed during resource projection"));
+                }
+                tokio::time::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(now)))
+                    .await;
+                observed = tokio::time::timeout_at(deadline, reobserve(cold_start))
+                    .await
+                    .map_err(|_| not_ready("Container changed during resource projection"))??;
+                continue;
+            }
+        };
+
+        // Stable, already-running containers keep the original degraded
+        // sampling behavior. Only a request that observed cold start waits for
+        // the management port inside this bounded helper.
+        if cold_start {
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(not_ready(
+                        "Container is running but its management address is not ready",
+                    ));
+                }
+                let connected = probe(selected.clone()).await?;
+                let latest = tokio::time::timeout_at(deadline, verify())
+                    .await
+                    .map_err(|_| not_ready("Container identity verification timed out"))??;
+                match latest {
+                    Some(latest)
+                        if same_workload_identity(&selected, &latest)
+                            && super::is_container_running(&latest.status)
+                            && connected =>
+                    {
+                        return Ok(Some(selected));
+                    }
+                    Some(latest)
+                        if same_workload_identity(&selected, &latest)
+                            && super::is_container_running(&latest.status) => {}
+                    Some(latest) => {
+                        observed = ObservedOutcome {
+                            container: Some(latest),
+                            cold_start: true,
+                        };
+                        break;
+                    }
+                    None => {
+                        observed = tokio::time::timeout_at(deadline, reobserve(cold_start))
+                            .await
+                            .map_err(|_| {
+                                not_ready("Container observation timed out while dialing")
+                            })??;
+                        break;
+                    }
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(not_ready(
+                        "Container is running but its management address is not ready",
+                    ));
+                }
+                tokio::time::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(now)))
+                    .await;
+            }
+            continue;
+        }
+        return Ok(Some(selected));
+    }
 }
 
 async fn wait_for_container<O, OF>(
@@ -155,35 +549,62 @@ async fn wait_for_container<O, OF>(
     service_type: ServiceType,
     identifier: &str,
     started: Instant,
+    observe: O,
+) -> Result<ObservedOutcome, AppError>
+where
+    O: FnMut() -> OF,
+    OF: Future<Output = Result<AgentWorkloadObservation, AppError>>,
+{
+    wait_for_container_state(user_id, service_type, identifier, started, false, observe).await
+}
+
+async fn wait_for_container_state<O, OF>(
+    user_id: &str,
+    service_type: ServiceType,
+    identifier: &str,
+    started: Instant,
+    initial_starting_seen: bool,
     mut observe: O,
-) -> Result<Option<ContainerBasicInfo>, AppError>
+) -> Result<ObservedOutcome, AppError>
 where
     O: FnMut() -> OF,
     OF: Future<Output = Result<AgentWorkloadObservation, AppError>>,
 {
     let deadline = started + TOTAL_BUDGET;
     let absent_deadline = started + ABSENT_GRACE;
-    let mut starting_seen = false;
+    let key = (
+        service_type.container_family_key().to_owned(),
+        identifier.to_owned(),
+    );
+    let mut starting_seen = initial_starting_seen;
+    let mut cold_start = initial_starting_seen;
 
     loop {
-        let observation = tokio::time::timeout_at(deadline, observe())
-            .await
-            .map_err(|_| not_ready("Container observation timed out"))??;
+        let observation = run_shared(key.clone(), deadline, &mut observe).await?;
         match observation {
             AgentWorkloadObservation::Running(info) => {
-                // Project the exact authoritative observation. A normal lookup
-                // may hit a stale Running cache or self-heal a Service.
-                return Ok(Some(project_observed_container(info, identifier)));
+                return Ok(ObservedOutcome {
+                    container: Some(project_observed_container(info, identifier)),
+                    cold_start,
+                });
             }
             AgentWorkloadObservation::Starting { .. } => {
                 starting_seen = true;
+                cold_start = true;
             }
             AgentWorkloadObservation::Terminal(info) => {
-                return Ok(Some(project_observed_container(info, identifier)));
+                return Ok(ObservedOutcome {
+                    container: Some(project_observed_container(info, identifier)),
+                    cold_start,
+                });
             }
             AgentWorkloadObservation::Absent => {
+                cold_start = true;
                 if !starting_seen && Instant::now() >= absent_deadline {
-                    return Ok(None);
+                    return Ok(ObservedOutcome {
+                        container: None,
+                        cold_start,
+                    });
                 }
             }
         }
@@ -209,6 +630,7 @@ where
     }
 }
 
+#[cfg(test)]
 async fn wait_for_grpc_address(addr: &str, deadline: Instant) -> Result<(), AppError> {
     loop {
         let now = Instant::now();
@@ -258,37 +680,548 @@ fn project_observed_container(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn flight_key(identifier: &str) -> WorkloadKey {
+        (
+            ServiceType::ComputerAgentRunner
+                .container_family_key()
+                .to_owned(),
+            identifier.to_owned(),
+        )
+    }
 
     #[tokio::test(start_paused = true)]
-    async fn observation_waits_are_scoped_and_released() {
-        let key = (
-            ServiceType::ComputerAgentRunner
-                .container_family_key()
-                .to_owned(),
-            "wait-scope".to_owned(),
-        );
+    async fn concurrent_requests_share_one_cold_start_observation() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Instant::now();
+        let deadline = started + TOTAL_BUDGET;
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let key = flight_key("shared-cold-start");
+            let calls = calls.clone();
+            tasks.push(tokio::spawn(async move {
+                run_shared(key, deadline, || async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(24)).await;
+                    Ok(AgentWorkloadObservation::Running(runtime_info(
+                        "shared-container",
+                    )))
+                })
+                .await
+            }));
+        }
+        for task in tasks {
+            let outcome = task.await.unwrap().unwrap();
+            assert!(matches!(
+                outcome,
+                AgentWorkloadObservation::Running(info)
+                    if info.container_id == "shared-container"
+            ));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(started.elapsed(), Duration::from_secs(24));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn later_follower_survives_an_earlier_leaders_retryable_timeout() {
+        let key = flight_key("different-deadlines");
+        let started = Instant::now();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let leader_calls = calls.clone();
+        let leader_entered = entered.clone();
+        let leader = tokio::spawn(async move {
+            run_shared(key, started + Duration::from_secs(1), || async {
+                if leader_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    leader_entered.notify_one();
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    return Err(not_ready("leader observation timed out"));
+                }
+                Ok(AgentWorkloadObservation::Running(runtime_info(
+                    "follower-container",
+                )))
+            })
+            .await
+        });
+        entered.notified().await;
+
+        let follower_calls = calls.clone();
+        let follower = tokio::spawn(async move {
+            run_shared(
+                flight_key("different-deadlines"),
+                started + Duration::from_secs(3),
+                || async {
+                    follower_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(AgentWorkloadObservation::Running(runtime_info(
+                        "follower-container",
+                    )))
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert!(leader.await.unwrap().is_err());
+        let outcome = follower.await.unwrap().unwrap();
+        assert!(matches!(
+            outcome,
+            AgentWorkloadObservation::Running(info)
+                if info.container_id == "follower-container"
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn follower_keeps_leader_retryable_error_when_both_deadlines_arrive() {
+        let key = flight_key("shared-deadline-error");
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(1);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let leader_entered = entered.clone();
+        let leader = tokio::spawn(async move {
+            run_shared(key, deadline, || async {
+                leader_entered.notify_one();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Err(not_ready("leader specific observation timeout"))
+            })
+            .await
+        });
+        entered.notified().await;
+        let follower = tokio::spawn(async move {
+            run_shared(flight_key("shared-deadline-error"), deadline, || async {
+                Ok(AgentWorkloadObservation::Absent)
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert!(leader.await.unwrap().is_err());
+        let error = follower.await.unwrap().unwrap_err();
+        let response = error.into_http_result::<()>("en-US");
+        assert_eq!(response.code, error_codes::ERR_CONTAINER_ADDRESS_NOT_READY);
+        assert_eq!(response.message, "leader specific observation timeout");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn follower_timeout_does_not_cancel_the_shared_leader() {
+        let key = flight_key("follower-timeout");
+        let started = Instant::now();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let leader_entered = entered.clone();
+        let leader_release = release.clone();
+        let leader = tokio::spawn(async move {
+            run_shared(key, started + Duration::from_secs(5), || async {
+                leader_entered.notify_one();
+                leader_release.notified().await;
+                Ok(AgentWorkloadObservation::Running(runtime_info(
+                    "leader-container",
+                )))
+            })
+            .await
+        });
+        entered.notified().await;
+        let follower = tokio::spawn(async move {
+            run_shared(
+                flight_key("follower-timeout"),
+                started + Duration::from_secs(1),
+                || async { Ok(AgentWorkloadObservation::Absent) },
+            )
+            .await
+        });
+        assert!(follower.await.unwrap().is_err());
+        release.notify_one();
+        let outcome = leader.await.unwrap().unwrap();
+        assert!(matches!(
+            outcome,
+            AgentWorkloadObservation::Running(info)
+                if info.container_id == "leader-container"
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn follower_preserves_the_original_error_contract() {
+        let key = flight_key("shared-error");
         let deadline = Instant::now() + TOTAL_BUDGET;
-        let first = acquire_observation(key.clone(), deadline).await.unwrap();
-        let other_key = (
-            ServiceType::ComputerAgentRunner
-                .container_family_key()
-                .to_owned(),
-            "wait-other".to_owned(),
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let leader_entered = entered.clone();
+        let leader_release = release.clone();
+        let leader = tokio::spawn(async move {
+            run_shared(key, deadline, || async {
+                leader_entered.notify_one();
+                leader_release.notified().await;
+                Err(AppError::Structured(Box::new(
+                    shared_types::StructuredErrorDetail {
+                        code: error_codes::ERR_CONFLICT.into(),
+                        internal_message: Some("controlled conflict".into()),
+                        i18n_key: Some("test.conflict".into()),
+                        operation_id: Some("original-operation".into()),
+                        blocker: None,
+                        error_detail: Some(
+                            ErrorDetail::new(
+                                error_codes::ERR_CONFLICT,
+                                "test.stage",
+                                "controlled detail",
+                            )
+                            .with_retryable(false),
+                        ),
+                        operation_in_progress_data: None,
+                    },
+                )))
+            })
+            .await
+        });
+        entered.notified().await;
+        let follower = tokio::spawn(async move {
+            run_shared(flight_key("shared-error"), deadline, || async {
+                Ok(AgentWorkloadObservation::Absent)
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        release.notify_one();
+        let leader_error = leader.await.unwrap().unwrap_err();
+        let follower_error = follower.await.unwrap().unwrap_err();
+        match (&leader_error, &follower_error) {
+            (AppError::Structured(leader), AppError::Structured(follower)) => {
+                assert_eq!(follower.code, leader.code);
+                assert_eq!(follower.internal_message, leader.internal_message);
+                assert_eq!(follower.i18n_key, leader.i18n_key);
+                assert_eq!(follower.operation_id, leader.operation_id);
+                assert_eq!(follower.blocker, leader.blocker);
+                assert_eq!(follower.error_detail, leader.error_detail);
+                assert_eq!(
+                    follower.operation_in_progress_data,
+                    leader.operation_in_progress_data
+                );
+            }
+            _ => panic!("structured errors expected"),
+        }
+        let leader = leader_error.into_http_result::<()>("en-US");
+        let follower = follower_error.into_http_result::<()>("en-US");
+        assert_eq!(follower.code, leader.code);
+        assert_eq!(follower.message, leader.message);
+        assert_eq!(follower.operation_id, leader.operation_id);
+        assert_eq!(follower.error_detail, leader.error_detail);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_leader_is_replaced_without_losing_the_follower() {
+        let key = flight_key("cancelled-leader");
+        let deadline = Instant::now() + TOTAL_BUDGET;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let leader_calls = calls.clone();
+        let leader_entered = entered.clone();
+        let leader = tokio::spawn(async move {
+            run_shared(key, deadline, || async {
+                if leader_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    leader_entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(AgentWorkloadObservation::Running(runtime_info(
+                    "replacement-container",
+                )))
+            })
+            .await
+        });
+        entered.notified().await;
+
+        let follower_calls = calls.clone();
+        let follower = tokio::spawn(async move {
+            run_shared(flight_key("cancelled-leader"), deadline, || async {
+                follower_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(AgentWorkloadObservation::Running(runtime_info(
+                    "replacement-container",
+                )))
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        leader.abort();
+        drop(leader.await);
+        let outcome = follower.await.unwrap().unwrap();
+        assert!(matches!(
+            outcome,
+            AgentWorkloadObservation::Running(info)
+                if info.container_id == "replacement-container"
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    fn observed_outcome(container_id: &str, cold_start: bool) -> ObservedOutcome {
+        ObservedOutcome {
+            container: Some(project_observed_container(
+                runtime_info(container_id),
+                "test-user",
+            )),
+            cold_start,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn management_service_projection_precedes_cold_start_dial() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let projected = events.clone();
+        let dialed = events.clone();
+        let current = project_observed_container(runtime_info("container-a"), "test-user");
+        let verified = current.clone();
+        let result = settle_observation(
+            observed_outcome("container-a", true),
+            Instant::now() + TOTAL_BUDGET,
+            |_| async { panic!("stable identity must not reobserve") },
+            move || {
+                let verified = verified.clone();
+                async move { Ok(Some(verified)) }
+            },
+            move || {
+                projected.lock().unwrap().push("project");
+                let current = current.clone();
+                async move { Ok(Some(current)) }
+            },
+            move |_| {
+                dialed.lock().unwrap().push("dial");
+                async { Ok(true) }
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.container_id, "container-a");
+        assert_eq!(*events.lock().unwrap(), vec!["project", "dial"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn identity_change_reobserves_and_returns_the_replacement() {
+        let observations = Arc::new(std::sync::Mutex::new(VecDeque::from([observed_outcome(
+            "container-b",
+            false,
+        )])));
+        let projection_calls = Arc::new(AtomicUsize::new(0));
+        let current = project_observed_container(runtime_info("container-b"), "test-user");
+        let result = settle_observation(
+            observed_outcome("container-a", false),
+            Instant::now() + TOTAL_BUDGET,
+            move |_| {
+                let next = observations.lock().unwrap().pop_front().unwrap();
+                async move { Ok(next) }
+            },
+            || async { panic!("cold_start=false must not verify during dial") },
+            {
+                let calls = projection_calls.clone();
+                let current = current.clone();
+                move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let current = current.clone();
+                    async move { Ok(Some(current)) }
+                }
+            },
+            |_| async { panic!("replacement must be authoritatively reobserved") },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.container_id, "container-b");
+        assert_eq!(projection_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn already_running_projection_keeps_the_original_degraded_path() {
+        let current = project_observed_container(runtime_info("container-a"), "test-user");
+        let result = settle_observation(
+            observed_outcome("container-a", false),
+            Instant::now() + TOTAL_BUDGET,
+            |_| async { panic!("stable identity must not reobserve") },
+            || async { panic!("cold_start=false must not verify during dial") },
+            move || {
+                let current = current.clone();
+                async move { Ok(Some(current)) }
+            },
+            |_| async { panic!("already-running workloads must not wait for dialing") },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.container_id, "container-a");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_request_applies_its_own_absent_grace_to_shared_observations() {
+        let ready = Arc::new(AtomicBool::new(false));
+        let timer_ready = ready.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            timer_ready.store(true, Ordering::SeqCst);
+        });
+        let first_ready = ready.clone();
+        let first = tokio::spawn(async move {
+            wait_for_container(
+                "late-user",
+                ServiceType::ComputerAgentRunner,
+                "late-user",
+                Instant::now(),
+                move || {
+                    let ready = first_ready.clone();
+                    async move {
+                        Ok(if ready.load(Ordering::SeqCst) {
+                            AgentWorkloadObservation::Running(runtime_info("late-container"))
+                        } else {
+                            AgentWorkloadObservation::Absent
+                        })
+                    }
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let second_started = Instant::now();
+        let second_ready = ready.clone();
+        let second = wait_for_container(
+            "late-user",
+            ServiceType::ComputerAgentRunner,
+            "late-user",
+            second_started,
+            move || {
+                let ready = second_ready.clone();
+                async move {
+                    Ok(if ready.load(Ordering::SeqCst) {
+                        AgentWorkloadObservation::Running(runtime_info("late-container"))
+                    } else {
+                        AgentWorkloadObservation::Absent
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(first.await.unwrap().unwrap().container.is_none());
+        assert_eq!(second.container.unwrap().container_id, "late-container");
+        assert!(second_started.elapsed() >= Duration::from_secs(2));
+        assert!(second_started.elapsed() <= Duration::from_millis(2250));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_request_with_no_container_still_waits_its_full_grace() {
+        let first_started = Instant::now();
+        let first = tokio::spawn(async move {
+            wait_for_container(
+                "never-user",
+                ServiceType::ComputerAgentRunner,
+                "never-user",
+                first_started,
+                || async { Ok(AgentWorkloadObservation::Absent) },
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let second_started = Instant::now();
+        let second = wait_for_container(
+            "never-user",
+            ServiceType::ComputerAgentRunner,
+            "never-user",
+            second_started,
+            || async { Ok(AgentWorkloadObservation::Absent) },
+        )
+        .await
+        .unwrap();
+        assert!(first.await.unwrap().unwrap().container.is_none());
+        assert!(second.container.is_none());
+        assert_eq!(second_started.elapsed(), ABSENT_GRACE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovering_reobservation_does_not_reset_starting_state() {
+        let observations = Arc::new(std::sync::Mutex::new(VecDeque::from(
+            (0..24)
+                .map(|_| AgentWorkloadObservation::Absent)
+                .chain(std::iter::once(AgentWorkloadObservation::Running(
+                    runtime_info("recovered-after-absence"),
+                )))
+                .collect::<Vec<_>>(),
+        )));
+        let outcome = wait_for_container_state(
+            "recovering-user",
+            ServiceType::ComputerAgentRunner,
+            "recovering-user",
+            Instant::now(),
+            true,
+            move || {
+                let next = observations.lock().unwrap().pop_front().unwrap();
+                async move { Ok(next) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.container.unwrap().container_id,
+            "recovered-after-absence"
         );
-        let other = acquire_observation(other_key, deadline).await.unwrap();
-        drop(other);
+    }
 
-        let second = acquire_observation(key.clone(), deadline);
-        tokio::pin!(second);
-        assert!(futures::poll!(&mut second).is_pending());
-        drop(first);
-        let second = second.await.unwrap();
-        drop(second);
+    #[tokio::test(start_paused = true)]
+    async fn starting_state_survives_transient_absence() {
+        let observations = Arc::new(std::sync::Mutex::new(VecDeque::from([
+            AgentWorkloadObservation::Starting { workload_uid: None },
+            AgentWorkloadObservation::Absent,
+            AgentWorkloadObservation::Running(runtime_info("recovered-container")),
+        ])));
+        let outcome = wait_for_container(
+            "recovering-user",
+            ServiceType::ComputerAgentRunner,
+            "recovering-user",
+            Instant::now(),
+            move || {
+                let next = observations.lock().unwrap().pop_front().unwrap();
+                async move { Ok(next) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.container.unwrap().container_id,
+            "recovered-container"
+        );
+    }
 
-        let deadline = Instant::now() + Duration::from_millis(1);
-        let third = acquire_observation(key, deadline).await.unwrap();
-        drop(third);
+    #[tokio::test(start_paused = true)]
+    async fn dial_reobserves_and_switches_to_the_replacement() {
+        let current_a = project_observed_container(runtime_info("container-a"), "test-user");
+        let current_b = project_observed_container(runtime_info("container-b"), "test-user");
+        let locate_calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let verified = current_b.clone();
+        let probe_counter = probe_calls.clone();
+        let result = settle_observation(
+            observed_outcome("container-a", true),
+            Instant::now() + TOTAL_BUDGET,
+            |_| async { panic!("dial verification should surface the replacement directly") },
+            move || {
+                let verified = verified.clone();
+                async move { Ok(Some(verified)) }
+            },
+            {
+                let locate_calls = locate_calls.clone();
+                move || {
+                    let call = locate_calls.fetch_add(1, Ordering::SeqCst);
+                    let current = if call == 0 {
+                        current_a.clone()
+                    } else {
+                        current_b.clone()
+                    };
+                    async move { Ok(Some(current)) }
+                }
+            },
+            move |_| {
+                probe_counter.fetch_add(1, Ordering::SeqCst);
+                async { Ok(true) }
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.container_id, "container-b");
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(locate_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -307,7 +1240,9 @@ mod tests {
             },
         )
         .await;
-        assert!(result.unwrap().is_none());
+        let outcome = result.unwrap();
+        assert!(outcome.container.is_none());
+        assert!(outcome.cold_start);
         assert_eq!(started.elapsed(), ABSENT_GRACE);
         assert_eq!(calls.load(Ordering::SeqCst), 21);
     }
@@ -338,11 +1273,37 @@ mod tests {
             },
         )
         .await
-        .unwrap()
         .unwrap();
+        let ObservedOutcome {
+            container: Some(result),
+            cold_start,
+        } = result
+        else {
+            panic!("running container expected");
+        };
+        assert!(cold_start);
         assert_eq!(result.container_id, "ready-container");
         assert_eq!(result.workload_uid.as_deref(), Some("workload-uid"));
         assert_eq!(started.elapsed(), Duration::from_secs(6));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn already_running_workload_does_not_enter_cold_start_wait() {
+        let outcome = wait_for_container(
+            "running-user",
+            ServiceType::ComputerAgentRunner,
+            "running-user",
+            Instant::now(),
+            || async {
+                Ok(AgentWorkloadObservation::Running(runtime_info(
+                    "running-container",
+                )))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.cold_start);
+        assert_eq!(outcome.container.unwrap().container_id, "running-container");
     }
 
     #[tokio::test(start_paused = true)]
@@ -361,6 +1322,26 @@ mod tests {
         let response = error.into_http_result::<()>("en-US");
         assert_eq!(response.code, error_codes::ERR_CONTAINER_ADDRESS_NOT_READY);
         assert!(response.error_detail.unwrap().retryable);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_leader_is_bounded_by_its_own_deadline() {
+        let started = Instant::now();
+        let error = run_shared(
+            flight_key("leader-deadline"),
+            started + Duration::from_secs(1),
+            || async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Ok(AgentWorkloadObservation::Running(runtime_info("too-late")))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        assert_eq!(
+            error.into_http_result::<()>("en-US").code,
+            error_codes::ERR_CONTAINER_ADDRESS_NOT_READY
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -399,8 +1380,8 @@ mod tests {
             },
         )
         .await
-        .unwrap()
         .unwrap();
+        let result = result.container.unwrap();
         assert_eq!(result.container_id, "terminal-container");
         assert_eq!(result.status, "failed");
     }
@@ -486,30 +1467,57 @@ mod tests {
     }
 
     #[test]
-    fn stale_running_projection_never_replaces_the_authoritative_identity() {
-        let observed = project_observed_container(runtime_info("new-pod"), "user");
-        let mut stale = observed.clone();
-        stale.container_id = "old-pod".into();
-        stale.container_ip = "192.0.2.99".into();
-        let resolved = resolve_projection(observed.clone(), Some(stale)).unwrap();
-        assert_eq!(resolved.container_id, "new-pod");
-        assert_eq!(resolved.container_ip, "192.0.2.10");
+    fn projection_mismatch_reobserves_before_accepting_a_replacement() {
+        let observed = project_observed_container(runtime_info("container-a"), "user");
+        let replacement = project_observed_container(runtime_info("container-b"), "user");
+        let mut last_mismatch = None;
+        assert!(matches!(
+            decide_projection(
+                observed.clone(),
+                Some(replacement.clone()),
+                &mut last_mismatch
+            ),
+            ProjectionDecision::Reobserve
+        ));
+        assert!(last_mismatch.is_some());
 
-        let mut same_id_terminal = observed.clone();
-        same_id_terminal.status = "failed".into();
-        assert!(resolve_projection(observed.clone(), Some(same_id_terminal)).is_err());
+        // If authoritative observation still returns A while the projection
+        // remains B, B is a stale cache and must not replace A.
+        assert!(matches!(
+            decide_projection(observed.clone(), Some(replacement), &mut last_mismatch),
+            ProjectionDecision::AcceptObserved(value) if value.container_id == "container-a"
+        ));
+    }
+
+    #[test]
+    fn projection_accepts_a_new_authoritative_generation() {
+        let observed = project_observed_container(runtime_info("container-a"), "user");
+        let replacement = project_observed_container(runtime_info("container-b"), "user");
+        let mut last_mismatch = None;
+        assert!(matches!(
+            decide_projection(replacement.clone(), Some(replacement.clone()), &mut last_mismatch),
+            ProjectionDecision::Accept(value) if value.container_id == "container-b"
+        ));
 
         let mut terminal = observed.clone();
-        terminal.container_id = "replacement-pod".into();
         terminal.status = "failed".into();
-        assert!(resolve_projection(observed, Some(terminal)).is_err());
-        assert!(
-            resolve_projection(
-                project_observed_container(runtime_info("new-pod"), "user"),
-                None
-            )
-            .is_err()
-        );
+        assert!(matches!(
+            decide_projection(observed, Some(terminal), &mut last_mismatch),
+            ProjectionDecision::Reobserve
+        ));
+    }
+
+    #[test]
+    fn flight_error_restore_preserves_absent_internal_message_and_i18n_key() {
+        let original = AppError::with_i18n_key(error_codes::ERR_CONFLICT, "test.conflict");
+        let restored = restore_flight_error(flight_error(&original));
+        match (original, restored) {
+            (AppError::Structured(original), AppError::Structured(restored)) => {
+                assert_eq!(restored.internal_message, original.internal_message);
+                assert_eq!(restored.i18n_key, original.i18n_key);
+            }
+            _ => panic!("structured errors expected"),
+        }
     }
 
     #[test]
