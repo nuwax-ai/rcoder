@@ -77,10 +77,10 @@ impl DriftInventoryScanner {
             .map_err(|error| anyhow::anyhow!("resolve current builder image: {error}"))?;
         let mut counts = [0usize; 4];
         for workload in &workloads {
-            let target = match workload.stage.as_str() {
-                "prod" => prod_target.as_deref(),
-                "dev" => dev_target.as_deref(),
-                _ => None,
+            let target = match shared_types::UserappStage::parse(&workload.stage) {
+                Some(shared_types::UserappStage::Prod) => prod_target.as_deref(),
+                Some(shared_types::UserappStage::Dev) => dev_target.as_deref(),
+                None => None,
             };
             let class = classify_drift(&workload.image, target);
             counts[class as usize] += 1;
