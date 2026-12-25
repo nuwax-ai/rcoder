@@ -244,6 +244,15 @@ pub enum ConnectRecoveryStage {
     Prod,
 }
 
+impl ConnectRecoveryStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dev => shared_types::UserappStage::Dev.as_str(),
+            Self::Prod => shared_types::UserappStage::Prod.as_str(),
+        }
+    }
+}
+
 /// UserApp 连接恢复上下文（dev/prod 共用结构，按 [`ConnectRecoveryStage`]
 /// 分支恢复行为）：拒连/超时在 deadline 内重试；上游建连成功即清除。
 #[derive(Clone)]
@@ -269,8 +278,7 @@ pub struct AppConnectRecovery {
 #[derive(Debug, Clone)]
 pub struct UserAppRouteCtx {
     pub app_id: String,
-    /// `prod` / `dev`
-    pub stage: &'static str,
+    pub stage: shared_types::UserappStage,
 }
 
 #[derive(Clone)]

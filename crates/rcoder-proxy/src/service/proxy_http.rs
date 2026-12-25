@@ -307,7 +307,9 @@ impl PortProxy {
 
     /// 返回 UserApp app/dbx 的取消诊断上下文。路由在请求入口按归一化
     /// 路径一次捕获，取消时直接复用，不读取原始 query。
-    fn client_cancel_route_context(ctx: &TrackingCtx) -> Option<(String, &'static str)> {
+    fn client_cancel_route_context(
+        ctx: &TrackingCtx,
+    ) -> Option<(String, shared_types::UserappStage)> {
         ctx.userapp_route
             .as_ref()
             .map(|route| (route.app_id.clone(), route.stage))
@@ -382,8 +384,8 @@ impl ProxyHttp for PortProxy {
             && let Ok(matched) = self.router.at(path)
         {
             let stage = match matched.value {
-                RouteType::ProdAppProxy => Some("prod"),
-                RouteType::DevAppProxy => Some("dev"),
+                RouteType::ProdAppProxy => Some(shared_types::UserappStage::Prod),
+                RouteType::DevAppProxy => Some(shared_types::UserappStage::Dev),
                 _ => None,
             };
             if let Some(stage) = stage
@@ -403,8 +405,8 @@ impl ProxyHttp for PortProxy {
             && let Ok(matched) = self.router.at(path)
         {
             let stage = match matched.value {
-                RouteType::DevDbxProxy => Some("dev"),
-                RouteType::ProdDbxProxy => Some("prod"),
+                RouteType::DevDbxProxy => Some(shared_types::UserappStage::Dev),
+                RouteType::ProdDbxProxy => Some(shared_types::UserappStage::Prod),
                 _ => None,
             };
             if let Some(stage) = stage
@@ -678,7 +680,7 @@ impl ProxyHttp for PortProxy {
                     // 首个失败切片后提前采集失败分档证据（V2-08：预算内、
                     // 终局只读不再加管理面等待——deadline 耗尽时顾问拿不到
                     // 预算，证据必须在等待窗口内落进恢复上下文）。
-                    self.collect_connection_evidence(ctx, &app_id, "dev", deadline)
+                    self.collect_connection_evidence(ctx, &app_id, stage.as_str(), deadline)
                         .await;
                     // 切片等待未就绪：预算内重解析一次（ensure 的独立受理
                     // 工作不受本请求等待影响）。
@@ -719,7 +721,7 @@ impl ProxyHttp for PortProxy {
                         break;
                     }
                     if tokio::time::Instant::now() < deadline {
-                        self.collect_connection_evidence(ctx, &app_id, "prod", deadline)
+                        self.collect_connection_evidence(ctx, &app_id, stage.as_str(), deadline)
                             .await;
                     }
                 }
@@ -774,7 +776,7 @@ impl ProxyHttp for PortProxy {
                 self.collect_connection_evidence(
                     ctx,
                     &route.app_id,
-                    route.stage,
+                    route.stage.as_str(),
                     tokio::time::Instant::now() + Duration::from_secs(1),
                 )
                 .await;
@@ -894,7 +896,7 @@ impl ProxyHttp for PortProxy {
                 family,
                 classification = "client_cancelled_before_response",
                 app_id = %app_id,
-                stage,
+                stage = stage.as_str(),
                 method = session.req_header().method.as_str(),
                 duration_ms = u64::try_from(ctx.start.elapsed().as_millis()).unwrap_or(u64::MAX),
                 response_written = false,
@@ -1194,7 +1196,11 @@ impl PortProxy {
             // 后，无论新鲜观察是否持续超时，旧确认都无法替换正文；超时=
             // 证据不可得=透传，保守正确）。
             let origin = match advisor.as_ref() {
-                Some(advisor) => advisor.standby_origin(&route.app_id, route.stage).await,
+                Some(advisor) => {
+                    advisor
+                        .standby_origin(&route.app_id, route.stage.as_str())
+                        .await
+                }
                 None => crate::error_page::StandbyOrigin::Unknown,
             };
             if origin != crate::error_page::StandbyOrigin::Confirmed {
@@ -1210,7 +1216,7 @@ impl PortProxy {
             match advisor.as_ref() {
                 Some(advisor) => {
                     let fresh = advisor
-                        .advise_current(&route.app_id, route.stage, auth_budget)
+                        .advise_current(&route.app_id, route.stage.as_str(), auth_budget)
                         .await;
                     match fresh {
                         Some(h) if h.error_origin_confirmed => Some(h),
@@ -1224,7 +1230,7 @@ impl PortProxy {
             match advisor.as_ref() {
                 Some(advisor) => {
                     advisor
-                        .advise_current(&route.app_id, route.stage, budget)
+                        .advise_current(&route.app_id, route.stage.as_str(), budget)
                         .await
                 }
                 None => None,
@@ -1358,7 +1364,7 @@ impl PortProxy {
         ctx.error_replacement_emitted = false;
         tracing::info!(
             app_id = %route.app_id,
-            stage = route.stage,
+            stage = route.stage.as_str(),
             %status,
             diagnostic_id = %diagnostic_id,
             readiness = ?hint.as_ref().map(|h| h.readiness_status),
@@ -1424,7 +1430,7 @@ impl PortProxy {
                 })
                 .unwrap_or_else(|| Duration::from_millis(1000));
             advisor
-                .advise(&route.app_id, route.stage, budget)
+                .advise(&route.app_id, route.stage.as_str(), budget)
                 .await
                 .map(|hint| hint.page_cause())
                 .unwrap_or(cause)
@@ -1435,7 +1441,7 @@ impl PortProxy {
             let context = ctx
                 .userapp_route
                 .as_ref()
-                .map(|route| format!("app={} stage={}", route.app_id, route.stage))
+                .map(|route| format!("app={} stage={}", route.app_id, route.stage.as_str()))
                 .unwrap_or_else(|| "userapp app proxy".to_string());
             crate::error_page::write_error_response(
                 session,
@@ -2455,7 +2461,7 @@ mod official_restart_failure_tests {
         let mut ctx = TrackingCtx::new();
         ctx.userapp_route = Some(crate::service::types::UserAppRouteCtx {
             app_id: "native-app".into(),
-            stage: "dev",
+            stage: shared_types::UserappStage::Dev,
         });
         ctx.failure_hint = Some(crate::error_page::UserAppProxyFailureHint {
             readiness_status: Some(shared_types::UserAppReadinessStatus::Starting),
