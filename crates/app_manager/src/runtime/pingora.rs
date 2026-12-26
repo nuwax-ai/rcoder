@@ -33,7 +33,7 @@ impl AppService {
         // deploy-host：统一注册表键 = 确定性容器名（与 lookup/published 注册同源）
         #[cfg(feature = "deploy-host")]
         let backend_host = if shared_types::is_deploy_host() {
-            format!("{}-{app_id}", ServiceType::Userapp.container_prefix())
+            shared_types::app_runtime_container_name(app_id)
         } else {
             self.access_backend_host(container_ip, app_id)
         };

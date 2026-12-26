@@ -33,18 +33,25 @@ impl CleanupStrategy for ComputerRunnerStrategy {
         project_id: &str,
         context: &CleanupContext,
     ) -> Result<Option<DestroyReason>> {
-        // 获取 user_id
-        let user_id = context
+        // 获取当前项目身份（user_id + pod_id 限定同一逻辑工作负载；同用户的独立
+        // pod_id 共享容器是另一个容器，不能互相延长保留期）
+        let current = context
             .state
             .get_project(project_id)
-            .and_then(|p| p.user_id().map(|s| s.to_string()))
+            .ok_or_else(|| anyhow::anyhow!("Failed to get project: {}", project_id))?;
+        let user_id = current
+            .user_id()
+            .map(|s| s.to_string())
             .ok_or_else(|| anyhow::anyhow!("Failed to get user_id: {}", project_id))?;
 
-        // 查询该用户的所有 Computer 项目（按 service_type 过滤，排除 Web 项目干扰）
-        let related_projects = context
+        // 查询该用户同一工作负载（相同 pod_id）的 Computer 项目
+        let related_projects: Vec<_> = context
             .state
             .projects
-            .find_projects_by_user_id(&user_id, &shared_types::ServiceType::ComputerAgentRunner);
+            .find_projects_by_user_id(&user_id, &shared_types::ServiceType::ComputerAgentRunner)
+            .into_iter()
+            .filter(|p| p.pod_id() == current.pod_id())
+            .collect();
 
         // 检查是否还有其他活跃项目（排除当前项目）
         let has_active_refs = related_projects
@@ -57,36 +64,53 @@ impl CleanupStrategy for ComputerRunnerStrategy {
                 "🛡️ [cleanup] 容器还被其他项目使用，只删除项目记录: project_id={}, user_id={}",
                 project_id, user_id
             );
-            Ok(None)
-        } else {
-            // 所有项目都闲置，计算最大闲置时间
-            let now = Utc::now();
-            let max_idle_duration = related_projects
-                .iter()
-                .map(|p| (now - p.last_activity()).num_seconds())
-                .max()
-                .unwrap_or(0);
-
-            let timeout_secs = context.config.idle_timeout.as_secs();
-
-            info!(
-                "🔥 [cleanup] 容器所有项目都已闲置，可以销毁: project_id={}, user_id={}",
-                project_id, user_id
-            );
-
-            Ok(Some(DestroyReason::IdleTimeout {
-                idle_duration_secs: max_idle_duration,
-                timeout_secs,
-            }))
+            return Ok(None);
         }
+
+        // 长期闲置销毁必须等**所有**同工作负载关联项目都超过 long_idle_timeout：
+        // 否则一个更早闲置的项目（如仅文件访问产生的内部唤醒登记）先到长期阈值时，
+        // 会把仍有较新活动的同一容器提前销毁——另一个项目只是超过了 idle_timeout，
+        // 远未到长期闲置阈值。
+        let now = Utc::now();
+        let long_idle_secs = context.config.long_idle_timeout.as_secs() as i64;
+        let has_retained_refs = related_projects.iter().any(|p| {
+            p.project_id() != project_id && (now - p.last_activity()).num_seconds() < long_idle_secs
+        });
+        if has_retained_refs {
+            info!(
+                "🛡️ [cleanup] 容器仍有未达长期闲置阈值的关联项目，保留容器: project_id={}, user_id={}, long_idle={}s",
+                project_id, user_id, long_idle_secs
+            );
+            return Ok(None);
+        }
+
+        // 所有项目都闲置，计算最大闲置时间
+        let max_idle_duration = related_projects
+            .iter()
+            .map(|p| (now - p.last_activity()).num_seconds())
+            .max()
+            .unwrap_or(0);
+
+        let timeout_secs = context.config.idle_timeout.as_secs();
+
+        info!(
+            "🔥 [cleanup] 容器所有项目都已闲置，可以销毁: project_id={}, user_id={}",
+            project_id, user_id
+        );
+
+        Ok(Some(DestroyReason::IdleTimeout {
+            idle_duration_secs: max_idle_duration,
+            timeout_secs,
+        }))
     }
 
     fn get_container_identifier(&self, project_info: &ProjectInfo) -> Result<String> {
-        // ComputerAgentRunner: 容器标识符是 user_id
+        // Computer 族：pod_id 共享容器用 pod_id，否则用户级容器用 user_id
         project_info
-            .user_id
+            .pod_id
             .clone()
-            .ok_or_else(|| anyhow::anyhow!("user_id is missing"))
+            .or_else(|| project_info.user_id.clone())
+            .ok_or_else(|| anyhow::anyhow!("user_id or pod_id is missing"))
     }
 }
 

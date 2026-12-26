@@ -385,15 +385,19 @@ async fn old_completion_without_request_id_preserves_newer_metadata_and_latest()
     assert!(writer.writer().flush_and_stop(Duration::from_secs(5)).await);
 }
 
+/// 钉住 600ms 预算：本文件多个测试断言"共享 deadline"语义，与运行期默认值解耦。
 pub(super) async fn single_connection_peer(dsn: &str) -> PgStore {
+    single_connection_peer_with_budget(dsn, 600).await
+}
+
+/// 同上，预算可指定：供「SQL 判定落定后还要做权威读」的用例使用。
+pub(super) async fn single_connection_peer_with_budget(dsn: &str, budget_ms: u64) -> PgStore {
     PgStore::connect(
         &PostgresConfig {
             url: Some(dsn.to_owned()),
             max_connections: Some(1),
             min_connections: Some(1),
-            // 钉住 600ms 预算：本文件多个测试断言"共享 deadline"语义，
-            // 与运行期默认值(15000ms)解耦，避免默认值调整改变这些用例的时序。
-            durable_commit_timeout_ms: Some(600),
+            durable_commit_timeout_ms: Some(budget_ms),
             ..Default::default()
         },
         "isolated-test".into(),

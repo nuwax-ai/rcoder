@@ -31,7 +31,7 @@ use crate::extract::{AppJson, AppPath, AppQuery};
 use crate::models::{
     BuildAdmissionData, BuildCreatedData, BuildTaskKind, BuildTaskSnapshot, BuildTaskStatus,
     BuildUserAppBody, CancelData, ConfirmData, DetectData, ProjectChainBody, StreamQuery,
-    UserappTaskScopeQuery,
+    UserappOptionalUserQuery, UserappTaskScopeQuery,
 };
 use crate::service::userapp;
 use crate::service::userapp::tasks::BuildProgressEvent;
@@ -137,6 +137,7 @@ fn resolve_from_seq(last_event_id: Option<&str>, query_from_seq: u64) -> u64 {
     post,
     path = "/build",
     request_body = BuildUserAppBody,
+    params(UserappOptionalUserQuery),
     responses(
         (status = 200, body = HttpResult<BuildAdmissionData>, description = "构建任务已受理（异步执行）。data 立即返回 task_id（轮询/SSE 用）与 artifact_path（受理时即确定：builds/workspace-package-{release_id}.zip，release_id 预生成）+ status=pending。同 app_id 已有在途构建任务时自动接替：旧构建任务立即转 cancelled（其 SSE 流收到 cancelled 终态事件），本任务等待构建锁释放后开始——最新构建请求胜出；构建锁被 dev 启动/重启占用时，等待其编译与启动交接完成，不取消 dev 任务。执行容量暂满同样等待；等待可取消，独立预算由 USERAPP_BUILD_WAIT_TIMEOUT_SECS 配置（默认 3600 秒），不保证整个任务在此时间内完成。等待快照为 pending、stage=waiting_for_build_slot；调用方须分别处理排队和执行预算。预检或受理失败仍为 HTTP 200、success=false，保留原 code/message；data 为 UserAppTaskFailureData，含 status=failed、diagnostics 和可 GET/SSE 回查的 task_id。任务保留容量耗尽时 task_id=null，并返回容量诊断；不创建虚假任务。后续状态：轮询 GET /tasks/{task_id} 或订阅 GET /tasks/{task_id}/logs/stream（SSE，构建日志行以 log 事件实时推送）。"),
     ),
@@ -144,8 +145,12 @@ fn resolve_from_seq(last_event_id: Option<&str>, query_from_seq: u64) -> u64 {
 )]
 pub(crate) async fn build_workspace(
     State(state): State<UserAppState>,
+    AppQuery(query): AppQuery<UserappOptionalUserQuery>,
     AppJson(body): AppJson<BuildUserAppBody>,
 ) -> UserAppReply<BuildCreatedData> {
+    if let Err(e) = query.validate() {
+        return reply(Err(AppError::validation(e)));
+    }
     // 参数校验最先：非法入参不触发 workspace IO（precheck 含目录扫描/discover）。
     if let Err(e) = body.validate() {
         return reply(Err(file_server::error::from_garde(e)));

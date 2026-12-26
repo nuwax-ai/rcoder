@@ -529,6 +529,30 @@ impl ProjectStoreBackend {
         }
     }
 
+    /// Adopt the authoritative container identity when the DB row names the
+    /// same physical container as `observed` (rejected-registration fallback).
+    /// The in-memory backend is single-process and has no cross-replica cursor
+    /// to refresh, so it always reports `false`.
+    pub async fn refresh_container_registration_authoritative(
+        &self,
+        name: &str,
+        observed: &ContainerBasicInfo,
+        service_type: &ServiceType,
+    ) -> anyhow::Result<bool> {
+        match self {
+            Self::Memory(_) => {
+                let _ = (name, observed, service_type);
+                Ok(false)
+            }
+            #[cfg(feature = "pg")]
+            Self::Postgres(store) => {
+                store
+                    .refresh_container_registration_authoritative(name, observed, service_type)
+                    .await
+            }
+        }
+    }
+
     /// The user-scoped on-miss refresh hook for the proxy: PG deployments
     /// re-read the user's authoritative rows through the guarded project
     /// read-through; memory-only deployments have nothing to fall back to.
@@ -547,6 +571,28 @@ impl ProjectStoreBackend {
         match self {
             Self::Memory(_) => None,
             Self::Postgres(store) => Some(store),
+        }
+    }
+
+    /// 沙箱镜像追平（`/computer/pod/restart-all`）的操作记录。
+    /// PG 后端持久化；内存后端放在本进程里，随进程消失。
+    pub fn reconcile_store(&self) -> Option<Arc<dyn shared_types::ReconcileOperationStore>> {
+        match self {
+            Self::Memory(adapter) => Some(adapter.reconcile.clone()),
+            #[cfg(feature = "pg")]
+            Self::Postgres(store) => Some(store.reconcile_store()),
+        }
+    }
+
+    /// 顺手清理超过保留期的追平记录。失败只记日志，不影响调用方。
+    pub async fn prune_reconcile_operations(&self) {
+        let Some(store) = self.reconcile_store() else {
+            return;
+        };
+        let cutoff =
+            chrono::Utc::now() - chrono::Duration::days(shared_types::RECONCILE_RETENTION_DAYS);
+        if let Err(error) = store.prune(cutoff).await {
+            tracing::debug!(%error, "reconcile operation pruning skipped");
         }
     }
 
@@ -751,6 +797,23 @@ impl ProjectStore for ProjectStoreBackend {
             Self::Memory(inner) => inner.update_activity(project_id),
             #[cfg(feature = "pg")]
             Self::Postgres(inner) => inner.update_activity(project_id),
+        }
+    }
+
+    fn update_activity_if_container_current(
+        &self,
+        project_id: &str,
+        container_id: &str,
+        workload_uid: Option<&str>,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        match self {
+            Self::Memory(inner) => {
+                inner.update_activity_if_container_current(project_id, container_id, workload_uid)
+            }
+            #[cfg(feature = "pg")]
+            Self::Postgres(inner) => {
+                inner.update_activity_if_container_current(project_id, container_id, workload_uid)
+            }
         }
     }
 

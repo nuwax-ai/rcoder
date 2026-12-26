@@ -7,7 +7,8 @@
 
 mod agent_mgmt_forward;
 mod i18n_extractors;
-mod locale;
+pub(crate) mod locale;
+mod volume_ownership;
 
 #[allow(unused_imports)]
 pub use rcoder_engine::utils::{
@@ -32,6 +33,10 @@ pub use locale::get_locale_from_headers;
 #[allow(unused_imports)]
 pub use rcoder_engine::utils::{
     container_identity_from_name, extract_grpc_addr, extract_grpc_addr_with_port,
+};
+pub(crate) use volume_ownership::{
+    admit_shared_workspace_write, confirm_shared_ownership_after_admission,
+    ownership_unavailable_error, resolve_request_volume_ownership,
 };
 pub(crate) use workload_reuse::{admission_unconfirmed_app_error, refresh_workload_fence};
 

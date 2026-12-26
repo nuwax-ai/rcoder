@@ -1,8 +1,8 @@
 use super::*;
 use container_runtime_api::{
-    AgentContainerRuntime, AgentResourceKind, ComputeDataProtection, ContainerCreateParams,
-    ContainerRuntimeError, ContainerRuntimeResult, RemovedContainerInfo, RuntimeContainerInfo,
-    UserAppDeploymentRuntime, WorkspaceRuntime,
+    AgentContainerRuntime, AgentResourceIdentity, AgentResourceKind, ComputeDataProtection,
+    ContainerCreateParams, ContainerRuntimeError, ContainerRuntimeResult, RemovedContainerInfo,
+    RuntimeContainerInfo, UserAppDeploymentRuntime, WorkspaceRuntime,
 };
 use shared_types::{ContainerBasicInfo, ProjectAndContainerInfo, ProjectStore};
 use std::sync::{
@@ -31,6 +31,129 @@ fn service() -> AgentStopSnapshot {
         compute_data_protection: None,
         endpoint: None,
     }
+}
+
+fn builder_snapshot(name: &str, controller_uid: &str, resource_version: &str) -> AgentStopSnapshot {
+    AgentStopSnapshot {
+        app_id_hint: Some(name.into()),
+        namespace: Some("isolated".into()),
+        identifier: name.into(),
+        service_type: ServiceType::UserappBuilder,
+        controller: Some(AgentResourceIdentity {
+            kind: AgentResourceKind::StatefulSet,
+            name: name.into(),
+            uid: controller_uid.into(),
+            resource_version: Some(resource_version.into()),
+            created_at: None,
+            owner_uid: None,
+        }),
+        pods: vec![],
+        container: None,
+        services: vec![],
+        replicas: Some(1),
+        endpoint: None,
+        compute_data_protection: None,
+    }
+}
+
+fn builder_gap_key(snapshot: &AgentStopSnapshot) -> RegistrationGapKey {
+    RegistrationGapKey::new("isolated", &snapshot.identifier, snapshot).unwrap()
+}
+
+#[test]
+fn registration_gap_tracker_detects_same_count_different_workloads() {
+    let mut tracker = RegistrationGapTracker::default();
+    let a = builder_gap_key(&builder_snapshot("a", "controller-a", "1"));
+    let b = builder_gap_key(&builder_snapshot("b", "controller-b", "1"));
+
+    assert!(tracker.observe(a.clone(), RegistrationGap::NotObserved));
+    assert!(!tracker.observe(a.clone(), RegistrationGap::NotObserved));
+    assert!(tracker.resolve(&a));
+    assert!(tracker.observe(b.clone(), RegistrationGap::NotObserved));
+    assert!(!tracker.observe(b, RegistrationGap::NotObserved));
+    assert_eq!(tracker.summary().0, 1);
+}
+
+#[test]
+fn registration_gap_tracker_detects_reason_changes() {
+    let mut tracker = RegistrationGapTracker::default();
+    let key = builder_gap_key(&builder_snapshot("builder", "controller-a", "1"));
+
+    assert!(tracker.observe(key.clone(), RegistrationGap::NotObserved));
+    assert!(tracker.observe(key.clone(), RegistrationGap::BindingMissing));
+    assert!(!tracker.observe(key, RegistrationGap::BindingMissing));
+    assert_eq!(tracker.summary().1, "binding_missing=1");
+}
+
+#[test]
+fn registration_gap_tracker_detects_same_name_controller_replacement_but_not_rv_change() {
+    let mut tracker = RegistrationGapTracker::default();
+    let old = builder_gap_key(&builder_snapshot("builder", "controller-a", "1"));
+    let new = builder_gap_key(&builder_snapshot("builder", "controller-b", "1"));
+    let same_uid_new_rv = builder_gap_key(&builder_snapshot("builder", "controller-b", "2"));
+
+    assert!(tracker.observe(old, RegistrationGap::NotObserved));
+    assert!(tracker.retain_inventory(&HashSet::from([new.clone()])));
+    assert!(tracker.observe(new, RegistrationGap::NotObserved));
+    assert!(!tracker.observe(same_uid_new_rv, RegistrationGap::NotObserved));
+    assert_eq!(tracker.summary().0, 1);
+}
+
+#[test]
+fn registration_gap_key_uses_bare_pod_and_docker_physical_uid() {
+    let mut bare_pod = builder_snapshot("builder", "unused", "1");
+    bare_pod.controller = None;
+    bare_pod.pods.push(AgentResourceIdentity {
+        kind: AgentResourceKind::Pod,
+        name: "builder-0".into(),
+        uid: "pod-a".into(),
+        resource_version: Some("1".into()),
+        created_at: None,
+        owner_uid: None,
+    });
+    let pod_a = builder_gap_key(&bare_pod);
+    bare_pod.pods[0].uid = "pod-b".into();
+    let pod_b = builder_gap_key(&bare_pod);
+    assert_ne!(pod_a, pod_b, "裸 Pod 换代必须产生新的缺口键");
+    bare_pod.pods[0].uid = "pod-a".into();
+    bare_pod.pods[0].resource_version = Some("2".into());
+    assert_eq!(pod_a, builder_gap_key(&bare_pod), "RV 变化不是物理换代");
+
+    let mut docker = builder_snapshot("builder", "unused", "1");
+    docker.controller = None;
+    docker.container = Some(AgentResourceIdentity {
+        kind: AgentResourceKind::Container,
+        name: "builder".into(),
+        uid: "container-a".into(),
+        resource_version: Some("1".into()),
+        created_at: None,
+        owner_uid: None,
+    });
+    let container_a = builder_gap_key(&docker);
+    docker.container.as_mut().unwrap().uid = "container-b".into();
+    let container_b = builder_gap_key(&docker);
+    assert_ne!(
+        container_a, container_b,
+        "Docker 容器换代必须产生新的缺口键"
+    );
+}
+
+#[test]
+fn registration_gap_tracker_retains_unvisited_gaps_until_inventory_proves_absence() {
+    let mut tracker = RegistrationGapTracker::default();
+    let a = builder_gap_key(&builder_snapshot("a", "controller-a", "1"));
+    let b = builder_gap_key(&builder_snapshot("b", "controller-b", "1"));
+    assert!(tracker.observe(a.clone(), RegistrationGap::NotObserved));
+    assert!(tracker.observe(b.clone(), RegistrationGap::BindingMissing));
+
+    let inventory = HashSet::from([a.clone(), b.clone()]);
+    assert!(!tracker.retain_inventory(&inventory));
+    assert!(tracker.resolve(&a));
+    assert!(!tracker.retain_inventory(&inventory));
+    assert_eq!(tracker.summary().0, 1, "未访问的 b 必须继续保留");
+
+    assert!(tracker.retain_inventory(&HashSet::from([a])));
+    assert_eq!(tracker.summary().0, 0, "完整 inventory 确认不存在后才清理");
 }
 
 #[test]
@@ -511,6 +634,7 @@ async fn fixture() -> (Scanner, Arc<Runtime>, Arc<ScriptedProbe>, tempfile::Temp
             activity_probe: probe.clone(),
             seen: HashMap::new(),
             next_workload: None,
+            registration_gaps: RegistrationGapTracker::default(),
         },
         runtime,
         probe,

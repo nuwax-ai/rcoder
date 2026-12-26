@@ -42,7 +42,7 @@ Docker Compose 下，真实 prod 应用访问流量可以重建仍为 Active 的
 
 通过资源发现恢复的应用会保留原 PVC 身份见证。同一生命周期的受控清理已确认销毁对应 PVC 后，校验只读投影会退休该卷的旧 UID，后续显式部署可沿正常流程创建新卷；原见证、清理回执和诊断仍保留。尚未确认的删除、其它应用或不同 UID 的资源继续使用原保护规则，旧流量不会恢复已经销毁的数据。
 
-readiness、状态和资源查询只观察，不启动或重建容器，也不刷新闲置时间。文件、日志和工具访问保留原有停止容器唤醒语义，不因此获得缺失容器重建权限。所有会触发恢复的应用流量必须先通过原有鉴权；Deleted 应用不会被访问复活。
+readiness、状态和资源查询只观察，不启动或重建容器，也不刷新闲置时间。文件、日志和工具访问保留原有停止容器唤醒语义，不因此获得缺失容器重建权限。唤醒没有等到就绪（业务启动失败或超时）而运行容器已经在时，文件、日志、数据库命令和工具访问照常连到该容器；容器不在、或入口在剩余唤醒预算内没有起来，才交回唤醒失败。应用业务流量不在此列，仍以唤醒失败结束。所有会触发恢复的应用流量必须先通过原有鉴权；Deleted 应用不会被访问复活。
 
 容器级 Stop 的停止意图由显式 Start、Deploy 或 Restart 沿现有流程更新；旧 Stop 回执保留为历史，不再阻挡新启动后的流量恢复。后台流量不会自行反转尚有效的容器停止意图或正在执行的 Stop。
 
@@ -122,11 +122,14 @@ DELETE /api/v1/admin/userapp/error-page   # 幂等恢复内置页
 | `POST /{app_id}/recreate` | 已删除应用确认无计算资源后创建新生命周期，同请求重试返回原结果 |
 | `GET /{app_id}/{app_stage}/storage` 等存储族 | 存储查询/清空/销毁 |
 | `POST /{app_id}/{app_stage}/upload` 等文件族 | 文件上传/列表/删除 |
+| `POST /db/{app_stage}/schema/export`、`/db/schema/diff`、`/db/{app_stage}/schema/apply` | 库表结构导出 / 两份快照对比 / 对齐执行（见[库表结构对比与对齐](../userapp-schema-diff.md)） |
+| `POST /{app_id}/start`、`/{app_id}/restart` 的 `dev_schema_sql_url` | 部署时按 dev 快照自动对齐 prod 库表结构（缺省失败只报告不阻断，见[库表结构对比与对齐](../userapp-schema-diff.md#部署时自动对齐)） |
 | `/api/v1/userapp/proxy/app/{stage}/{user_id}/{app_id}/{*path}`（数据面） | 应用流量路径；直接访问 Pingora/Gateway 对外入口，端口关系见上文“访问方式” |
 
 ## 相关文档
 
 - [开发环境 owner 恢复](../userapp-dev-owner-recovery.md)：管理进程丢失后的自动恢复、停止语义与 Python 缓存
 - [子路径预览与静态资源](userapp-subpath-routing.md)：Vite dev/prod 路径配对、存量项目升级与真实进程回归
+- [库表结构对比与对齐](../userapp-schema-diff.md)：导出快照、对比两份快照生成 DDL、在 prod 执行并核对
 - [架构总览](../architecture/overview.md)：UserApp 域的 crate 划分（app_manager / app-cli / workspace-manifest / file-server-userapp 等）
 - [gRPC 内部通信](../architecture/grpc.md)：rcoder 与构建/运行容器之间的通信基座

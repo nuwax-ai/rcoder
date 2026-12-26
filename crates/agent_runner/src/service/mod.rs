@@ -10,6 +10,7 @@ pub mod permission_manager;
 mod session_cache;
 mod session_notifier;
 mod state_aware_notifier;
+pub(crate) mod workspace_disk;
 
 pub use agent_registry::{AGENT_REGISTRY, AgentSessionRegistry, PendingGuard};
 pub use agent_session_service::{AgentRequest, AgentSessionService};

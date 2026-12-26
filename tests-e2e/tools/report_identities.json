@@ -311,6 +311,12 @@
       "backend": "compose"
     }
   ],
+  "userapp_dev_schema_snapshot_ignored_relation": [
+    {
+      "scenario": "userapp_dev_schema_snapshot_ignored_relation",
+      "backend": "compose"
+    }
+  ],
   "userapp_dev_server_lifecycle": [
     {
       "scenario": "userapp_dev_server",
@@ -645,6 +651,12 @@
     {
       "scenario": "userapp_prod_startup_failed_restore_contract",
       "backend": "compose"
+    }
+  ],
+  "sandbox_image_reconcile_contract": [
+    {
+      "scenario": "sandbox_image_reconcile_contract",
+      "backend": "compose-docker"
     }
   ]
 }

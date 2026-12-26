@@ -69,7 +69,21 @@ def render(c, images, password, registry_auth=None, pingap_identity=None):
     obj('StatefulSet', 'postgres', {'serviceName': 'postgres', 'replicas': 1,
         'selector': {'matchLabels': {'app': 'postgres', **labels}},
         'template': {'metadata': {'labels': {'app': 'postgres', **labels}}, 'spec': {
+            # fsGroup 70 = alpine postgres gid: the RWO data volume stays
+            # group-writable for the non-root container below. AppArmor
+            # Unconfined: Ubuntu's signal mediation denies same-uid kill()
+            # between postgres processes in pods on some node/kernel combos
+            # (observed: kernel 7.0 + k3s containerd; "could not signal for
+            # checkpoint: Permission denied"), breaking the temp-server
+            # handshake — unconfined restores standard signal semantics.
+            'securityContext': {'fsGroup': 70, 'appArmorProfile': {'type': 'Unconfined'}},
             'containers': [{'name': 'postgres', 'image': c.get('POSTGRES_IMAGE', 'postgres:16-alpine'),
+                # Run as the postgres uid directly: the official entrypoint then
+                # execs postgres without gosu. gosu (Go runtime) deterministically
+                # spins at 100% CPU under some containerd/kernel combinations
+                # (observed: kernel 7.0 + k3s containerd; dockerd unaffected),
+                # which left initdb never starting.
+                'securityContext': {'runAsUser': 70, 'runAsGroup': 70},
                 'env': [{'name': 'POSTGRES_USER', 'value': 'rcoder'}, {'name': 'POSTGRES_DB', 'value': 'rcoder'},
                         {'name': 'PGDATA', 'value': '/var/lib/postgresql/data/pgdata'},
                         {'name': 'POSTGRES_PASSWORD', 'valueFrom': {'secretKeyRef': {'name': 'postgres', 'key': 'password'}}}],
@@ -81,16 +95,20 @@ def render(c, images, password, registry_auth=None, pingap_identity=None):
     services = {}
     for service, image, path in [('web-agent-runner', images['rcoder'], '/app/project_workspace'),
                                   ('computer-agent-runner', images['computer'], '/app/computer-project-workspace')]:
+        limits = {'memory_limit': 2147483648, 'cpu_limit': 2.0, 'storage_size': '10Gi'}
+        if service == 'computer-agent-runner':
+            limits.update({'storage_size': '100Gi', 'ephemeral_storage_limit': '50Gi'})
         value = {'service_type': service, 'image': image, 'enabled': True, 'workspace_resolution_path': path,
             'environment': {'SERVICE_MODE': 'full' if service.startswith('web') else 'agent-only',
                             'PROJECT_WORKSPACE_BASE': '/app/project_workspace' if service.startswith('web') else '/home/user',
                             'API_PORT': '8086', 'AGENT_PORT': '8086', 'RUST_LOG': 'info'},
-            'resource_limits': {'memory_limit': 2147483648, 'cpu_limit': 2.0, 'storage_size': '10Gi'}}
+            'resource_limits': limits}
         if service.startswith('web'):
             value['command'] = ['/bin/bash', '/app/agent-runner-start.sh', '/app/bin/agent_runner', '--port', '8086']
         services[service] = value
     services['user-app-builder'] = {
         **services['computer-agent-runner'], 'service_type': 'user-app-builder',
+        'resource_limits': {'memory_limit': 2147483648, 'cpu_limit': 2.0, 'storage_size': '10Gi'},
         'environment': {**services['computer-agent-runner']['environment'], 'SERVICE_MODE': 'full'},
     }
     services['user-app'] = {'service_type': 'user-app', 'image': images['runtime'], 'enabled': True}

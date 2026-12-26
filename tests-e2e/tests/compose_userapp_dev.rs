@@ -971,6 +971,233 @@ async fn userapp_dev_pg_reset_password() {
 }
 
 // ============================================================
+// 场景 2b：开发库表结构快照——不纳入 diff 的关系及其附属对象
+// ============================================================
+
+/// 在开发容器（builder）的私有 PG 里执行 SQL：凭据取容器内环境变量，SQL 走标准输入。
+fn dev_sql(app_id: &str, sql: &str, timeout_secs: u64) -> std::process::Output {
+    let mut child = std::process::Command::new("docker")
+        .args([
+            "exec",
+            "-i",
+            &format!("rcoder-app-builder-{app_id}"),
+            "sh",
+            "-c",
+            &format!(
+                "PGPASSWORD=\"$POSTGRES_PASSWORD\" timeout {timeout_secs} psql -X -q -w \
+                 -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" \
+                 -v ON_ERROR_STOP=1 -At -f -"
+            ),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn docker exec for the dev database");
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().expect("stdin pipe to psql");
+        stdin
+            .write_all(sql.as_bytes())
+            .expect("write SQL to the dev database session");
+    }
+    child
+        .wait_with_output()
+        .expect("docker exec for the dev database finishes")
+}
+
+/// 开发库里出现不纳入 diff 的关系（物化视图）及其附属对象时，表结构快照导出必须成功。
+///
+/// 回归（2026-12-26）：测试环境 app 279 的开发库里有带唯一索引的物化视图
+/// （`REFRESH MATERIALIZED VIEW CONCURRENTLY` 的前提），快照解析按
+/// "index on unknown table" 把整份导出判为 `ERR_PG_SCHEMA_SNAPSHOT_INVALID`，
+/// 构建产物归档每轮重试、部署一直停在"检测部署"。物化视图本身不纳入 diff，
+/// 它上面的索引与注释必须随它一起忽略：两份只差这些对象的快照，对比计划为空。
+#[tokio::test]
+async fn userapp_dev_schema_snapshot_ignored_relation() {
+    rcoder_e2e::common::cross_bin_lock::acquire();
+    let _gate = scenario_gate().await;
+    let scenario = "userapp_dev_schema_snapshot_ignored_relation";
+    let Some((env, report)) = Env::compose_or_skip(scenario, "compose").await else {
+        return;
+    };
+    let app = scoped_app(&env, "mv1");
+    let user = "e2e-ud-user";
+
+    if !create_workspace(&env, &report, &app, user).await {
+        assert_hard_all(report).await;
+        cleanup_builder(user, &app);
+        return;
+    }
+
+    // 私有 PG 随开发容器启动；就绪前连接被拒，按有界重试等待，不放大成永久等待。
+    let wait_started = Instant::now();
+    let deadline = wait_started + Duration::from_secs(180);
+    let mut pg_ready = false;
+    while !pg_ready && Instant::now() < deadline {
+        pg_ready = dev_sql(&app, "SELECT 1;", 20).status.success();
+        if !pg_ready {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    }
+    report.assert_hard(
+        "开发库私有 PG 就绪",
+        pg_ready,
+        format!("bounded wait, elapsed {:?}", wait_started.elapsed()),
+    );
+
+    let seeded = dev_sql(
+        &app,
+        "CREATE TABLE IF NOT EXISTS public.e2e_mv_source (id serial PRIMARY KEY, owner text NOT NULL);\n\
+         TRUNCATE public.e2e_mv_source;\n\
+         INSERT INTO public.e2e_mv_source (owner) VALUES ('a'), ('a'), ('b');\n\
+         DROP MATERIALIZED VIEW IF EXISTS public.e2e_mv_owner;\n\
+         CREATE MATERIALIZED VIEW public.e2e_mv_owner AS\n\
+         \x20   SELECT owner, count(*) AS cnt FROM public.e2e_mv_source GROUP BY owner WITH DATA;\n\
+         CREATE UNIQUE INDEX e2e_mv_owner_key ON public.e2e_mv_owner USING btree (owner);\n\
+         COMMENT ON MATERIALIZED VIEW public.e2e_mv_owner IS 'e2e: not part of the schema diff';\n",
+        60,
+    );
+    report.assert_hard(
+        "开发库写入物化视图+唯一索引+注释",
+        seeded.status.success(),
+        format!(
+            "exit {:?}, stderr: {}",
+            seeded.status.code(),
+            String::from_utf8_lossy(&seeded.stderr)
+                .chars()
+                .take(160)
+                .collect::<String>()
+        ),
+    );
+
+    let export_path = "/api/v1/userapp/db/dev/schema/export";
+    let (status, with_view) = post_json(&env, export_path, json!({ "app_id": app })).await;
+    report.assert_hard(
+        "导出开发库表结构快照成功（含物化视图索引）",
+        status.is_success() && http_ok(&with_view),
+        format!("HTTP {status}, {}", trunc(&with_view, 220)),
+    );
+    let sql_with_view = with_view["data"]["sql"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    report.assert_hard(
+        "导出原文包含物化视图及其唯一索引",
+        sql_with_view.contains("CREATE MATERIALIZED VIEW public.e2e_mv_owner")
+            && sql_with_view
+                .contains("CREATE UNIQUE INDEX e2e_mv_owner_key ON public.e2e_mv_owner"),
+        format!(
+            "statement_count={:?}, bytes={:?}",
+            with_view["data"]["statement_count"], with_view["data"]["bytes"]
+        ),
+    );
+
+    let dropped = dev_sql(
+        &app,
+        "DROP MATERIALIZED VIEW IF EXISTS public.e2e_mv_owner;",
+        30,
+    );
+    let (status, without_view) = post_json(&env, export_path, json!({ "app_id": app })).await;
+    report.assert_hard(
+        "删除物化视图后导出成功",
+        dropped.status.success() && status.is_success() && http_ok(&without_view),
+        format!(
+            "drop exit {:?}, HTTP {status}, {}",
+            dropped.status.code(),
+            trunc(&without_view, 160)
+        ),
+    );
+    let sql_without_view = without_view["data"]["sql"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+
+    // 纯计算对比：两份快照只差"物化视图 + 它的索引 + 它的注释"，计划必须为空。
+    let (status, diff) = post_json(
+        &env,
+        "/api/v1/userapp/db/schema/diff",
+        json!({
+            "current": { "sql": sql_without_view },
+            "target": { "sql": sql_with_view },
+        }),
+    )
+    .await;
+    let (reverse_status, reverse) = post_json(
+        &env,
+        "/api/v1/userapp/db/schema/diff",
+        json!({
+            "current": { "sql": sql_with_view },
+            "target": { "sql": sql_without_view },
+        }),
+    )
+    .await;
+    let no_changes = |body: &Value| {
+        body["data"]["changes"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    };
+    report.assert_hard(
+        "物化视图及其索引/注释不产生变更计划",
+        status.is_success()
+            && http_ok(&diff)
+            && reverse_status.is_success()
+            && http_ok(&reverse)
+            && no_changes(&diff)
+            && no_changes(&reverse),
+        format!(
+            "forward HTTP {status}, {} | reverse HTTP {reverse_status}, {}",
+            trunc(&diff["data"]["changes"], 200),
+            trunc(&reverse["data"]["changes"], 200)
+        ),
+    );
+
+    let ignored = |body: &Value, side: &str| -> Vec<(String, String)> {
+        body["data"][side]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|entry| {
+                        Some((
+                            entry["kind"].as_str()?.to_owned(),
+                            entry["name"].as_str().unwrap_or_default().to_owned(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let target_ignored = ignored(&diff, "target_ignored");
+    report.assert_hard(
+        "被忽略语句清单列出物化视图与索引",
+        target_ignored.contains(&(
+            "CreateTableAsStmt".to_owned(),
+            "\"public\".\"e2e_mv_owner\"".to_owned(),
+        )) && target_ignored.contains(&("IndexStmt".to_owned(), "e2e_mv_owner_key".to_owned()))
+            && target_ignored.iter().any(|(kind, _)| kind == "CommentStmt")
+            && !ignored(&diff, "current_ignored")
+                .iter()
+                .any(|(_, name)| name.contains("e2e_mv_owner")),
+        format!("target_ignored: {target_ignored:?}"),
+    );
+
+    let cleaned = dev_sql(
+        &app,
+        "DROP MATERIALIZED VIEW IF EXISTS public.e2e_mv_owner;\n\
+         DROP TABLE IF EXISTS public.e2e_mv_source;\n",
+        30,
+    );
+    report.assert_hard(
+        "场景对象已清理",
+        cleaned.status.success(),
+        "private SQL output omitted".into(),
+    );
+
+    assert_hard_all(report).await;
+    cleanup_builder(user, &app);
+}
+
+// ============================================================
 // 场景 3：userApp 开发对话全轮 + SSE（双后端）
 //          chat service_type=userapp → 开发容器 agent_runner；
 //          SSE 经 /computer/progress/{sid}（session→project 映射路由）

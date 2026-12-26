@@ -278,12 +278,22 @@ impl AppService {
                 }
             }
 
-            let ip = status
+            // app-cli 管理口按运行形态寻址（宿主机形态经 published 注册表）；没有可拨
+            // 地址（存量容器未发布该端口等）时不探测，按预算内继续等。
+            let admin = status
                 .pod_ip
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(ip) = ip {
+                .filter(|s| !s.is_empty())
+                .and_then(|ip| {
+                    shared_types::runtime_port_addr(
+                        &shared_types::app_runtime_container_name(app_id),
+                        ip,
+                        APP_CLI_ADMIN_PORT,
+                    )
+                    .ok()
+                });
+            if let Some(address) = admin {
                 let client = match client {
                     Some(ref client) => client,
                     ref mut slot @ None => {
@@ -297,7 +307,7 @@ impl AppService {
                     }
                 };
                 let mut req = client
-                    .get(format!("http://{ip}:{APP_CLI_ADMIN_PORT}/v1/deploy/status"))
+                    .get(format!("http://{address}/v1/deploy/status"))
                     .timeout(STATUS_REQUEST_TIMEOUT);
                 if let Some(token) = token {
                     req = req.header("X-Deploy-Token", token);
@@ -458,5 +468,7 @@ impl AppService {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wait_address_tests;
 #[cfg(test)]
 mod wait_signal_tests;

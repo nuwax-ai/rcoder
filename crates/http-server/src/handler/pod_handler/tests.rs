@@ -1,6 +1,7 @@
 use super::helpers::*;
 use super::types::*;
 use super::*;
+use rcoder_engine::service::resource_limits::validate_resource_limits;
 
 #[test]
 fn test_pod_count_by_service_type_default() {
@@ -324,6 +325,30 @@ fn userapp_query_deserializes_with_three_field_form() {
     assert!(ps.service_type.is_none() && ps.app_stage.is_none());
 }
 
+/// 内部文件唤醒登记的保留键不是公共项目：pod 族入口（ensure/stop/keepalive/restart）
+/// 只校验非空、不经 chat 的标识符白名单，必须显式拒绝——否则保活/自愈登记会用一条
+/// 未带类型标记的记录占住内部键，该用户的文件唤醒登记随之后一直冲突。
+#[test]
+fn validate_pod_ids_rejects_the_reserved_internal_wake_key() {
+    let locale = shared_types::current_request_locale();
+    let reserved = shared_types::internal_wake_project_id("u1");
+    let rejected = validate_pod_ids::<()>("u1", &reserved, locale, "POD_TEST")
+        .expect("reserved internal key must be rejected");
+    assert_eq!(rejected.code, shared_types::error_codes::ERR_VALIDATION);
+    // 普通项目、旧 file-wake-* 历史键与仅前缀相似的键都不受影响
+    for public in [
+        "proj-1",
+        "file-wake-u1",
+        "internal-wake-u1",
+        "internal-wake",
+    ] {
+        assert!(
+            validate_pod_ids::<()>("u1", public, locale, "POD_TEST").is_none(),
+            "{public}"
+        );
+    }
+}
+
 #[cfg(feature = "userapp-turso")]
 mod compute_error_route_tests {
     use super::super::{pod_compute_operation, pod_restart, pod_stop};
@@ -500,6 +525,7 @@ mod compute_error_route_tests {
                 crate::storage::ProjectAdapter::new("test-ns".into(), "cluster.local".into());
             let (pod_created_tx, _) = tokio::sync::broadcast::channel(8);
             let state = Arc::new(crate::app_state::AppState {
+                reconcile_store: None,
                 userapp_store: store.clone(),
                 userapp_store_control: store.clone(),
                 userapp_op_flight: Arc::new(Default::default()),

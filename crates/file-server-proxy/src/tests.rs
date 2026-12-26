@@ -110,6 +110,10 @@ fn all_rust_policy_routes_everything_to_rust() {
         ts_upstream_port: 60001,
         policy: RoutePolicy::AllRust,
         coordinated_dev_lifecycle: false,
+        computer_domain_requires_rust: true,
+        role: ProxyRole::MainInstance,
+        upstream_response_timeout_secs: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
+        response_body_idle_secs: DEFAULT_RESPONSE_BODY_IDLE_SECS,
     };
     for (path, header) in [
         ("/health", None),
@@ -140,6 +144,10 @@ fn all_ts_policy_routes_everything_to_ts() {
         ts_upstream_port: 41234,
         policy: RoutePolicy::AllTs,
         coordinated_dev_lifecycle: false,
+        computer_domain_requires_rust: true,
+        role: ProxyRole::MainInstance,
+        upstream_response_timeout_secs: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
+        response_body_idle_secs: DEFAULT_RESPONSE_BODY_IDLE_SECS,
     };
     for (path, header) in [
         ("/health", None),
@@ -208,6 +216,10 @@ fn custom_ports_respected() {
         ts_upstream_port: 6001,
         policy: RoutePolicy::TsFirst,
         coordinated_dev_lifecycle: false,
+        computer_domain_requires_rust: true,
+        role: ProxyRole::MainInstance,
+        upstream_response_timeout_secs: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_SECS,
+        response_body_idle_secs: DEFAULT_RESPONSE_BODY_IDLE_SECS,
     };
     assert_eq!(
         c.upstream_port_for("/api/v1/userapp/dev/start", None),
@@ -233,6 +245,10 @@ fn all_rust_whitelist_gates_rust_upstream_surface() {
         "/api/version",
         "/api/computer/create-workspace",
         "/api/v1/userapp/dev/start",
+        // pg-command 的能力/回执查询要能过入口到达内嵌 file-server，否则 rcoder 把 404
+        // 判成“运行镜像不支持”，所有 PG 写命令失败
+        "/api/v1/userapp/pg-command/instance",
+        "/api/v1/userapp/pg-command/receipt/3fa85f64-5717-4562-b3fc-2c963f66afa6",
         "/api/project/get-project-content",
         "/api/git/status",
         "/api/build/start-dev",

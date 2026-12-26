@@ -24,6 +24,7 @@ mod db;
 mod adapter;
 mod backend;
 pub mod config;
+mod memory_reconcile;
 mod stop_frame;
 mod userapp_agent;
 mod workload_admission;
@@ -33,6 +34,7 @@ pub mod pg;
 
 pub use adapter::ProjectAdapter;
 pub use backend::ProjectStoreBackend;
+pub use memory_reconcile::MemoryReconcileStore;
 pub use shared_types::{ContainerEntry, IdleContainerInfo, StorageStats};
 pub use stop_frame::ProjectStopFrame;
 pub use workload_admission::{
@@ -46,3 +48,9 @@ pub mod userapp_lifecycle;
 // Custom Page 预览权威注册表（PG 实现；Compose 进程内实现在 preview-coordinator crate）。
 #[cfg(feature = "pg")]
 pub mod preview_lifecycle;
+#[cfg(feature = "pg")]
+pub mod warm_pool_ownership;
+
+// OpenSandbox 兼容沙箱的存储（独立的组件与库）。
+#[cfg(feature = "pg")]
+pub mod opensandbox_store;

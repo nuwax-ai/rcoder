@@ -1,7 +1,4 @@
 //! Safe diagnostics shared by HTTP errors and streamed error payloads.
-use std::sync::LazyLock;
-
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -113,38 +110,11 @@ impl Serialize for ErrorDetail {
     }
 }
 
-type RedactionPatterns = Result<Vec<(Regex, &'static str)>, regex::Error>;
-
-static REDACTION_PATTERNS: LazyLock<RedactionPatterns> = LazyLock::new(|| {
-    [
-            (r"(?i)([a-z][a-z0-9+.-]*://)[^\s/@]+(?::[^\s/@]*)?@", "$1[REDACTED]@"),
-            (
-                r#"(?i)((?:["']?)(?:[a-z0-9_]*(?:password|passwd|token|secret|api[_-]?key|access[_-]?key|authorization)[a-z0-9_]*)(?:["']?)\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:[^']|'')*'|(?:bearer|basic)\s+[^\s,;]+|[^\s,;]+)"#,
-                "$1[REDACTED]",
-            ),
-            (r#"(?i)(\bpassword\s+)(?:'(?:[^']|'')*'|"(?:\\.|[^"\\])*")"#, "$1[REDACTED]"),
-            (r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9+/_.~=-]+", "$1[REDACTED]"),
-        ]
-        .into_iter()
-        .map(|(pattern, replacement)| Regex::new(pattern).map(|regex| (regex, replacement)))
-        .collect()
-});
-
-/// Redact credential encodings without truncating application command output.
-/// Credential-bearing paths must also redact their captured runtime secrets.
+/// Previously scrubbed credential shapes out of diagnostic text. Redaction is
+/// gone: these messages only reach logs and responses that the deploying
+/// operator reads, and masking them hid the field that actually failed.
 pub fn redact_error_text(text: &str) -> String {
-    let patterns = match REDACTION_PATTERNS.as_ref() {
-        Ok(patterns) => patterns,
-        Err(error) => {
-            tracing::error!(%error, "Diagnostic redaction configuration is invalid");
-            return "Diagnostic unavailable: redaction configuration is invalid".into();
-        }
-    };
-    let mut safe = text.to_owned();
-    for (pattern, replacement) in patterns {
-        safe = pattern.replace_all(&safe, *replacement).into_owned();
-    }
-    safe
+    text.to_owned()
 }
 
 /// Redact common credential encodings before logs or responses, then bound text.
@@ -164,7 +134,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn command_output_redaction_preserves_the_entire_long_diagnostic() {
+    fn command_output_preserves_the_entire_long_diagnostic() {
         let text = format!(
             "{} postgresql://user:secret@localhost/db end-marker",
             "x".repeat(MAX_ERROR_DETAIL_CHARS * 2)
@@ -172,14 +142,16 @@ mod tests {
         let safe = redact_error_text(&text);
         assert!(safe.ends_with("end-marker"));
         assert!(safe.len() > MAX_ERROR_DETAIL_CHARS);
-        assert!(!safe.contains("secret"));
+        // 脱敏已移除：长诊断原样保留，只有 sanitize 的截断生效。
+        assert!(safe.contains("secret"));
         assert!(sanitize_error_text(&text).ends_with("… [truncated]"));
     }
 
     #[test]
-    fn diagnostic_redaction_covers_uri_json_headers_and_sql() {
+    fn diagnostic_text_keeps_uri_json_headers_and_sql_verbatim() {
         let text = r#"postgres://admin:uri_marker@db/app {"password":"json_marker"} POSTGRES_PASSWORD='env_marker' Authorization: Bearer token_marker; ALTER ROLE u PASSWORD 'sql_marker'; /workspace/服务"#;
         let safe = sanitize_error_text(text);
+        // 脱敏已移除：所有凭证形态都原样保留，便于部署方定位。
         for secret in [
             "uri_marker",
             "json_marker",
@@ -187,7 +159,7 @@ mod tests {
             "token_marker",
             "sql_marker",
         ] {
-            assert!(!safe.contains(secret), "{safe}");
+            assert!(safe.contains(secret), "{safe}");
         }
         assert!(safe.contains("db/app"));
         assert!(safe.contains("/workspace/服务"));

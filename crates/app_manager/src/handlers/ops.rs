@@ -11,13 +11,41 @@ use shared_types::{AppError, HttpResult};
 use super::state::AppManagerState;
 use crate::models::{AppRuntimeInfo, RecyclePolicyRequest, StartAppRequest, StartAppResult};
 
+/// start/restart 共用的可选 query 参数。
+///
+/// `user_id` 当前不参与定位（按 app_id 定位运行容器），作为 Docker Compose
+/// 宿主目录分区与后续场景的预留入参；给出即过标识符白名单，缺省/空白兼容存量调用方。
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct StartAccessQuery {
+    pub user_id: Option<String>,
+}
+
+impl StartAccessQuery {
+    fn validate(&self) -> Result<(), AppError> {
+        if let Some(user_id) = self
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            shared_types::validate_identifier(user_id, "user_id")
+                .map_err(|error| AppError::validation_error(&error))?;
+        }
+        Ok(())
+    }
+}
+
 /// 启动应用或轻量部署
 ///
 /// 无 body = 传统启动；带 url = 轻量部署。
 #[utoipa::path(
     post,
     path = "/api/v1/userapp/{app_id}/start",
-    params(("app_id" = String, Path, description = "应用 ID")),
+    params(
+        ("app_id" = String, Path, description = "应用 ID"),
+        ("user_id" = Option<String>, Query, description = "可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）")
+    ),
     request_body(
         content = StartAppRequest,
         description = "按 app_id 定位，不使用 user_id；其余可选——空对象 = 显式启动（已有容器同时更新到平台默认运行时镜像；app 不存在即创建空容器，PG/ttyd/dbx 可用）。带 url 触发部署：deploy_mode 缺省 pod（app_stage 注入 → Recreate 换 Pod），hot = 容器内原地换应用（不换 Pod、PG/终端不断连；前置不满足自动回退 pod，等编排+bridge 就绪才返回）；release_id 缺省自动生成并在响应返回；sha256 可选校验；app_stage/idle_timeout_seconds 覆盖；pg 凭据与捕获的配置版本一致，凭据应用失败返回操作错误。同步等待边界 = 部署段完成（下载/sha256/解压成功、编排已启动）+ 包内 database SQL 执行——服务启动结果异步可见（GET /apps/{app_id} 或访问探活确认）；成功返回 ≠ 立即接流量（readiness 摘流窗口，配置 bridge_service 的应用摘流到后端就绪）。建议客户端读超时 ≥ 120s；超时 ≠ 失败（服务端继续收敛，先查状态再决定是否重试）"
@@ -31,8 +59,10 @@ use crate::models::{AppRuntimeInfo, RecyclePolicyRequest, StartAppRequest, Start
 pub async fn start_app(
     State(state): State<Arc<AppManagerState>>,
     Path(app_id): Path<String>,
+    Query(query): Query<StartAccessQuery>,
     body: Result<Json<StartAppRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<HttpResult<StartAppResult>>, AppError> {
+    query.validate()?;
     let Json(mut request) =
         body.map_err(|_| AppError::validation_error("A valid start JSON body is required"))?;
     request
@@ -133,7 +163,10 @@ pub async fn stop_app(
 #[utoipa::path(
     post,
     path = "/api/v1/userapp/{app_id}/restart",
-    params(("app_id" = String, Path, description = "应用 ID")),
+    params(
+        ("app_id" = String, Path, description = "应用 ID"),
+        ("user_id" = Option<String>, Query, description = "可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）")
+    ),
     request_body(
         content = StartAppRequest,
         description = "按 app_id 定位，不使用 user_id；其余可选——空对象 = 传统 rollout restart（同时滚动到平台默认运行时镜像）。带 url = 部署新版本（等待边界同 start：部署段完成 + SQL 执行，服务启动异步可见，成功 ≠ 立即接流量）；其余字段语义同 start"
@@ -158,8 +191,10 @@ pub async fn stop_app(
 pub async fn restart_app(
     State(state): State<Arc<AppManagerState>>,
     Path(app_id): Path<String>,
+    Query(query): Query<StartAccessQuery>,
     body: Result<Json<StartAppRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<HttpResult<StartAppResult>>, AppError> {
+    query.validate()?;
     let Json(mut request) =
         body.map_err(|_| AppError::validation_error("A valid restart JSON body is required"))?;
     request
@@ -635,5 +670,34 @@ mod deployment_response_tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn start_access_query_validates_optional_user_id() {
+        assert!(StartAccessQuery::default().validate().is_ok());
+        assert!(
+            StartAccessQuery {
+                user_id: Some("u-1".into()),
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            StartAccessQuery {
+                user_id: Some("   ".into()),
+            }
+            .validate()
+            .is_ok()
+        );
+        for bad in ["../evil", "u/1", "u 1", "a;b"] {
+            assert!(
+                StartAccessQuery {
+                    user_id: Some(bad.into()),
+                }
+                .validate()
+                .is_err(),
+                "user_id should be rejected: {bad}"
+            );
+        }
     }
 }

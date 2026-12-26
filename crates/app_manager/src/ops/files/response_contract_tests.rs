@@ -173,7 +173,7 @@ impl tracing::Subscriber for FileLogSink {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 #[tokio::test]
-async fn file_error_body_is_redacted_in_response_and_warning() {
+async fn file_error_body_is_verbatim_in_response_and_warning() {
     let (base,server)=serve(Router::new().route("/error",get(||async {
         (StatusCode::INTERNAL_SERVER_ERROR,Json(serde_json::json!({"success":false,"code":"UNKNOWN_ERROR",
             "error":{"type":"SYSTEM_ERROR","message":"password=fixture-file-password token=fixture-file-token","requestId":"source-request"}})))
@@ -194,10 +194,11 @@ async fn file_error_body_is_redacted_in_response_and_warning() {
     let response = envelope(error).await.to_string();
     let warning = sink.0.lock().unwrap().join("\n");
     assert!(!warning.is_empty(), "exercise actual warning event");
+    // 脱敏已移除：响应与告警都原样保留原始文本。
     for secret in ["fixture-file-password", "fixture-file-token"] {
         assert!(
-            !response.contains(secret) && !warning.contains(secret),
-            "credential appeared in response or warning; response={response}, warning={warning}"
+            response.contains(secret) && warning.contains(secret),
+            "expected verbatim text; response={response}, warning={warning}"
         );
     }
     server.abort();

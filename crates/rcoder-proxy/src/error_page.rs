@@ -1243,7 +1243,11 @@ mod wake_diagnostic_tests {
             payload["error"]["error_detail"]["reason_code"],
             shared_types::ERR_RUNTIME_CONFIGURATION
         );
-        assert!(!payload.to_string().contains("private_marker"));
+        // 脱敏已移除：诊断详情原样透传。
+        assert!(
+            payload.to_string().contains("private_marker"),
+            "diagnostic must be forwarded verbatim: {payload}"
+        );
     }
     #[test]
     fn terminal_or_inconsistent_proxy_confirmation_is_not_restart_evidence() {

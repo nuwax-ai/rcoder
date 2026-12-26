@@ -119,6 +119,13 @@ impl KubernetesRuntime {
                     .collect(),
             ),
             resources: Self::build_resource_requirements(&spec.resources),
+            security_context: Some(k8s_openapi::api::core::v1::SecurityContext {
+                capabilities: Some(k8s_openapi::api::core::v1::Capabilities {
+                    drop: Some(vec!["NET_RAW".to_string()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
             ..Default::default()
         }
     }
@@ -320,6 +327,13 @@ mod tests {
         assert_eq!(mounts[0].read_only, Some(true));
         // resources 全 None → build_resource_requirements 返回 None
         assert!(c.resources.is_none());
+        assert_eq!(
+            c.security_context
+                .as_ref()
+                .and_then(|s| s.capabilities.as_ref())
+                .and_then(|caps| caps.drop.as_deref()),
+            Some(&["NET_RAW".to_string()][..])
+        );
     }
 
     #[test]

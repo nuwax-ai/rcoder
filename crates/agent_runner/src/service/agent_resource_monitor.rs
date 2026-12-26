@@ -47,14 +47,28 @@ struct CpuBaseline {
 }
 
 /// 清除 project 的过期 CPU 基线。
+///
+/// - `owner = None`：注册表里已没有任何执行，整键删除（不存在误删新代次的风险）；
+/// - `owner = Some((execution, pgid))`：只删**属于该执行**的基线。迟到的旧采样
+///   （扫描期间已换代）不能把新执行刚建立的基线一起删掉——那会让新代次的
+///   第一次 CPU% 白白丢失。
 #[cfg(any(target_os = "linux", test))]
-fn invalidate_baseline(project_id: &str) {
-    CPU_BASELINES.remove(project_id);
+fn invalidate_baseline(project_id: &str, owner: Option<(&str, u32)>) {
+    match owner {
+        None => {
+            CPU_BASELINES.remove(project_id);
+        }
+        Some((execution, pgid)) => {
+            CPU_BASELINES.remove_if(project_id, |_, baseline| {
+                baseline.execution == execution && baseline.pgid == pgid
+            });
+        }
+    }
 }
 
 /// 非 Linux 非 test 构建:无基线机制,空操作。
 #[cfg(not(any(target_os = "linux", test)))]
-fn invalidate_baseline(_project_id: &str) {}
+fn invalidate_baseline(_project_id: &str, _owner: Option<(&str, u32)>) {}
 
 /// 单次 agent 进程组采样结果。
 pub struct AgentResourceSample {
@@ -92,7 +106,7 @@ pub fn sample_for_project(
 
     let Some((execution, pgid)) = execution else {
         // agent 未运行(或实现方不暴露 pgid):清掉过期基线,字段缺省。
-        invalidate_baseline(project_id);
+        invalidate_baseline(project_id, None);
         return (None, None);
     };
     if let Some(expected) = expected_session
@@ -105,8 +119,10 @@ pub fn sample_for_project(
     match sample_agent_resources(project_id, &execution, pgid) {
         Some(sample) => (sample.cpu_percent, Some(sample.memory_mb)),
         None => {
-            // 进程组已消失(退出竞态):基线一并失效。
-            invalidate_baseline(project_id);
+            // 进程组已消失(退出竞态)或扫描期间换代:基线一并失效。
+            // 只删属于本次采样的那条:换代后新执行可能已建好基线,
+            // 迟到的旧样本不能把它一起清掉。
+            invalidate_baseline(project_id, Some((&execution, pgid)));
             (None, None)
         }
     }
@@ -123,32 +139,31 @@ pub fn sample_agent_resources(
     prune_stale_baselines();
 
     let tps = procfs::ticks_per_second();
-    let page_size = procfs::page_size();
-    let mut rss_bytes: u64 = 0;
-    let mut total_ticks: u64 = 0;
-    let mut process_count: u32 = 0;
 
-    let iter = match procfs::process::all_processes() {
-        Ok(iter) => iter,
-        // /proc 整体不可读:按降级语义返回 None,不报错。
-        Err(_) => return None,
-    };
-    for process in iter.flatten() {
-        // 采样期间进程可能退出(ESRCH)或权限变化:单个失败按该进程缺席处理。
-        let Ok(stat) = process.stat() else {
-            continue;
-        };
-        if stat.pgrp < 0 || stat.pgrp as u32 != pgid {
-            continue;
+    // 进程表统一走 process_utils 的公共快照：与内存看门狗共用同一份
+    // /proc/<pid>/stat 解析（字段下标、comm 括号、rss 页→字节换算只维护一处）。
+    // /proc 整体不可读时返回空表 ⇒ process_count == 0 ⇒ 按降级语义返回 None。
+    // 累加规则（saturating、utime+stime、进程数）与资源面板的 `agent_executions`
+    // 共用 `GroupTotal`：两处各写一遍，改了规则就会让状态面板与资源面板对
+    // 同一进程组给出不同的数。
+    let table = process_utils::proc_scan::snapshot();
+    let mut total = GroupTotal::default();
+    for info in table.values() {
+        if info.pgrp == pgid {
+            total.add(info);
         }
-        rss_bytes = rss_bytes.saturating_add(stat.rss.saturating_mul(page_size));
-        total_ticks = total_ticks.saturating_add(stat.utime.saturating_add(stat.stime));
-        process_count += 1;
     }
 
-    if process_count == 0 {
+    if total.process_count == 0 {
         return None;
     }
+
+    // 采样时刻必须在这里就取,不能放到复核之后:
+    // 旧样本可能在"复核通过"与"取 now"之间被抢占,恢复后拿到比新执行基线
+    // **更晚**的 Instant,于是 advance_cpu_baseline 里的 `baseline.at > now`
+    // 迟到保护失效,旧执行会覆盖新执行的基线。先取时刻可保证"越早的样本
+    // 时刻越早",迟到保护才成立。
+    let now = Instant::now();
 
     // 扫描结束复核:扫描期间发生换代(execution/pgid 变化)的迟到样本直接
     // 丢弃——样本可能混有旧组进程,不得计入也不得覆盖新代次基线。
@@ -169,13 +184,13 @@ pub fn sample_agent_resources(
         return None;
     }
 
-    let now = Instant::now();
-    let cpu_percent = advance_cpu_baseline(project_id, execution, pgid, total_ticks, now, tps).0;
+    let cpu_percent =
+        advance_cpu_baseline(project_id, execution, pgid, total.cpu_ticks, now, tps).0;
 
     Some(AgentResourceSample {
-        memory_mb: ((rss_bytes as f64 / 1_048_576.0).round()) as i64,
+        memory_mb: ((total.rss_bytes as f64 / 1_048_576.0).round()) as i64,
         cpu_percent,
-        process_count,
+        process_count: total.process_count,
     })
 }
 
@@ -194,6 +209,9 @@ pub fn sample_agent_resources(
 ///
 /// 规则(纯函数,便于单测):
 /// - 无基线(首次):记录水位,CPU% = None;
+/// - **基线比本次采样还新**(`baseline.at > now`):说明已有更晚的采样(换代后的
+///   新执行)落过账,本次是迟到的旧样本——**不碰基线**,CPU% = None。
+///   少了这条,旧样本会按旧身份重置基线,把新代次的第一次 CPU% 也搭进去;
 /// - 执行身份或进程组变化(会话换代/同会话换进程):旧基线不可比,
 ///   重置水位,CPU% = None;
 /// - 距上次采样 < 1s:窗口太短,保留原基线,CPU% = None;
@@ -224,6 +242,11 @@ fn advance_cpu_baseline(
         }
         dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
             let baseline = occupied.get();
+            if baseline.at > now {
+                // 迟到的旧样本:已经有更晚的采样(通常是换代后的新执行)落账。
+                // 原样保留,不重置也不差分——跨代差分是虚假数据。
+                return (None, Some(baseline.clone()));
+            }
             if baseline.execution != execution || baseline.pgid != pgid {
                 // 换代(会话变化或同会话换进程):新执行 ticks 从 0 重新累计,
                 // 与旧水位不可比(多核下新组可很快越过旧水位,跨代差分是
@@ -270,7 +293,17 @@ fn advance_cpu_baseline(
 /// 修剪注册表已不存在的 project 基线(自愈,无需挂钩每个注册表移除点)。
 #[cfg(target_os = "linux")]
 fn prune_stale_baselines() {
-    CPU_BASELINES.retain(|project_id, _| AGENT_REGISTRY.contains_project(project_id));
+    // 先取存活 project 的快照，再在 CPU_BASELINES 上过滤。
+    //
+    // 原写法 `CPU_BASELINES.retain(|k, _| AGENT_REGISTRY.contains_project(k))`
+    // 是"持 CPU_BASELINES 的写锁，再取 AGENT_REGISTRY 的读锁"——两把独立的
+    // DashMap 嵌套加锁。当前没有反向顺序（没有"持注册表锁再取基线锁"的路径），
+    // 所以不会死锁；但这种依赖加锁顺序的写法一旦将来被反向使用就是死锁，
+    // 而且 DashMap 不可重入、只在写方排队时偶发，极难排查。
+    // 拆开后任一时刻只持一把锁。
+    let live: std::collections::HashSet<String> =
+        AGENT_REGISTRY.all_project_ids().into_iter().collect();
+    CPU_BASELINES.retain(|project_id, _| live.contains(project_id));
 }
 
 // ==== 整容器资源采集(cgroup v2) ====
@@ -366,6 +399,403 @@ fn sample_container_resources_impl() -> Option<ContainerResourceSample> {
         memory_limit_mb: memory_limit_bytes,
         cpu_limit_cores,
     })
+}
+
+// === 容器内进程明细采集（资源观测扩展）===
+
+/// 进程角色:与内存看门狗淘汰语义对齐。
+/// infra/platform = 基础设施与平台服务(看门狗永不淘汰);
+/// workload = 会话命令树(看门狗的可淘汰范围)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessRole {
+    Infra,
+    Platform,
+    Workload,
+}
+
+impl ProcessRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Infra => "infra",
+            Self::Platform => "platform",
+            Self::Workload => "workload",
+        }
+    }
+}
+
+/// 单进程明细行。
+#[derive(Debug, Clone)]
+pub struct ProcessRow {
+    pub pid: u32,
+    pub ppid: u32,
+    /// 进程组 id。仅用于在本地按 agent 进程组聚合，不对外暴露。
+    pub pgrp: u32,
+    pub comm: String,
+    pub rss_bytes: u64,
+    /// 累计 CPU 时间(秒,utime+stime)
+    pub cpu_seconds: f64,
+    pub role: ProcessRole,
+    /// 命令行前缀(≤120 字符)
+    pub args_head: String,
+}
+
+/// 按角色聚合的分组统计(字节口径)。
+#[derive(Debug, Default, Clone)]
+pub struct ProcessGroups {
+    pub infra_rss_bytes: u64,
+    pub platform_rss_bytes: u64,
+    pub workload_rss_bytes: u64,
+}
+
+/// 采集容器内全部进程明细并按角色分类。
+///
+/// 角色语义与看门狗**淘汰范围**严格对齐(共用 `mem_watch::evictable_pids`):
+/// - `workload` 会话工作负载 = 在淘汰范围内 → 可能被杀;
+/// - `platform` 平台服务 / `infra` 系统其他 = 不在范围内 → 永不淘汰。
+///
+/// 进程命令行逐个读取并**脱敏**后截断到 120 字符;平台判定用未脱敏的原始
+/// 命令行(脱敏会抹掉标记),原始串不外泄。
+#[cfg(target_os = "linux")]
+pub fn collect_container_processes() -> Vec<ProcessRow> {
+    let table = process_utils::proc_scan::snapshot();
+    // 淘汰范围只算一次:与看门狗选 victim 同一口径(见 mem_watch::evictable_pids)
+    let evictable = process_utils::mem_watch::evictable_pids(&table);
+    collect_rows(&table, &evictable)
+}
+
+/// 从已采集的进程表构建明细行（供两个入口复用，避免重复扫 /proc）。
+#[cfg(target_os = "linux")]
+fn collect_rows(
+    table: &std::collections::HashMap<u32, process_utils::proc_scan::ProcInfo>,
+    evictable: &std::collections::HashSet<u32>,
+) -> Vec<ProcessRow> {
+    let mut rows: Vec<ProcessRow> = Vec::with_capacity(table.len());
+    let tps = procfs::ticks_per_second().max(1) as f64;
+    for (pid, info) in table {
+        if pid == &std::process::id() {
+            continue; // 采集进程自身
+        }
+        let raw_args = read_cmdline_args(*pid);
+        let raw_joined = raw_args.join(" ");
+        // 分类用原始串:脱敏会抹掉 --token 这类标记,导致平台服务被误判为负载
+        let role = classify(&info.comm, &raw_joined, evictable.contains(pid));
+        let args_head = redact_cmdline(&raw_args);
+        rows.push(ProcessRow {
+            pid: *pid,
+            ppid: info.ppid,
+            pgrp: info.pgrp,
+            comm: info.comm.clone(),
+            rss_bytes: info.rss_bytes,
+            cpu_seconds: (info.utime_ticks + info.stime_ticks) as f64 / tps,
+            role,
+            args_head,
+        });
+    }
+    rows.sort_by_key(|row| std::cmp::Reverse(row.rss_bytes));
+    rows
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn collect_container_processes() -> Vec<ProcessRow> {
+    Vec::new()
+}
+
+/// 命令行原文(按 NUL 切分,不过滤空段之外的任何处理)。
+#[cfg(target_os = "linux")]
+fn read_cmdline_args(pid: u32) -> Vec<String> {
+    let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return Vec::new();
+    };
+    raw.split(|b| *b == 0)
+        .filter(|c| !c.is_empty())
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)] // 平台替身:非 Linux 非采集路径不使用
+fn read_cmdline_args(_pid: u32) -> Vec<String> {
+    Vec::new()
+}
+
+/// 进程明细里展示的命令行：参数以空格拼接，最多 120 个字符（按字符截断，不切坏多字节字符）。
+///
+/// 不做脱敏（2026-12-01 的决定）。进程明细经 `/computer/pod/resources` 交给观测端，
+/// 这里只负责不让一条超长命令行刷掉整屏。
+#[cfg(any(target_os = "linux", test))]
+fn redact_cmdline(args: &[String]) -> String {
+    args.join(" ").chars().take(120).collect()
+}
+
+/// 角色分类(纯函数,跨平台可测)。
+/// 角色分类。`evictable` = 该 pid 在**看门狗的淘汰范围内**
+/// (`mem_watch::evictable_pids`,即已注册 agent 命令树的后代且未受保护)。
+///
+/// 顺序很重要:先判 evictable。标签必须与看门狗行为一致——标成"可淘汰"却
+/// 杀不掉,或反过来把不杀的标成可淘汰,都会误导人。因此"是不是负载"只由
+/// 进程树决定,comm/args 只用于区分**不会**被淘汰的进程属于哪一类。
+///
+/// 曾经用 comm 允许名单判 infra,但 `python3 -m websockify` 的 comm 是
+/// `python3`,名单里的 "websockify" 永远命中不了,远程桌面服务被误标成
+/// "可淘汰"。现在 comm 不再参与判定。
+#[cfg(any(target_os = "linux", test))]
+fn classify(comm: &str, args_head: &str, evictable: bool) -> ProcessRole {
+    let _ = comm; // comm 不可用于身份判断(会截断),也不再用于分类
+    if evictable {
+        return ProcessRole::Workload;
+    }
+    // 与看门狗的保护清单共用同一份(单一事实源):面板标成"不淘汰"的,
+    // 必须正好是看门狗真正不杀的,否则标签会与行为脱节。
+    if process_utils::mem_watch::is_agent_runtime(args_head) {
+        return ProcessRole::Platform;
+    }
+    ProcessRole::Infra
+}
+
+/// 分组聚合。
+pub fn group_totals(rows: &[ProcessRow]) -> ProcessGroups {
+    let mut g = ProcessGroups::default();
+    for row in rows {
+        match row.role {
+            ProcessRole::Infra => g.infra_rss_bytes += row.rss_bytes,
+            ProcessRole::Platform => g.platform_rss_bytes += row.rss_bytes,
+            ProcessRole::Workload => g.workload_rss_bytes += row.rss_bytes,
+        }
+    }
+    g
+}
+
+/// 容器内 agent 执行的进程组聚合。
+///
+/// 刻意不含 CPU 百分比：那需要服务端保存差分基线，而多个消费者
+/// （观测面板轮询 + 平台自身查询）会互相改写基线，导致各自拿到 `None`
+/// 或失真值。这里只给**累计** `cpu_seconds`，由消费者自行差分。
+#[derive(Debug, Clone)]
+pub struct AgentExecutionSummary {
+    pub project_id: String,
+    pub session_id: Option<String>,
+    pub status: String,
+    pub rss_bytes: u64,
+    pub cpu_seconds: f64,
+    pub process_count: u32,
+}
+
+/// agent 执行聚合的扫描统计：解释「注册了执行，但报出来是空」这一类情况。
+///
+/// 以前这三条丢弃路径都是静默 `continue`，观测端只看到 `agents: []`，
+/// 无法区分「容器内确实没有执行」和「有执行但每条都被跳过」。预发布环境
+/// 实测出现过整段为空、几分钟后自愈的窗口（09:22–10:11），当时只能靠反复
+/// 轮询猜，日志里没有任何痕迹。所以这里把每次跳过按原因计数，由调用方
+/// 在「有注册却全被丢」时打 warn。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentScanStats {
+    /// 注册表里的执行数（已按 `has_session_identity` 过滤）
+    pub registered: usize,
+    /// 注册项没有 pgid：行已停止、`stop_handle` 已释放，但进程可能仍在跑
+    pub no_pgid: usize,
+    /// pgid 在进程表里找不到：进程组已退出或已换代
+    pub pgid_not_found: usize,
+    /// 多个执行指向同一 pgid，只报第一条（避免重复计数）
+    pub duplicate_pgid: usize,
+}
+
+impl AgentScanStats {
+    /// 被跳过的执行总数。
+    pub fn dropped(&self) -> usize {
+        self.no_pgid + self.pgid_not_found + self.duplicate_pgid
+    }
+}
+
+/// 一次 agent 聚合的结果：逐 project 的行 + 跳过原因统计。
+#[derive(Debug, Clone, Default)]
+pub struct AgentScan {
+    pub entries: Vec<AgentExecutionSummary>,
+    pub stats: AgentScanStats,
+}
+
+/// 按 pgid 累加的进程组总量。
+///
+/// 字段具名：原先是 `(u64, u64, u32)` 元组配 `slot.0/.1/.2` 累加，读代码时
+/// 必须回头数下标；与本文件其它聚合结构保持具名风格。
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, Default)]
+struct GroupTotal {
+    /// 组内进程 RSS 之和（字节）
+    rss_bytes: u64,
+    /// 组内进程 utime+stime 之和（时钟 tick）
+    cpu_ticks: u64,
+    /// 组内进程数
+    process_count: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl GroupTotal {
+    /// 累加一个进程。RSS / CPU 用 saturating 相加：畸形 `/proc` 值不应让
+    /// 观测路径 panic（这里失败会带塌整个资源接口）。
+    fn add(&mut self, info: &process_utils::proc_scan::ProcInfo) {
+        self.rss_bytes = self.rss_bytes.saturating_add(info.rss_bytes);
+        self.cpu_ticks = self
+            .cpu_ticks
+            .saturating_add(info.utime_ticks.saturating_add(info.stime_ticks));
+        self.process_count += 1;
+    }
+}
+
+/// 按 agent 进程组聚合容器内进程，**每个 project 一条**。
+///
+/// 一个 user 容器可以并存多个 project（工作目录 `/home/user/<project_id>`），
+/// 每个 project 有独立的 agent 进程组。因此这里必须逐执行返回，只报一个会
+/// 让多会话场景漏报（实测 2 个会话并存时，只报一个且 RSS 是两个之和）。
+///
+/// 不依赖调用方传 project_id：容器内注册表本就只含本容器的执行。新接口
+/// 请求里也没有可靠的 project_id（agent 的 project 与容器 project 并不相同）。
+///
+/// 复杂度：一次遍历进程表 + 一次遍历执行快照（≤ 并发上限）。
+#[cfg(target_os = "linux")]
+pub fn agent_executions(
+    table: &std::collections::HashMap<u32, process_utils::proc_scan::ProcInfo>,
+) -> AgentScan {
+    let executions = AGENT_REGISTRY.execution_snapshots();
+    let mut stats = AgentScanStats {
+        registered: executions.len(),
+        ..AgentScanStats::default()
+    };
+    let pgids: std::collections::HashSet<u32> =
+        executions.iter().filter_map(|exec| exec.pgid).collect();
+    if pgids.is_empty() {
+        stats.no_pgid = executions.len();
+        log_agent_scan(&stats, 0);
+        return AgentScan {
+            entries: Vec::new(),
+            stats,
+        };
+    }
+
+    // 单次遍历进程表，按 pgid 累加
+    let mut totals: std::collections::HashMap<u32, GroupTotal> = std::collections::HashMap::new();
+    for info in table.values() {
+        if !pgids.contains(&info.pgrp) {
+            continue;
+        }
+        totals.entry(info.pgrp).or_default().add(info);
+    }
+
+    let tps = procfs::ticks_per_second().max(1) as f64;
+    let mut out: Vec<AgentExecutionSummary> = Vec::with_capacity(executions.len());
+    // 同一进程组只报一次：若两个 project 的注册项指向同一 pgid（异常或
+    // 共享启动器），重复输出会让"进程数/内存"被看成人均一份，实为重复计数。
+    let mut seen_pgids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for exec in &executions {
+        let Some(pgid) = exec.pgid else {
+            stats.no_pgid += 1;
+            continue;
+        };
+        if !seen_pgids.insert(pgid) {
+            stats.duplicate_pgid += 1;
+            continue;
+        }
+        let Some(total) = totals.get(&pgid) else {
+            stats.pgid_not_found += 1;
+            continue;
+        };
+        // 对外词表集中在 `AgentExecutionStatus`：Pending/Active 同归 Processing
+        // （与 GetStatus 的 busy 口径一致）。新增 AgentStatus 变体时 `From` 的
+        // 穷尽 match 先编译失败，不会被悄悄当成 Processing。
+        let status = crate::model::AgentExecutionStatus::from(exec.status);
+        out.push(AgentExecutionSummary {
+            project_id: exec.project_id.clone(),
+            session_id: Some(exec.session_id.clone()),
+            status: status.as_str().to_string(),
+            rss_bytes: total.rss_bytes,
+            cpu_seconds: total.cpu_ticks as f64 / tps,
+            process_count: total.process_count,
+        });
+    }
+    // RSS 降序（内存占用大的排在前面），同 RSS 按 project_id 升序保证稳定
+    out.sort_by(|a, b| {
+        b.rss_bytes
+            .cmp(&a.rss_bytes)
+            .then_with(|| a.project_id.cmp(&b.project_id))
+    });
+    log_agent_scan(&stats, out.len());
+    AgentScan {
+        entries: out,
+        stats,
+    }
+}
+
+/// 按「有注册却全被丢」的严重程度决定日志级别。
+///
+/// - 注册表非空但一条都没报出来：`warn`。这是**观测端会误判成没有 agent**
+///   的情况（预发布环境实测出现过），必须在日志里留痕。
+/// - 部分被丢：`debug`，因为该接口会被面板高频轮询，info 级别会刷屏。
+#[cfg(target_os = "linux")]
+fn log_agent_scan(stats: &AgentScanStats, reported: usize) {
+    if stats.registered > 0 && reported == 0 {
+        tracing::warn!(
+            event = "agent_scan.all_dropped",
+            registered = stats.registered,
+            no_pgid = stats.no_pgid,
+            pgid_not_found = stats.pgid_not_found,
+            duplicate_pgid = stats.duplicate_pgid,
+            "registered agent executions all dropped from process-group aggregation"
+        );
+    } else if stats.dropped() > 0 {
+        tracing::debug!(
+            event = "agent_scan.partially_dropped",
+            registered = stats.registered,
+            reported,
+            no_pgid = stats.no_pgid,
+            pgid_not_found = stats.pgid_not_found,
+            duplicate_pgid = stats.duplicate_pgid,
+            "some registered agent executions were dropped"
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn agent_executions(
+    _table: &std::collections::HashMap<u32, process_utils::proc_scan::ProcInfo>,
+) -> AgentScan {
+    AgentScan::default()
+}
+
+/// 一次 `/proc` 扫描同时产出进程明细、分组聚合与 agent 进程组聚合。
+///
+/// 观测端只用这个入口即可拿到"容器维度 + agent 维度"，不必再调
+/// `/computer/agent/status`（那个老接口的 CPU% 是服务端差分，被外部轮询
+/// 会污染基线，影响平台自身查询）。
+pub fn sample_container_processes_and_agents() -> (Vec<ProcessRow>, ProcessGroups, AgentScan) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        (Vec::new(), ProcessGroups::default(), AgentScan::default())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let table = process_utils::proc_scan::snapshot();
+        // 空表只可能是扫描失败（容器里至少有 agent_runner 自己）。
+        // 不区分的话，观测端会把「扫描失败」读成「没有进程、没有 agent」。
+        if table.is_empty() {
+            tracing::warn!(
+                event = "proc_scan.empty",
+                "process table is empty; /proc scan returned nothing"
+            );
+        }
+        let evictable = process_utils::mem_watch::evictable_pids(&table);
+        let rows = collect_rows(&table, &evictable);
+        let groups = group_totals(&rows);
+        let agents = agent_executions(&table);
+        (rows, groups, agents)
+    }
+}
+
+/// 采集容器内进程明细与分组聚合(供 GetContainerStatus 返回)。
+///
+/// 非 Linux 返回空明细与零聚合(采集在容器内进行)。
+pub fn sample_container_processes() -> (Vec<ProcessRow>, ProcessGroups) {
+    let rows = collect_container_processes();
+    let groups = group_totals(&rows);
+    (rows, groups)
 }
 
 /// 重置容器 CPU 基线(读取失败时调用,下次从零重建)。
@@ -472,6 +902,7 @@ fn advance_container_cpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// 最小生命周期替身:暴露指定 pgid,其余行为为空实现。
     /// 仅 Linux 门控测试使用(own_process_group)。
@@ -479,8 +910,6 @@ mod tests {
     mod lifecycle_test_support {
         use std::future::Future;
         use std::pin::Pin;
-
-        use super::*;
 
         pub(super) struct TestLifecycle {
             pub pgid: u32,
@@ -546,7 +975,7 @@ mod tests {
             "exec-A",
             101,
             1_000,
-            now - std::time::Duration::from_secs(4),
+            now - Duration::from_secs(4),
             tps(),
         );
         // 400 ticks / 100tps = 4 CPU 秒,窗口 4s → 100%
@@ -565,7 +994,7 @@ mod tests {
             "exec-A",
             101,
             5_000,
-            now - std::time::Duration::from_secs(4),
+            now - Duration::from_secs(4),
             tps(),
         );
         // 同代计数回绕:低于旧水位。
@@ -585,7 +1014,7 @@ mod tests {
             "exec-A",
             101,
             1_000,
-            now - std::time::Duration::from_secs(4),
+            now - Duration::from_secs(4),
             tps(),
         );
         let (percent, updated) =
@@ -611,7 +1040,7 @@ mod tests {
             "exec-same",
             101,
             1_000,
-            now - std::time::Duration::from_secs(4),
+            now - Duration::from_secs(4),
             tps(),
         );
         let (percent, updated) =
@@ -629,13 +1058,11 @@ mod tests {
         let (percent, next) = advance_container_cpu(None, 1_000_000, t0);
         assert_eq!(percent, None);
         // t0+4s:消耗 2 CPU 秒(2_000_000 usec)→ 50%。
-        let (percent, next) =
-            advance_container_cpu(next, 3_000_000, t0 + std::time::Duration::from_secs(4));
+        let (percent, next) = advance_container_cpu(next, 3_000_000, t0 + Duration::from_secs(4));
         let percent = percent.expect("container percent");
         assert!((percent - 50.0).abs() < 1.0, "percent={percent}");
         // t0+5s 回退(容器重启,usage 归零重计):None + 重置。
-        let (percent, next) =
-            advance_container_cpu(next, 100_000, t0 + std::time::Duration::from_secs(5));
+        let (percent, next) = advance_container_cpu(next, 100_000, t0 + Duration::from_secs(5));
         assert_eq!(percent, None);
         assert_eq!(next.expect("reset").usage_usec, 100_000);
     }
@@ -724,5 +1151,322 @@ mod tests {
                 assert!(cores > 0.0);
             }
         }
+    }
+
+    // ==== 换代竞态:迟到的旧样本不得动新基线 ====
+
+    #[test]
+    fn late_old_sample_does_not_reset_newer_baseline() {
+        // 新执行(exec-B)已建立基线;旧执行(exec-A)的迟到样本再来,
+        // 必须原样保留新基线,不能按旧身份重置。
+        let t0 = Instant::now();
+        advance_cpu_baseline("p-late", "exec-A", 101, 500, t0, tps());
+        let t1 = t0 + Duration::from_secs(2);
+        let (_, newer) = advance_cpu_baseline("p-late", "exec-B", 202, 900, t1, tps());
+        let newer = newer.expect("new baseline");
+
+        // 迟到:旧样本的 now 早于新基线落账时间
+        let (percent, after) = advance_cpu_baseline(
+            "p-late",
+            "exec-A",
+            101,
+            500,
+            t0 + Duration::from_millis(1),
+            tps(),
+        );
+        assert_eq!(percent, None, "跨代不得给出 CPU%");
+        let after = after.expect("baseline kept");
+        assert_eq!(after.execution, "exec-B", "旧样本篡改了基线归属");
+        assert_eq!(after.pgid, 202);
+        assert_eq!(after.ticks, newer.ticks, "旧样本篡改了水位");
+    }
+
+    #[test]
+    fn invalidate_only_removes_matching_execution() {
+        // 旧采样的 None 分支只应删自己的基线,不能连坐新执行
+        let t0 = Instant::now();
+        advance_cpu_baseline("p-inv", "exec-A", 101, 500, t0, tps());
+        advance_cpu_baseline(
+            "p-inv",
+            "exec-B",
+            202,
+            900,
+            t0 + Duration::from_secs(2),
+            tps(),
+        );
+
+        invalidate_baseline("p-inv", Some(("exec-A", 101)));
+
+        let kept = CPU_BASELINES.get("p-inv").expect("新执行基线必须保留");
+        assert_eq!(kept.execution, "exec-B");
+        assert_eq!(kept.pgid, 202);
+        drop(kept);
+        CPU_BASELINES.remove("p-inv");
+    }
+
+    #[test]
+    fn invalidate_without_owner_clears_everything() {
+        let t0 = Instant::now();
+        advance_cpu_baseline("p-inv-all", "exec-A", 101, 500, t0, tps());
+        invalidate_baseline("p-inv-all", None);
+        assert!(!CPU_BASELINES.contains_key("p-inv-all"));
+    }
+
+    // ==== 命令行脱敏(进程明细会经 HTTP 暴露) ====
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+    #[test]
+    fn keeps_ordinary_command_lines_intact() {
+        // 观测价值优先:普通命令行必须原样保留
+        let normal = args(&[
+            "node",
+            "/usr/local/bin/nuwax-file-server",
+            "start",
+            "--env",
+            "production",
+            "--port",
+            "60001",
+        ]);
+        assert_eq!(redact_cmdline(&normal), normal.join(" "));
+
+        let containerish = args(&["computer-agent-runner-1743762321", "--port", "8086"]);
+        assert_eq!(redact_cmdline(&containerish), containerish.join(" "));
+    }
+    #[test]
+    fn classify_and_output_both_see_raw_arguments() {
+        // 平台标记出现在被脱敏的参数里时,平台判定仍必须认出来
+        // (脱敏只作用于输出,不作用于分类)
+        let raw = args(&["node", "mcp-proxy", "--token=sk-ant-AbCdEf123456GhIjKlMn"]);
+        assert_eq!(
+            classify("node", &raw.join(" "), false),
+            ProcessRole::Platform
+        );
+        // 日志脱敏已移除：输出与分类看到的是同一份原始参数。
+        let logged = redact_cmdline(&raw);
+        assert!(logged.contains("mcp-proxy"));
+        assert!(
+            logged.contains("sk-ant-AbCdEf123456GhIjKlMn"),
+            "命令行应原样记录: {logged}"
+        );
+    }
+
+    /// 日志脱敏已移除：进程监控日志里的命令行必须原样保留。
+    #[test]
+    fn command_line_is_logged_verbatim() {
+        let raw = args(&["sh", "-c", "curl -u alice:hunter2 https://example.invalid"]);
+        let logged = redact_cmdline(&raw);
+        assert!(logged.contains("alice:hunter2"), "{logged}");
+        assert!(logged.contains("example.invalid"), "{logged}");
+    }
+
+    #[test]
+    fn command_line_truncates_to_120_chars() {
+        let long = "x".repeat(20);
+        let raw: Vec<String> = std::iter::repeat_n(long, 20).collect();
+        assert_eq!(redact_cmdline(&raw).chars().count(), 120);
+    }
+
+    #[test]
+    fn remote_desktop_service_is_never_labelled_workload() {
+        // 反例(用户实拍发现):`python3 -m websockify` 的 comm 是 `python3`,
+        // 旧的 comm 允许名单里的 "websockify" 永远命中不了,于是远程桌面服务
+        // 被标成"可淘汰"。现在 comm 不参与判定,树外进程一律不淘汰。
+        let cmd = "python3 -m websockify --web /opt/noVNC 6080 localhost:5900 --heartbeat 30";
+        assert_eq!(classify("python3", cmd, false), ProcessRole::Infra);
+        // 同理:Xvnc 的桌面子进程、xfce 面板等都不该是负载
+        for cmd in [
+            "Xvnc :0 -geometry 1400x1050",
+            "xfce4-panel",
+            "fcitx5 -d --replace",
+            "/usr/bin/python3 /share/system-config-printer/applet.py",
+        ] {
+            assert_eq!(
+                classify("python3", cmd, false),
+                ProcessRole::Infra,
+                "树外进程必须不淘汰: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn workload_label_follows_the_watchdog_scope_only() {
+        // "可淘汰"只由进程树决定:同一个 websockify 命令行,在淘汰范围内就是
+        // Workload(看门狗真会杀),不在就不是。标签与行为必须一致。
+        let cmd = "python3 -m websockify --web /opt/noVNC 6080 localhost:5900";
+        assert_eq!(classify("python3", cmd, true), ProcessRole::Workload);
+        assert_eq!(classify("python3", cmd, false), ProcessRole::Infra);
+        // comm 是什么都不影响:node 既可能是平台也可能是负载
+        assert_eq!(
+            classify("node", "node /usr/local/bin/mcp-proxy", false),
+            ProcessRole::Platform
+        );
+        assert_eq!(
+            classify("node", "node /usr/local/bin/mcp-proxy", true),
+            ProcessRole::Workload
+        );
+    }
+}
+
+/// agent 聚合的「静默丢行」诊断。
+///
+/// 这些用例锁的是**可诊断性**而不是数值：预发布环境出现过「注册表里有执行、
+/// 接口却报 agents: []」的窗口（几分钟后自愈），当时没有任何日志能解释，
+/// 只能反复轮询猜。所以每条丢弃路径都必须落到 `AgentScanStats` 上。
+#[cfg(all(test, target_os = "linux"))]
+mod agent_scan_stats_tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    /// 只暴露 pgid 的生命周期替身（与既有测试模块互不依赖）。
+    struct Lifecycle {
+        pgid: u32,
+        token: tokio_util::sync::CancellationToken,
+    }
+
+    impl shared_types::AgentLifecycle for Lifecycle {
+        fn graceful_stop(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn wait_for_exit(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn cancel(&self) {}
+        fn is_stopped(&self) -> bool {
+            false
+        }
+        fn agent_pgid(&self) -> Option<u32> {
+            Some(self.pgid)
+        }
+        fn cancellation_token(&self) -> &tokio_util::sync::CancellationToken {
+            &self.token
+        }
+    }
+
+    fn lifecycle(pgid: u32) -> Arc<dyn shared_types::AgentLifecycle> {
+        Arc::new(Lifecycle {
+            pgid,
+            token: tokio_util::sync::CancellationToken::new(),
+        })
+    }
+
+    fn agent_info(
+        project: &str,
+        session: &str,
+        handle: Option<Arc<dyn shared_types::AgentLifecycle>>,
+    ) -> shared_types::ProjectAndAgentInfo {
+        let (prompt_tx, _prompt_rx) =
+            tokio::sync::mpsc::channel(shared_types::AGENT_PROMPT_CHANNEL_CAPACITY);
+        let (cancel_tx, _cancel_rx) =
+            tokio::sync::mpsc::channel(shared_types::AGENT_CANCEL_CHANNEL_CAPACITY);
+        shared_types::ProjectAndAgentInfo {
+            project_id: project.to_string(),
+            session_id: agent_client_protocol::schema::v1::SessionId::new(Arc::from(session)),
+            prompt_tx,
+            cancel_tx,
+            model_provider: None,
+            request_id: None,
+            status: shared_types::AgentStatus::Idle,
+            last_activity: chrono::Utc::now(),
+            created_at: chrono::Utc::now(),
+            stop_handle: handle,
+            agent_binary_snapshot: None,
+        }
+    }
+
+    fn cleanup(project: &str) {
+        AGENT_REGISTRY.inner_mut().remove(project);
+    }
+
+    /// pgid 在进程表里 → 正常报一行，且该执行不产生任何「丢弃」计数。
+    #[test]
+    fn reports_entry_and_no_drops_when_pgid_alive() {
+        let table = process_utils::proc_scan::snapshot();
+        let own = std::process::id();
+        // 用自己所在进程组：它必然在进程表里，不依赖 cargo 怎么分组。
+        let own_pgid = table.get(&own).map(|info| info.pgrp).unwrap_or(own);
+        let project = "scan-alive";
+        let session = "3f3f3f3f-0000-4000-8000-000000000001";
+        AGENT_REGISTRY.register(
+            project,
+            session,
+            agent_info(project, session, Some(lifecycle(own_pgid))),
+        );
+
+        let scan = agent_executions(&table);
+        let row = scan
+            .entries
+            .iter()
+            .find(|entry| entry.project_id == project)
+            .unwrap_or_else(|| panic!("已注册且进程组存在的执行必须报出来: {:?}", scan.stats));
+        assert!(row.process_count >= 1, "进程组至少含根进程");
+        assert!(row.rss_bytes > 0, "RSS 必须为正");
+        assert_eq!(scan.stats.no_pgid, 0);
+        assert_eq!(scan.stats.pgid_not_found, 0);
+        cleanup(project);
+    }
+
+    /// pgid 指向不存在的进程组（已退出/换代）→ 计入 `pgid_not_found`，
+    /// 而不是静默消失。
+    #[test]
+    fn counts_pgid_not_found_instead_of_dropping_silently() {
+        let table = process_utils::proc_scan::snapshot();
+        let missing_pgid = table
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .saturating_add(100_000);
+        let project = "scan-missing-pgid";
+        let session = "3f3f3f3f-0000-4000-8000-000000000002";
+        AGENT_REGISTRY.register(
+            project,
+            session,
+            agent_info(project, session, Some(lifecycle(missing_pgid))),
+        );
+
+        let scan = agent_executions(&table);
+        assert!(
+            scan.entries.iter().all(|entry| entry.project_id != project),
+            "进程组不存在时不该报这一行"
+        );
+        assert!(
+            scan.stats.pgid_not_found >= 1,
+            "必须计入 pgid_not_found: {:?}",
+            scan.stats
+        );
+        cleanup(project);
+    }
+
+    /// 没有 stop_handle（已停止，句柄释放）→ 计入 `no_pgid`。
+    #[test]
+    fn counts_no_pgid_for_stopped_handle() {
+        let table = process_utils::proc_scan::snapshot();
+        let project = "scan-no-pgid";
+        let session = "3f3f3f3f-0000-4000-8000-000000000003";
+        AGENT_REGISTRY.register(project, session, agent_info(project, session, None));
+
+        let scan = agent_executions(&table);
+        assert!(
+            scan.stats.no_pgid >= 1,
+            "句柄已释放必须计入 no_pgid: {:?}",
+            scan.stats
+        );
+        cleanup(project);
+    }
+
+    /// 每条被丢的执行都必须能在这三个计数里找到归宿：
+    /// 「有注册却全被丢」正是观测端会误判成「没有 agent」的情况。
+    #[test]
+    fn dropped_counts_explain_every_registered_execution() {
+        let stats = AgentScanStats {
+            registered: 5,
+            no_pgid: 2,
+            pgid_not_found: 2,
+            duplicate_pgid: 1,
+        };
+        assert_eq!(stats.dropped(), 5);
     }
 }

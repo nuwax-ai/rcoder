@@ -29,6 +29,7 @@ use shared_types::{
 };
 use workspace_manifest::ProjectKind;
 
+use crate::orchestration::start_failure::{append_unprobed_start_failure, apply_start_failure};
 use crate::proxy::admin_probe;
 use crate::server::{ServerPhase, ServerState};
 
@@ -520,6 +521,7 @@ impl BusinessReadinessObserver {
         .await;
         let mut services = probes;
         services.sort_by(|a, b| a.service_id.cmp(&b.service_id));
+        overlay_start_failure(server, &phase, &mut services);
 
         // 代理就绪：入口监听 + 生效 hash 匹配（upstream 健康归各服务结果）。
         let (proxy_ready, proxy_status, proxy_reason, origin_contract) = derive_proxy(
@@ -532,10 +534,12 @@ impl BusinessReadinessObserver {
         let target_release_id = target_release_hint(server, publication.1.as_deref().unwrap_or(""));
 
         let readiness = derive_top_level(phase.clone(), &services, proxy_ready, proxy_status);
+        let top_reason = top_level_reason(readiness, &services);
+        append_unprobed_failure(server, &phase, &mut services);
         UserAppBusinessReadiness {
             ready: readiness.is_ready(),
             status: readiness,
-            reason_code: top_level_reason(readiness, &services),
+            reason_code: top_reason,
             checked_at,
             runtime_instance_id: instance_id,
             serving_release_id: if readiness.is_ready() {
@@ -620,6 +624,7 @@ async fn probe_service(
             ready: false,
             status: UserAppReadinessStatus::Unknown,
             reason_code: Some(UserAppReadinessReason::ObserveIncomplete),
+            failure: None,
         };
     }
     let http_ok = match tokio::time::timeout(budget, http_probe(&url, budget)).await {
@@ -682,12 +687,14 @@ async fn probe_service(
             ready: true,
             status: UserAppReadinessStatus::Ready,
             reason_code: None,
+            failure: None,
         },
         Some((status, reason)) => UserAppServiceReadiness {
             service_id: service.service_id.clone(),
             ready: false,
             status,
             reason_code: Some(reason),
+            failure: None,
         },
     }
 }
@@ -930,6 +937,33 @@ fn derive_proxy(
 }
 
 /// 顶层状态推导（Plan §4.3 判定顺序的纯函数）。
+/// 只有 Failed 相位读取并叠加启动失败证据：其余相位不读记录，探测结果原样保留。
+fn overlay_start_failure(
+    server: &ServerState,
+    phase: &ServerPhase,
+    services: &mut [UserAppServiceReadiness],
+) {
+    if matches!(phase, ServerPhase::Failed(_))
+        && let Some(record) = server.start_failure()
+    {
+        apply_start_failure(services, &record);
+    }
+}
+
+/// 顶层状态与原因定下来之后才补不在探测集合里的失败服务：补入的条目
+/// 只作诊断列出，不参与可访问性聚合（与 worker 的既有口径一致）。
+fn append_unprobed_failure(
+    server: &ServerState,
+    phase: &ServerPhase,
+    services: &mut Vec<UserAppServiceReadiness>,
+) {
+    if matches!(phase, ServerPhase::Failed(_))
+        && let Some(record) = server.start_failure()
+    {
+        append_unprobed_start_failure(services, &record);
+    }
+}
+
 fn derive_top_level(
     phase: ServerPhase,
     services: &[UserAppServiceReadiness],
@@ -1001,6 +1035,106 @@ fn top_level_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 启动失败证据只在 Failed 相位叠加：Running/Orchestrating 等相位即使留有
+    /// 记录也不改写探测结果；Failed 相位没有记录时同样原样保留。
+    #[test]
+    fn start_failure_overlay_applies_only_in_failed_phase() {
+        use crate::orchestration::start_failure::StartFailureRecord;
+        use crate::runtime_status::RuntimeStatusService;
+
+        let unprobed = |id: &str| UserAppServiceReadiness {
+            service_id: id.into(),
+            ready: false,
+            status: UserAppReadinessStatus::Starting,
+            reason_code: Some(UserAppReadinessReason::ServiceStarting),
+            failure: None,
+        };
+        let failed = ServerPhase::Failed("orchestrate failed".into());
+        let untouched = || vec![unprobed("web"), unprobed("api")];
+        let mut services = untouched();
+
+        let empty = ServerState::new(RuntimeStatusService::default());
+        overlay_start_failure(&empty, &failed, &mut services);
+        assert_eq!(
+            services,
+            untouched(),
+            "no record leaves the probes untouched"
+        );
+
+        let state = ServerState::new(RuntimeStatusService::default());
+        state.record_start_failure(StartFailureRecord {
+            service_id: "web".into(),
+            failure: shared_types::UserAppServiceFailure {
+                exit_code: None,
+                attempts: None,
+                fault: Some("SPAWN_ERROR: app-svc-web".into()),
+                last_output: Some("Cannot find module".into()),
+            },
+        });
+        for phase in [
+            ServerPhase::Idle,
+            ServerPhase::Orchestrating,
+            ServerPhase::Running,
+        ] {
+            overlay_start_failure(&state, &phase, &mut services);
+            assert_eq!(
+                services,
+                untouched(),
+                "phase {phase:?} must not read the record"
+            );
+        }
+
+        overlay_start_failure(&state, &failed, &mut services);
+        assert_eq!(services[0].status, UserAppReadinessStatus::Failed);
+        assert_eq!(
+            services[0].reason_code,
+            Some(UserAppReadinessReason::ServiceStartFailed)
+        );
+        assert!(
+            services[0].failure.is_some(),
+            "the failed service carries the evidence"
+        );
+        assert_eq!(services[1].status, UserAppReadinessStatus::Stopped);
+        assert_eq!(services[1].reason_code, None);
+        assert!(
+            services[1].failure.is_none(),
+            "other services only report stopped"
+        );
+
+        // 不在探测集合里的失败服务（worker）同样只在 Failed 相位补入。
+        let worker = ServerState::new(RuntimeStatusService::default());
+        worker.record_start_failure(StartFailureRecord {
+            service_id: "worker".into(),
+            failure: shared_types::UserAppServiceFailure {
+                exit_code: None,
+                attempts: None,
+                fault: Some("SPAWN_ERROR: app-svc-worker".into()),
+                last_output: None,
+            },
+        });
+        let mut probed = vec![unprobed("web")];
+        for phase in [
+            ServerPhase::Idle,
+            ServerPhase::Orchestrating,
+            ServerPhase::Running,
+        ] {
+            append_unprobed_failure(&worker, &phase, &mut probed);
+            assert_eq!(probed.len(), 1, "phase {phase:?} must not read the record");
+        }
+        append_unprobed_failure(&empty, &failed, &mut probed);
+        assert_eq!(probed.len(), 1, "no record leaves the probes untouched");
+
+        append_unprobed_failure(&worker, &failed, &mut probed);
+        assert_eq!(probed.len(), 2);
+        assert_eq!(probed[1].service_id, "worker");
+        assert_eq!(probed[1].status, UserAppReadinessStatus::Failed);
+        assert_eq!(
+            probed[1].reason_code,
+            Some(UserAppReadinessReason::ServiceStartFailed)
+        );
+        assert!(probed[1].failure.is_some());
+    }
 
     /// standby 摘流确认后：hash 匹配即透出来源契约（故障页管线据此信任
     /// `X-Pingap-EType: rcoder-standby`），代理不宣称 ready，原因标 PROXY_STANDBY。
@@ -1599,6 +1733,7 @@ mod tests {
                 UserAppReadinessStatus::Degraded
             },
             reason_code: reason,
+            failure: None,
         }
     }
 
@@ -1750,10 +1885,7 @@ mod tests {
     // runtime 的调度就能备好应答；断言语义不变，只消除夹具自饥饿。
 
     /// 极简 HTTP/1.1 服务：`mode` 决定每次响应（200 健康契约 / 503 退化）。
-    fn spawn_tiny_http(
-        listener: std::net::TcpListener,
-        mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
-    ) {
+    fn spawn_tiny_http(listener: std::net::TcpListener, mode: Arc<std::sync::atomic::AtomicU8>) {
         std::thread::spawn(move || {
             for socket in listener.incoming() {
                 let Ok(mut socket) = socket else { continue };
@@ -1775,7 +1907,7 @@ mod tests {
                         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    let _ = socket.write_all(response.as_bytes());
+                    let _unused = socket.write_all(response.as_bytes());
                 });
             }
         });
@@ -1820,7 +1952,7 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    let _ = socket.write_all(response.as_bytes());
+                    let _unused = socket.write_all(response.as_bytes());
                 });
             }
         });
@@ -1868,10 +2000,10 @@ path = "/"
     /// 有界等待观察到达期望状态（每轮跨过 1s 观察缓存 TTL；全量并发下的
     /// 调度噪声不再把合法时序误判为失败——断言语义不变，仍要求最终到达）。
     async fn await_status(
-        observer: &super::BusinessReadinessObserver,
-        expect: shared_types::UserAppReadinessStatus,
-    ) -> super::UserAppBusinessReadiness {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        observer: &BusinessReadinessObserver,
+        expect: UserAppReadinessStatus,
+    ) -> UserAppBusinessReadiness {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let observed = observer.observe().await;
             if observed.status == expect {
@@ -1880,7 +2012,7 @@ path = "/"
             if tokio::time::Instant::now() >= deadline {
                 panic!("observer did not reach {expect:?} in time; last: {observed:?}");
             }
-            tokio::time::sleep(CACHE_TTL + std::time::Duration::from_millis(200)).await;
+            tokio::time::sleep(CACHE_TTL + Duration::from_millis(200)).await;
         }
     }
 
@@ -1908,7 +2040,7 @@ path = "/"
                     "HTTP/1.1 200 OK\r\nX-Rcoder-Publication: {marker}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{marker}",
                     marker.len()
                 );
-                let _ = socket.write_all(response.as_bytes());
+                let _unused = socket.write_all(response.as_bytes());
             }
         });
         let admin = std::net::TcpListener::bind("127.0.0.1:3018").expect("bind fake admin 3018");
@@ -1937,7 +2069,7 @@ path = "/"
         };
         crate::proxy::compiler::record_confirmed_publication(&outcome, &confirmed).unwrap();
         spawn_fake_admin(admin, expected_hash, confirmed.process_id);
-        crate::proxy::admin_probe::register_admin_endpoint(
+        admin_probe::register_admin_endpoint(
             "127.0.0.1:3018".into(),
             "combo".into(),
             "combo".into(),
@@ -1954,8 +2086,8 @@ path = "/"
         ));
         state.mark_initialized();
         state.set_release(combo_lock(service_port));
-        state.set_phase(crate::server::ServerPhase::Running);
-        let mut observer = super::BusinessReadinessObserver::new(state.clone());
+        state.set_phase(ServerPhase::Running);
+        let mut observer = BusinessReadinessObserver::new(state.clone());
         // This component fixture tests aggregate HTTP observations only. Its
         // explicit proof adapter is not production authority or real ownership
         // acceptance; native owner suites exercise retained Child/engine proof.
@@ -2049,7 +2181,7 @@ path = "/"
 
         // 4) 恢复 200 → ready again（不只记住一次成功）。
         mode.store(0, Ordering::Relaxed);
-        tokio::time::sleep(CACHE_TTL + std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(CACHE_TTL + Duration::from_millis(100)).await;
         let observed = observer.observe().await;
         assert!(
             observed.ready,
@@ -2058,6 +2190,6 @@ path = "/"
 
         // 只读纪律：整轮查询不回写编排探针 bool、不改相位。
         assert_eq!(state.runtime_status().is_ready(), probe_before);
-        assert!(matches!(state.phase(), crate::server::ServerPhase::Running));
+        assert!(matches!(state.phase(), ServerPhase::Running));
     }
 }

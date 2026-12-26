@@ -1,3 +1,5 @@
+use std::future::Future;
+
 use super::helpers::*;
 use super::*;
 
@@ -7,6 +9,12 @@ use super::*;
     post,
     path = "/computer/pod/restart",
     request_body(content = RestartPodRequest, description = "重启容器请求"),
+    params(
+        ("x-resource-memory" = Option<String>, Header, description = "可选：容器内存上限（字节）；请求体 resource_limits 字段优先"),
+        ("x-resource-cpu" = Option<String>, Header, description = "可选：CPU 核心数；请求体 resource_limits 字段优先"),
+        ("x-resource-storage" = Option<String>, Header, description = "可选：PVC 容量（如 100Gi）；请求体 resource_limits 字段优先"),
+        ("x-resource-swap" = Option<String>, Header, description = "可选：Swap 上限（字节）；请求体 resource_limits 字段优先")
+    ),
     responses(
         (status = 202, description = "UserApp compute intent accepted; poll status_url. No internal request queue.", body = HttpResult<crate::userapp_builder::compute_control::ComputeOperationView>),
         (status = 200, description = "成功重启容器", body = HttpResult<RestartPodResponse>),
@@ -18,12 +26,13 @@ use super::*;
     tag = "pod",
     operation_id = "pod_restart",
     summary = "重启计算资源并保留数据",
-    description = "UserApp dev/prod requests use app_id and app_stage, with optional lifecycle_id and request_id. Normally returns HTTP 202 with operation_id and status_url. In Kubernetes mode the restarted dev StatefulSet and prod Deployment use the current configured platform image while retaining the workspace PVC. Docker dev builders removed by AutoRemove after a completed Stop are recreated on the same mounts and return HTTP 200. With default recovery enabled, missing K8s dev/prod workloads with verified retained PVCs are reconstructed through the existing ensure/deployment coordinator and return HTTP 200 with RestartPodResponse and the admitted operation identity when available. A retry of the same durable intent in RecoveryRequired resumes verification under the original operation_id; an explicitly different request_id remains a conflict. Stop has priority over Restart; new Start/Restart during Stop is rejected without queuing. Ordinary business slots do not block admission to the durable compute coordinator. Unknown writes remain visible as recovery_required. Ordinary agent restart behavior is unchanged."
+    description = "UserApp dev/prod requests use app_id and app_stage, with optional lifecycle_id and request_id. Normally returns HTTP 202 with operation_id and status_url. In Kubernetes mode the restarted dev StatefulSet and prod Deployment use the current configured platform image while retaining the workspace PVC. Docker dev builders removed by AutoRemove after a completed Stop are recreated on the same mounts and return HTTP 200. With default recovery enabled, missing K8s dev/prod workloads with verified retained PVCs are reconstructed through the existing ensure/deployment coordinator and return HTTP 200 with RestartPodResponse and the admitted operation identity when available. A retry of the same durable intent in RecoveryRequired resumes verification under the original operation_id; an explicitly different request_id remains a conflict. Stop has priority over Restart; new Start/Restart during Stop is rejected without queuing. Ordinary business slots do not block admission to the durable compute coordinator. Unknown writes remain visible as recovery_required. Ordinary agent restart stays synchronous: it stops the old compute first and only then creates the replacement; a stop whose result is unknown never creates it. Services the confirmed stop leaves behind do not block the replacement, and the response message reports any cleanup still pending."
 )]
 #[instrument(skip(state), fields(user_id = %request.user_id, project_id = %request.project_id))]
 pub async fn pod_restart(
     State(state): State<Arc<AppState>>,
-    I18nJsonOrQuery(request): I18nJsonOrQuery<RestartPodRequest>,
+    resource_limits: crate::service::resource_limits::ResourceLimitHeaders,
+    I18nJsonOrQuery(mut request): I18nJsonOrQuery<RestartPodRequest>,
 ) -> Result<axum::response::Response, AppError> {
     use axum::response::IntoResponse;
     let target = parse_app_target(
@@ -35,6 +44,20 @@ pub async fn pod_restart(
         Ok(AppTarget::Dev(id)) => (id, shared_types::UserAppOperationScope::Dev),
         Ok(AppTarget::Prod(id)) => (id, shared_types::UserAppOperationScope::Prod),
         Ok(AppTarget::NotApp) => {
+            let locale = shared_types::current_request_locale();
+            request.resource_limits =
+                match resource_limits.merged_with(request.resource_limits.clone()) {
+                    Ok(limits) => limits,
+                    Err(e) => {
+                        error!("[POD_RESTART] resource limits header invalid: {}", e);
+                        return Ok(HttpResult::<RestartPodResponse>::error_with_message(
+                            shared_types::error_codes::ERR_INVALID_RESOURCE_LIMITS,
+                            locale,
+                            &e,
+                        )
+                        .into_response());
+                    }
+                };
             return legacy_pod_restart(State(state), I18nJsonOrQuery(request))
                 .await
                 .map(IntoResponse::into_response);
@@ -175,20 +198,60 @@ async fn legacy_pod_restart(
     State(state): State<Arc<AppState>>,
     I18nJsonOrQuery(request): I18nJsonOrQuery<RestartPodRequest>,
 ) -> Result<HttpResult<RestartPodResponse>, AppError> {
+    restart_single(state, request).await
+}
+
+/// 按一次重启请求执行到返回结果。`/computer/pod/restart` 与
+/// `/computer/pod/restart-all` 共用，重启语义只在这里维护。
+pub(super) async fn restart_single(
+    state: Arc<AppState>,
+    request: RestartPodRequest,
+) -> Result<HttpResult<RestartPodResponse>, AppError> {
+    restart_reviewed(state, request, |_state, request| {
+        std::future::ready(Ok::<_, AppError>(request))
+    })
+    .await
+}
+
+/// 带复核的重启：`review` 在拿到独占准入之后、停旧实例之前运行，读到的是此刻的现场。
+///
+/// 单个重启不需要它。批量重启的清单是开头读的一次快照，轮到某个工作负载可能是几小时之后，
+/// 中间它可能被别的操作重建、改了规格、缩容或删掉；不复核的话，停掉的是新实例，建回去用的是旧 limits。
+/// `review` 可以改写创建用的请求；返回 `Err` 时不碰实例，错误原样交给调用方。
+pub(super) async fn restart_reviewed<F, Fut, E>(
+    state: Arc<AppState>,
+    request: RestartPodRequest,
+    review: F,
+) -> Result<HttpResult<RestartPodResponse>, E>
+where
+    E: From<AppError> + Send + 'static,
+    F: FnOnce(Arc<AppState>, RestartPodRequest) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<RestartPodRequest, E>> + Send + 'static,
+{
     let locale = shared_types::current_request_locale();
     let flight = crate::handler::utils::owned_operation_flight(&state)?;
     crate::handler::utils::spawn_owned_operation(flight, async move {
-        legacy_pod_restart_inner(state, request, locale).await
+        legacy_pod_restart_inner(state, request, locale, review).await
     })
     .await
-    .map_err(|error| AppError::internal_server_error(&format!("Restart task failed: {error}")))?
+    .map_err(|error| {
+        E::from(AppError::internal_server_error(&format!(
+            "Restart task failed: {error}"
+        )))
+    })?
 }
 
-async fn legacy_pod_restart_inner(
+async fn legacy_pod_restart_inner<E, F, Fut>(
     state: Arc<AppState>,
     request: RestartPodRequest,
     locale: &'static str,
-) -> Result<HttpResult<RestartPodResponse>, AppError> {
+    review: F,
+) -> Result<HttpResult<RestartPodResponse>, E>
+where
+    E: From<AppError>,
+    F: FnOnce(Arc<AppState>, RestartPodRequest) -> Fut,
+    Fut: Future<Output = Result<RestartPodRequest, E>>,
+{
     // 0. userApp 分派（app_id 存在即短路 agent 流程）
     match parse_app_target(
         request.app_id.as_deref(),
@@ -205,7 +268,8 @@ async fn legacy_pod_restart_inner(
                     request_id: request.request_id.clone(),
                 },
             )
-            .await;
+            .await
+            .map_err(E::from);
         }
         Ok(AppTarget::Prod(app_id)) => {
             return restart_userapp_prod(
@@ -216,7 +280,8 @@ async fn legacy_pod_restart_inner(
                     request_id: request.request_id.clone(),
                 },
             )
-            .await;
+            .await
+            .map_err(E::from);
         }
         Err(e) => {
             error!("[POD_RESTART] invalid app target: {}", e);
@@ -233,7 +298,7 @@ async fn legacy_pod_restart_inner(
 
     // 1.1 验证资源限制
     if let Some(ref limits) = request.resource_limits
-        && let Err(e) = validate_resource_limits(limits)
+        && let Err(e) = rcoder_engine::service::resource_limits::validate_resource_limits(limits)
     {
         error!("[POD_RESTART] resources update failed: {}", e);
         return Ok(HttpResult::error_with_message(
@@ -282,11 +347,13 @@ async fn legacy_pod_restart_inner(
                 format!("Workload admission unavailable; retry later: {error}"),
             )
         })?;
+    // 独占准入之下的复核：别的 rcoder 操作此刻进不来，读到什么就停什么、照它建什么。
+    let request = review(state.clone(), request).await?;
     // A logical-name in-place restart cannot provide the captured UID fence.
     // In particular an unknown reply must never fall through to destructive
     // recreation. Both explicit operations now share the exact stop contract.
-    let was_existing =
-        stop_ordinary_workload(&state, &admission, &container_identifier, &service_type).await?;
+    let (was_existing, pending_services) =
+        stop_before_restart(&state, &admission, &container_identifier, &service_type).await?;
     let ensure_request = EnsurePodRequest {
         user_id: request.user_id,
         project_id: request.project_id,
@@ -320,8 +387,107 @@ async fn legacy_pod_restart_inner(
         was_existing,
         restarted: true,
         container_info,
-        message: "Container restarted; workspace data preserved".into(),
+        message: restarted_message(pending_services.as_deref()),
     }))
+}
+
+/// How long a restart waits for Services left behind by its own stop to finish
+/// deleting. A Service that is still terminating blocks creation (it cannot be
+/// reused and its name is taken), while an intact one is simply reused.
+const PENDING_SERVICE_SETTLE_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Stop phase of a restart. Compute exit plus registration retirement are the
+/// only preconditions for creating the replacement. Services the stop could not
+/// delete are remnants of the stopped compute, not a reason to return with the
+/// workload stopped: the restart settles what it can and continues.
+pub(super) async fn stop_before_restart(
+    state: &Arc<AppState>,
+    admission: &rcoder_storage::WorkloadAdmissionGuard,
+    identifier: &str,
+    service_type: &ServiceType,
+) -> Result<
+    (
+        bool,
+        Option<Vec<container_runtime_api::AgentServiceCleanupFailure>>,
+    ),
+    AppError,
+> {
+    stop_before_restart_within(
+        state,
+        admission,
+        identifier,
+        service_type,
+        PENDING_SERVICE_SETTLE_BUDGET,
+    )
+    .await
+}
+
+pub(super) async fn stop_before_restart_within(
+    state: &Arc<AppState>,
+    admission: &rcoder_storage::WorkloadAdmissionGuard,
+    identifier: &str,
+    service_type: &ServiceType,
+    settle_budget: std::time::Duration,
+) -> Result<
+    (
+        bool,
+        Option<Vec<container_runtime_api::AgentServiceCleanupFailure>>,
+    ),
+    AppError,
+> {
+    use rcoder_engine::app_state::AgentWorkloadStopError as Stop;
+    match state
+        .stop_ordinary_agent_workload(admission, identifier, service_type)
+        .await
+    {
+        Ok(was_existing) => Ok((was_existing, None)),
+        Err(Stop::ServicesPending { pending }) => {
+            let reported = pending.len();
+            warn!(
+                identifier,
+                pending = ?pending,
+                "Agent compute stopped and its registration retired, but Service cleanup is pending; settling remnants before the replacement is created"
+            );
+            let settled = tokio::time::timeout(
+                settle_budget,
+                state.retire_pending_agent_services(identifier, service_type, pending.clone()),
+            )
+            .await;
+            let pending = match settled {
+                Ok(pending) => pending,
+                Err(_) => {
+                    warn!(
+                        identifier,
+                        "Agent Service remnants did not settle within the restart budget; creation continues"
+                    );
+                    pending
+                }
+            };
+            if pending.is_empty() && reported > 0 {
+                info!(
+                    identifier,
+                    "Leftover Agent Services were deleted before the replacement was created"
+                );
+            }
+            Ok((true, Some(pending)))
+        }
+        Err(error) => Err(stop_error_to_app_error(error)),
+    }
+}
+
+pub(super) fn restarted_message(
+    pending: Option<&[container_runtime_api::AgentServiceCleanupFailure]>,
+) -> String {
+    match pending {
+        None => "Container restarted; workspace data preserved".to_owned(),
+        Some([]) => {
+            "Container restarted; workspace data preserved; leftover Service cleanup completed"
+                .to_owned()
+        }
+        Some(pending) => format!(
+            "Container restarted; workspace data preserved; Service cleanup remains pending and will be retried: {pending:?}"
+        ),
+    }
 }
 
 // ============================================================================

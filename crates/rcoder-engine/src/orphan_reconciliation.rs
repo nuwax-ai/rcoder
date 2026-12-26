@@ -2,7 +2,11 @@
 //! Discovery never adopts business identity. Candidate
 //! continuity is local to one leader generation and is never a startup gate.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -171,6 +175,86 @@ struct Scanner {
     activity_probe: Arc<dyn ContainerActivityProbe>,
     seen: HashMap<WorkloadKey, Candidate>,
     next_workload: Option<String>,
+    /// 按工作负载身份跟踪登记缺口；预算分段扫描时保留未访问项。
+    registration_gaps: RegistrationGapTracker,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RegistrationGapKey {
+    workload: WorkloadKey,
+    /// 可证实的物理代次；resourceVersion 会因状态更新变化，不能作为代次。
+    physical_identity: String,
+}
+
+impl RegistrationGapKey {
+    fn new(namespace: &str, logical_name: &str, snapshot: &AgentStopSnapshot) -> Result<Self> {
+        let workload = WorkloadKey::new(namespace, snapshot.service_type, logical_name)?;
+        let physical_identity = if let Some(controller) = snapshot.controller.as_ref() {
+            format!("controller:{}", controller.uid)
+        } else if let Some(container) = snapshot.container.as_ref() {
+            format!("container:{}", container.uid)
+        } else if snapshot.pods.is_empty() {
+            String::new()
+        } else {
+            let mut pod_uids = snapshot
+                .pods
+                .iter()
+                .map(|pod| pod.uid.as_str())
+                .collect::<Vec<_>>();
+            pod_uids.sort_unstable();
+            format!("pods:{}", pod_uids.join(","))
+        };
+        Ok(Self {
+            workload,
+            physical_identity,
+        })
+    }
+}
+
+#[derive(Default)]
+struct RegistrationGapTracker {
+    gaps: HashMap<RegistrationGapKey, RegistrationGap>,
+}
+
+impl RegistrationGapTracker {
+    /// 返回缺口集合是否发生变化。相同工作负载、相同物理代次和原因不算变化。
+    fn observe(&mut self, key: RegistrationGapKey, gap: RegistrationGap) -> bool {
+        match self.gaps.insert(key, gap) {
+            None => true,
+            Some(previous) => previous != gap,
+        }
+    }
+
+    /// 已恢复、已登记或不再属于登记缺口时调用。
+    fn resolve(&mut self, key: &RegistrationGapKey) -> bool {
+        self.gaps.remove(key).is_some()
+    }
+
+    /// 仅在完整 inventory 中确认不存在时清理；未访问但仍在 inventory
+    /// 中的缺口必须保留。同名新物理代次不会匹配旧条目。
+    fn retain_inventory(&mut self, inventory_keys: &HashSet<RegistrationGapKey>) -> bool {
+        let before = self.gaps.len();
+        self.gaps.retain(|key, _| inventory_keys.contains(key));
+        before != self.gaps.len()
+    }
+
+    fn summary(&self) -> (usize, String) {
+        let total = self.gaps.len();
+        let mut counts = [0usize; RegistrationGap::ALL.len()];
+        for gap in self.gaps.values() {
+            if let Some(index) = RegistrationGap::ALL.iter().position(|known| known == gap) {
+                counts[index] += 1;
+            }
+        }
+        let by_reason = RegistrationGap::ALL
+            .iter()
+            .zip(counts)
+            .filter(|(_, count)| *count > 0)
+            .map(|(gap, count)| format!("{}={count}", gap.as_str()))
+            .collect::<Vec<_>>()
+            .join(",");
+        (total, by_reason)
+    }
 }
 
 fn resources(snapshot: &AgentStopSnapshot) -> impl Iterator<Item = &AgentResourceIdentity> {
@@ -534,6 +618,11 @@ impl Scanner {
             })
             .collect::<Result<Vec<_>>>()?;
         inventory.sort_by(|left, right| left.0.cmp(&right.0));
+        let inventory_gap_keys = inventory
+            .iter()
+            .map(|(name, _, snapshot)| RegistrationGapKey::new(&namespace, name, snapshot))
+            .collect::<Result<HashSet<_>>>()?;
+        let mut gap_state_changed = self.registration_gaps.retain_inventory(&inventory_gap_keys);
         if let Some(cursor) = &self.next_workload {
             let offset = inventory
                 .iter()
@@ -556,9 +645,7 @@ impl Scanner {
         let mut failed = 0usize;
         let mut registrations = 0usize;
         let mut unconfirmed = 0usize;
-        // Bounded per-reason tally of registration gaps that could not be
-        // closed this round: controlled enum only, never per-app cardinality.
-        let mut gaps = [0usize; RegistrationGap::ALL.len()];
+        let mut observed_gaps = 0usize;
         self.next_workload = None;
         for (index, (name, key, snapshot)) in inventory.iter().enumerate() {
             if Instant::now() >= deadline {
@@ -577,6 +664,7 @@ impl Scanner {
                     "Inventory namespace differs from admission scope; preserving resources");
                 continue;
             }
+            let gap_key = RegistrationGapKey::new(&namespace, name, snapshot)?;
             // Close a missing canonical registration before evaluating this
             // workload, so a recovered builder is judged by its registration
             // (and enters the ordinary scanner) instead of being protected
@@ -589,17 +677,20 @@ impl Scanner {
             )
             .await;
             match recovery {
-                Ok(Ok((Some(Classification::RegistrationRecovered), _))) => registrations += 1,
+                Ok(Ok((Some(Classification::RegistrationRecovered), _))) => {
+                    registrations += 1;
+                    gap_state_changed |= self.registration_gaps.resolve(&gap_key);
+                }
                 Ok(Ok((Some(Classification::RegistrationUnconfirmed), gap))) => {
                     unconfirmed += 1;
-                    if let Some(gap) = gap
-                        && let Some(slot) =
-                            RegistrationGap::ALL.iter().position(|known| *known == gap)
-                    {
-                        gaps[slot] += 1;
+                    if let Some(gap) = gap {
+                        observed_gaps += 1;
+                        gap_state_changed |= self.registration_gaps.observe(gap_key.clone(), gap);
                     }
                 }
-                Ok(Ok((Some(_), _))) | Ok(Ok((None, _))) => {}
+                Ok(Ok((Some(_), _))) | Ok(Ok((None, _))) => {
+                    gap_state_changed |= self.registration_gaps.resolve(&gap_key);
+                }
                 Ok(Err(error)) => {
                     failed += 1;
                     warn!(workload = %name, error = %format!("{error:#}"),
@@ -695,20 +786,21 @@ impl Scanner {
                 }
             }
         }
-        if unconfirmed > 0 {
-            // One bounded anomaly line per round: a live builder whose canonical
-            // registration is still missing stays protected and invisible to the
-            // ordinary scanner, so the reason must stay visible without per-app
-            // spam. Each reason names the controlled entry that can close it.
-            let by_reason = RegistrationGap::ALL
-                .iter()
-                .zip(gaps)
-                .filter(|(_, count)| *count > 0)
-                .map(|(gap, count)| format!("{}={count}", gap.as_str()))
-                .collect::<Vec<_>>()
-                .join(",");
-            warn!(unconfirmed, by_reason = %by_reason,
-                "[ORPHAN_RECONCILIATION] builder registration gaps remain open; resources retained");
+        let (open_gaps, by_reason) = self.registration_gaps.summary();
+        if open_gaps > 0 {
+            // Aggregate only known-open gaps. `unconfirmed` is the current
+            // visited subset; the remainder was retained from earlier partial
+            // scans and must not be treated as resolved or compared by count.
+            let retained_gaps = open_gaps.saturating_sub(observed_gaps);
+            if gap_state_changed {
+                warn!(open_gaps, observed_unconfirmed = unconfirmed, retained_gaps,
+                    by_reason = %by_reason,
+                    "[ORPHAN_RECONCILIATION] builder registration gaps changed; resources retained");
+            } else {
+                debug!(open_gaps, observed_unconfirmed = unconfirmed, retained_gaps,
+                    by_reason = %by_reason,
+                    "[ORPHAN_RECONCILIATION] builder registration gaps unchanged; resources retained");
+            }
         }
         info!(discovered, visited, classified, failed, registrations, unconfirmed,
             deferred = discovered.saturating_sub(visited),
@@ -749,6 +841,7 @@ pub(crate) fn start(
             activity_probe,
             seen: HashMap::new(),
             next_workload: None,
+            registration_gaps: RegistrationGapTracker::default(),
         };
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

@@ -51,6 +51,11 @@ pub struct UserAppStorageConfig {
     /// 语义）：覆盖 builder 原地容器重启（实测 ~12s）与全量 pod 重建
     /// （~18-20s）的不可达窗口；耗尽后按在途证据分级报错而非裸连接错误。
     pub dev_forward_connect_wait_seconds: u64,
+    /// 库表结构对齐（schema apply）单次容器内执行的等待上限；超时按"结果未知"处理，
+    /// 调用方须重新导出核对（psql 可能仍在容器内运行）。
+    pub schema_apply_timeout_seconds: u64,
+    /// 单份库表结构快照（导出或内联 SQL）的大小上限（字节）。
+    pub schema_max_snapshot_bytes: usize,
 }
 
 impl Default for UserAppStorageConfig {
@@ -63,6 +68,8 @@ impl Default for UserAppStorageConfig {
             ensure_timeout_seconds: 90,
             interactive_ensure_wait_seconds: 30,
             dev_forward_connect_wait_seconds: 20,
+            schema_apply_timeout_seconds: 600,
+            schema_max_snapshot_bytes: shared_types::DEFAULT_SCHEMA_SNAPSHOT_MAX_BYTES,
         }
     }
 }
@@ -137,6 +144,22 @@ impl UserAppStorageConfig {
             || self.dev_forward_connect_wait_seconds > 3600
         {
             bail!("userApp dev forward connect wait must be between 1 and 3600 seconds");
+        }
+        if let Some(value) = lookup("RCODER_USERAPP_SCHEMA_APPLY_TIMEOUT_SECONDS") {
+            self.schema_apply_timeout_seconds = value
+                .parse()
+                .context("invalid userApp schema apply timeout")?;
+        }
+        if self.schema_apply_timeout_seconds == 0 || self.schema_apply_timeout_seconds > 7200 {
+            bail!("userApp schema apply timeout must be between 1 and 7200 seconds");
+        }
+        if let Some(value) = lookup("RCODER_USERAPP_SCHEMA_MAX_BYTES") {
+            self.schema_max_snapshot_bytes = value
+                .parse()
+                .context("invalid userApp schema max snapshot bytes")?;
+        }
+        if !(1024..=1_073_741_824).contains(&self.schema_max_snapshot_bytes) {
+            bail!("userApp schema max snapshot bytes must be between 1 KiB and 1 GiB");
         }
         if let Some(value) = lookup("RCODER_USERAPP_PG_URL") {
             if value.trim().is_empty() {
@@ -216,6 +239,34 @@ impl UserAppStorageConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_apply_limits_are_configurable_and_bounded() {
+        let mut config = UserAppStorageConfig::default();
+        assert_eq!(config.schema_apply_timeout_seconds, 600);
+        assert_eq!(config.schema_max_snapshot_bytes, 16 * 1024 * 1024);
+        config
+            .apply_overrides(|key| match key {
+                "RCODER_USERAPP_SCHEMA_APPLY_TIMEOUT_SECONDS" => Some("1200".into()),
+                "RCODER_USERAPP_SCHEMA_MAX_BYTES" => Some("4096".into()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(config.schema_apply_timeout_seconds, 1200);
+        assert_eq!(config.schema_max_snapshot_bytes, 4096);
+        let error = config
+            .apply_overrides(|key| {
+                (key == "RCODER_USERAPP_SCHEMA_APPLY_TIMEOUT_SECONDS").then(|| "0".into())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("between 1 and 7200"));
+        let error = UserAppStorageConfig::default()
+            .apply_overrides(|key| {
+                (key == "RCODER_USERAPP_SCHEMA_MAX_BYTES").then(|| "1023".into())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("1 KiB and 1 GiB"));
+    }
 
     #[test]
     fn retained_default_recovery_is_explicit_and_environment_is_validated() {

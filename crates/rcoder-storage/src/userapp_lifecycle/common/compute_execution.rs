@@ -365,6 +365,7 @@ pub(super) async fn scan(
     let query = format!(
         "SELECT operation_id FROM userapp_compute_controls WHERE operation_id>$1 AND (state IN ('pending','running','recovery_required') OR (state='superseded' AND executor_id IS NOT NULL) OR lease_json IS NOT NULL OR (state='succeeded' AND {archive_pending})) ORDER BY operation_id LIMIT $2"
     );
+    let scan_started = std::time::Instant::now();
     let ids = repo::strings(
         toasty::sql::query(repo::sql(backend, &query))
             .bind(after.unwrap_or(""))
@@ -373,17 +374,35 @@ pub(super) async fn scan(
             .await
             .map_err(storage)?,
     )?;
-    let mut records = Vec::with_capacity(ids.len());
-    for id in ids {
-        let row = crate::db::models::ComputeControl::filter_by_operation_id(id)
-            .first()
+    tracing::debug!(
+        operation = "scan_compute_control_ids",
+        rows = ids.len(),
+        elapsed_ms = scan_started.elapsed().as_millis() as u64,
+        "compute control scan id page read"
+    );
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The id page and full rows are read in the same transaction. Fetch the
+    // page in one query instead of issuing one SELECT per operation id.
+    let rows_started = std::time::Instant::now();
+    let fields = crate::db::models::ComputeControl::fields();
+    let rows =
+        crate::db::models::ComputeControl::filter(fields.operation_id().in_list(ids.clone()))
+            .order_by(fields.operation_id().asc())
             .exec(tx)
             .await
-            .map_err(storage)?
-            .ok_or(Error::NotFound)?;
-        records.push(compute::decode(row)?);
+            .map_err(storage)?;
+    if rows.len() != ids.len() {
+        return Err(Error::NotFound);
     }
-    Ok(records)
+    tracing::debug!(
+        operation = "scan_compute_control_rows",
+        rows = rows.len(),
+        elapsed_ms = rows_started.elapsed().as_millis() as u64,
+        "compute control scan full row page read"
+    );
+    rows.into_iter().map(compute::decode).collect()
 }
 
 /// Final evidence is produced after the original executor has awaited its last
@@ -1253,11 +1272,13 @@ pub(super) async fn capture_stopped_builder_template(
     compute::current(tx, &identity).await
 }
 
+/// `volumes` 给出时成为新的挂载见证（调用方已经核对过换源）；没给出时沿用快照里的
 pub(super) async fn resume_builder_restart(
     tx: &mut dyn Executor,
     backend: Backend,
     snapshot: &ComputeControlRecord,
     target: &BuilderControlTarget,
+    volumes: Option<&serde_json::Value>,
 ) -> Result<ComputeControlRecord, Error> {
     repo::claim_app(tx, backend, &snapshot.app_id).await?;
     let context = snapshot.execution_context().map_err(|e| invalid(&e))?;
@@ -1346,8 +1367,13 @@ pub(super) async fn resume_builder_restart(
     if target.workload.is_some() && snapshot.has_conditional_compute_write() {
         checkpoint["builder_compute_single_write"] = serde_json::Value::Bool(true);
     }
-    if let Some(volumes) = snapshot.checkpoint.get("builder_volumes") {
-        checkpoint["builder_volumes"] = volumes.clone();
+    match volumes {
+        Some(volumes) => checkpoint["builder_volumes"] = volumes.clone(),
+        None => {
+            if let Some(volumes) = snapshot.checkpoint.get("builder_volumes") {
+                checkpoint["builder_volumes"] = volumes.clone();
+            }
+        }
     }
     if let Some(template) = snapshot.checkpoint.get("builder_restart_template") {
         checkpoint["builder_restart_template"] = template.clone();

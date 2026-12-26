@@ -20,9 +20,10 @@ pub(crate) type ProxyClient = hyper_util::client::legacy::Client<
     Incoming,
 >;
 
-/// The network and embedded upstreams share the existing response-header
-/// budget. Streaming bodies have their separate policy after headers arrive.
-const UPSTREAM_RESPONSE_HEADERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+// 上游响应头预算与响应体空闲预算由 [`FileServerProxyConfig`] 的
+// `upstream_response_timeout_secs` / `response_body_idle_secs` 给出（缺省值见
+// config 模块的 `DEFAULT_*` 常量）——容器形态经 env 调大，覆盖
+// `pg-command` 这类 handler 自身允许跑数百秒的接口。
 
 /// 进程内直连通道（feature `embed-file-server`；npm/Electron 独立形态）。
 ///
@@ -187,7 +188,24 @@ async fn proxy_request(
         .headers
         .get(SERVICE_TYPE_HEADER)
         .and_then(|v| v.to_str().ok());
-    let port = match config.upstream_port_for(path, service_type) {
+    let upstream_timeout = std::time::Duration::from_secs(config.upstream_response_timeout_secs);
+    let body_idle_budget = std::time::Duration::from_secs(config.response_body_idle_secs);
+    let upstream = config.upstream_port_for_method(&parts.method, path, service_type);
+    // 观测先于分流结果的使用：per-agent RBD 关着时也要能从日志确认平台后端带没带定位头。
+    if let Some(observation) = crate::header_stat::classify(
+        config.role,
+        &parts.method,
+        path,
+        service_type,
+        parts
+            .headers
+            .get(shared_types::USER_ID_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        &upstream,
+    ) {
+        crate::header_stat::observe(&observation);
+    }
+    let port = match upstream {
         Upstream::Rust(port) => {
             // PX-02: Rust 入口的路径边界独立于策略与 header——任何方式选中 Rust
             //（AllRust 全量、TsFirst 的 userapp 前缀或 x-service-type header）都过
@@ -215,7 +233,7 @@ async fn proxy_request(
                 }
                 embed_parts.headers = filtered;
                 let response = match tokio::time::timeout(
-                    UPSTREAM_RESPONSE_HEADERS_TIMEOUT,
+                    upstream_timeout,
                     call_in_process(router, hyper::Request::from_parts(embed_parts, embed_body)),
                 )
                 .await
@@ -226,7 +244,11 @@ async fn proxy_request(
                         return Ok(bad_gateway("file-server upstream timeout"));
                     }
                 };
-                return Ok(apply_response_policy(response, path_query));
+                return Ok(apply_response_policy(
+                    response,
+                    path_query,
+                    body_idle_budget,
+                ));
             }
             port
         }
@@ -259,22 +281,20 @@ async fn proxy_request(
         }
     };
 
-    // 整请求 300s 超时（宽限大文件上传/慢接口; 防"上游接受连接后不响应"无限堆积）
-    let upstream_result = match tokio::time::timeout(
-        UPSTREAM_RESPONSE_HEADERS_TIMEOUT,
-        client.request(upstream_req),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_elapsed) => {
-            error!(
-                "file-server 分流代理上游 127.0.0.1:{port} 请求超时 \
-                     ({UPSTREAM_RESPONSE_HEADERS_TIMEOUT:?}, path {path_query})"
-            );
-            return Ok(bad_gateway("file-server upstream timeout"));
-        }
-    };
+    // 等上游响应头超时（含请求体上传与上游处理; 防"上游接受连接后不响应"无限堆积）——
+    // 上限来自配置，容器形态可调大以覆盖 pg-command / install-project 这类
+    // handler 自身允许跑数百秒的接口
+    let upstream_result =
+        match tokio::time::timeout(upstream_timeout, client.request(upstream_req)).await {
+            Ok(result) => result,
+            Err(_elapsed) => {
+                error!(
+                    "file-server 分流代理上游 127.0.0.1:{port} 请求超时 \
+                     ({upstream_timeout:?}, path {path_query})"
+                );
+                return Ok(bad_gateway("file-server upstream timeout"));
+            }
+        };
     match upstream_result {
         Ok(resp) => {
             let (parts, body) = resp.into_parts();
@@ -282,6 +302,7 @@ async fn proxy_request(
             Ok(apply_response_policy(
                 hyper::Response::from_parts(parts, body),
                 path_query,
+                body_idle_budget,
             ))
         }
         Err(e) => {
@@ -295,12 +316,14 @@ async fn proxy_request(
 }
 
 /// P1-5: 响应统一策略（转发与 embed 直连共用）——移除 Connection 动态 token
-/// 与固定 hop-by-hop 名单、剥除本跳凭据头，并对两种body共用空闲预算。
+/// 与固定 hop-by-hop 名单、剥除本跳凭据头，并对两种 body 共用空闲预算。
+/// `idle` 来自配置的 `response_body_idle_secs`。
 fn apply_response_policy(
     response: hyper::Response<ProxyBody>,
     path_query: String,
+    idle: std::time::Duration,
 ) -> hyper::Response<ProxyBody> {
-    apply_response_policy_with_budget(response, RESPONSE_BODY_IDLE_BUDGET, path_query)
+    apply_response_policy_with_budget(response, idle, path_query)
 }
 
 fn apply_response_policy_with_budget(
@@ -368,9 +391,10 @@ const HOP_BY_HOP: [&str; 10] = [
 /// 本跳准入令牌头（PX-06: 认证完成后从双向流量中移除, 不进上游/响应）。
 const PROXY_TOKEN_HEADER: &str = "x-proxy-token";
 
-/// PX-07 端点预算（D3 落地）: 有限响应 body 的空闲窗口——连续无数据字节
-/// 超过该窗口即终止 body（防"响应头已发后 body 永久挂起"）; SSE 长流豁免。
-const RESPONSE_BODY_IDLE_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+// PX-07 端点预算（D3 落地）: 有限响应 body 的空闲窗口——连续无数据字节
+// 超过该窗口即终止 body（防"响应头已发后 body 永久挂起"）; SSE 长流豁免。
+// 窗口长度由配置的 `response_body_idle_secs` 给出（缺省
+// [`crate::DEFAULT_RESPONSE_BODY_IDLE_SECS]）。
 
 /// PX-07: 有限 body 加空闲预算——连续 `idle` 无数据帧则以 io 错误终止流
 /// （headers 已发, 只能终止/标记 body 并在日志诊断, 不伪造另一个 502）。
@@ -496,6 +520,10 @@ fn error_response(status: hyper::StatusCode, msg: &str) -> hyper::Response<Proxy
         .body(body)
         .unwrap_or_else(|_| unreachable!("static error response"))
 }
+
+#[cfg(test)]
+#[path = "header_stat_wiring_tests.rs"]
+mod header_stat_wiring_tests;
 
 #[cfg(test)]
 mod header_filter_tests {

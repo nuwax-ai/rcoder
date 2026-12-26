@@ -50,6 +50,8 @@ pub const APP_ENTRY_PORT: u16 = shared_types::APP_ENTRY_PORT;
 pub const IME_PORT: u16 = 6091;
 
 /// 按服务类型返回需发布的容器端口清单（容器内端口号；宿主端口由 Docker 分配）。
+/// 清单 = rcoder 进程会拨的全部平台端口（代理工具族的上游 + 平台转发层的上游）；
+/// 不在清单里的端口在 Published 模式下没有宿主机映射，注册表解析报地址未就绪。
 pub fn published_ports_for(service_type: &ServiceType) -> Vec<u16> {
     let mut ports = vec![
         HTTP_PORT,
@@ -64,6 +66,11 @@ pub fn published_ports_for(service_type: &ServiceType) -> Vec<u16> {
     match service_type {
         ServiceType::UserappBuilder => {
             ports.extend_from_slice(&[APP_CLI_ADMIN_PORT, APP_ENTRY_PORT, IME_PORT]);
+        }
+        // 运行容器：代理工具族直连 ttyd 本体（7681，`/userapp/proxy/ttyd/prod/*`），
+        // 平台经 app-cli 管理口（3010）读日志、受理热部署、轮询部署状态
+        ServiceType::Userapp => {
+            ports.extend_from_slice(&[TTYD_PORT, APP_CLI_ADMIN_PORT]);
         }
         // computer 族也拨 IME（ime.rs 经 vnc_backends 键 + IME_PORT）与
         // runtime ttyd（7681，dev_terminal runtime 会话）
@@ -263,3 +270,7 @@ pub fn register_reach_from_inspect(
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "deploy_host_ports_tests.rs"]
+mod tests;

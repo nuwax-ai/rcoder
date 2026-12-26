@@ -24,5 +24,8 @@ pub use grpc_mask::mask_url;
 mod grpc_wrapper;
 pub use grpc_wrapper::MaskedModelConfig;
 
+#[cfg(test)]
+mod status_wire;
+
 // 重新导出常用的 gRPC 类型，方便下游使用
 pub use grpc::*;

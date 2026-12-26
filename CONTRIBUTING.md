@@ -28,7 +28,7 @@ make test
 # 聚焦单个 crate
 make test NEXTEST_ARGS='-p app_manager'
 
-# 默认 feature 回归 / 独立 app-cli / 文档测试
+# 默认 feature 回归 / 聚焦 app-cli / 文档测试
 make test-default
 make test-app-cli
 make test-doc
@@ -42,18 +42,12 @@ make test-e2e
 
 注意：
 
-- `crates/app-cli` 是**独立 Cargo 项目**（有自己的 Cargo.lock），根 workspace 的 fmt、Clippy、测试不覆盖它；修改它或影响它的共享依赖时，额外运行下方检查。
+- `crates/app-cli` 是根 workspace 成员，与其它 crate 共用根 `Cargo.lock`；`cargo fmt --all`、`cargo clippy --workspace`、`make test` 都覆盖它，不需要单独的 fmt、Clippy 或 lockfile 检查。
 - `make test` 开启全部 features；涉及 K8s 的改动还需验证 `kubernetes` feature 与默认 Docker 模式两条路径。
 - 不要让多个 Cargo 任务共用同一 `CARGO_TARGET_DIR` 并发运行。
 - `NEXTEST_ARGS` 的 crate 筛选用于单个项目入口，不用于跨项目的 `make test-all`；`make test-doc` 不接收 nextest 参数。
 
-```bash
-cargo fmt --manifest-path crates/app-cli/Cargo.toml -- --check
-cargo clippy --manifest-path crates/app-cli/Cargo.toml --all-targets
-make test-app-cli
-```
-
-需要格式化时使用 `cargo fmt --all`，app-cli 单独使用 `cargo fmt --manifest-path crates/app-cli/Cargo.toml`。先运行受影响 crate 的聚焦测试，再按影响范围扩大；根 workspace 全量验证需显式使用 `--workspace`。运行测试前查看 [E2E 说明](tests-e2e/tools/README.md)与对应部署指南，组件测试不能替代 Compose/K8s 的实际业务验收。
+需要格式化时使用 `cargo fmt --all`（只格式化 app-cli 用 `cargo fmt -p app-cli`）。先运行受影响 crate 的聚焦测试，再按影响范围扩大；根 workspace 全量验证需显式使用 `--workspace`。运行测试前查看 [E2E 说明](tests-e2e/tools/README.md)与对应部署指南，组件测试不能替代 Compose/K8s 的实际业务验收。
 
 前端探测的真实模板集成测试通过 `RCODER_FRONTEND_TEMPLATE_DIR` 指定已准备的模板仓库根目录，需要 React/Vue/Next 模板的 `package.json` 和 `backend-java/pom.xml`。未配置或对应目录缺失时沿用环境门控，该结果不能算真实模板验收。配置完成后可聚焦执行：
 

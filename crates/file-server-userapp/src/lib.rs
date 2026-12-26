@@ -14,6 +14,7 @@ pub mod error;
 pub mod extract;
 pub(crate) mod handlers;
 pub mod models;
+mod pg_command_receipts;
 mod request_activity;
 pub mod routes;
 pub mod service;
@@ -41,14 +42,20 @@ pub fn container_router(server: &file_server::FileServer) -> Result<Router> {
         .layer(axum::middleware::from_fn(request_activity::track)))
 }
 
-/// `/api/v1/userapp` 子树（独立 state：UserAppState；公共中间件栈与 file-server
-/// 侧同源——`apply_common_layers` 单一事实源）。
+/// `/api/v1/userapp` 子树 + rcoder 通道的类型化 PG 命令接口（独立 state：UserAppState；
+/// 公共中间件栈与 file-server 侧同源——`apply_common_layers` 单一事实源）。
 fn userapp_subrouter(server: &file_server::FileServer) -> Result<Router> {
-    let body_limit = usize::try_from(server.state().config.request_body_max_bytes)
-        .map_err(|e| anyhow::anyhow!("REQUEST_BODY_MAX_BYTES exceeds platform usize: {e}"))?;
+    let limits = server.body_limits()?;
     let (router, _openapi) = routes::userapp_top_router().split_for_parts();
+    let (pg_command, _pg_openapi) = routes::pg_command_router().split_for_parts();
+    let (pg_internal, _pg_internal_openapi) =
+        routes::pg_command_internal_router().split_for_parts();
     let state = UserAppState::new(server.state());
-    Ok(file_server::server::apply_common_layers(router, body_limit).with_state(state))
+    Ok(file_server::server::apply_common_layers(
+        router.merge(pg_command).merge(pg_internal),
+        limits,
+    )
+    .with_state(state))
 }
 
 /// Lifecycle handle for the exact state assembled into a standalone router.
@@ -80,10 +87,17 @@ pub fn full_router_with_lifecycle(
         build_tasks: std::sync::Arc::new(service::userapp::tasks::BuildTaskStore::with_workers(
             workers.clone(),
         )),
+        pg_command_receipts: std::sync::Arc::new(pg_command_receipts::PgCommandReceiptStore::new()),
     };
-    let body_limit = usize::try_from(server.state().config.request_body_max_bytes)?;
+    let limits = server.body_limits()?;
     let (userapp, _) = routes::userapp_top_router().split_for_parts();
-    let userapp = file_server::server::apply_common_layers(userapp, body_limit).with_state(state);
+    let (pg_command, _) = routes::pg_command_router().split_for_parts();
+    let (pg_internal, _) = routes::pg_command_internal_router().split_for_parts();
+    let userapp = file_server::server::apply_common_layers(
+        userapp.merge(pg_command).merge(pg_internal),
+        limits,
+    )
+    .with_state(state);
     let router = server
         .router()?
         .merge(userapp)

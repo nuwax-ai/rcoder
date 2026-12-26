@@ -207,6 +207,9 @@ mod fence;
 pub(crate) mod fence_settler_tests;
 mod observe;
 mod registration;
+mod settlement_fence;
+#[cfg(test)]
+mod settlement_fence_tests;
 mod spawn;
 mod stale_running;
 #[cfg(test)]
@@ -217,5 +220,6 @@ mod tests;
 pub(super) use fence::*;
 pub(super) use observe::*;
 pub(super) use registration::{BuilderRegistrationConfirmationRequired, repair_live_registration};
+pub(super) use settlement_fence::*;
 pub(super) use spawn::*;
 pub(super) use stale_running::*;

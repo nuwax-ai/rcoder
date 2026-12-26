@@ -25,7 +25,7 @@
 //!
 //! 失败即退出非零（bind 冲突/非法配置等）——supervisord/守护 CLI 重试可见。
 
-use file_server_proxy::{FileServerProxyConfig, RoutePolicy};
+use file_server_proxy::{FileServerProxyConfig, ProxyRole, RoutePolicy};
 use shared_types::{AGENT_FILE_SERVER_PORT, NUWAX_FILE_SERVER_INTERNAL_PORT};
 mod native_control;
 mod native_supervisor;
@@ -449,6 +449,7 @@ async fn run() {
                 "0.0.0.0".to_string()
             }
         });
+    // 可选入口令牌：该机制不启用（所有部署都不设置此 env）；仅为存量语义保留读取。
     let auth_token = FileServerProxyConfig::resolve_auth_token(
         None,
         std::env::var_os("FILE_SERVER_PROXY_TOKEN"),
@@ -490,6 +491,11 @@ async fn run() {
         // 独立形态（npm/Electron）无预览协调器（rcoder 主进程装配），恒关；
         // rcoder 嵌入形态由 config.yml 渲染该开关。
         coordinated_dev_lifecycle: false,
+        // computer 域交给 Rust 的规则照旧（独立形态没有"容器里的 TS"一说）。
+        computer_domain_requires_rust: true,
+        // 独立 npm 二进制：沙箱文件管理 12 个端点交给本地 TS（内嵌 Rust 没有这个族）。
+        role: ProxyRole::Standalone,
+        ..FileServerProxyConfig::default()
     });
     match file_server_proxy::try_start().await {
         Ok(address) => {

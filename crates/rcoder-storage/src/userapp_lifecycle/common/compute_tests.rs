@@ -1150,6 +1150,26 @@ async fn compute_original_executor_drain_ack_releases_only_old_receipt() {
     assert_eq!(drained.lease, Some(compute_receipt()));
     let scan = store.scan_compute_controls(None, 10).await.unwrap();
     assert_eq!(scan.len(), 2);
+    let scan_ids = scan
+        .iter()
+        .map(|record| record.operation_id.clone())
+        .collect::<Vec<_>>();
+    let mut sorted_ids = scan_ids.clone();
+    sorted_ids.sort();
+    assert_eq!(scan_ids, sorted_ids, "批量读取必须保持 operation_id 顺序");
+
+    let first_page = store.scan_compute_controls(None, 1).await.unwrap();
+    assert_eq!(first_page.len(), 1);
+    let second_page = store
+        .scan_compute_controls(Some(&first_page[0].operation_id), 1)
+        .await
+        .unwrap();
+    assert_eq!(second_page.len(), 1);
+    assert_ne!(
+        first_page[0].operation_id, second_page[0].operation_id,
+        "cursor 分页不得重复或跳过记录"
+    );
+
     store
         .forget_compute_lease(&identity, &compute_receipt())
         .await
@@ -1468,6 +1488,9 @@ async fn stopped_restart_replacement_uid_requires_witness_and_single_cas_winner(
 
 #[path = "compute_restart_absence_tests.rs"]
 mod absence;
+
+#[path = "compute_restart_witness_tests.rs"]
+mod restart_witness;
 
 #[path = "compute_stop_observation_tests.rs"]
 mod stop_observation;

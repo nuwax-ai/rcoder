@@ -1,5 +1,6 @@
-//! Pre-fence liveness uses real renewal and a conditional retained mutex.
-//! It does not use the post-fence inspection contract as a death proof.
+//! Pre-fence liveness uses a conditional retention of the exact original mutex
+//! that starts a new holder generation and renews it. It does not use the
+//! post-fence inspection contract as a death proof.
 use super::*;
 use container_runtime_api::ComputeHandoff;
 
@@ -11,12 +12,60 @@ impl Drop for RenewalHandoff {
     }
 }
 
+struct CreationSettlementHandoff {
+    renewal: RenewalHandoff,
+    api: Api<Lease>,
+    name: String,
+    uid: String,
+    token: String,
+    generation: i32,
+}
+
+#[async_trait::async_trait]
+impl container_runtime_api::ComputeHandoffGuard for CreationSettlementHandoff {
+    async fn release_after_settlement(self: Box<Self>) -> Option<ContainerRuntimeResult<()>> {
+        self.renewal.0.cancel();
+        Some(
+            remove_owned_lease(
+                &self.api,
+                &self.name,
+                &self.uid,
+                &self.token,
+                Some(self.generation),
+            )
+            .await
+            .map(|_| ())
+            .map_err(ContainerRuntimeError::K8sError),
+        )
+    }
+}
+
 impl KubernetesRuntime {
     pub(crate) async fn prepare_compute_k8s_handoff(
         &self,
         context: &UserAppExecutionContext,
         scope: UserAppOperationScope,
         receipt: Option<&UserAppOperationLeaseReceipt>,
+    ) -> ContainerRuntimeResult<ComputeHandoff> {
+        self.prepare_compute_k8s_handoff_inner(context, scope, receipt, false)
+            .await
+    }
+
+    pub(crate) async fn prepare_creation_settlement_k8s_handoff(
+        &self,
+        context: &UserAppExecutionContext,
+        receipt: Option<&UserAppOperationLeaseReceipt>,
+    ) -> ContainerRuntimeResult<ComputeHandoff> {
+        self.prepare_compute_k8s_handoff_inner(context, UserAppOperationScope::Dev, receipt, true)
+            .await
+    }
+
+    async fn prepare_compute_k8s_handoff_inner(
+        &self,
+        context: &UserAppExecutionContext,
+        scope: UserAppOperationScope,
+        receipt: Option<&UserAppOperationLeaseReceipt>,
+        creation_settlement: bool,
     ) -> ContainerRuntimeResult<ComputeHandoff> {
         use ComputeLeaseInspection::IdentityChanged;
         context
@@ -222,10 +271,18 @@ impl KubernetesRuntime {
                 "Compute handoff requires a native receipt".into(),
             ));
         };
-        // Keep the original token. A late/unknown PATCH can be inspected using
-        // the already durable original attempt; no unregistered new identity.
-        let mut patch = renewal_patch(resource_version)?;
+        // Keep the original uid, token and annotations: a late/unknown PATCH
+        // stays inspectable through the already durable original attempt, its
+        // receipts stay releasable and a continuation can proceed under its own
+        // identity. The retention is still a new holder generation, so a handle
+        // of the previous holder (an executor whose renewal had stalled) no
+        // longer matches the object instead of reviving it once this guard is
+        // gone.
+        let (mut patch, generation) = retention(resource_version, &current)?;
         patch["metadata"]["uid"] = uid.clone().into();
+        if creation_settlement {
+            patch["metadata"]["annotations"] = serde_json::json!({ (SETTLEMENT_RETAINED): "true" });
+        }
         match api
             .patch(&name, &PatchParams::default(), &Patch::Merge(patch))
             .await
@@ -246,12 +303,47 @@ impl KubernetesRuntime {
             name.clone(),
             uid.clone(),
             token.clone(),
+            Some(generation),
             cancel.clone(),
         );
+        let guard: Box<dyn container_runtime_api::ComputeHandoffGuard> = if creation_settlement {
+            Box::new(CreationSettlementHandoff {
+                renewal: RenewalHandoff(cancel),
+                api,
+                name,
+                uid: uid.clone(),
+                token: token.clone(),
+                generation,
+            })
+        } else {
+            Box::new(RenewalHandoff(cancel))
+        };
         Ok(ComputeHandoff::Acquired {
-            guard: Box::new(RenewalHandoff(cancel)),
+            guard,
             original_absent: receipt.is_some() && !bound,
         })
+    }
+
+    /// The handoff observed no native mutex for this execution. Register one
+    /// under the execution's own durable identity, the same context-bound
+    /// Lease its creator would hold, so a settlement can keep physical
+    /// exclusion across its CAS. Creation by create only: a name that is
+    /// occupied again belongs to whoever holds it now.
+    pub(crate) async fn register_absent_compute_k8s_fence(
+        &self,
+        context: &UserAppExecutionContext,
+        scope: UserAppOperationScope,
+    ) -> ContainerRuntimeResult<Option<Box<dyn AppOperationLease>>> {
+        context
+            .validate_identity(&context.app_id)
+            .map_err(ContainerRuntimeError::ConfigurationError)?;
+        // Only builder creation is settled through this fence. Production
+        // compute leases are attempt-specific and are never registered here.
+        if scope != UserAppOperationScope::Dev {
+            return Ok(None);
+        }
+        self.register_operation_fence(&context.app_id, &ServiceType::UserappBuilder, context)
+            .await
     }
 }
 

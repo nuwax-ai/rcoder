@@ -299,6 +299,17 @@ impl super::AppServiceTrait for AppService {
     ) -> AppResult<bool> {
         self.resume_pending_control(operation).await
     }
+
+    fn is_database_write_fence(&self, record: &shared_types::UserAppOperationRecord) -> bool {
+        AppService::is_database_write_fence(self, record)
+    }
+
+    async fn reconcile_database_write_for_recovery(
+        &self,
+        snapshot: &shared_types::UserAppOperationRecord,
+    ) -> AppResult<bool> {
+        AppService::reconcile_database_write_for_recovery(self, snapshot).await
+    }
     async fn reconcile_created_runtime_configuration(
         &self,
         operation: &shared_types::UserAppOperationRecord,
@@ -372,6 +383,19 @@ impl super::AppServiceTrait for AppService {
 
     async fn get_app(&self, app_id: &str) -> AppResult<AppRuntimeInfo> {
         self.get_app(app_id).await
+    }
+
+    async fn prod_direct_entry(&self, app_id: &str, port: u16) -> AppResult<Option<String>> {
+        AppService::prod_direct_entry(self, app_id, port).await
+    }
+
+    async fn wake_prod_entry(
+        &self,
+        app_id: &str,
+        port: u16,
+        purpose: &'static str,
+    ) -> AppResult<ProdEntryWake> {
+        AppService::wake_prod_entry(self, app_id, port, purpose).await
     }
 
     async fn update_app(
@@ -463,8 +487,12 @@ impl super::AppServiceTrait for AppService {
         self.align_db_credentials(app_id, request).await
     }
 
-    async fn execute_database_sql(&self, app_id: &str) -> AppResult<DatabaseSqlReport> {
-        self.execute_database_sql(app_id).await
+    async fn execute_database_sql(
+        &self,
+        app_id: &str,
+        policy: DatabaseSqlPolicy,
+    ) -> AppResult<DatabaseSqlReport> {
+        self.execute_database_sql(app_id, policy).await
     }
 
     async fn get_app_owner(&self, app_id: &str) -> AppResult<Option<String>> {

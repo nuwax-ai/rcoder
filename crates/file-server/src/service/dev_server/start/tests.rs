@@ -83,8 +83,8 @@ mod cases {
     use super::*;
     use std::time::Duration;
 
-    /// 假编排器测试装配：脚本 dump 自身 env 后驻留 60s（宽松就绪——HTTP 探不到
-    /// 但进程存活即过，与 vite 路径同语义）。返回 env dump 文件路径。
+    /// 假编排器测试装配：脚本 dump 自身 env 后驻留 60s（宽松就绪——自备入口恒
+    /// 503 探不到就绪，进程存活即过，与 vite 路径同语义）。返回 env dump 文件路径。
     fn fake_orchestrator(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
         let dump = dir.join("env.txt");
         let script = dir.join("fake-app-cli.sh");
@@ -108,11 +108,108 @@ mod cases {
         // 探测地址指向必然拒绝连接的端口：spawn 前探测恒 fallthrough，
         // 避免与 owner_probe_branches（占用 3010）跨测试进程竞争
         config.app_cli_admin_probe_addr = "127.0.0.1:1".to_string();
-        // 快速宽松就绪（假编排器不监听 9080，走"进程存活"分支）
+        // 快速宽松就绪（就绪探活打到 OwnedReadiness 自备的 503 端点，走"进程存活"分支）
         config.dev_alive_max_wait_ms = 300;
         config.dev_alive_check_timeout_ms = 100;
         config.dev_alive_poll_interval_ms = 50;
         DevServerManager::new(Arc::new(config))
+    }
+
+    /// 自备的 manifest 就绪入口：随机端口上恒答 503。
+    ///
+    /// manifest 启动的就绪等待默认探活固定入口 127.0.0.1:9080，等于假设宿主在
+    /// 9080 上拿不到 2xx；并行的 app-cli 真实代理类用例在那儿答 200 时 Start
+    /// 会被提前判就绪，被测的宽松就绪分支走不到。探活改打这里。
+    struct OwnedReadiness {
+        addr: std::net::SocketAddr,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        server: tokio::task::JoinHandle<()>,
+        client: reqwest::Client,
+    }
+
+    impl OwnedReadiness {
+        async fn spawn() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind readiness endpoint");
+            let addr = listener.local_addr().expect("readiness endpoint address");
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let recorded = hits.clone();
+            let router = axum::Router::new().route(
+                "/",
+                axum::routing::get(move || {
+                    let hits = recorded.clone();
+                    async move {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router)
+                    .await
+                    .expect("serve readiness endpoint");
+            });
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("readiness client");
+            Self {
+                addr,
+                hits,
+                server,
+                client,
+            }
+        }
+
+        /// 经 manifest 启动入口启动，并确认就绪等待确实打到了自备入口。
+        async fn start(
+            &self,
+            manager: &DevServerManager,
+            project_id: &str,
+            ws: &Path,
+            pg: Option<&shared_types::StartPgCredential>,
+        ) -> StartedDev {
+            let before = self.hits.load(std::sync::atomic::Ordering::SeqCst);
+            let client = self.client.clone();
+            let addr = self.addr;
+            let started = manager
+                .start_dev_manifest_with_readiness_probe(
+                    project_id,
+                    ws,
+                    crate::service::dev_server::DevLaunch {
+                        base_path: None,
+                        hooks: None,
+                        pg,
+                        request_context: None,
+                        artifact_release_id: None,
+                    },
+                    Some(&|_, _, timeout_ms| {
+                        let client = client.clone();
+                        Box::pin(async move {
+                            client
+                                .get(format!("http://{addr}/"))
+                                .timeout(Duration::from_millis(timeout_ms))
+                                .send()
+                                .await
+                                .is_ok_and(|response| response.status().is_success())
+                        })
+                    }),
+                )
+                .await
+                .expect("start manifest dev");
+            assert!(
+                self.hits.load(std::sync::atomic::Ordering::SeqCst) > before,
+                "startup must observe the owned readiness endpoint"
+            );
+            started
+        }
+    }
+
+    impl Drop for OwnedReadiness {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
     }
 
     /// 等待假编排器落盘 env dump（spawn 异步于断言）。
@@ -192,20 +289,10 @@ mod cases {
         let dir = tempfile::tempdir().expect("harness tempdir");
         let (dump, script) = fake_orchestrator(dir.path());
         let manager = manager_with(&script, &dir.path().join("logs"));
-        manager
-            .start_dev(
-                "standalone-env-test",
-                ws.path(),
-                crate::service::dev_server::DevLaunch {
-                    base_path: None,
-                    hooks: None,
-                    pg: None,
-                    request_context: None,
-                    artifact_release_id: None,
-                },
-            )
-            .await
-            .expect("start manifest dev");
+        let readiness = OwnedReadiness::spawn().await;
+        readiness
+            .start(&manager, "standalone-env-test", ws.path(), None)
+            .await;
         let env_txt = wait_dump(&dump).await;
         assert!(
             !env_txt.lines().any(|l| l.starts_with("PROJECT_ID=")),
@@ -229,26 +316,16 @@ mod cases {
         let dir = tempfile::tempdir().expect("harness tempdir");
         let (dump, script) = fake_orchestrator(dir.path());
         let manager = manager_with(&script, &dir.path().join("logs"));
+        let readiness = OwnedReadiness::spawn().await;
 
         // Some(pg)：注入覆盖
         let pg = shared_types::StartPgCredential {
             username: "biz_user".into(),
             password: "s3cret".into(),
         };
-        let started = manager
-            .start_dev(
-                "pg-inject-test",
-                ws.path(),
-                crate::service::dev_server::DevLaunch {
-                    base_path: None,
-                    hooks: None,
-                    pg: Some(&pg),
-                    request_context: None,
-                    artifact_release_id: None,
-                },
-            )
-            .await
-            .expect("start manifest dev");
+        let started = readiness
+            .start(&manager, "pg-inject-test", ws.path(), Some(&pg))
+            .await;
         assert_eq!(started.port, shared_types::APP_ENTRY_PORT);
         let env_txt = wait_dump(&dump).await;
         for expect in [
@@ -265,20 +342,9 @@ mod cases {
 
         // None：不注入——期望值 = 父进程 env 透传结果（无则不出现）
         std::fs::remove_file(&dump).expect("reset dump");
-        let started = manager
-            .start_dev(
-                "pg-inject-none-test",
-                ws.path(),
-                crate::service::dev_server::DevLaunch {
-                    base_path: None,
-                    hooks: None,
-                    pg: None,
-                    request_context: None,
-                    artifact_release_id: None,
-                },
-            )
-            .await
-            .expect("start manifest dev (no pg)");
+        let started = readiness
+            .start(&manager, "pg-inject-none-test", ws.path(), None)
+            .await;
         assert_eq!(started.port, shared_types::APP_ENTRY_PORT);
         let env_txt = wait_dump(&dump).await;
         for (key, injected) in [
@@ -2365,7 +2431,8 @@ fn wait_test_config(probe_addr: &str, logs: &Path) -> crate::Config {
     let mut config = crate::Config::from_env().expect("test config");
     config.app_cli_admin_probe_addr = probe_addr.to_string();
     config.log_base_dir = logs.to_path_buf();
-    // 快速宽松就绪（不监听 9080，走移交核验分支）
+    // 快速宽松就绪（就绪探活由调用方自带：1 号端口、自备端点或探活闭包，都不探
+    // 固定入口 9080；未就绪时走移交核验分支）
     config.dev_alive_max_wait_ms = 300;
     config.dev_alive_check_timeout_ms = 100;
     config.dev_alive_poll_interval_ms = 50;

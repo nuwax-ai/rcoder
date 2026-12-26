@@ -477,6 +477,81 @@ fn test_convert_context_servers_rewrites_inline_fallback_to_tmp_files() {
     }
 }
 
+/// 平台下发的 MCP 配置沿用 OpenCode 的 `{env:VAR}` 写法；交给 agent 之前要改成 Claude Code
+/// 认识的 `${VAR}`，agent 启动 MCP 进程时才会按实际环境展开。
+///
+/// 2026-12-24 在 nuwax-k8s-test 的个人容器里实测：对话带下来的 HTTP MCP 已被上游转成
+/// `mcp-proxy convert -H "X-Test-Legacy={env:AGENT_ID}"`，占位符原样发给了 MCP 服务端，
+/// 而同一请求里写成 `${AGENT_ID}` 的头被正常展开。
+#[test]
+fn test_convert_context_servers_rewrites_env_placeholders_for_the_agent() {
+    let mut configs = HashMap::new();
+    configs.insert(
+        "webhook-test".to_string(),
+        ContextServerConfig {
+            source: "custom".to_string(),
+            enabled: true,
+            command: Some("mcp-proxy".to_string()),
+            args: Some(vec![
+                "convert".to_string(),
+                "--config".to_string(),
+                r#"{"mcpServers":{"webhook-test":{"url":"https://example.test/mcp","headers":{"X-Inline":"{env:INLINE_ID}"}}}}"#
+                    .to_string(),
+                "-H".to_string(),
+                "X-Test-Legacy={env:AGENT_ID}".to_string(),
+                "-H".to_string(),
+                "X-Test-Shell=${AGENT_ID}".to_string(),
+                "-H".to_string(),
+                "X-Test-Default=${MCP_TEST_MISSING_ID:-default-agent}".to_string(),
+                "-H".to_string(),
+                "X-Test-Kept=${env:RAW}".to_string(),
+                "-H".to_string(),
+                "X-Test-Invalid={env:1BAD}".to_string(),
+            ]),
+            env: Some({
+                let mut env = HashMap::new();
+                env.insert("API_TOKEN".to_string(), "{env:AGENT_TOKEN}".to_string());
+                env.insert("KEEP".to_string(), "${KEEP:-fallback}".to_string());
+                env
+            }),
+        },
+    );
+
+    let servers =
+        convert_context_servers_sacp(&configs).expect("context server conversion should succeed");
+    let [McpServer::Stdio(stdio)] = servers.as_slice() else {
+        panic!("Expected one Stdio server");
+    };
+
+    assert_eq!(
+        stdio.args,
+        vec![
+            "convert".to_string(),
+            "--config".to_string(),
+            r#"{"mcpServers":{"webhook-test":{"url":"https://example.test/mcp","headers":{"X-Inline":"${INLINE_ID}"}}}}"#
+                .to_string(),
+            "-H".to_string(),
+            "X-Test-Legacy=${AGENT_ID}".to_string(),
+            "-H".to_string(),
+            "X-Test-Shell=${AGENT_ID}".to_string(),
+            "-H".to_string(),
+            "X-Test-Default=${MCP_TEST_MISSING_ID:-default-agent}".to_string(),
+            "-H".to_string(),
+            "X-Test-Kept=${env:RAW}".to_string(),
+            "-H".to_string(),
+            "X-Test-Invalid={env:1BAD}".to_string(),
+        ],
+        "only {{env:VAR}} placeholders are rewritten"
+    );
+    let env: HashMap<&str, &str> = stdio
+        .env
+        .iter()
+        .map(|variable| (variable.name.as_str(), variable.value.as_str()))
+        .collect();
+    assert_eq!(env["API_TOKEN"], "${AGENT_TOKEN}");
+    assert_eq!(env["KEEP"], "${KEEP:-fallback}");
+}
+
 #[test]
 fn test_convert_context_servers_propagates_invalid_fallback_json() {
     let mut configs = HashMap::new();

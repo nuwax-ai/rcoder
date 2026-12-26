@@ -107,6 +107,14 @@ pub enum UserAppReadinessReason {
     // ---- 服务级 ----
     /// 服务进程编排进行中（尚未达启动完成证据）
     ServiceStarting,
+    /// 服务进程启动失败（编排器已有明确失败证据：退出/拉起失败）；仅服务级产出，
+    /// 细节见 [`UserAppServiceReadiness::failure`]
+    ///
+    /// 跨版本约束同 `ProxyStandby`：原因码是闭合枚举，旧 RCoder 无法解析
+    /// 本值会让整个就绪快照反序列化失败（ADMIN_PROTOCOL_INVALID）。因此 RCoder
+    /// 服务端必须先于或不晚于 UserApp 运行时镜像升级（不支持只升级 app-cli）；
+    /// 反向组合不受影响——新 RCoder 读旧运行容器的快照时没有本值和 `failure`。
+    ServiceStartFailed,
     /// 健康端点返回非 2xx
     HealthHttpFailure,
     /// 静态托管健康 200 但声明的静态入口不可服务（如缺 index.html）
@@ -140,6 +148,27 @@ pub enum UserAppReadinessReason {
     ComputeProvisioning,
 }
 
+/// 服务启动失败的结构化证据（app-cli 编排启动失败时收集，rcoder 原样透传）。
+/// 全部字段可选：取不到的项不输出，避免把缺失伪装成确定事实。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UserAppServiceFailure {
+    /// 服务进程退出码（信号终止为负数）。进程启动即退出时监督进程不保留
+    /// 退出码，此时省略——省略不表示退出码为 0，原因看 `fault` 和 `last_output`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// 拉起尝试次数（可选；supervisord XML-RPC 不暴露可靠的实际拉起次数，
+    /// 当前运行时省略不填）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
+    /// 编排器/监督进程的原始错误（截断，最多 1 KiB）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<String>,
+    /// 服务自身日志文件的末尾（最多 4 KiB，已去掉 ANSI 转义序列；超过上限时
+    /// 丢弃开头不完整的那一行）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_output: Option<String>,
+}
+
 /// 单个参与汇总服务的观察结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct UserAppServiceReadiness {
@@ -151,8 +180,11 @@ pub struct UserAppServiceReadiness {
     /// ready / degraded / failed / unknown / unsupported（`provisioning` 为平台
     /// 合并层专用值，app-cli 侧派生永不产出）
     pub status: UserAppReadinessStatus,
-    /// 结构化原因：ADMIN_UNREACHABLE / ADMIN_PROTOCOL_INVALID / INSTANCE_CHANGED / RUNTIME_UPGRADE_REQUIRED / NO_PROXIED_WEB_SERVICES / CUSTOM_ROUTE_UNVERIFIED / OBSERVE_INCOMPLETE / SERVICE_STARTING / HEALTH_HTTP_FAILURE / STATIC_ENTRY_UNAVAILABLE / PROBE_TIMEOUT / UPSTREAM_UNHEALTHY / PROXY_NOT_STARTED / PROXY_CONFIG_MISMATCH / PROXY_STANDBY / STOP_ACCEPTED / HEALTH_DEGRADED / ORCHESTRATION_FAILED / COMPUTE_PROVISIONING（后者仅平台合并层产出）
+    /// 结构化原因：ADMIN_UNREACHABLE / ADMIN_PROTOCOL_INVALID / INSTANCE_CHANGED / RUNTIME_UPGRADE_REQUIRED / NO_PROXIED_WEB_SERVICES / CUSTOM_ROUTE_UNVERIFIED / OBSERVE_INCOMPLETE / SERVICE_STARTING / SERVICE_START_FAILED / HEALTH_HTTP_FAILURE / STATIC_ENTRY_UNAVAILABLE / PROBE_TIMEOUT / UPSTREAM_UNHEALTHY / PROXY_NOT_STARTED / PROXY_CONFIG_MISMATCH / PROXY_STANDBY / STOP_ACCEPTED / HEALTH_DEGRADED / ORCHESTRATION_FAILED / COMPUTE_PROVISIONING（后者仅平台合并层产出）
     pub reason_code: Option<UserAppReadinessReason>,
+    /// 启动失败的结构化证据；仅 `status=failed` 且 `reason_code=SERVICE_START_FAILED` 时存在
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<UserAppServiceFailure>,
 }
 
 /// Pingap 入口观察（只描述入口监听与生效配置；各 upstream 健康归各服务结果，
@@ -166,7 +198,7 @@ pub struct UserAppProxyReadiness {
     /// `provisioning`；平台合并层的合成分支下该字段与顶层 `status`/`reason_code`
     /// 同值（顶层为 `provisioning` 时此处同步）。
     pub status: UserAppReadinessStatus,
-    /// 结构化原因：ADMIN_UNREACHABLE / ADMIN_PROTOCOL_INVALID / INSTANCE_CHANGED / RUNTIME_UPGRADE_REQUIRED / NO_PROXIED_WEB_SERVICES / CUSTOM_ROUTE_UNVERIFIED / OBSERVE_INCOMPLETE / SERVICE_STARTING / HEALTH_HTTP_FAILURE / STATIC_ENTRY_UNAVAILABLE / PROBE_TIMEOUT / UPSTREAM_UNHEALTHY / PROXY_NOT_STARTED / PROXY_CONFIG_MISMATCH / PROXY_STANDBY / STOP_ACCEPTED / HEALTH_DEGRADED / ORCHESTRATION_FAILED / COMPUTE_PROVISIONING（后者仅平台合并层产出，随顶层同步）
+    /// 结构化原因：ADMIN_UNREACHABLE / ADMIN_PROTOCOL_INVALID / INSTANCE_CHANGED / RUNTIME_UPGRADE_REQUIRED / NO_PROXIED_WEB_SERVICES / CUSTOM_ROUTE_UNVERIFIED / OBSERVE_INCOMPLETE / SERVICE_STARTING / SERVICE_START_FAILED（仅服务级产出） / HEALTH_HTTP_FAILURE / STATIC_ENTRY_UNAVAILABLE / PROBE_TIMEOUT / UPSTREAM_UNHEALTHY / PROXY_NOT_STARTED / PROXY_CONFIG_MISMATCH / PROXY_STANDBY / STOP_ACCEPTED / HEALTH_DEGRADED / ORCHESTRATION_FAILED / COMPUTE_PROVISIONING（后者仅平台合并层产出，随顶层同步）
     pub reason_code: Option<UserAppReadinessReason>,
     /// 自产错误来源契约（首版 `pingap_etype_v1`）；custom/旧运行配置/hash
     /// 未确认时为 None（故障页据此决定是否信任 `X-Pingap-EType` 标记）。
@@ -189,7 +221,7 @@ pub struct UserAppBusinessReadiness {
     pub status: UserAppReadinessStatus,
     /// 结构化原因（全集：ADMIN_UNREACHABLE / ADMIN_PROTOCOL_INVALID / INSTANCE_CHANGED /
     /// RUNTIME_UPGRADE_REQUIRED / NO_PROXIED_WEB_SERVICES / CUSTOM_ROUTE_UNVERIFIED /
-    /// OBSERVE_INCOMPLETE / SERVICE_STARTING / HEALTH_HTTP_FAILURE / STATIC_ENTRY_UNAVAILABLE /
+    /// OBSERVE_INCOMPLETE / SERVICE_STARTING / SERVICE_START_FAILED（仅服务级产出） / HEALTH_HTTP_FAILURE / STATIC_ENTRY_UNAVAILABLE /
     /// PROBE_TIMEOUT / UPSTREAM_UNHEALTHY / PROXY_NOT_STARTED / PROXY_CONFIG_MISMATCH /
     /// PROXY_STANDBY / STOP_ACCEPTED / HEALTH_DEGRADED / ORCHESTRATION_FAILED /
     /// COMPUTE_PROVISIONING——后者仅平台合并层产出，本快照实际取值不含它）
@@ -290,7 +322,7 @@ pub struct UserAppReadinessResponse {
     pub container: UserAppContainerReadiness,
     /// 结构化原因（全集：ADMIN_UNREACHABLE / ADMIN_PROTOCOL_INVALID / INSTANCE_CHANGED /
     /// RUNTIME_UPGRADE_REQUIRED / NO_PROXIED_WEB_SERVICES / CUSTOM_ROUTE_UNVERIFIED /
-    /// OBSERVE_INCOMPLETE / SERVICE_STARTING / HEALTH_HTTP_FAILURE / STATIC_ENTRY_UNAVAILABLE /
+    /// OBSERVE_INCOMPLETE / SERVICE_STARTING / SERVICE_START_FAILED（仅服务级产出） / HEALTH_HTTP_FAILURE / STATIC_ENTRY_UNAVAILABLE /
     /// PROBE_TIMEOUT / UPSTREAM_UNHEALTHY / PROXY_NOT_STARTED / PROXY_CONFIG_MISMATCH /
     /// PROXY_STANDBY / STOP_ACCEPTED / HEALTH_DEGRADED / ORCHESTRATION_FAILED /
     /// COMPUTE_PROVISIONING；COMPUTE_PROVISIONING 同样只由平台合并层产出）
@@ -423,6 +455,104 @@ mod tests {
             serde_json::to_string(&UserAppReadinessReason::RuntimeUpgradeRequired).unwrap(),
             "\"RUNTIME_UPGRADE_REQUIRED\""
         );
+        assert_eq!(
+            serde_json::to_string(&UserAppReadinessReason::ServiceStartFailed).unwrap(),
+            "\"SERVICE_START_FAILED\""
+        );
+    }
+
+    /// 兼容性锁：新 rcoder 读取未升级 app-runtime（旧 app-cli）的快照——
+    /// 没有 `failure` 字段、只含旧原因码，必须正常反序列化且 failure=None。
+    #[test]
+    fn old_app_cli_snapshot_without_failure_field_still_deserializes() {
+        let old = serde_json::json!({
+            "ready": false,
+            "status": "failed",
+            "reason_code": "ORCHESTRATION_FAILED",
+            "checked_at": "2026-12-15T12:32:01Z",
+            "runtime_instance_id": "old-runtime",
+            "serving_release_id": null,
+            "target_release_id": null,
+            "operation_id": "op-1",
+            "observation_revision": 2,
+            "proxy": {
+                "ready": false,
+                "status": "starting",
+                "reason_code": "PROXY_NOT_STARTED"
+            },
+            "services": [
+                {
+                    "service_id": "web",
+                    "ready": false,
+                    "status": "starting",
+                    "reason_code": "SERVICE_STARTING"
+                }
+            ]
+        });
+        let parsed: UserAppBusinessReadiness =
+            serde_json::from_value(old).expect("old snapshot must parse");
+        assert_eq!(parsed.services.len(), 1);
+        assert_eq!(parsed.services[0].service_id, "web");
+        assert_eq!(
+            parsed.services[0].reason_code,
+            Some(UserAppReadinessReason::ServiceStarting)
+        );
+        assert_eq!(parsed.services[0].failure, None);
+    }
+
+    #[test]
+    fn service_failure_roundtrips_and_omits_absent_fields() {
+        let failure = UserAppServiceFailure {
+            exit_code: Some(1),
+            attempts: Some(1),
+            fault: Some("SPAWN_ERROR: app-svc-web".into()),
+            last_output: Some("[fire] fatal: Cannot find module".into()),
+        };
+        let service = UserAppServiceReadiness {
+            service_id: "web".into(),
+            ready: false,
+            status: UserAppReadinessStatus::Failed,
+            reason_code: Some(UserAppReadinessReason::ServiceStartFailed),
+            failure: Some(failure),
+        };
+        let value = serde_json::to_value(&service).unwrap();
+        assert_eq!(value["reason_code"], "SERVICE_START_FAILED");
+        assert_eq!(value["failure"]["exit_code"], 1);
+        assert_eq!(value["failure"]["fault"], "SPAWN_ERROR: app-svc-web");
+        let back: UserAppServiceReadiness = serde_json::from_value(value).unwrap();
+        assert_eq!(back, service);
+
+        // 运行时采不到的项不输出：启动即退出没有退出码，拉起次数当前不填。
+        let partial = UserAppServiceReadiness {
+            service_id: "api".into(),
+            ready: false,
+            status: UserAppReadinessStatus::Failed,
+            reason_code: Some(UserAppReadinessReason::ServiceStartFailed),
+            failure: Some(UserAppServiceFailure {
+                exit_code: None,
+                attempts: None,
+                fault: Some("SPAWN_ERROR: app-svc-api".into()),
+                last_output: None,
+            }),
+        };
+        let value = serde_json::to_value(&partial).unwrap();
+        let failure = &value["failure"];
+        assert_eq!(failure["fault"], "SPAWN_ERROR: app-svc-api");
+        assert!(failure.get("exit_code").is_none());
+        assert!(failure.get("attempts").is_none());
+        assert!(failure.get("last_output").is_none());
+        let back: UserAppServiceReadiness = serde_json::from_value(value).unwrap();
+        assert_eq!(back, partial);
+
+        let no_failure = UserAppServiceReadiness {
+            service_id: "api".into(),
+            ready: true,
+            status: UserAppReadinessStatus::Ready,
+            reason_code: None,
+            failure: None,
+        };
+        let value = serde_json::to_value(&no_failure).unwrap();
+        assert!(value.get("failure").is_none());
     }
 
     /// wire 锁：快照 JSON 缺省字段（Option skip）与必填字段共存。
@@ -450,6 +580,7 @@ mod tests {
                 ready: true,
                 status: UserAppReadinessStatus::Ready,
                 reason_code: None,
+                failure: None,
             }],
         };
         let value = serde_json::to_value(&snapshot).unwrap();

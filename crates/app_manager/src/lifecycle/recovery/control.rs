@@ -242,6 +242,20 @@ impl AppService {
             return Err(shared_types::UserAppStoreError::VersionConflict.into());
         }
         if self
+            .reconcile_unknown_database_write(&operation, request.accept_unknown_database_write)
+            .await?
+        {
+            return self
+                .get_control_operation(app_id, Some(operation_id))
+                .await?
+                .ok_or_else(|| {
+                    AppOperationError::OperationNotFound(
+                        "Reconciled database write operation disappeared".into(),
+                    )
+                    .with_operation_id(operation_id.to_owned())
+                });
+        }
+        if self
             .reconcile_created_runtime_configuration(&operation)
             .await?
         {
@@ -679,9 +693,16 @@ impl AppService {
             guard.finish().await?;
             return Ok(false);
         }
-        let Some(mut operation) =
+        let claimed = if matches!(
+            command,
+            Command::DeleteApplication | Command::DeleteResources { .. }
+        ) {
+            OwnedOperation::claim_pending_with_lease(self.metadata.store.clone(), current, &guard)
+                .await?
+        } else {
             OwnedOperation::claim_pending(self.metadata.store.clone(), current).await?
-        else {
+        };
+        let Some(mut operation) = claimed else {
             guard.finish().await?;
             return Ok(false);
         };
@@ -721,10 +742,14 @@ impl AppService {
                     Ok(true)
                 }
                 Err(error) => {
-                    if guard.has_unfinished_mutation() {
-                        operation.fail(&error).await?;
-                    } else {
-                        operation.reject_without_mutation(&error).await?;
+                    // 执行者可能已经用证据记下终态（确定性失败、没有任何数据库写被发出）：
+                    // 不再改成需要恢复，也不重复写终态。
+                    if !operation.is_finished() {
+                        if guard.has_unfinished_mutation() {
+                            operation.fail(&error).await?;
+                        } else {
+                            operation.reject_without_mutation(&error).await?;
+                        }
                     }
                     Err(error)
                 }
@@ -882,13 +907,12 @@ impl AppService {
                 Command::Start { traffic } => {
                     if !*traffic || previous.phase != "Running" {
                         guard.mark_mutating()?;
-                        let image = if *traffic {
-                            None
-                        } else {
-                            crate::runtime::params::platform_restart_image(
-                                &std::env::var("RCODER_RUNTIME_IMAGE_DIGEST").ok(),
-                            )
-                        };
+                        // 流量冷唤醒与显式启动统一对齐平台当前镜像（spec
+                        // sandbox-image-version-drift R1）；非平台镜像由 k8s
+                        // 写边界归属守卫保留模板。env 缺失时保留模板镜像。
+                        let image = crate::runtime::params::platform_restart_image(
+                            &std::env::var("RCODER_RUNTIME_IMAGE_DIGEST").ok(),
+                        );
                         self.runtime
                             .start_app_target_with_image(&target, image.as_deref())
                             .await

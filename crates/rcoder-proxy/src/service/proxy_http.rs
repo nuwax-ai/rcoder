@@ -304,6 +304,21 @@ impl PortProxy {
         );
         true
     }
+
+    /// 返回 UserApp app/dbx 的取消诊断上下文。路由在请求入口按归一化
+    /// 路径一次捕获，取消时直接复用，不读取原始 query。
+    fn client_cancel_route_context(
+        ctx: &TrackingCtx,
+    ) -> Option<(String, shared_types::UserappStage)> {
+        ctx.userapp_route
+            .as_ref()
+            .map(|route| (route.app_id.clone(), route.stage))
+            .or_else(|| {
+                ctx.dbx_route
+                    .as_ref()
+                    .map(|route| (route.app_id.clone(), route.stage))
+            })
+    }
 }
 
 #[async_trait]
@@ -316,13 +331,15 @@ impl ProxyHttp for PortProxy {
 
     /// 请求过滤阶段：Userapp 访问追踪 + 流量唤醒。
     ///
-    /// 两类 prod 路由触发唤醒（stopped/starting app → `ensure_running` hold-and-wait ≤60s
-    /// 拉起；超时/失败 → 503+Retry-After）：
+    /// 两类 prod 路由的唤醒口径（超时/失败 → 503+Retry-After）：
     /// - `/api/v1/userapp/proxy/app/prod/{user_id}/{app_id}/...` 应用业务流量：
-    ///   **touch + wake**（touch 记录最近访问，是闲置回收的信号源）；
+    ///   **touch + wake**（touch 记录最近访问，是闲置回收的信号源）；stopped 或
+    ///   starting 时 `ensure_serving` hold-and-wait ≤60s 等待应用就绪；
     /// - `/api/v1/userapp/proxy/{ttyd,dbx}/prod/{user_id}/{app_id}` 工具族：
     ///   **只 wake 不 touch**（终端/DB 客户端连接不算业务活跃——挂终端不阻止
-    ///   闲置回收，回收后下次连接自动唤醒再转发，ttyd 前端自动重连兜底首连窗口）。
+    ///   闲置回收，回收后下次连接自动唤醒再转发）；只在 stopped 时 `ensure_running`
+    ///   拉起，starting 不等待、直接转发到运行中的未就绪 Pod（容器内 ttyd/dbx 在跑）。
+    ///   唤醒没等到就绪而运行容器已经在时同样直接转发，入口连不上才按唤醒失败结束。
     /// 其余路由直接放行（Ok(false) → 继续 upstream_peer）。
     async fn request_filter(
         &self,
@@ -367,8 +384,8 @@ impl ProxyHttp for PortProxy {
             && let Ok(matched) = self.router.at(path)
         {
             let stage = match matched.value {
-                RouteType::ProdAppProxy => Some("prod"),
-                RouteType::DevAppProxy => Some("dev"),
+                RouteType::ProdAppProxy => Some(shared_types::UserappStage::Prod),
+                RouteType::DevAppProxy => Some(shared_types::UserappStage::Dev),
                 _ => None,
             };
             if let Some(stage) = stage
@@ -386,12 +403,21 @@ impl ProxyHttp for PortProxy {
         // 须在 classify_wake_target 的 dev 早退之前捕获。
         if path.starts_with("/api/v1/userapp/proxy/dbx/")
             && let Ok(matched) = self.router.at(path)
-            && matches!(
-                matched.value,
-                RouteType::DevDbxProxy | RouteType::ProdDbxProxy
-            )
         {
-            ctx.streaming_route = Some("dbx");
+            let stage = match matched.value {
+                RouteType::DevDbxProxy => Some(shared_types::UserappStage::Dev),
+                RouteType::ProdDbxProxy => Some(shared_types::UserappStage::Prod),
+                _ => None,
+            };
+            if let Some(stage) = stage
+                && let Some(app_id) = matched.params.get("app_id")
+            {
+                ctx.dbx_route = Some(crate::service::types::UserAppRouteCtx {
+                    app_id: app_id.to_string(),
+                    stage,
+                });
+                ctx.streaming_route = Some("dbx");
+            }
         }
         if let Some((app_id, touch, stage)) = classify_wake_target(&self.router, path) {
             // ① 访问追踪（仅 prod 业务流量）
@@ -413,13 +439,17 @@ impl ProxyHttp for PortProxy {
                     runtime_checked: true,
                     unavailable_response: false,
                     dev_evidence_status: None,
+                    deferred_wake_failure: None,
                 });
                 return Ok(false);
             }
-            // ② 流量唤醒（stopped/starting app 触发；手动 stop 与闲置回收统一——
-            //    有请求即唤醒，见 AppWakeControl::ensure_running 语义）。
-            //    is_stopped 为内存视图：多副本下其他副本 stop 后本副本不知情，
-            //    remote_wake_pending 兜底查集群真实状态（TTL 缓存节流）。
+            // ② 流量唤醒（应用流量 stopped/starting；工具族仅 stopped——starting
+            //    直连运行中 Pod 不等待；手动 stop 与闲置回收统一，见
+            //    AppWakeControl::ensure_running 语义）。is_stopped 为内存视图：
+            //    多副本下其他副本 stop 后本副本不知情，remote_wake_pending 兜底
+            //    查集群真实状态（TTL 缓存节流；starting 不算 pending）。工具族的
+            //    stopped 标记在唤醒没等到就绪后会留到下次成功唤醒，容器其实在跑：
+            //    先按集群真实状态核对，容器在就直接连、不唤醒。
             if let Some(ref wc) = self.wake_control {
                 let deadline = tokio::time::Instant::now() + wc.wake_timeout();
                 ctx.app_connect_recovery = Some(AppConnectRecovery {
@@ -430,9 +460,10 @@ impl ProxyHttp for PortProxy {
                     runtime_checked: false,
                     unavailable_response: false,
                     dev_evidence_status: None,
+                    deferred_wake_failure: None,
                 });
                 let wake_pending = if wc.is_stopped(&app_id) {
-                    true
+                    touch || !shared_types::running_workload_present(wc.as_ref(), &app_id).await
                 } else {
                     let probe = async {
                         if touch {
@@ -470,42 +501,21 @@ impl ProxyHttp for PortProxy {
                     if touch { "app" } else { "tool" },
                     app_id
                 );
-                let wake = async {
-                    if touch {
-                        wc.ensure_serving(&app_id).await
-                    } else {
-                        wc.ensure_running(&app_id).await
+                match wait_for_wake(wc.as_ref(), &app_id, touch, deadline).await {
+                    WakeWait::Ready => {}
+                    WakeWait::Deferred(failure) => {
+                        tracing::info!(
+                            app_id = %app_id,
+                            code = %failure.code,
+                            stage = %failure.stage,
+                            "[WAKE] tool traffic continues to the running container after an unsuccessful wake"
+                        );
+                        if let Some(state) = ctx.app_connect_recovery.as_mut() {
+                            state.deferred_wake_failure = Some(failure);
+                        }
+                        return Ok(false);
                     }
-                };
-                match tokio::time::timeout_at(deadline, wake).await {
-                    Ok(
-                        shared_types::WakeOutcome::Ready
-                        | shared_types::WakeOutcome::AlreadyRunning,
-                    ) => {}
-                    outcome => {
-                        let failure = match outcome {
-                            Ok(
-                                shared_types::WakeOutcome::Timeout(failure)
-                                | shared_types::WakeOutcome::Failed(failure),
-                            ) => failure,
-                            Ok(shared_types::WakeOutcome::Blocked { message, blocker }) => {
-                                shared_types::WakeFailure {
-                                    blocker: Some(Box::new(blocker)),
-                                    ..shared_types::WakeFailure::new(
-                                        shared_types::ERR_CONFLICT,
-                                        "wake_admission",
-                                        message,
-                                    )
-                                }
-                            }
-                            Err(_) => shared_types::WakeFailure::timeout("wake_wait", None, false),
-                            Ok(
-                                shared_types::WakeOutcome::Ready
-                                | shared_types::WakeOutcome::AlreadyRunning,
-                            ) => {
-                                return Ok(false);
-                            }
-                        };
+                    WakeWait::Failed(failure) => {
                         self.respond_wake_failure(session, ctx, failure).await;
                         return Ok(true);
                     }
@@ -593,71 +603,14 @@ impl ProxyHttp for PortProxy {
                     return Err(pingora_core::Error::new(ErrorType::HTTPStatus(503)));
                 };
                 if *check_runtime {
-                    let state =
-                        tokio::time::timeout_at(*deadline, wc.remote_wake_state_fresh(app_id))
-                            .await;
-                    match state {
-                        Ok(state @ (RemoteWakeState::WakePending | RemoteWakeState::Missing)) => {
-                            let serving = *matched.value == RouteType::ProdAppProxy;
-                            if state == RemoteWakeState::Missing && !serving {
-                                return Err(pingora_core::Error::new(ErrorType::HTTPStatus(502)));
-                            }
-                            let wake = async {
-                                if serving {
-                                    wc.ensure_serving(app_id).await
-                                } else {
-                                    wc.ensure_running(app_id).await
-                                }
-                            };
-                            match tokio::time::timeout_at(*deadline, wake).await {
-                                Ok(
-                                    shared_types::WakeOutcome::Ready
-                                    | shared_types::WakeOutcome::AlreadyRunning,
-                                ) => {}
-                                outcome => {
-                                    ctx.wake_failure = match outcome {
-                                        Ok(
-                                            shared_types::WakeOutcome::Failed(failure)
-                                            | shared_types::WakeOutcome::Timeout(failure),
-                                        ) => Some(failure),
-                                        Ok(shared_types::WakeOutcome::Blocked {
-                                            message,
-                                            blocker,
-                                        }) => Some(shared_types::WakeFailure {
-                                            blocker: Some(Box::new(blocker)),
-                                            ..shared_types::WakeFailure::new(
-                                                shared_types::ERR_CONFLICT,
-                                                "wake_admission",
-                                                message,
-                                            )
-                                        }),
-                                        Err(_) => Some(shared_types::WakeFailure::timeout(
-                                            "wake_wait",
-                                            None,
-                                            false,
-                                        )),
-                                        Ok(_) => None,
-                                    };
-                                    if let Some(ctx_state) = ctx.app_connect_recovery.as_mut() {
-                                        ctx_state.unavailable_response = true;
-                                    }
-                                    return Err(pingora_core::Error::new(ErrorType::HTTPStatus(
-                                        503,
-                                    )));
-                                }
-                            }
-                        }
-                        Ok(RemoteWakeState::Running) => {}
-                        Ok(RemoteWakeState::Unavailable) => {
-                            return Err(pingora_core::Error::new(ErrorType::HTTPStatus(502)));
-                        }
-                        Err(_) => {
-                            if let Some(ctx_state) = ctx.app_connect_recovery.as_mut() {
-                                ctx_state.unavailable_response = true;
-                            }
-                            return Err(pingora_core::Error::new(ErrorType::HTTPStatus(503)));
-                        }
-                    }
+                    self.recover_after_connect_failure(
+                        wc.as_ref(),
+                        app_id,
+                        *matched.value == RouteType::ProdAppProxy,
+                        *deadline,
+                        ctx,
+                    )
+                    .await?;
                 }
             }
         }
@@ -727,7 +680,7 @@ impl ProxyHttp for PortProxy {
                     // 首个失败切片后提前采集失败分档证据（V2-08：预算内、
                     // 终局只读不再加管理面等待——deadline 耗尽时顾问拿不到
                     // 预算，证据必须在等待窗口内落进恢复上下文）。
-                    self.collect_connection_evidence(ctx, &app_id, "dev", deadline)
+                    self.collect_connection_evidence(ctx, &app_id, stage.as_str(), deadline)
                         .await;
                     // 切片等待未就绪：预算内重解析一次（ensure 的独立受理
                     // 工作不受本请求等待影响）。
@@ -768,7 +721,7 @@ impl ProxyHttp for PortProxy {
                         break;
                     }
                     if tokio::time::Instant::now() < deadline {
-                        self.collect_connection_evidence(ctx, &app_id, "prod", deadline)
+                        self.collect_connection_evidence(ctx, &app_id, stage.as_str(), deadline)
                             .await;
                     }
                 }
@@ -823,7 +776,7 @@ impl ProxyHttp for PortProxy {
                 self.collect_connection_evidence(
                     ctx,
                     &route.app_id,
-                    route.stage,
+                    route.stage.as_str(),
                     tokio::time::Instant::now() + Duration::from_secs(1),
                 )
                 .await;
@@ -902,11 +855,10 @@ impl ProxyHttp for PortProxy {
     /// 打印），代之以降级 debug（每条）+ 首条/每 100 条采样 info，计数入
     /// 有界 counter `ProxyMetrics::client_disconnected_suppressed`。
     ///
-    /// 不降级（返回 false 保持 ERROR 可诊断性）：Upstream 错误、其他
-    /// etype（含 ReadTimedout——下游空闲截断是批次一已根因修复的缺陷
-    /// 签名，不得藏进静默）、响应未建立前的断开、非流式路由。
-    /// hook 内 ctx 为共享引用——计数与采样 gate 必须走 `&self.metrics`，
-    /// 不能写 TrackingCtx。
+    /// 响应头建立前的客户端取消不属于上述“已建立流”分类：仍逐条输出
+    /// ERROR，但改由本 hook 输出带受控诊断字段的单条日志，避免 Pingora
+    /// 默认摘要缺少 app/stage/counter 信息。不采样、不降级、不重试。
+    /// Upstream 错误、其他 etype 和非 UserApp 路由保持 Pingora 原日志。
     fn suppress_error_log(
         &self,
         session: &Session,
@@ -930,7 +882,34 @@ impl ProxyHttp for PortProxy {
                     !written.status.is_informational() || written.status.as_u16() == 101
                 });
         if !response_established {
-            return false;
+            let Some((app_id, stage)) = Self::client_cancel_route_context(ctx) else {
+                return false;
+            };
+            let cancelled_total = self.metrics.note_client_cancelled_before_response();
+            let user_agent = session
+                .req_header()
+                .headers
+                .get(http::header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            tracing::error!(
+                family,
+                classification = "client_cancelled_before_response",
+                app_id = %app_id,
+                stage = stage.as_str(),
+                method = session.req_header().method.as_str(),
+                duration_ms = u64::try_from(ctx.start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                response_written = false,
+                downstream_sent_bytes = session.as_downstream().body_bytes_sent(),
+                upstream_bytes_received = session.upstream_body_bytes_received(),
+                upstream_bytes_sent = ?session.upstream_body_bytes_sent(),
+                remote_addr = ?session.as_downstream().client_addr(),
+                user_agent = %user_agent,
+                cancelled_total,
+                error = %error,
+                "Fail to proxy: client cancelled before response"
+            );
+            return true;
         }
         let sampled = self.metrics.note_client_disconnected();
         let uri = session
@@ -1217,7 +1196,11 @@ impl PortProxy {
             // 后，无论新鲜观察是否持续超时，旧确认都无法替换正文；超时=
             // 证据不可得=透传，保守正确）。
             let origin = match advisor.as_ref() {
-                Some(advisor) => advisor.standby_origin(&route.app_id, route.stage).await,
+                Some(advisor) => {
+                    advisor
+                        .standby_origin(&route.app_id, route.stage.as_str())
+                        .await
+                }
                 None => crate::error_page::StandbyOrigin::Unknown,
             };
             if origin != crate::error_page::StandbyOrigin::Confirmed {
@@ -1233,7 +1216,7 @@ impl PortProxy {
             match advisor.as_ref() {
                 Some(advisor) => {
                     let fresh = advisor
-                        .advise_current(&route.app_id, route.stage, auth_budget)
+                        .advise_current(&route.app_id, route.stage.as_str(), auth_budget)
                         .await;
                     match fresh {
                         Some(h) if h.error_origin_confirmed => Some(h),
@@ -1247,7 +1230,7 @@ impl PortProxy {
             match advisor.as_ref() {
                 Some(advisor) => {
                     advisor
-                        .advise_current(&route.app_id, route.stage, budget)
+                        .advise_current(&route.app_id, route.stage.as_str(), budget)
                         .await
                 }
                 None => None,
@@ -1381,7 +1364,7 @@ impl PortProxy {
         ctx.error_replacement_emitted = false;
         tracing::info!(
             app_id = %route.app_id,
-            stage = route.stage,
+            stage = route.stage.as_str(),
             %status,
             diagnostic_id = %diagnostic_id,
             readiness = ?hint.as_ref().map(|h| h.readiness_status),
@@ -1394,12 +1377,13 @@ impl PortProxy {
     ///
     /// 未装配错误页呈现器时保持旧的极简响应（header-only）——能力接入前
     /// 行为零回退。真实状态码保留；HEAD 无正文；写失败不二次发送。
-    async fn respond_wake_failure(
+    /// 返回写出的状态码。
+    pub(crate) async fn respond_wake_failure(
         &self,
         session: &mut Session,
         ctx: &mut TrackingCtx,
         failure: shared_types::WakeFailure,
-    ) {
+    ) -> u16 {
         let status = failure.clone().into_app_error().status_code().as_u16();
         let code = failure.code.clone();
         // 错误码是终局证据：按码映射文案档位（404 已删除→Missing、409 围栏
@@ -1410,6 +1394,7 @@ impl PortProxy {
         ctx.wake_failure = Some(failure);
         self.respond_userapp_error(session, ctx, status, cause, code.as_ref(), retry, &detail)
             .await;
+        status
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1445,7 +1430,7 @@ impl PortProxy {
                 })
                 .unwrap_or_else(|| Duration::from_millis(1000));
             advisor
-                .advise(&route.app_id, route.stage, budget)
+                .advise(&route.app_id, route.stage.as_str(), budget)
                 .await
                 .map(|hint| hint.page_cause())
                 .unwrap_or(cause)
@@ -1456,7 +1441,7 @@ impl PortProxy {
             let context = ctx
                 .userapp_route
                 .as_ref()
-                .map(|route| format!("app={} stage={}", route.app_id, route.stage))
+                .map(|route| format!("app={} stage={}", route.app_id, route.stage.as_str()))
                 .unwrap_or_else(|| "userapp app proxy".to_string());
             crate::error_page::write_error_response(
                 session,
@@ -1610,6 +1595,105 @@ fn default_error_status(error: &pingora::Error) -> u16 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryWakeAction {
+    Wake,
+    Continue,
+    /// 以 502 结束本次请求。
+    Fail,
+    /// 运行态核对本身超时（仅连接恢复路径产出）：以不带原因的 503 结束。
+    Unconfirmed,
+}
+
+/// 连接失败重试时的运行态决策：
+/// - 应用业务流量（serving）：stopped/starting/missing 都唤醒并等待就绪；
+/// - 工具族（ttyd/dbx，!serving）：只在 stopped（需要 scale-up）时唤醒；
+///   starting 时容器已在跑（只是应用未就绪），不等待、直接继续重试连 Pod；
+///   missing 不可重建；Unavailable（含 Error 相位）同样失败。
+const fn recovery_wake_action(state: RemoteWakeState, serving: bool) -> RecoveryWakeAction {
+    match state {
+        RemoteWakeState::WakePending => RecoveryWakeAction::Wake,
+        RemoteWakeState::Starting => {
+            if serving {
+                RecoveryWakeAction::Wake
+            } else {
+                RecoveryWakeAction::Continue
+            }
+        }
+        RemoteWakeState::Running => RecoveryWakeAction::Continue,
+        RemoteWakeState::Missing => {
+            if serving {
+                RecoveryWakeAction::Wake
+            } else {
+                RecoveryWakeAction::Fail
+            }
+        }
+        RemoteWakeState::Unavailable => RecoveryWakeAction::Fail,
+    }
+}
+
+/// 唤醒等待的结果。
+#[derive(Debug, PartialEq, Eq)]
+enum WakeWait {
+    /// 已就绪。
+    Ready,
+    /// 没等到就绪，但运行容器已经在：工具族不把失败交回，继续直连现有容器。
+    Deferred(shared_types::WakeFailure),
+    /// 没等到就绪，按失败原因结束请求。
+    Failed(shared_types::WakeFailure),
+}
+
+/// 在 deadline 内按路由族唤醒并等待结果：应用业务流量走 `ensure_serving`
+/// （可恢复缺失的计算资源），工具族只做已有工作负载的普通唤醒。就绪返回
+/// [`WakeWait::Ready`]，超时/失败/准入拒绝归一为失败原因；请求过滤与连接恢复
+/// 共用。
+///
+/// 工具族唤醒失败或超时、而运行容器已经在时返回 [`WakeWait::Deferred`]：业务
+/// 启动失败的应用，终端与数据库客户端照常可用。应用业务流量不在此列——失败的
+/// 应用对外必须以失败结束；被其他操作挡住、等待本身超时（预算已用完）也不在此列。
+async fn wait_for_wake(
+    wc: &dyn shared_types::AppWakeControl,
+    app_id: &str,
+    serving: bool,
+    deadline: tokio::time::Instant,
+) -> WakeWait {
+    let wake = async {
+        if serving {
+            wc.ensure_serving(app_id).await
+        } else {
+            wc.ensure_running(app_id).await
+        }
+    };
+    let failure = match tokio::time::timeout_at(deadline, wake).await {
+        Ok(shared_types::WakeOutcome::Ready | shared_types::WakeOutcome::AlreadyRunning) => {
+            return WakeWait::Ready;
+        }
+        Ok(
+            shared_types::WakeOutcome::Failed(failure)
+            | shared_types::WakeOutcome::Timeout(failure),
+        ) => failure,
+        Ok(shared_types::WakeOutcome::Blocked { message, blocker }) => {
+            return WakeWait::Failed(shared_types::WakeFailure {
+                blocker: Some(Box::new(blocker)),
+                ..shared_types::WakeFailure::new(
+                    shared_types::ERR_CONFLICT,
+                    "wake_admission",
+                    message,
+                )
+            });
+        }
+        // 等待本身超时：请求预算已用完，没有余量再去连运行容器。
+        Err(_) => {
+            return WakeWait::Failed(shared_types::WakeFailure::timeout("wake_wait", None, false));
+        }
+    };
+    if !serving && shared_types::running_workload_present(wc, app_id).await {
+        WakeWait::Deferred(failure)
+    } else {
+        WakeWait::Failed(failure)
+    }
+}
+
 /// 唤醒/连接恢复目标分类：路径 → `(app_id, touch, stage)`。
 ///
 /// - `/api/v1/userapp/proxy/app/prod/...` 应用业务流量 → touch=true（闲置回收信号源）、Prod；
@@ -1675,9 +1759,52 @@ fn dbx_root_redirect_location(
     }
 }
 
-/// 预览转发闸门挂载（impl PortProxy 块，非 ProxyHttp trait 成员）。
 impl PortProxy {
-    /// 预览转发内部入口闸门（request_filter 专用短路）。
+    /// 连接失败后的首次重试前：核对集群真实运行态，按路由族决定唤醒还是继续
+    /// 重试；需要唤醒而未就绪时记下失败原因并以 503 结束。工具族唤醒失败后运行
+    /// 容器已经在时留下失败原因、继续重试连接，连不上再按它收尾。
+    async fn recover_after_connect_failure(
+        &self,
+        wc: &dyn shared_types::AppWakeControl,
+        app_id: &str,
+        serving: bool,
+        deadline: tokio::time::Instant,
+        ctx: &mut TrackingCtx,
+    ) -> PingoraResult<()> {
+        let action =
+            match tokio::time::timeout_at(deadline, wc.remote_wake_state_fresh(app_id)).await {
+                Ok(state) => recovery_wake_action(state, serving),
+                Err(_) => RecoveryWakeAction::Unconfirmed,
+            };
+        let failure = match action {
+            RecoveryWakeAction::Continue => return Ok(()),
+            RecoveryWakeAction::Fail => {
+                return Err(pingora_core::Error::new(ErrorType::HTTPStatus(502)));
+            }
+            // 核对本身超时：原因未知，按不可用结束，不带具体失败原因。
+            RecoveryWakeAction::Unconfirmed => None,
+            RecoveryWakeAction::Wake => match wait_for_wake(wc, app_id, serving, deadline).await {
+                WakeWait::Ready => return Ok(()),
+                WakeWait::Deferred(failure) => {
+                    if let Some(state) = ctx.app_connect_recovery.as_mut() {
+                        state.deferred_wake_failure = Some(failure);
+                    }
+                    return Ok(());
+                }
+                WakeWait::Failed(failure) => Some(failure),
+            },
+        };
+        if let Some(failure) = failure {
+            ctx.wake_failure = Some(failure);
+        }
+        if let Some(ctx_state) = ctx.app_connect_recovery.as_mut() {
+            ctx_state.unavailable_response = true;
+        }
+        Err(pingora_core::Error::new(ErrorType::HTTPStatus(503)))
+    }
+
+    /// 预览转发内部入口闸门（request_filter 专用短路；本 impl 块内的方法均非
+    /// ProxyHttp trait 成员）。
     ///
     /// 语义（spec 行为不变量 11/12）：
     /// - 槽未装配/令牌缺失或不符 → 404（外部探测者不可区分端点是否存在）；
@@ -1841,6 +1968,265 @@ mod tests {
         );
         let upstream_other = pingora_core::Error::new_up(ErrorType::ConnectTimedout);
         assert!(!is_upstream_read_timeout(&upstream_other));
+    }
+
+    #[test]
+    fn recovery_action_separates_tool_starting_from_serving_starting() {
+        use RecoveryWakeAction::*;
+        // (运行态, 工具族动作, 应用流量动作)。工具族：starting 不等待（直连已
+        // 运行 Pod），只有 stopped 才唤醒，missing/unavailable 直接失败；
+        // 应用流量：starting 仍等就绪，missing 允许 ensure_serving 重建。
+        let expectations = [
+            (RemoteWakeState::WakePending, Wake, Wake),
+            (RemoteWakeState::Starting, Continue, Wake),
+            (RemoteWakeState::Running, Continue, Continue),
+            (RemoteWakeState::Missing, Fail, Wake),
+            (RemoteWakeState::Unavailable, Fail, Fail),
+        ];
+        for (state, tool, app) in expectations {
+            assert_eq!(
+                recovery_wake_action(state, false),
+                tool,
+                "tool route: {state:?}"
+            );
+            assert_eq!(
+                recovery_wake_action(state, true),
+                app,
+                "app route: {state:?}"
+            );
+        }
+    }
+
+    /// 按脚本返回结果的唤醒替身，记录被调用的入口；`state` 是唤醒失败后核对到的
+    /// 运行容器状态（缺省为不可用）。
+    #[derive(Default)]
+    struct ScriptedWake {
+        outcome: Option<shared_types::WakeOutcome>,
+        pending: bool,
+        state: Option<RemoteWakeState>,
+        calls: std::sync::Mutex<Vec<(&'static str, String)>>,
+    }
+
+    #[async_trait]
+    impl shared_types::AppWakeControl for ScriptedWake {
+        fn is_stopped(&self, _: &str) -> bool {
+            false
+        }
+
+        async fn ensure_running(&self, app_id: &str) -> shared_types::WakeOutcome {
+            self.record("ensure_running", app_id);
+            self.result().await
+        }
+
+        async fn ensure_serving(&self, app_id: &str) -> shared_types::WakeOutcome {
+            self.record("ensure_serving", app_id);
+            self.result().await
+        }
+
+        async fn remote_wake_state_fresh(&self, _: &str) -> RemoteWakeState {
+            self.state.unwrap_or(RemoteWakeState::Unavailable)
+        }
+    }
+
+    impl ScriptedWake {
+        fn new(outcome: shared_types::WakeOutcome) -> Self {
+            Self {
+                outcome: Some(outcome),
+                ..Self::default()
+            }
+        }
+
+        fn record(&self, method: &'static str, app_id: &str) {
+            self.calls
+                .lock()
+                .expect("call log")
+                .push((method, app_id.to_owned()));
+        }
+
+        async fn result(&self) -> shared_types::WakeOutcome {
+            if self.pending {
+                std::future::pending::<()>().await;
+            }
+            self.outcome
+                .clone()
+                .unwrap_or(shared_types::WakeOutcome::Ready)
+        }
+    }
+
+    fn wake_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_secs(5)
+    }
+
+    /// 按路由族分流：工具族走普通唤醒，应用流量走 ensure_serving；已就绪一律放行。
+    #[tokio::test]
+    async fn wait_for_wake_routes_by_family_and_passes_ready_outcomes() {
+        use shared_types::WakeOutcome;
+
+        for outcome in [WakeOutcome::Ready, WakeOutcome::AlreadyRunning] {
+            let wc = ScriptedWake::new(outcome);
+            assert_eq!(
+                wait_for_wake(&wc, "app-1", false, wake_deadline()).await,
+                WakeWait::Ready
+            );
+            assert_eq!(
+                wait_for_wake(&wc, "app-2", true, wake_deadline()).await,
+                WakeWait::Ready
+            );
+            assert_eq!(
+                *wc.calls.lock().expect("call log"),
+                [
+                    ("ensure_running", "app-1".to_owned()),
+                    ("ensure_serving", "app-2".to_owned()),
+                ]
+            );
+        }
+    }
+
+    /// 失败落点：失败/超时原样带出原因；准入拒绝折成 ERR_CONFLICT 并保留
+    /// blocker；等待本身超时记 wake_wait。
+    #[tokio::test]
+    async fn wait_for_wake_reports_failures_timeouts_and_admission_blocks() {
+        use shared_types::{
+            UserAppOperationBlocker, UserAppOperationKind, UserAppOperationScope,
+            UserAppOperationState, WakeOutcome,
+        };
+
+        let expected = shared_types::WakeFailure::new(
+            shared_types::ERR_RUNTIME_UNAVAILABLE,
+            "wake_runtime",
+            "boom",
+        );
+        // 容器不在（核对结果为不可用）：工具族同样交回失败。
+        for outcome in [
+            WakeOutcome::Failed(expected.clone()),
+            WakeOutcome::Timeout(expected.clone()),
+        ] {
+            let wc = ScriptedWake::new(outcome);
+            assert_eq!(
+                wait_for_wake(&wc, "app-1", false, wake_deadline()).await,
+                WakeWait::Failed(expected.clone())
+            );
+        }
+
+        let blocker = UserAppOperationBlocker {
+            scope: UserAppOperationScope::Prod,
+            operation_id: "original-blocking-stop".into(),
+            kind: UserAppOperationKind::Stop,
+            state: UserAppOperationState::Running,
+            step: "stop".into(),
+        };
+        let wc = ScriptedWake::new(WakeOutcome::Blocked {
+            message: "stop in progress".into(),
+            blocker: blocker.clone(),
+        });
+        let WakeWait::Failed(blocked) = wait_for_wake(&wc, "app-1", false, wake_deadline()).await
+        else {
+            panic!("blocked wake reports a failure");
+        };
+        assert_eq!(blocked.code.as_ref(), shared_types::ERR_CONFLICT);
+        assert_eq!(blocked.stage.as_ref(), "wake_admission");
+        assert_eq!(blocked.message, "stop in progress");
+        assert_eq!(blocked.blocker.as_deref(), Some(&blocker));
+
+        let wc = ScriptedWake {
+            pending: true,
+            ..ScriptedWake::default()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        assert_eq!(
+            wait_for_wake(&wc, "app-1", true, deadline).await,
+            WakeWait::Failed(shared_types::WakeFailure::timeout("wake_wait", None, false))
+        );
+    }
+
+    /// 工具族唤醒失败或超时、运行容器已在：不把失败交回（Deferred）；应用业务
+    /// 流量仍以失败结束；容器不在（停、缺、不可用）时工具族也交回失败。
+    #[tokio::test]
+    async fn a_failed_tool_wake_is_deferred_only_while_the_workload_is_present() {
+        use shared_types::WakeOutcome;
+
+        let expected = shared_types::WakeFailure::new(
+            shared_types::ERR_BACKEND_ERROR,
+            "wake",
+            "Application startup failed",
+        );
+        for outcome in [
+            WakeOutcome::Failed(expected.clone()),
+            WakeOutcome::Timeout(expected.clone()),
+        ] {
+            for state in [RemoteWakeState::Starting, RemoteWakeState::Running] {
+                let wc = ScriptedWake {
+                    state: Some(state),
+                    ..ScriptedWake::new(outcome.clone())
+                };
+                assert_eq!(
+                    wait_for_wake(&wc, "app-1", false, wake_deadline()).await,
+                    WakeWait::Deferred(expected.clone()),
+                    "{outcome:?} {state:?}"
+                );
+            }
+            for state in [
+                RemoteWakeState::WakePending,
+                RemoteWakeState::Missing,
+                RemoteWakeState::Unavailable,
+            ] {
+                let wc = ScriptedWake {
+                    state: Some(state),
+                    ..ScriptedWake::new(outcome.clone())
+                };
+                assert_eq!(
+                    wait_for_wake(&wc, "app-1", false, wake_deadline()).await,
+                    WakeWait::Failed(expected.clone()),
+                    "{outcome:?} {state:?}"
+                );
+            }
+            let wc = ScriptedWake {
+                state: Some(RemoteWakeState::Starting),
+                ..ScriptedWake::new(outcome.clone())
+            };
+            assert_eq!(
+                wait_for_wake(&wc, "app-1", true, wake_deadline()).await,
+                WakeWait::Failed(expected.clone()),
+                "application traffic must end with the wake failure"
+            );
+        }
+    }
+
+    /// 被其他操作挡住的唤醒不改走直连；等待本身超时（没有唤醒结果）也不改走。
+    #[tokio::test]
+    async fn blocked_and_unanswered_wakes_are_never_deferred() {
+        use shared_types::WakeOutcome;
+
+        let wc = ScriptedWake {
+            state: Some(RemoteWakeState::Starting),
+            ..ScriptedWake::new(WakeOutcome::Blocked {
+                message: "stop in progress".into(),
+                blocker: shared_types::UserAppOperationBlocker {
+                    scope: shared_types::UserAppOperationScope::Prod,
+                    operation_id: "blocking-stop".into(),
+                    kind: shared_types::UserAppOperationKind::Stop,
+                    state: shared_types::UserAppOperationState::Running,
+                    step: "stop".into(),
+                },
+            })
+        };
+        let WakeWait::Failed(blocked) = wait_for_wake(&wc, "app-1", false, wake_deadline()).await
+        else {
+            panic!("a blocked wake reports a failure");
+        };
+        assert_eq!(blocked.code.as_ref(), shared_types::ERR_CONFLICT);
+        assert!(blocked.blocker.is_some());
+
+        let wc = ScriptedWake {
+            state: Some(RemoteWakeState::Starting),
+            pending: true,
+            ..ScriptedWake::default()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        assert_eq!(
+            wait_for_wake(&wc, "app-1", false, deadline).await,
+            WakeWait::Failed(shared_types::WakeFailure::timeout("wake_wait", None, false))
+        );
     }
 
     /// 工具族路由：识别为唤醒目标且不 touch（挂终端不算业务活跃）。
@@ -2075,7 +2461,7 @@ mod official_restart_failure_tests {
         let mut ctx = TrackingCtx::new();
         ctx.userapp_route = Some(crate::service::types::UserAppRouteCtx {
             app_id: "native-app".into(),
-            stage: "dev",
+            stage: shared_types::UserappStage::Dev,
         });
         ctx.failure_hint = Some(crate::error_page::UserAppProxyFailureHint {
             readiness_status: Some(shared_types::UserAppReadinessStatus::Starting),

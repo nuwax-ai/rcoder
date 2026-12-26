@@ -45,6 +45,12 @@ use crate::{AppError, HttpResult, router::AppState};
         description = "DevComputer 聊天请求（自动注入 auto_reload 默认配置）",
         content_type = "application/json"
     ),
+    params(
+        ("x-resource-memory" = Option<String>, Header, description = "可选：容器内存上限（字节）；请求体 agent_config.resource_limits 字段优先"),
+        ("x-resource-cpu" = Option<String>, Header, description = "可选：CPU 核心数；请求体 agent_config.resource_limits 字段优先"),
+        ("x-resource-storage" = Option<String>, Header, description = "可选：PVC 容量（如 100Gi）；请求体 agent_config.resource_limits 字段优先"),
+        ("x-resource-swap" = Option<String>, Header, description = "可选：Swap 上限（字节）；请求体 agent_config.resource_limits 字段优先")
+    ),
     responses(
         (
             status = 200,
@@ -76,6 +82,7 @@ use crate::{AppError, HttpResult, router::AppState};
 pub async fn handle_devcomputer_chat(
     state: State<Arc<AppState>>,
     headers: HeaderMap,
+    resource_limits: crate::service::resource_limits::ResourceLimitHeaders,
     I18nJsonOrQuery(request): I18nJsonOrQuery<ComputerChatRequest>,
 ) -> Result<HttpResult<ChatResponse>, AppError> {
     // 注入 auto_reload 默认配置（默认启用热重载）
@@ -113,7 +120,14 @@ pub async fn handle_devcomputer_chat(
     );
 
     // 委托给 computer handler，设置 is_devcomputer=true
-    handle_computer_chat_internal(state, headers, I18nJsonOrQuery(request), true).await
+    handle_computer_chat_internal(
+        state,
+        headers,
+        resource_limits,
+        I18nJsonOrQuery(request),
+        true,
+    )
+    .await
 }
 
 /// 处理 DevComputer Agent 停止请求

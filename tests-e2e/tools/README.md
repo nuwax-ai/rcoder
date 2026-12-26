@@ -139,6 +139,34 @@ K8S_LOCK_BUILD_RECEIPT=/absolute/app-cli-lock-build.json \
 
 **仍需后续新增的断言**：prod旧容器仍Running时的可控Restart屏障、迟到Ready在真实观察链被丢弃，以及K8s RCoder原入口的编译/HTTP组合链。当前case的代码和工具自测不能替代最终配对镜像、真实Compose或CephFS集群执行结果。
 
+### 沙箱镜像追平（Docker Compose）
+
+`sandbox_image_reconcile_contract` 验证 `/computer/pod/restart-all` 在 Docker Compose 部署下的真实行为，不用模型、不用构建工具链、不碰日常 Compose 服务。它已登记在 `userapp` 组，单独运行：
+
+```bash
+# 1. 从当前源码编译 Linux rcoder（容器内，同 make dev-hot 的脚本），冻结成镜像并写构建回执。
+#    与 make dev-hot 共用 cargo 缓存卷，两者不要同时跑。
+make test-e2e-reconcile-build RECONCILE_CACHE_VOLUMES=1
+
+# 2. 严格启动器跑这一条场景。
+make test-e2e-reconcile
+```
+
+前置：本机有 `dev-master-rcoder`、`dev-rcoder-agent-runner`、`dev-app-runtime` 三个本地镜像（可用 `E2E_RECONCILE_WEB_IMAGE`、`E2E_RECONCILE_AGENT_IMAGE`、`E2E_RECONCILE_RUNTIME_IMAGE` 指定别的）。`E2E_RECONCILE_BUILD_RECEIPT` 默认指向 `tests-e2e/reports/reconcile-build/receipt.json`；没有回执时也接受 `E2E_TURSO_RUNTIME_IMAGE` 加 `E2E_TURSO_BINARY_SHA256`，但那只选中一个镜像，不证明它来自当前源码。回执里的源码摘要必须和启动器的冻结名单一致：构建之后源码再有改动，要重新构建回执。
+
+场景做什么：
+
+- 起一个私有的 rcoder（随机项目名、loopback 端口、本轮专属的数据和工作目录、两层自动回收关闭、创建保护期 1 秒）。
+- 用公开接口建四个沙箱：两个 computer agent、一个 web agent、一个 userapp-builder、一个 UserApp 生产实例（空 Start 的基础运行时容器）。镜像都用本轮专属的"旧"标签。
+- 在每个沙箱的数据挂载里写一个标记文件，经容器内的挂载读回来。
+- 改配置：镜像换成指向同一个 image ID 的"新"标签，重建 rcoder。这就是一次升级留下的现场：沙箱在旧引用上，rcoder 是个注册表为空的新进程。
+- 演练：升级前全部 `current`；升级后全部 `stale` 且 `idle`；上一个进程的演练记录查不到（内存后端随进程消失）。
+- 执行：五项全部 `restarted`。逐个核对是新容器、新镜像、数据挂载逐项不变、没有第二个容器、标记文件还在；再演练一次全部 `current`，并用 `only_drifted=false` 的只演练确认每个 agent 重启后都应答任务状态查询。
+- 再制造一次便宜的落后（只有 agent 镜像回到旧标签）：`limit=1` 加点名只追平一个，另一个待处理，其余 `skip_not_selected`，操作 `incomplete`；不带参数再跑一次把剩下的追平。
+- 结束和中断后都经这个隔离 rcoder 的接口停沙箱、删应用，再 `compose down`；清不掉的只按本轮标识移除容器，保留数据和证据。
+
+每次 `restart-all` 调用都点名本轮的标识：隔离的 rcoder 和机器上别的东西共用一个 Docker daemon。
+
 ## 真实 agent 项目适配（独立容器）
 
 `userapp_project_repair.py` 默认运行两个原始项目：`code/` 下的完整旧工程，以及未配置平台 manifest 的 Node HTTP/shared monorepo。使用镜像已有的 OpenCode CLI（可为 `nuwaxcode`），注入当前模板系统提示词及两份完整技能，让真实模型自行适配；不借用共享 RCoder 服务，也不预先替 agent 写适配结果。

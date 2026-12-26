@@ -111,3 +111,6 @@ pub(super) async fn dispatch_task(
         .with_key_manager(Some(context.shared_api_key_manager.clone()))
         .with_project_uuid_map(context.project_uuid_map.clone()))
 }
+
+#[cfg(test)]
+mod tests;

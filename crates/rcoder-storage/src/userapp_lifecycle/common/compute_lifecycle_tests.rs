@@ -97,6 +97,7 @@ pub(super) async fn delete_application(
             collaborators: vec![],
             directories: None,
         }),
+        resume: None,
     };
     for stage in [
         UserAppDeletionStage::Captured,

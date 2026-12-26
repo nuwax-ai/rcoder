@@ -101,11 +101,48 @@ pub fn load_config_with_args(cli_args: CliArgs) -> anyhow::Result<AppConfig> {
         "RCODER_USERAPP_PROTECTION_SECONDS",
         &mut config.userapp_recycle.protection_seconds,
     );
+    env_override_u64(
+        "RCODER_USERAPP_NEVER_ACCESSED_TIMEOUT_SECONDS",
+        &mut config.userapp_recycle.never_accessed_timeout_seconds,
+    );
+    env_override_bool(
+        "RCODER_USERAPP_IMAGE_DRIFT_INVENTORY_ENABLED",
+        &mut config.userapp_image_drift.inventory_enabled,
+    );
+    env_override_u64(
+        "RCODER_USERAPP_IMAGE_DRIFT_INVENTORY_INTERVAL_SECONDS",
+        &mut config.userapp_image_drift.inventory_interval_seconds,
+    );
+    env_override_bool(
+        "RCODER_USERAPP_IMAGE_DRIFT_WATCH_ENABLED",
+        &mut config.userapp_image_drift.watch_enabled,
+    );
+    env_override_u64(
+        "RCODER_USERAPP_IMAGE_DRIFT_PULL_FAILURE_WINDOW_SECONDS",
+        &mut config.userapp_image_drift.pull_failure_window_seconds,
+    );
+    env_override_u64(
+        "RCODER_USERAPP_IMAGE_DRIFT_RECOVERY_COOLDOWN_SECONDS",
+        &mut config.userapp_image_drift.recovery_cooldown_seconds,
+    );
+    env_override_u64(
+        "RCODER_SANDBOX_RECONCILE_READINESS_TIMEOUT_SECONDS",
+        &mut config.sandbox_reconcile.readiness_timeout_seconds,
+    );
 
     storage::apply_storage_env_overrides(&mut config)?;
     config
         .userapp_storage
         .apply_overrides(|key| std::env::var(key).ok())?;
+
+    // OpenSandbox 的密钥可以写成 env:NAME（Helm chart 把值放在 Secret 里经环境注入）。
+    // 只在启用时解析：没启用的段落里留着引用不影响启动。
+    if config.opensandbox_sandbox.enabled {
+        config
+            .opensandbox_sandbox
+            .resolve_secrets(&|name| std::env::var(name).ok())
+            .map_err(anyhow::Error::msg)?;
+    }
 
     // deploy-host Reach 模式：env 覆盖 config（非法 token fail-fast，对齐
     // userapp_storage 覆盖链语义），随后进程级定模式——必须发生在任何容器
@@ -130,6 +167,12 @@ pub fn load_config_with_args(cli_args: CliArgs) -> anyhow::Result<AppConfig> {
     if config.api_key_auth.enabled && config.api_key_auth.api_key.trim().is_empty() {
         return Err(anyhow::anyhow!(
             "API Key authentication is enabled but API Key is empty, please check config file or environment variables"
+        ));
+    }
+
+    if config.sandbox_reconcile.readiness_timeout_seconds == 0 {
+        return Err(anyhow::anyhow!(
+            "sandbox_reconcile.readiness_timeout_seconds must be positive (RCODER_SANDBOX_RECONCILE_READINESS_TIMEOUT_SECONDS)"
         ));
     }
 
@@ -271,6 +314,15 @@ fn parse_config_with_deploy_budget(content: &str) -> anyhow::Result<AppConfig> {
         app_manager::config::validate_restart_admission_wait_secs(
             config.app_manager.restart_admission_wait_secs,
         )?;
+    }
+    let explicit_schema_sync = document
+        .get("app_manager")
+        .and_then(|manager| manager.get("schema_sync"))
+        .is_some();
+    if config.app_manager.enabled && !explicit_schema_sync {
+        config.app_manager.schema_sync = app_manager::config::schema_sync_from_env()?;
+    } else if config.app_manager.enabled {
+        config.app_manager.schema_sync.validate()?;
     }
     Ok(config)
 }
@@ -524,3 +576,7 @@ mod tests {
 #[cfg(test)]
 #[path = "loader/budget_tests.rs"]
 mod budget_tests;
+
+#[cfg(test)]
+#[path = "loader/opensandbox_secret_tests.rs"]
+mod opensandbox_secret_tests;

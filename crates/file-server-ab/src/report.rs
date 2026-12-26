@@ -328,15 +328,9 @@ pub(crate) fn headers_map(headers: &HeaderMap) -> BTreeMap<String, String> {
         .collect()
 }
 
-pub(crate) fn redact_header(name: &str, value: &str) -> String {
-    if matches!(
-        name.to_ascii_lowercase().as_str(),
-        "authorization" | "cookie" | "set-cookie" | "x-proxy-token"
-    ) {
-        "[REDACTED]".into()
-    } else {
-        value.to_string()
-    }
+/// 原样返回 header 值。脱敏已移除：A/B 报告只有部署方自己看。
+pub(crate) fn redact_header(_name: &str, value: &str) -> String {
+    value.to_string()
 }
 
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {

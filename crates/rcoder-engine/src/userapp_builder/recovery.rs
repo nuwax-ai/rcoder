@@ -524,6 +524,25 @@ async fn discover(
             if matches!(
                 operation.state,
                 UserAppOperationState::Running | UserAppOperationState::RecoveryRequired
+            ) && state.app_service.is_database_write_fence(&operation)
+            {
+                // 数据库写围栏只由专用恢复器处理：通用 rollout/超龄证据不能结算它。
+                let state = state.clone();
+                tasks.push(operation.operation_id.clone(), async move {
+                    with_stall_budget(
+                        "reconcile_database_write",
+                        state
+                            .app_service
+                            .reconcile_database_write_for_recovery(&operation),
+                    )
+                    .await??;
+                    Ok(())
+                });
+                continue;
+            }
+            if matches!(
+                operation.state,
+                UserAppOperationState::Running | UserAppOperationState::RecoveryRequired
             ) && shared_types::userapp_operation_has_final_evidence(&operation)
             {
                 let state = state.clone();

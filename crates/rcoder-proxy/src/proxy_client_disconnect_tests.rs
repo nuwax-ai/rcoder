@@ -37,6 +37,8 @@ impl shared_types::UserappDevEnsure for FixedDevEnsure {
     ) -> Result<Option<shared_types::DevBuilderInstance>, shared_types::DevEnsureError> {
         Ok(Some(shared_types::DevBuilderInstance {
             address: "::1".into(),
+            // 宿主机形态按 container_name 查注册表；夹具沿用回环字面量，复用下面按该键做的登记
+            container_name: "::1".into(),
             container_id: "client-disconnect-fixture".into(),
         }))
     }
@@ -46,6 +48,46 @@ impl shared_types::UserappDevEnsure for FixedDevEnsure {
         _app_id: &str,
     ) -> Result<shared_types::ContainerBasicInfo, shared_types::DevEnsureError> {
         panic!("client disconnect regression must not create real compute containers");
+    }
+}
+
+struct FixedRuntimeLookup;
+
+impl shared_types::ContainerLookup for FixedRuntimeLookup {
+    fn find_by_user_id(
+        &self,
+        _user_id: &str,
+        _service_type: &shared_types::ServiceType,
+    ) -> Option<String> {
+        None
+    }
+
+    fn find_by_project_id(
+        &self,
+        _project_id: &str,
+        _service_type: &shared_types::ServiceType,
+    ) -> Option<String> {
+        None
+    }
+
+    fn find_app_runtime_addr(&self, _app_id: &str) -> Option<String> {
+        Some("::1".into())
+    }
+
+    fn find_by_pod_id(
+        &self,
+        _pod_id: &str,
+        _service_type: &shared_types::ServiceType,
+    ) -> Option<String> {
+        None
+    }
+
+    fn find_project_scope(
+        &self,
+        _project_id: &str,
+        _service_type: &shared_types::ServiceType,
+    ) -> Option<shared_types::ProjectScope> {
+        None
     }
 }
 
@@ -127,6 +169,78 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogWriter {
     }
 }
 
+fn assert_cancellation_errors(text: &str, expected: usize) {
+    let lines = text
+        .lines()
+        .filter(|line| line.contains("Fail to proxy: client cancelled before response"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lines.len(),
+        expected,
+        "每次取消必须且只能输出一条 ERROR：\n{text}"
+    );
+    for line in lines {
+        assert!(
+            line.contains(" ERROR "),
+            "取消日志必须保持 ERROR 级别：\n{text}"
+        );
+    }
+}
+
+async fn send_dbx_root_cancellation(proxy_port: u16, stage: &str) {
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("connect proxy");
+    client
+        .write_all(
+            format!(
+                "GET /api/v1/userapp/proxy/dbx/{stage}/u1/dbxapp/?token=must-not-be-logged HTTP/1.1\r\nHost: localhost\r\nUser-Agent: dbx-cancellation-fixture\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send request");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+}
+
+fn assert_dbx_root_cancellations(
+    text: &str,
+    stage: &str,
+    metrics: &crate::service::ProxyMetrics,
+    requests: &AtomicUsize,
+) {
+    assert_cancellation_errors(text, 2);
+    assert!(
+        text.contains("classification=\"client_cancelled_before_response\""),
+        "{text}"
+    );
+    assert!(text.contains("app_id=dbxapp"), "{text}");
+    assert!(text.contains(&format!("stage=\"{stage}\"")), "{text}");
+    assert!(
+        text.contains("user_agent=dbx-cancellation-fixture"),
+        "{text}"
+    );
+    assert!(text.contains("cancelled_total=1"), "{text}");
+    assert!(text.contains("cancelled_total=2"), "{text}");
+    assert!(
+        !text.contains("must-not-be-logged"),
+        "query 不得进入取消日志：{text}"
+    );
+    assert_eq!(
+        metrics
+            .client_cancelled_before_response
+            .load(Ordering::SeqCst),
+        2
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        2,
+        "客户端取消不得重试上游请求"
+    );
+}
+
 /// 隔离后端行为。
 #[derive(Clone, Copy)]
 enum BackendBehavior {
@@ -140,8 +254,20 @@ enum BackendBehavior {
 /// EOF/读错误**为退出见证（代理回收上游连接时触发），存活归零=上游
 /// 连接确实被回收——不是只看代理侧响应阶段指标。
 async fn spawn_backend(listener: TcpListener, behavior: BackendBehavior) -> Arc<AtomicUsize> {
+    let (live, _) = spawn_backend_counted(listener, behavior).await;
+    live
+}
+
+/// 返回存活连接数与已完成请求头读取的连接数；用于断言客户端取消不会
+/// 触发上游重试。
+async fn spawn_backend_counted(
+    listener: TcpListener,
+    behavior: BackendBehavior,
+) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let live = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
     let live_task = live.clone();
+    let requests_task = requests.clone();
     tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
@@ -149,6 +275,7 @@ async fn spawn_backend(listener: TcpListener, behavior: BackendBehavior) -> Arc<
             };
             live_task.fetch_add(1, Ordering::SeqCst);
             let live = live_task.clone();
+            let requests = requests_task.clone();
             tokio::spawn(async move {
                 let mut buffer = Vec::new();
                 loop {
@@ -158,6 +285,7 @@ async fn spawn_backend(listener: TcpListener, behavior: BackendBehavior) -> Arc<
                         Ok(_) => {
                             buffer.push(byte[0]);
                             if buffer.ends_with(b"\r\n\r\n") {
+                                requests.fetch_add(1, Ordering::SeqCst);
                                 break;
                             }
                         }
@@ -181,7 +309,7 @@ async fn spawn_backend(listener: TcpListener, behavior: BackendBehavior) -> Arc<
             });
         }
     });
-    live
+    (live, requests)
 }
 
 /// 读至 EOF/错误——返回即代表对端关闭了连接（上游回收的真实见证）。
@@ -334,6 +462,83 @@ async fn dbx_streaming_client_disconnect_is_downgraded_not_error() {
         .expect("join proxy task");
 }
 
+/// dbx 响应头前取消同样逐条输出 ERROR，并补全 app/stage 诊断；query 不落盘。
+#[tokio::test]
+async fn dbx_disconnect_before_response_keeps_error_with_route_context() {
+    let logs = SharedLogWriter::install();
+    let backend_addr: std::net::SocketAddr = format!("[::1]:{}", shared_types::DBX_PORT)
+        .parse()
+        .expect("parse IPv6 loopback backend addr");
+    let backend = TcpListener::bind(backend_addr)
+        .await
+        .expect("isolated backend on [::1]:DBX_PORT");
+    let (_live, requests) = spawn_backend_counted(backend, BackendBehavior::Hang).await;
+
+    let proxy_port = reserve_port();
+    let mut manager = PingoraServerManager::new(ProxyConfig::with_listen_port(proxy_port));
+    #[cfg(feature = "deploy-host")]
+    shared_types::published::register_direct(
+        "::1",
+        "::1".parse::<std::net::IpAddr>().expect("IPv6 loopback"),
+    );
+    manager.service().set_dev_ensure(Arc::new(FixedDevEnsure));
+    let metrics = manager.service().metrics.clone();
+    let (stop, shutdown_rx) = oneshot::channel();
+    let proxy_task = tokio::spawn(async move { manager.start(shutdown_rx).await.unwrap() });
+    wait_listening(proxy_port).await;
+
+    send_dbx_root_cancellation(proxy_port, "dev").await;
+    send_dbx_root_cancellation(proxy_port, "dev").await;
+
+    let text = logs.text();
+    assert_dbx_root_cancellations(&text, "dev", &metrics, &requests);
+
+    stop.send(()).expect("stop isolated proxy");
+    tokio::time::timeout(Duration::from_secs(10), proxy_task)
+        .await
+        .expect("proxy shutdown deadline")
+        .expect("join proxy task");
+}
+
+/// prod DBX 根路径带尾斜杠时同样复用入口上下文，连续取消逐条输出 ERROR。
+#[tokio::test]
+async fn prod_dbx_root_disconnect_before_response_keeps_error_with_route_context() {
+    let logs = SharedLogWriter::install();
+    let backend_addr: std::net::SocketAddr = format!("[::1]:{}", shared_types::DBX_PORT)
+        .parse()
+        .expect("parse IPv6 loopback backend addr");
+    let backend = TcpListener::bind(backend_addr)
+        .await
+        .expect("isolated backend on [::1]:DBX_PORT");
+    let (_live, requests) = spawn_backend_counted(backend, BackendBehavior::Hang).await;
+
+    let proxy_port = reserve_port();
+    let mut manager = PingoraServerManager::new(ProxyConfig::with_listen_port(proxy_port))
+        .with_wake_control(Arc::new(RunningWakeControl))
+        .with_container_lookup(Arc::new(FixedRuntimeLookup));
+    #[cfg(feature = "deploy-host")]
+    shared_types::published::register_direct(
+        "::1",
+        "::1".parse::<std::net::IpAddr>().expect("IPv6 loopback"),
+    );
+    let metrics = manager.service().metrics.clone();
+    let (stop, shutdown_rx) = oneshot::channel();
+    let proxy_task = tokio::spawn(async move { manager.start(shutdown_rx).await.unwrap() });
+    wait_listening(proxy_port).await;
+
+    send_dbx_root_cancellation(proxy_port, "prod").await;
+    send_dbx_root_cancellation(proxy_port, "prod").await;
+
+    let text = logs.text();
+    assert_dbx_root_cancellations(&text, "prod", &metrics, &requests);
+
+    stop.send(()).expect("stop isolated proxy");
+    tokio::time::timeout(Duration::from_secs(10), proxy_task)
+        .await
+        .expect("proxy shutdown deadline")
+        .expect("join proxy task");
+}
+
 /// 同分类覆盖 app 预览路由：响应已建立的流式请求中途客户端断开同样降级。
 #[tokio::test]
 async fn app_streaming_client_disconnect_is_downgraded_not_error() {
@@ -447,8 +652,8 @@ async fn upstream_connect_failure_on_streaming_route_still_logs_error() {
         .expect("join proxy task");
 }
 
-/// 守卫：响应未建立前的客户端断开（未拿到任何响应头）不进入降级分类——
-/// 保持 ERROR（未建连/未响应就断开不是预期流式断开形态）。
+/// 守卫：响应未建立前的客户端断开仍逐条输出 ERROR，并带受控取消分类；
+/// 不能进入“已建立流”的降级分类，也不能采样或重试。
 #[tokio::test]
 async fn disconnect_before_response_established_still_logs_error() {
     let logs = SharedLogWriter::install();
@@ -456,7 +661,7 @@ async fn disconnect_before_response_established_still_logs_error() {
         .await
         .expect("bind isolated backend");
     let backend_port = backend_listener.local_addr().expect("backend addr").port();
-    spawn_backend(backend_listener, BackendBehavior::Hang).await;
+    let (_live, requests) = spawn_backend_counted(backend_listener, BackendBehavior::Hang).await;
 
     let proxy_port = reserve_port();
     let mut manager = PingoraServerManager::new(ProxyConfig::with_listen_port(proxy_port))
@@ -465,6 +670,7 @@ async fn disconnect_before_response_established_still_logs_error() {
     manager
         .service()
         .add_app_backend("hangapp", backend_port, backend_host.clone());
+    let metrics = manager.service().metrics.clone();
     let (stop, shutdown_rx) = oneshot::channel();
     let proxy_task = tokio::spawn(async move { manager.start(shutdown_rx).await.unwrap() });
     wait_listening(proxy_port).await;
@@ -474,7 +680,7 @@ async fn disconnect_before_response_established_still_logs_error() {
         .expect("connect proxy");
     client
         .write_all(
-            b"GET /api/v1/userapp/proxy/app/prod/u1/hangapp/stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /api/v1/userapp/proxy/app/prod/u1/hangapp/stream?token=must-not-be-logged HTTP/1.1\r\nHost: localhost\r\nUser-Agent: cancellation-fixture\r\n\r\n",
         )
         .await
         .expect("send request");
@@ -482,10 +688,39 @@ async fn disconnect_before_response_established_still_logs_error() {
     drop(client);
     tokio::time::sleep(Duration::from_millis(600)).await;
 
+    let text = logs.text();
+    assert_cancellation_errors(&text, 1);
     assert!(
-        logs.contains("Fail to proxy"),
-        "响应未建立前的断开必须保持 ERROR，实际：\n{}",
-        logs.text()
+        text.contains("classification=\"client_cancelled_before_response\""),
+        "{text}"
+    );
+    assert!(text.contains("app_id=hangapp"), "{text}");
+    assert!(text.contains("stage=\"prod\""), "{text}");
+    assert!(text.contains("method=\"GET\""), "{text}");
+    assert!(text.contains("response_written=false"), "{text}");
+    assert!(text.contains("remote_addr=Some("), "{text}");
+    assert!(text.contains("user_agent=cancellation-fixture"), "{text}");
+    assert!(text.contains("cancelled_total=1"), "{text}");
+    assert!(
+        !text.contains("must-not-be-logged"),
+        "query 不得进入取消日志：{text}"
+    );
+    assert_eq!(
+        metrics
+            .client_cancelled_before_response
+            .load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        metrics
+            .client_disconnected_suppressed
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "客户端取消不得重试上游请求"
     );
 
     prod_backend_unregister(&backend_host);

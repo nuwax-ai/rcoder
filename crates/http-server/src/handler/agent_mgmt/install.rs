@@ -5,7 +5,7 @@ use axum::extract::State;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use shared_types::{
-    AgentIdentity, AppError, HttpResult, InstallType, RoutingParams, error_codes as ec,
+    AgentIdentity, AppError, HttpResult, InstallType, RoutingParams, ServiceType, error_codes as ec,
 };
 use std::sync::Arc;
 use tracing::{info, instrument};
@@ -284,7 +284,10 @@ pub async fn install_agent(
 /// 支持 `platforms` 多平台 URL 映射,根据容器系统架构自动选择。
 ///
 /// - **路径**:`POST /agent-mgmt/agents/install-from-url`
-/// - **转发**:rcoder → agent_runner gRPC `InstallAgent`(metadata only)
+/// - **执行通道**:共享卷模式 / Web 域在主容器安装到共享卷上的
+///   `{workspace}/{agent_id}/acp-agent`；Computer 族 per-agent 卷模式
+///   （K8s + `RCODER_PER_AGENT_PVC_ENABLED` / `RCODER_PER_AGENT_RBD_ENABLED`）
+///   转发给 agent 容器 gRPC `InstallAgent`，安装落在用户独占卷（要求容器存在）
 /// - **典型场景**:业务方每次使用 agent 前调用,幂等安装
 ///
 /// ## 请求体示例
@@ -322,7 +325,7 @@ pub async fn install_agent(
     path = "/agent-mgmt/agents/install-from-url",
     operation_id = "install_from_url",
     summary = "从 URL 安装 agent",
-    description = "支持 platforms 多平台 URL + version 版本号,agent-runner 自动判断是否需要下载安装(幂等)。",
+    description = "支持 platforms 多平台 URL + version 版本号,agent-runner 自动判断是否需要下载安装(幂等)。实际卷归属为独占（per-agent PVC 或已迁移 RBD）的 Computer 用户转发给 agent 容器安装(安装落在用户独占卷,要求容器存在)；共享卷用户仍在主容器共享卷安装；归属无法确认返回可重试错误。",
     request_body = shared_types::InstallFromUrlRequest,
     responses(
         (status = 200, description = "安装/更新/跳过", body = HttpResult<shared_types::InstallAgentResponse>),
@@ -350,7 +353,55 @@ pub async fn install_from_url(
         ));
     }
 
-    let service_type = super::helpers::infer_service_type(&body.routing);
+    let effective = super::helpers::effective_routing(&state, &body.routing);
+    let service_type = effective.service_type;
+
+    let ownership = crate::handler::utils::resolve_request_volume_ownership(
+        &state,
+        effective.user_id.as_deref(),
+        &service_type,
+        effective.pod_id.is_some(),
+        &format!(
+            "install-from-url user_id={:?} pod_id={:?}",
+            effective.user_id, effective.pod_id
+        ),
+    )
+    .await?;
+
+    match url_install_route_for(ownership) {
+        UrlInstallRoute::ForwardToAgent => {
+            // 独占卷（per-agent PVC / 已迁移 RBD）：agent 容器挂独占卷，主容器共享卷
+            // 不是该用户的数据面——转发给 agent 容器 gRPC 安装到容器卷内。
+            let project =
+                resolve_container_target(&state, body.routing.project_id.as_deref(), &body.routing)
+                    .await?;
+            let ctx = build_ctx(&state);
+            let params = InstallAgentParams {
+                agent: body.agent.clone(),
+                install_type: InstallType::Url,
+                source_url: None,
+                npm_package: None,
+                sha256: None,
+                platforms: Some(body.platforms.clone()),
+                force: body.force,
+            };
+            let resp = fwd_install(&ctx, &project, params, Bytes::new()).await?;
+            info!(
+                "[agent_mgmt] install-from-url forwarded to agent container: agent_id={}, version={}",
+                body.agent.agent_id, version
+            );
+            return Ok(Json(HttpResult::success(resp)));
+        }
+        UrlInstallRoute::Unresolved => {
+            // resolve_request_volume_ownership 已经把 Unknown 映射为可重试错误；这里
+            // 防御性兜底，绝不按共享卷落盘。
+            return Err(crate::handler::utils::ownership_unavailable_error(
+                "install-from-url",
+                "unknown workspace volume ownership",
+            ));
+        }
+        UrlInstallRoute::MainContainer => {}
+    }
 
     let strategy = super::super::agent_install_strategy::create_strategy(&service_type)
         .ok_or_else(|| {
@@ -360,8 +411,36 @@ pub async fn install_from_url(
             )
         })?;
 
+    // 共享卷写入：取得写准入并在占用后复核归属仍为共享（与切卷/回滚排空对齐）。
+    // Web 域 / pod_id 共享容器沿用原行为，不进入 Computer 卷迁移门禁。
+    let _shared_write_guard = if matches!(
+        service_type,
+        ServiceType::ComputerAgentRunner | ServiceType::ComputerNormalProject
+    ) && effective.pod_id.is_none()
+    {
+        let user_id = effective.user_id.as_deref().ok_or_else(|| {
+            AppError::with_message(
+                ec::ERR_VALIDATION,
+                "user_id is required for ComputerAgentRunner agent installation",
+            )
+        })?;
+        let guard =
+            crate::handler::utils::admit_shared_workspace_write(user_id, "install-from-url")?;
+        crate::handler::utils::confirm_shared_ownership_after_admission(
+            &state,
+            user_id,
+            &service_type,
+            false,
+            "install-from-url",
+        )
+        .await?;
+        Some(guard)
+    } else {
+        None
+    };
+
     // 构造最小化的 ProjectAndContainerInfo 用于解析安装目录
-    let project = super::helpers::minimal_install_project(&body.routing, service_type);
+    let project = super::helpers::minimal_install_project(&body.routing, &effective);
 
     let install_ctx = strategy.resolve_install_context(&project, &body.routing)?;
 
@@ -537,6 +616,27 @@ pub async fn uninstall_agent(
 
 // === 工具函数 ===
 
+/// install-from-url 的执行通道
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlInstallRoute {
+    /// 主容器侧共享卷安装（共享卷用户 / Web 域 / pod_id 共享容器）
+    MainContainer,
+    /// 转发给 agent 容器 gRPC 安装（独占卷用户）
+    ForwardToAgent,
+    /// 卷归属无法确认（不得按共享卷落盘）
+    Unresolved,
+}
+
+fn url_install_route_for(
+    ownership: rcoder_engine::utils::ComputerVolumeOwnership,
+) -> UrlInstallRoute {
+    match ownership {
+        rcoder_engine::utils::ComputerVolumeOwnership::Shared => UrlInstallRoute::MainContainer,
+        rcoder_engine::utils::ComputerVolumeOwnership::PerAgent => UrlInstallRoute::ForwardToAgent,
+        rcoder_engine::utils::ComputerVolumeOwnership::Unknown => UrlInstallRoute::Unresolved,
+    }
+}
+
 fn require_field<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, AppError> {
     // 返回校验后的非空值，调用方直接绑定使用（避免"先校验后 expect"的模式）
     value
@@ -576,7 +676,8 @@ fn parse_install_type(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_install_type;
+    use super::{UrlInstallRoute, parse_install_type, url_install_route_for};
+    use rcoder_engine::utils::ComputerVolumeOwnership;
     use shared_types::InstallType;
 
     #[test]
@@ -664,5 +765,24 @@ mod tests {
         let err = parse_install_type(Some("NPM"), None, None).unwrap_err();
         let msg = format!("{err:?}");
         assert!(msg.contains("npm_package"), "got: {msg}");
+    }
+
+    #[test]
+    fn install_from_url_route_follows_actual_volume_ownership() {
+        assert_eq!(
+            url_install_route_for(ComputerVolumeOwnership::Shared),
+            UrlInstallRoute::MainContainer,
+            "shared user / Web / pod_id shared container installs in main container"
+        );
+        assert_eq!(
+            url_install_route_for(ComputerVolumeOwnership::PerAgent),
+            UrlInstallRoute::ForwardToAgent,
+            "exclusive-volume user installs via agent container gRPC"
+        );
+        assert_eq!(
+            url_install_route_for(ComputerVolumeOwnership::Unknown),
+            UrlInstallRoute::Unresolved,
+            "unknown ownership must never fall back to shared-volume write"
+        );
     }
 }

@@ -169,7 +169,7 @@ const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3
 /// **观察面-only**（生命周期写入约束）：hint 刷新与换代重绑的写侧由注册/
 /// 业务操作路径经 prepare_info 的 generation+predecessor 代次事务执行——
 /// 后台对账不越权写注册表，只产出可审计的处置结论（异常形态 warn 留痕，
-/// 供显式恢复与人工归因）。持有 `Weak<AppState>`：关机广播后自行退出，
+/// 供自动恢复与开发归因）。持有 `Weak<AppState>`：关机广播后自行退出，
 /// 不阻塞 R02 关机门。
 pub(crate) fn start_registry_reconcile(
     state: Weak<AppState>,
@@ -178,12 +178,15 @@ pub(crate) fn start_registry_reconcile(
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_dispositions = std::collections::HashMap::new();
         loop {
             tokio::select! {
                 _ = shutdown_rx.recv() => break,
                 _ = interval.tick() => {
                     let Some(state) = state.upgrade() else { break };
-                    if let Err(error) = reconcile_once(&state).await {
+                    if let Err(error) =
+                        reconcile_once_with(&state, &mut last_dispositions).await
+                    {
                         tracing::warn!(%error, "Registry reconcile sweep failed");
                     }
                 }
@@ -193,15 +196,16 @@ pub(crate) fn start_registry_reconcile(
     })
 }
 
+#[cfg(test)]
 async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
     reconcile_once_with(state, &mut std::collections::HashMap::new()).await
 }
 
-/// `last_dispositions` 记录每个项目上一轮的处置类别，用于确认停态的
-/// **状态变化**日志（首轮 info，之后 debug）——有界表达，不逐轮刷 info。
+/// `last_dispositions` 记录每个项目上一轮的处置类别与未知原因，用于
+/// 停态和未知状态的**状态变化**日志（首轮 warn/info，重复轮次 debug）。
 async fn reconcile_once_with(
     state: &AppState,
-    last_dispositions: &mut std::collections::HashMap<String, &'static str>,
+    last_dispositions: &mut std::collections::HashMap<String, String>,
 ) -> anyhow::Result<()> {
     use container_runtime_api::ContainerRuntimeStatus;
     use shared_types::ProjectStore as _;
@@ -299,8 +303,17 @@ async fn reconcile_once_with(
             Disposition::ObservedStoppedDocker => "observed_stopped_docker",
             _ => "",
         };
-        let changed =
-            last_dispositions.insert(project_id.clone(), disposition_key) != Some(disposition_key);
+        let observation_key = match &disposition {
+            Disposition::Unknown { reason } => format!(
+                "unknown:{reason}:{}:{}:{}",
+                binding.workload_name,
+                binding.physical_uid,
+                binding.workload_uid.as_deref().unwrap_or("")
+            ),
+            _ => disposition_key.to_string(),
+        };
+        let changed = last_dispositions.insert(project_id.clone(), observation_key.clone())
+            != Some(observation_key);
         match disposition {
             Disposition::RefreshHint { .. } | Disposition::Rebuilding => {}
             Disposition::ObserveGenerationChange {
@@ -359,15 +372,25 @@ async fn reconcile_once_with(
                 }
             }
             Disposition::Unknown { reason } => {
-                tracing::warn!(
-                    project_id = %project_id,
-                    workload = %binding.workload_name,
-                    %reason,
-                    "Registry reconcile: live state unknown; no retirement or cleanup authorized"
-                );
+                if changed {
+                    tracing::warn!(
+                        project_id = %project_id,
+                        workload = %binding.workload_name,
+                        %reason,
+                        "Registry reconcile: live state unknown; no retirement or cleanup authorized"
+                    );
+                } else {
+                    tracing::debug!(
+                        project_id = %project_id,
+                        workload = %binding.workload_name,
+                        %reason,
+                        "Registry reconcile: live state remains unknown; resources retained"
+                    );
+                }
             }
         }
     }
+    last_dispositions.retain(|project_id, _| state.projects.contains_key(project_id));
     Ok(())
 }
 
@@ -378,7 +401,9 @@ mod stopped_evidence_tests {
         AgentContainerRuntime, ContainerRuntimeResult, RuntimeContainerInfo,
         UserAppDeploymentRuntime, WorkspaceRuntime,
     };
-    use shared_types::{ContainerBasicInfo, ProjectAndContainerInfo, ServiceType};
+    use shared_types::{
+        ContainerBasicInfo, ProjectAndContainerInfo, ProjectStore as _, ServiceType,
+    };
     use std::future::Future;
     use std::sync::{Arc, Mutex};
 
@@ -630,6 +655,68 @@ mod stopped_evidence_tests {
             "without a confirmed receipt the disposition stays unknown: {logs}"
         );
         assert!(!logs.contains("bound compute observed stopped"), "{logs}");
+    }
+
+    /// 同一未知原因重复轮次只保留首次 WARN，后续 DEBUG；仍不授权清理。
+    #[tokio::test]
+    async fn repeated_unknown_reason_logs_only_the_transition() {
+        let runtime = Arc::new(StoppedRuntime {
+            workload_uid: "sts-stopped",
+            observe_fails: false,
+            observe_running: false,
+        });
+        let (state, _app) = stopped_state(runtime, "sts-stopped").await;
+
+        let logs = with_captured_logs(|| async {
+            let mut last = std::collections::HashMap::new();
+            super::reconcile_once_with(&state, &mut last).await.unwrap();
+            super::reconcile_once_with(&state, &mut last).await.unwrap();
+        })
+        .await;
+        assert_eq!(
+            logs.matches("live state unknown; no retirement").count(),
+            1,
+            "repeated unknown observations must not emit per-round WARN: {logs}"
+        );
+        assert!(
+            logs.contains("live state remains unknown; resources retained"),
+            "the repeated observation remains visible at DEBUG: {logs}"
+        );
+    }
+
+    /// 同一项目换代后，即使未知原因相同，也必须作为新的身份状态输出 WARN。
+    #[tokio::test]
+    async fn unknown_reason_on_new_workload_identity_logs_transition() {
+        let runtime = Arc::new(StoppedRuntime {
+            workload_uid: "sts-stopped",
+            observe_fails: false,
+            observe_running: false,
+        });
+        let (state, _app) = stopped_state(runtime, "sts-old").await;
+
+        let logs = with_captured_logs(|| async {
+            let mut last = std::collections::HashMap::new();
+            super::reconcile_once_with(&state, &mut last).await.unwrap();
+
+            let current = state.projects.get("stoppedapp").unwrap();
+            let mut changed = (*current).clone();
+            let mut basic = changed.container_info().unwrap().clone();
+            basic.container_id = "pod-new".into();
+            basic.workload_uid = Some("sts-new".into());
+            changed.set_container(Some(basic));
+            drop(current);
+            state
+                .insert_project("stoppedapp".into(), Arc::new(changed))
+                .unwrap();
+
+            super::reconcile_once_with(&state, &mut last).await.unwrap();
+        })
+        .await;
+        assert_eq!(
+            logs.matches("live state unknown; no retirement").count(),
+            2,
+            "workload identity change must produce a new WARN even with the same reason: {logs}"
+        );
     }
 
     /// 证据读取失败仍是未知：绝不把读不到证据当成已确认停态（§5.4）。

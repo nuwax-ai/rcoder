@@ -74,6 +74,7 @@
     "userapp_dev_poll_storm_keeps_container",
     "userapp_dev_precheck_rejects_empty_and_no_services",
     "userapp_dev_registry_self_heal_after_restart",
+    "userapp_dev_schema_snapshot_ignored_relation",
     "userapp_dev_server_lifecycle",
     "userapp_dev_skills_push",
     "userapp_dev_task_sse_cursor_past_terminal",
@@ -148,5 +149,8 @@
   "compose_devcomputer": [
     "devcomputer_main_protocol_contract",
     "devcomputer_main_real_model_smoke"
+  ],
+  "compose_reconcile": [
+    "sandbox_image_reconcile_contract"
   ]
 }

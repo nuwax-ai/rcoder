@@ -20,11 +20,12 @@ use super::env::{
     render_model_template, render_prefix_workspace_dir,
 };
 use super::types::{
-    ENV_AGENT_PROJECT_ID, ENV_AGENT_WORKING_DIR, ENV_ANTHROPIC_API_KEY, ENV_ANTHROPIC_BASE_URL,
-    ENV_CODEX_API_KEY, ENV_OPENAI_API_KEY, ENV_OPENAI_BASE_URL, ENV_OPENCODE_PERMISSION,
-    SacpAgentLaunchConfig,
+    ENV_AGENT_PROJECT_ID, ENV_AGENT_WORKING_DIR, ENV_ANTHROPIC_BASE_URL, ENV_OPENAI_BASE_URL,
+    ENV_OPENCODE_PERMISSION, SacpAgentLaunchConfig,
 };
-use crate::launcher::model_env::{ModelRuntimeEnvResolver, ResolvedModelEnv};
+use crate::launcher::model_env::{
+    ModelRuntimeEnvResolver, ResolvedModelEnv, SERVICE_UUID_PLACEHOLDER,
+};
 use crate::traits::AgentStartConfig;
 use anyhow::Result;
 use shared_types::ModelProviderConfig;
@@ -312,7 +313,7 @@ pub(super) fn finalize_subprocess_env(
     if let Some(uuid) = service_uuid {
         info!("[SACP] Replacing {{SERVICE_UUID}} with: {}", uuid);
         for value in merged_envs.values_mut() {
-            *value = value.replace("{SERVICE_UUID}", uuid);
+            *value = value.replace(SERVICE_UUID_PLACEHOLDER, uuid);
         }
     } else {
         warn!("[SACP] service_uuid is None, UUID placeholder will NOT be replaced!");
@@ -349,27 +350,11 @@ pub(super) fn finalize_subprocess_env(
         "[SACP] Subprocess environment variables ({} items):",
         merged_envs.len()
     );
-    // 需要脱敏的环境变量 key 列表
-    const SENSITIVE_ENV_KEYS: &[&str] = &[
-        ENV_ANTHROPIC_API_KEY,
-        ENV_OPENAI_API_KEY,
-        ENV_CODEX_API_KEY,
-        "ANTHROPIC_AUTH_TOKEN",
-    ];
     let mut env_entries: Vec<_> = merged_envs.iter().collect();
     env_entries.sort_by_key(|(k, _)| *k);
     for (key, value) in &env_entries {
-        if SENSITIVE_ENV_KEYS.contains(&key.as_str()) {
-            // 脱敏：只显示前4个字符 + ***
-            let masked = if value.len() > 4 {
-                format!("{}***", &value[..4])
-            } else {
-                "***".to_string()
-            };
-            info!("[SACP]   {} = {}", key, masked);
-        } else {
-            info!("[SACP]   {} = {}", key, value);
-        }
+        // 脱敏已移除：日志只有部署方自己可见，打码会让人无法核对注入的环境。
+        info!("[SACP]   {} = {}", key, value);
     }
 
     let full_command_line = format!("{} {}", command_path, command_args.join(" "));

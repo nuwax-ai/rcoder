@@ -365,6 +365,7 @@ impl shared_types::UserappDevEnsure for UserappDevLocator {
         }
         Ok(Some(shared_types::DevBuilderInstance {
             address: info.container_ip,
+            container_name: info.container_name,
             container_id: info.container_id,
         }))
     }
