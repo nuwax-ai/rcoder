@@ -4,11 +4,12 @@
 //! `ALTER TABLE ADD COLUMN/ADD CONSTRAINT/SET DEFAULT/SET NOT NULL/ALTER COLUMN TYPE`）；
 //! `DROP`/`RENAME` 这类增量语义直接拒绝。二期对象与非结构语句记入 `ignored[]`。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pg_query::protobuf::node::Node as NodeEnum;
 use pg_query::protobuf::{
-    AlterTableStmt, Constraint, CreateStmt, IndexStmt, ObjectType, RangeVar, VariableSetKind,
+    AlterTableStmt, CommentStmt, Constraint, CreateStmt, CreateTableAsStmt, IndexStmt, ObjectType,
+    RangeVar, VariableSetKind,
 };
 use shared_types::pg_schema::model::*;
 
@@ -45,6 +46,11 @@ struct SchemaBuilder {
     constraint_names: BTreeMap<QualifiedName, Vec<String>>,
     /// 快照里第一条 `CREATE TABLE` 的语句序号（其之前的函数须先于建表创建）。
     first_table_order: Option<usize>,
+    /// 不纳入 diff 的关系（物化视图、`CREATE TABLE AS`）：建语句记入 `ignored[]`，
+    /// 挂在它们上面的索引和注释随关系一起忽略。它们不会在目标端创建，但也不是"未知的表"。
+    ignored_relations: BTreeSet<QualifiedName>,
+    /// 建在不纳入 diff 的关系上的索引（schema + 索引名），用于忽略它们的注释。
+    ignored_indexes: BTreeSet<QualifiedName>,
 }
 
 impl SchemaBuilder {
@@ -56,7 +62,7 @@ impl SchemaBuilder {
                 key.display()
             )));
         }
-        let mut seen_columns = std::collections::BTreeSet::new();
+        let mut seen_columns = BTreeSet::new();
         if let Some(duplicate) = table
             .columns
             .iter()
@@ -262,12 +268,7 @@ impl SchemaBuilder {
         Ok(())
     }
 
-    fn add_comment(
-        &mut self,
-        c: &pg_query::protobuf::CommentStmt,
-        ddl: &str,
-        index: usize,
-    ) -> SnapshotResult<()> {
+    fn add_comment(&mut self, c: &CommentStmt, ddl: &str, index: usize) -> SnapshotResult<()> {
         // `IS NULL` 表示没有注释：与不出现等价
         if c.comment.is_empty() {
             return Ok(());
@@ -286,6 +287,65 @@ impl SchemaBuilder {
         }
         self.model.comments.push(comment);
         Ok(())
+    }
+
+    /// 物化视图 / `CREATE TABLE AS` 不纳入 diff（理由见 [`Self::apply`]）。登记目标关系，
+    /// 之后挂在它上面的索引、注释跟着忽略，而不是按"未知的表"让整份快照作废。
+    fn ignore_relation(
+        &mut self,
+        c: &CreateTableAsStmt,
+        index: usize,
+        src: &str,
+        ctx: &NameContext<'_>,
+    ) -> SnapshotResult<()> {
+        let name = match c.into.as_deref().and_then(|into| into.rel.as_ref()) {
+            Some(rv) => {
+                let qualified = names::qualified_name(rv, ctx)?;
+                self.ignored_relations.insert(qualified.clone());
+                Some(qualified.display())
+            }
+            None => None,
+        };
+        self.ignore(index, src, "CreateTableAsStmt", name)
+    }
+
+    /// 注释的对象是不纳入 diff 的关系（物化视图本身、它的列）或建在它上面的索引：
+    /// 这些对象不会在目标端创建，注释随之忽略。
+    fn comment_targets_ignored(&self, c: &CommentStmt, ctx: &NameContext<'_>) -> bool {
+        let names: Vec<&str> = c
+            .object
+            .as_deref()
+            .and_then(|node| node.node.as_ref())
+            .map(|object| match object {
+                NodeEnum::List(list) => list
+                    .items
+                    .iter()
+                    .filter_map(|item| match item.node.as_ref() {
+                        Some(NodeEnum::String(s)) => Some(s.sval.as_str()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
+        // 限定名 `[schema, 对象, …]`；未限定名回落到当前默认 schema。
+        let qualified = |head: &[&str]| match head {
+            [name] => Some(QualifiedName::new(ctx.default_schema, *name)),
+            [schema, name, ..] => Some(QualifiedName::new(*schema, *name)),
+            _ => None,
+        };
+        let target = match c.objtype() {
+            ObjectType::ObjectMatview => return true,
+            // `[schema, 关系, 列]`：关系是最后一个名字之前的全部
+            ObjectType::ObjectColumn => names
+                .split_last()
+                .and_then(|(_, relation)| qualified(relation)),
+            ObjectType::ObjectIndex => qualified(&names),
+            _ => None,
+        };
+        target.is_some_and(|target| {
+            self.ignored_relations.contains(&target) || self.ignored_indexes.contains(&target)
+        })
     }
 
     fn ignore(
@@ -382,7 +442,7 @@ impl SchemaBuilder {
             NodeEnum::AlterDomainStmt(d) => self.alter_domain(d, &ctx),
             NodeEnum::CreateStmt(c) => self.create_table(c, &ctx),
             NodeEnum::AlterTableStmt(a) => self.alter_table(a, index, &ctx),
-            NodeEnum::IndexStmt(i) => self.create_index(i, &ctx),
+            NodeEnum::IndexStmt(i) => self.create_index(i, index, &ctx),
             NodeEnum::VariableSetStmt(v) => self.variable_set(v, &ctx),
             NodeEnum::SelectStmt(s) => self.select_statement(s, index, &ctx),
 
@@ -391,10 +451,16 @@ impl SchemaBuilder {
             NodeEnum::CreateFunctionStmt(f) => self.create_function(f, &ddl, index, &ctx),
             NodeEnum::CreateTrigStmt(t) => self.create_trigger(t, &ddl, index, &ctx),
             NodeEnum::CreatePolicyStmt(p) => self.create_policy(p, &ddl, index, &ctx),
-            NodeEnum::CommentStmt(c) => self.add_comment(c, &ddl, index),
+            NodeEnum::CommentStmt(c) => {
+                if self.comment_targets_ignored(c, &ctx) {
+                    return self.ignore(index, src, "CommentStmt", None);
+                }
+                self.add_comment(c, &ddl, index)
+            }
 
-            // 物化视图等：schema-only 导出为 WITH NO DATA，重建会清空数据，仍不纳入 diff
-            NodeEnum::CreateTableAsStmt(_) => self.ignore(index, src, "CreateTableAsStmt", None),
+            // 物化视图等：schema-only 导出为 WITH NO DATA，重建会清空数据，仍不纳入 diff；
+            // 目标关系登记为"不纳入 diff"，其上的索引、注释随之忽略（见 ignore_relation）
+            NodeEnum::CreateTableAsStmt(c) => self.ignore_relation(c, index, src, &ctx),
             NodeEnum::RefreshMatViewStmt(_) => self.ignore(index, src, "RefreshMatViewStmt", None),
             NodeEnum::AlterFunctionStmt(_) => self.ignore(index, src, "AlterFunctionStmt", None),
             NodeEnum::CreateEventTrigStmt(_) | NodeEnum::AlterEventTrigStmt(_) => {
@@ -1784,7 +1850,31 @@ impl SchemaBuilder {
         }
     }
 
-    fn create_index(&mut self, i: &IndexStmt, ctx: &NameContext<'_>) -> SnapshotResult<()> {
+    fn create_index(
+        &mut self,
+        i: &IndexStmt,
+        index: usize,
+        ctx: &NameContext<'_>,
+    ) -> SnapshotResult<()> {
+        // 物化视图上的索引（REFRESH … CONCURRENTLY 需要的唯一索引等）：关系本身不纳入 diff，
+        // 索引随它忽略；记下索引名，它的注释同样忽略。
+        if let Some(rv) = i.relation.as_ref() {
+            let table = names::qualified_name(rv, ctx)?;
+            if self.ignored_relations.contains(&table) {
+                let index_name = names::ident_after_keyword(
+                    ctx.src,
+                    "INDEX",
+                    &["concurrently", "if", "not", "exists"],
+                )
+                .unwrap_or_else(|| i.idxname.to_lowercase());
+                let index_name = (!index_name.is_empty()).then_some(index_name);
+                if let Some(name) = &index_name {
+                    self.ignored_indexes
+                        .insert(QualifiedName::new(table.schema.clone(), name.clone()));
+                }
+                return self.ignore(index, ctx.src, "IndexStmt", index_name);
+            }
+        }
         self.add_index(i, ctx)
     }
 

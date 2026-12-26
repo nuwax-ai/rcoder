@@ -311,6 +311,12 @@
       "backend": "compose"
     }
   ],
+  "userapp_dev_schema_snapshot_ignored_relation": [
+    {
+      "scenario": "userapp_dev_schema_snapshot_ignored_relation",
+      "backend": "compose"
+    }
+  ],
   "userapp_dev_server_lifecycle": [
     {
       "scenario": "userapp_dev_server",
