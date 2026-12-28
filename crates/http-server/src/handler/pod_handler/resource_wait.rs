@@ -1,6 +1,9 @@
-//! Computer resource queries tolerate the short cold-start window without
-//! becoming creation requests. Only a live creation/reconciliation observation
-//! extends the wait; a genuinely absent workload is rejected after the grace.
+//! Computer resource queries ride out the cold-start window. A user-scoped
+//! `computer-agent-runner` workload that is absent is woken first — the same
+//! ensure plus idle-reclamation registration the forward layer uses — and only
+//! that first absence may create. Once a request has seen evidence of a live
+//! workload, a later absence is reported, never re-created. Other targets keep
+//! the read-only lookup: an absent workload is rejected after the grace.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -8,17 +11,98 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use container_runtime_api::AgentWorkloadObservation;
+use futures_util::future::BoxFuture;
 use shared_types::{ContainerBasicInfo, ErrorDetail, ServiceType, error_codes};
 use tokio::sync::watch;
 use tokio::time::Instant;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::resources::{ResourceTarget, locate_container};
 use crate::{AppError, router::AppState};
 
+/// An absent workload that cannot be woken gets this grace before "not found".
 const ABSENT_GRACE: Duration = Duration::from_secs(5);
-const TOTAL_BUDGET: Duration = Duration::from_secs(25);
+/// Whole-request budget for one resource query, including an automatic wake.
+///
+/// It has to stay below the caller's read timeout: the platform backend
+/// (`ComputerPodClient.RESOURCES_READ_TIMEOUT_MS`) gives up after 20s and turns
+/// the attempt into a generic transport error. 15s keeps that margin and
+/// matches the forward layer's wake budget, so a cold start that is not finished
+/// in time ends as a clean, retryable 503 instead of a caller-side timeout.
+const TOTAL_BUDGET: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Whether a resource query may wake an absent workload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakePolicy {
+    /// 缺席即经共享唤醒路径拉起（ensure + 闲置回收登记），一次查询至多一次。
+    Wake,
+    /// 只读：缺席按宽限等待后报告不存在。
+    LeaveAbsent,
+}
+
+/// 只有按 user_id 定位的 `computer-agent-runner` 走唤醒：它与 `/pod/ensure`、
+/// 流量转发层的唤醒是同一个创建真源（限额取该服务的配置）。其余族没有会话
+/// 上下文时无法确定该按哪份限额、哪种身份创建，保持只读。
+fn wake_policy(service_type: ServiceType) -> WakePolicy {
+    match service_type {
+        ServiceType::ComputerAgentRunner => WakePolicy::Wake,
+        ServiceType::ComputerNormalProject
+        | ServiceType::WebAgentRunner
+        | ServiceType::Userapp
+        | ServiceType::UserappBuilder => WakePolicy::LeaveAbsent,
+    }
+}
+
+/// 本次查询首次观测到缺席时的处置。
+enum AbsentAction<'a> {
+    /// 不创建：按缺席宽限等待，超时报告不存在。重新观测路径与不走唤醒的
+    /// 容器族用它——一次查询里只有最初的缺席可以创建。
+    LeaveAbsent,
+    /// 经共享唤醒路径拉起；入参是本次查询剩余的总预算，`Err` 直接结束查询。
+    Wake(WakeHook<'a>),
+}
+
+/// 唤醒钩子：入参是本次查询剩余的总预算。按值持有——它只捕获 `AppState` 与
+/// 用户标识的引用拷贝，返回的 future 不借用钩子本身。
+type WakeHook<'a> = Box<dyn FnMut(Duration) -> BoxFuture<'a, Result<(), AppError>> + Send + 'a>;
+
+fn wake_hook<'a>(state: &'a Arc<AppState>, user_id: &'a str) -> WakeHook<'a> {
+    Box::new(
+        move |budget: Duration| -> BoxFuture<'a, Result<(), AppError>> {
+            Box::pin(async move {
+                crate::service::computer_wake::wake_computer_agent(state, user_id, budget)
+                    .await
+                    .map(|_| ())
+            })
+        },
+    )
+}
+
+/// 成功读到容器状态后刷新内部唤醒登记的活跃时间（节流；没有唤醒登记的容器
+/// 不受影响，也不会被新建登记）。
+///
+/// 面板持续轮询的就是它唤醒的那台容器：不刷新，用户看着的时候它会被闲置回收，
+/// 再被下一次轮询重新拉起。
+pub(super) fn refresh_wake_activity(
+    state: &Arc<AppState>,
+    service_type: ServiceType,
+    user_id: Option<&str>,
+    container: &ContainerBasicInfo,
+) {
+    if wake_policy(service_type) != WakePolicy::Wake {
+        return;
+    }
+    let Some(user_id) = user_id else {
+        return;
+    };
+    crate::service::computer_wake::touch_woken_computer_agent(
+        state,
+        user_id,
+        &container.container_id,
+        container.workload_uid.as_deref(),
+    );
+}
 
 type WorkloadKey = (String, String);
 type FlightMap = std::sync::Mutex<HashMap<WorkloadKey, Arc<ObservationFlight>>>;
@@ -313,8 +397,9 @@ fn same_workload_identity(observed: &ContainerBasicInfo, current: &ContainerBasi
     workload_identity(observed) == workload_identity(current)
 }
 
-/// Locate a user-scoped Computer container, waiting through a bounded
-/// cold-start window. Other resource targets retain their original lookup.
+/// Locate a user-scoped Computer container, riding out a bounded cold-start
+/// window and waking an absent wake-eligible workload first. Other resource
+/// targets retain their original lookup.
 pub(super) async fn locate_container_with_startup_wait(
     state: &Arc<AppState>,
     target: &ResourceTarget,
@@ -370,11 +455,17 @@ async fn observe_container(
     user_id: &str,
     started: Instant,
 ) -> Result<ObservedOutcome, AppError> {
-    wait_for_container(
+    let absent_action = match wake_policy(target.service_type) {
+        WakePolicy::Wake => AbsentAction::Wake(wake_hook(state, user_id)),
+        WakePolicy::LeaveAbsent => AbsentAction::LeaveAbsent,
+    };
+    wait_for_container_state(
         user_id,
         target.service_type,
         &target.identifier,
         started,
+        false,
+        absent_action,
         || observe_once(state, target),
     )
     .await
@@ -387,12 +478,15 @@ async fn observe_container_from_state(
     started: Instant,
     starting_seen: bool,
 ) -> Result<ObservedOutcome, AppError> {
+    // 重新观测不再唤醒：这次查询已经见过启动证据，此后的缺席意味着容器被停掉
+    // 或回收，重建会让停止对并发的查询失效。
     wait_for_container_state(
         user_id,
         target.service_type,
         &target.identifier,
         started,
         starting_seen,
+        AbsentAction::LeaveAbsent,
         || observe_once(state, target),
     )
     .await
@@ -544,18 +638,31 @@ where
     }
 }
 
+/// Initial observation without a prior startup state (the test entry point;
+/// production starts from [`observe_container`]).
+#[cfg(test)]
 async fn wait_for_container<O, OF>(
     user_id: &str,
     service_type: ServiceType,
     identifier: &str,
     started: Instant,
+    absent_action: AbsentAction<'_>,
     observe: O,
 ) -> Result<ObservedOutcome, AppError>
 where
     O: FnMut() -> OF,
     OF: Future<Output = Result<AgentWorkloadObservation, AppError>>,
 {
-    wait_for_container_state(user_id, service_type, identifier, started, false, observe).await
+    wait_for_container_state(
+        user_id,
+        service_type,
+        identifier,
+        started,
+        false,
+        absent_action,
+        observe,
+    )
+    .await
 }
 
 async fn wait_for_container_state<O, OF>(
@@ -564,6 +671,7 @@ async fn wait_for_container_state<O, OF>(
     identifier: &str,
     started: Instant,
     initial_starting_seen: bool,
+    mut absent_action: AbsentAction<'_>,
     mut observe: O,
 ) -> Result<ObservedOutcome, AppError>
 where
@@ -578,6 +686,8 @@ where
     );
     let mut starting_seen = initial_starting_seen;
     let mut cold_start = initial_starting_seen;
+    let mut wake_attempted = false;
+    let mut reobserve_now = false;
 
     loop {
         let observation = run_shared(key.clone(), deadline, &mut observe).await?;
@@ -600,6 +710,24 @@ where
             }
             AgentWorkloadObservation::Absent => {
                 cold_start = true;
+                // 唤醒只发生在「本次查询还没见过任何启动证据」的缺席上，不等宽限：
+                // 没有任何创建在进行时，等待只是在拖延结果。
+                if !wake_attempted
+                    && !starting_seen
+                    && let AbsentAction::Wake(wake) = &mut absent_action
+                {
+                    wake_attempted = true;
+                    reobserve_now = true;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    info!(
+                        user_id,
+                        ?service_type,
+                        remaining = ?remaining,
+                        "[POD_RESOURCES] Computer workload absent; waking it through the shared wake path"
+                    );
+                    (**wake)(remaining).await?;
+                    starting_seen = true;
+                }
                 if !starting_seen && Instant::now() >= absent_deadline {
                     return Ok(ObservedOutcome {
                         container: None,
@@ -618,6 +746,11 @@ where
                 "[POD_RESOURCES] cold-start wait budget exhausted"
             );
             return Err(not_ready("Container is still starting; retry shortly"));
+        }
+        if reobserve_now {
+            // 唤醒返回时容器已经 Running，不必再等一个轮询间隔。
+            reobserve_now = false;
+            continue;
         }
         let sleep = POLL_INTERVAL.min(deadline.saturating_duration_since(now));
         debug!(
@@ -703,7 +836,8 @@ mod tests {
             tasks.push(tokio::spawn(async move {
                 run_shared(key, deadline, || async {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_secs(24)).await;
+                    // 占满总预算的大部分：跟随 TOTAL_BUDGET，预算调整后仍然成立。
+                    tokio::time::sleep(TOTAL_BUDGET - Duration::from_secs(1)).await;
                     Ok(AgentWorkloadObservation::Running(runtime_info(
                         "shared-container",
                     )))
@@ -720,7 +854,7 @@ mod tests {
             ));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(started.elapsed(), Duration::from_secs(24));
+        assert_eq!(started.elapsed(), TOTAL_BUDGET - Duration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1060,6 +1194,7 @@ mod tests {
                 ServiceType::ComputerAgentRunner,
                 "late-user",
                 Instant::now(),
+                AbsentAction::LeaveAbsent,
                 move || {
                     let ready = first_ready.clone();
                     async move {
@@ -1081,6 +1216,7 @@ mod tests {
             ServiceType::ComputerAgentRunner,
             "late-user",
             second_started,
+            AbsentAction::LeaveAbsent,
             move || {
                 let ready = second_ready.clone();
                 async move {
@@ -1109,6 +1245,7 @@ mod tests {
                 ServiceType::ComputerAgentRunner,
                 "never-user",
                 first_started,
+                AbsentAction::LeaveAbsent,
                 || async { Ok(AgentWorkloadObservation::Absent) },
             )
             .await
@@ -1120,6 +1257,7 @@ mod tests {
             ServiceType::ComputerAgentRunner,
             "never-user",
             second_started,
+            AbsentAction::LeaveAbsent,
             || async { Ok(AgentWorkloadObservation::Absent) },
         )
         .await
@@ -1145,6 +1283,7 @@ mod tests {
             "recovering-user",
             Instant::now(),
             true,
+            AbsentAction::LeaveAbsent,
             move || {
                 let next = observations.lock().unwrap().pop_front().unwrap();
                 async move { Ok(next) }
@@ -1170,6 +1309,7 @@ mod tests {
             ServiceType::ComputerAgentRunner,
             "recovering-user",
             Instant::now(),
+            AbsentAction::LeaveAbsent,
             move || {
                 let next = observations.lock().unwrap().pop_front().unwrap();
                 async move { Ok(next) }
@@ -1234,6 +1374,7 @@ mod tests {
             ServiceType::ComputerAgentRunner,
             "absent-user",
             started,
+            AbsentAction::LeaveAbsent,
             move || {
                 observed.fetch_add(1, Ordering::SeqCst);
                 async { Ok(AgentWorkloadObservation::Absent) }
@@ -1263,6 +1404,7 @@ mod tests {
             ServiceType::ComputerAgentRunner,
             "starting-user",
             started,
+            AbsentAction::LeaveAbsent,
             move || {
                 let next = observations
                     .lock()
@@ -1294,6 +1436,7 @@ mod tests {
             ServiceType::ComputerAgentRunner,
             "running-user",
             Instant::now(),
+            AbsentAction::LeaveAbsent,
             || async {
                 Ok(AgentWorkloadObservation::Running(runtime_info(
                     "running-container",
@@ -1314,6 +1457,7 @@ mod tests {
             ServiceType::ComputerAgentRunner,
             "slow-user",
             started,
+            AbsentAction::LeaveAbsent,
             || async { Ok(AgentWorkloadObservation::Starting { workload_uid: None }) },
         )
         .await
@@ -1352,6 +1496,7 @@ mod tests {
             ServiceType::ComputerAgentRunner,
             "stalled-user",
             started,
+            AbsentAction::LeaveAbsent,
             || async {
                 tokio::time::sleep(TOTAL_BUDGET + Duration::from_secs(1)).await;
                 Ok(AgentWorkloadObservation::Absent)
@@ -1373,6 +1518,7 @@ mod tests {
             ServiceType::ComputerAgentRunner,
             "terminal-user",
             Instant::now(),
+            AbsentAction::LeaveAbsent,
             || async {
                 let mut info = runtime_info("terminal-container");
                 info.status = container_runtime_api::ContainerRuntimeStatus::Failed;
@@ -1396,6 +1542,7 @@ mod tests {
             ServiceType::ComputerAgentRunner,
             "error-user",
             started,
+            AbsentAction::LeaveAbsent,
             move || {
                 observed.fetch_add(1, Ordering::SeqCst);
                 async {
@@ -1526,5 +1673,257 @@ mod tests {
         let response = error.into_http_result::<()>("en-US");
         assert_eq!(response.code, error_codes::ERR_CONTAINER_ADDRESS_NOT_READY);
         assert!(response.error_detail.unwrap().retryable);
+    }
+
+    // ── 自动唤醒：缺席的 computer-agent-runner 先经共享唤醒路径拉起，不再白等宽限 ──
+
+    /// 唤醒钩子的脚本桩：记下次数与每次拿到的预算，翻转「已唤醒」标记，或按给定
+    /// 错误失败（至多失败一次）。
+    fn scripted_wake(
+        calls: Arc<AtomicUsize>,
+        budgets: Arc<std::sync::Mutex<Vec<Duration>>>,
+        woken: Arc<AtomicBool>,
+        fail_with: Option<AppError>,
+    ) -> WakeHook<'static> {
+        let mut fail_with = fail_with;
+        Box::new(
+            move |budget: Duration| -> BoxFuture<'static, Result<(), AppError>> {
+                let calls = calls.clone();
+                let budgets = budgets.clone();
+                let woken = woken.clone();
+                let fail_with = fail_with.take();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    budgets.lock().unwrap().push(budget);
+                    match fail_with {
+                        Some(error) => Err(error),
+                        None => {
+                            woken.store(true, Ordering::SeqCst);
+                            Ok(())
+                        }
+                    }
+                })
+            },
+        )
+    }
+
+    fn wake_counters() -> (
+        Arc<AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<Duration>>>,
+        Arc<AtomicBool>,
+    ) {
+        (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    /// 反例：容器缺席且没有任何创建在进行。改动前这里会空等 5 秒宽限后报 404；
+    /// 现在首次缺席就唤醒，随后按冷启动等待就绪。
+    #[tokio::test(start_paused = true)]
+    async fn an_absent_computer_agent_is_woken_at_once_then_follows_the_cold_start_wait() {
+        let (wake_calls, budgets, woken) = wake_counters();
+        let wake = scripted_wake(wake_calls.clone(), budgets.clone(), woken.clone(), None);
+        let starting_polls = Arc::new(AtomicUsize::new(0));
+        let started = Instant::now();
+        let outcome = wait_for_container(
+            "cold-user",
+            ServiceType::ComputerAgentRunner,
+            "cold-user",
+            started,
+            AbsentAction::Wake(wake),
+            {
+                let woken = woken.clone();
+                let starting_polls = starting_polls.clone();
+                move || {
+                    let woken = woken.clone();
+                    let starting_polls = starting_polls.clone();
+                    async move {
+                        Ok(if !woken.load(Ordering::SeqCst) {
+                            AgentWorkloadObservation::Absent
+                        } else if starting_polls.fetch_add(1, Ordering::SeqCst) < 2 {
+                            AgentWorkloadObservation::Starting { workload_uid: None }
+                        } else {
+                            AgentWorkloadObservation::Running(runtime_info("ready-container"))
+                        })
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 1, "exactly one wake");
+        assert_eq!(*budgets.lock().unwrap(), vec![TOTAL_BUDGET]);
+        let ObservedOutcome {
+            container: Some(container),
+            cold_start: true,
+        } = outcome
+        else {
+            panic!("the woken container is expected as a cold start");
+        };
+        assert_eq!(container.container_id, "ready-container");
+        // t=0 缺席→唤醒→立即重观测（Starting）；之后两次 250ms 轮询到 Running。
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_millis(500),
+            "no absent grace is paid before the wake"
+        );
+    }
+
+    /// 唤醒被拒（如限额未配置）：错误原样结束查询，不当作缺席继续轮询。
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_wake_ends_the_query_with_its_error() {
+        let (wake_calls, budgets, woken) = wake_counters();
+        let wake = scripted_wake(
+            wake_calls.clone(),
+            budgets.clone(),
+            woken.clone(),
+            Some(AppError::validation_error(
+                "K8s mode requires resource_limits for service ComputerAgentRunner",
+            )),
+        );
+        let observe_calls = Arc::new(AtomicUsize::new(0));
+        let started = Instant::now();
+        let error = wait_for_container(
+            "rejected-user",
+            ServiceType::ComputerAgentRunner,
+            "rejected-user",
+            started,
+            AbsentAction::Wake(wake),
+            {
+                let observe_calls = observe_calls.clone();
+                move || {
+                    let observe_calls = observe_calls.clone();
+                    async move {
+                        observe_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(AgentWorkloadObservation::Absent)
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error.into_http_result::<()>("en-US").code,
+            error_codes::ERR_VALIDATION
+        );
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            observe_calls.load(Ordering::SeqCst),
+            1,
+            "a rejected wake is not retried as absence"
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    /// 反例：唤醒之后容器仍然缺席——不能再次唤醒（否则遇到立即消失的容器会反复
+    /// 创建直到预算用尽）；按启动中处理直到总预算，返回可重试的未就绪。
+    #[tokio::test(start_paused = true)]
+    async fn an_absence_after_the_wake_never_starts_a_second_one() {
+        let (wake_calls, budgets, woken) = wake_counters();
+        let wake = scripted_wake(wake_calls.clone(), budgets, woken, None);
+        let started = Instant::now();
+        let error = wait_for_container(
+            "gone-user",
+            ServiceType::ComputerAgentRunner,
+            "gone-user",
+            started,
+            AbsentAction::Wake(wake),
+            || async { Ok(AgentWorkloadObservation::Absent) },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(started.elapsed(), TOTAL_BUDGET);
+        let response = error.into_http_result::<()>("en-US");
+        assert_eq!(response.code, error_codes::ERR_CONTAINER_ADDRESS_NOT_READY);
+        assert!(response.error_detail.unwrap().retryable);
+    }
+
+    /// 反例：本次查询已经见过「启动中」，此后的缺席意味着容器被停掉或回收。
+    /// 这里唤醒会让停止对并发的查询失效。
+    #[tokio::test(start_paused = true)]
+    async fn an_absence_after_startup_was_seen_is_not_woken() {
+        let (wake_calls, budgets, woken) = wake_counters();
+        let wake = scripted_wake(wake_calls.clone(), budgets, woken, None);
+        let observations = Arc::new(std::sync::Mutex::new(VecDeque::from([
+            AgentWorkloadObservation::Starting { workload_uid: None },
+            AgentWorkloadObservation::Starting { workload_uid: None },
+        ])));
+        let started = Instant::now();
+        let error = wait_for_container(
+            "stopped-user",
+            ServiceType::ComputerAgentRunner,
+            "stopped-user",
+            started,
+            AbsentAction::Wake(wake),
+            {
+                let observations = observations.clone();
+                move || {
+                    let next = observations
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or(AgentWorkloadObservation::Absent);
+                    async move { Ok(next) }
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            wake_calls.load(Ordering::SeqCst),
+            0,
+            "a workload that vanished after startup evidence is not re-created"
+        );
+        assert_eq!(started.elapsed(), TOTAL_BUDGET);
+        assert_eq!(
+            error.into_http_result::<()>("en-US").code,
+            error_codes::ERR_CONTAINER_ADDRESS_NOT_READY
+        );
+    }
+
+    /// 不走唤醒的目标保留原行为：缺席等满宽限后报告不存在。
+    #[tokio::test(start_paused = true)]
+    async fn a_read_only_target_keeps_the_absent_grace_and_reports_missing() {
+        let started = Instant::now();
+        let outcome = wait_for_container(
+            "read-only-user",
+            ServiceType::ComputerNormalProject,
+            "read-only-user",
+            started,
+            AbsentAction::LeaveAbsent,
+            || async { Ok(AgentWorkloadObservation::Absent) },
+        )
+        .await
+        .unwrap();
+        assert!(outcome.container.is_none());
+        assert_eq!(started.elapsed(), ABSENT_GRACE);
+    }
+
+    /// 只有按 user_id 定位的 computer-agent-runner 唤醒；新增容器族必须在这里表态。
+    #[test]
+    fn only_the_user_scoped_computer_agent_runner_wakes() {
+        assert_eq!(
+            wake_policy(ServiceType::ComputerAgentRunner),
+            WakePolicy::Wake
+        );
+        for other in [
+            ServiceType::ComputerNormalProject,
+            ServiceType::WebAgentRunner,
+            ServiceType::Userapp,
+            ServiceType::UserappBuilder,
+        ] {
+            assert_eq!(
+                wake_policy(other),
+                WakePolicy::LeaveAbsent,
+                "{other:?} must stay read-only"
+            );
+        }
     }
 }

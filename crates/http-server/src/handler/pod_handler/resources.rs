@@ -4,6 +4,11 @@
 //! 返回容器 cgroup v2 全量(agent/VNC/桌面全部进程)+ 创建时设定的限额。
 //! 数据源同为容器内 agent_runner 的 GetContainerStatus(容器级统计与执行
 //! 换代无关,不绑定 expected 身份)。
+//!
+//! 按 user_id 定位的 `computer-agent-runner` 缺席时,先经共享唤醒路径拉起
+//! (与 `/pod/ensure`、流量转发层同一创建真源,并登记进闲置回收,见
+//! [`super::resource_wait`]),再等它就绪;单次查询整体受总预算约束,超时返回
+//! 可重试的未就绪。其余目标保持只读。
 
 use axum::extract::State;
 use std::collections::HashSet;
@@ -302,12 +307,12 @@ fn first_detail_absent(container_id: &str) -> bool {
         ),
         (
             status = 404,
-            description = "找不到指定的容器(user_id 维度 Computer 查询等待 5 秒仍无容器)",
+            description = "找不到指定的容器：只读目标(按 pod_id 定位的共享容器、computer-normal-project、web/userapp 族)缺席并等待 5 秒；或自动唤醒过程中容器被移除",
             body = HttpResult<String>
         ),
         (
             status = 503,
-            description = "Computer 容器正在创建且 25 秒总预算内未就绪；ERR_CONTAINER_ADDRESS_NOT_READY 可重试",
+            description = "Computer 容器正在冷启动(含本次查询触发的自动唤醒)且 15 秒总预算内未就绪；ERR_CONTAINER_ADDRESS_NOT_READY 可重试，容器在后台继续启动并完成闲置回收登记",
             body = HttpResult<String>
         ),
         (
@@ -319,7 +324,7 @@ fn first_detail_absent(container_id: &str) -> bool {
     tag = "pod",
     operation_id = "computer_pod_resources",
     summary = "查询 Computer 容器资源用量(整个 pod)",
-    description = "按与 /computer/pod/ensure 相同的三字段(service_type + app_id + app_stage)定位容器,返回容器 cgroup v2 级别的 CPU/内存实时用量与创建时设定的资源限额。缺省(不传任何分派字段)= computer-agent-runner,行为与改动前一致;computer-normal-project 与 computer 共容器(标识符 user_id);userapp + app_id + app_stage=dev(缺省) 定位 UserappBuilder 开发容器(有 agent_runner,可返回进程明细与 agents);app_stage=prod 的业务运行 Deployment 没有 agent_runner,返回 ERR_OPERATION_NOT_SUPPORTED;web-agent-runner 用 project_id。与 /computer/agent/status(agent 进程组粒度)互补:容器口径包含 VNC/桌面环境等全部进程。资源字段在采集降级时缺省(None),不报错。disk 是工作区磁盘信息,字段固定出现:K8s + per-agent 卷是文件系统统计(与容器内 df /home/user 相同)加 PVC 容量 provisioned_bytes;Docker Compose 是用户目录所在宿主机文件系统的统计(与宿主机上 df 该目录相同;那块盘由这台宿主机上的所有沙箱共用,不是某个用户自己的用量),没有申请空间。容器没在运行、该容器族不支持、或这一轮没取到时 disk 为 null,不影响其它字段;Docker Compose 下按 pod_id 定位的共享容器(挂的是租户/空间目录)同样为 null;字段含义见 ComputerWorkspaceDisk。"
+    description = "按与 /computer/pod/ensure 相同的三字段(service_type + app_id + app_stage)定位容器,返回容器 cgroup v2 级别的 CPU/内存实时用量与创建时设定的资源限额。缺省(不传任何分派字段)= computer-agent-runner,行为与改动前一致;computer-normal-project 与 computer 共容器(标识符 user_id);userapp + app_id + app_stage=dev(缺省) 定位 UserappBuilder 开发容器(有 agent_runner,可返回进程明细与 agents);app_stage=prod 的业务运行 Deployment 没有 agent_runner,返回 ERR_OPERATION_NOT_SUPPORTED;web-agent-runner 用 project_id。自动唤醒：按 user_id 定位的 computer-agent-runner 缺席时，本接口先经与 /computer/pod/ensure 相同的限额与创建路径把它拉起并登记进闲置回收，然后在 15 秒总预算内等待就绪；超时返回可重试的 503(ERR_CONTAINER_ADDRESS_NOT_READY)，容器在后台继续启动，调用方按 retry 重试即可读到它。一次查询至多唤醒一次；已观测到启动证据后容器再消失只报告、不重建。其余目标保持只读：缺席等待 5 秒后返回 404。总预算须小于调用方(平台后端)20 秒的读超时，超时响应才能以可重试错误而不是调用方超时的形式到达。与 /computer/agent/status(agent 进程组粒度)互补:容器口径包含 VNC/桌面环境等全部进程。资源字段在采集降级时缺省(None),不报错。disk 是工作区磁盘信息,字段固定出现:K8s + per-agent 卷是文件系统统计(与容器内 df /home/user 相同)加 PVC 容量 provisioned_bytes;Docker Compose 是用户目录所在宿主机文件系统的统计(与宿主机上 df 该目录相同;那块盘由这台宿主机上的所有沙箱共用,不是某个用户自己的用量),没有申请空间。容器没在运行、该容器族不支持、或这一轮没取到时 disk 为 null,不影响其它字段;Docker Compose 下按 pod_id 定位的共享容器(挂的是租户/空间目录)同样为 null;字段含义见 ComputerWorkspaceDisk。"
 )]
 #[instrument(skip(state))]
 pub async fn computer_pod_resources(
@@ -486,6 +491,14 @@ pub async fn computer_pod_resources(
     }
     let agents: Vec<shared_types::ComputerAgentExecution> =
         response.agents.iter().map(map_agent_execution).collect();
+    // 读到了这台容器的状态：刷新它内部唤醒登记的活跃时间（节流）。面板持续
+    // 轮询的就是本接口唤醒的那台容器，不刷新它会在用户看着的时候被闲置回收。
+    super::resource_wait::refresh_wake_activity(
+        &state,
+        target.service_type,
+        params.user_id.as_deref(),
+        &container_info,
+    );
     // 工作区磁盘：K8s 用 agent 这次带回的样本，Docker 读运行时缓存的宿主机文件系统统计。
     // 只读内存，不会让这次响应多等一次后台统计。
     let disk = workspace_disk::observe(
@@ -637,19 +650,19 @@ use std::convert::Infallible;
         ),
         (
             status = 404,
-            description = "找不到指定的容器(连接建立前定位失败；user_id 维度 Computer 查询等待 5 秒仍无容器)",
+            description = "找不到指定的容器(连接建立前定位失败)：只读目标缺席并等待 5 秒，或自动唤醒过程中容器被移除",
             body = HttpResult<String>
         ),
         (
             status = 503,
-            description = "Computer 容器正在创建且 25 秒总预算内未就绪；ERR_CONTAINER_ADDRESS_NOT_READY 可重试",
+            description = "Computer 容器正在冷启动(含建流时触发的自动唤醒)且 15 秒总预算内未就绪；ERR_CONTAINER_ADDRESS_NOT_READY 可重试，容器在后台继续启动并完成闲置回收登记",
             body = HttpResult<String>
         )
     ),
     tag = "pod",
     operation_id = "computer_pod_resources_stream",
     summary = "订阅 Computer 容器资源监控流(SSE,容器 + agent)",
-    description = "SSE 推送容器 cgroup 级与容器内 agent 进程组的 CPU/内存用量。分派语义与单次查询接口完全一致(service_type + app_id + app_stage,与 /computer/pod/ensure 同源):缺省 computer-agent-runner;userapp + app_id + app_stage=dev 推送 UserappBuilder 开发容器;app_stage=prod 返回 ERR_OPERATION_NOT_SUPPORTED 且不建立流。订阅驱动采样:连接期间按 interval_secs(默认 2s,clamp 1-30)周期采样推送;无 replay/无历史缓冲,断连即停。执行换代后自动跟随新代次;agent.alive 来自显式的执行存在性,采集降级时资源字段缺省但不会误报 agent 退出。"
+    description = "SSE 推送容器 cgroup 级与容器内 agent 进程组的 CPU/内存用量。分派语义与单次查询接口完全一致(service_type + app_id + app_stage,与 /computer/pod/ensure 同源):缺省 computer-agent-runner;userapp + app_id + app_stage=dev 推送 UserappBuilder 开发容器;app_stage=prod 返回 ERR_OPERATION_NOT_SUPPORTED 且不建立流。自动唤醒同单次查询：按 user_id 定位的 computer-agent-runner 缺席时先经与 /computer/pod/ensure 相同的路径拉起并登记进闲置回收，再在 15 秒总预算内等待就绪，超时返回可重试的 503。订阅驱动采样:连接期间按 interval_secs(默认 2s,clamp 1-30)周期采样推送;无 replay/无历史缓冲,断连即停。每个成功的采样都会刷新该容器内部唤醒登记的活跃时间(每分钟至多一次)，所以流开着时被唤醒的容器不会被闲置回收。执行换代后自动跟随新代次;agent.alive 来自显式的执行存在性,采集降级时资源字段缺省但不会误报 agent 退出。"
 )]
 #[instrument(skip(state))]
 pub async fn computer_pod_resources_stream(
@@ -728,6 +741,11 @@ pub async fn computer_pod_resources_stream(
     let disk_identifier = target.identifier.clone();
     let disk_service_type = target.service_type;
     let disk_shared_container = is_shared_computer_container(&target, &params);
+    // 成功采样后刷新内部唤醒登记的活跃时间（节流）：流开着时被唤醒的容器
+    // 不会在用户看着的时候被闲置回收。
+    let wake_state = Arc::clone(&state);
+    let wake_service_type = target.service_type;
+    let wake_container = container_info.clone();
 
     let stream = async_stream::stream! {
         let mut consecutive_failures: u32 = 0;
@@ -760,6 +778,12 @@ pub async fn computer_pod_resources_stream(
                         response.workspace_disk.as_ref(),
                     )
                     .await;
+                    super::resource_wait::refresh_wake_activity(
+                        &wake_state,
+                        wake_service_type,
+                        user_id.as_deref(),
+                        &wake_container,
+                    );
                     serde_json::json!({
                         "ts": chrono::Utc::now().to_rfc3339(),
                         "container": {

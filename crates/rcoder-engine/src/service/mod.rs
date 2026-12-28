@@ -11,6 +11,7 @@
 //! - `workspace_disk`: 资源接口里工作区磁盘字段（`disk`）的来源与分派
 
 pub mod computer_container_manager;
+pub mod computer_wake;
 pub mod container_manager;
 pub mod container_status_checker;
 pub mod container_sync;

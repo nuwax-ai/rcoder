@@ -569,7 +569,14 @@ pub struct ComputerProcessGroups {
 /// Computer 容器资源查询参数(GET query)
 #[derive(Debug, Clone, Deserialize, IntoParams, ToSchema)]
 pub struct ComputerPodResourcesQuery {
-    /// 用户 ID(与 pod_id 二选一)
+    /// 用户 ID(与 pod_id 二选一)。
+    ///
+    /// 按它定位的 `computer-agent-runner`（缺省容器族）缺席时，接口会先自动唤醒
+    /// 这个容器——经与 `/computer/pod/ensure` 相同的限额与创建路径拉起，并登记进
+    /// 闲置回收——再在总预算（15 秒）内等待就绪；超时返回可重试的
+    /// `ERR_CONTAINER_ADDRESS_NOT_READY`，容器在后台继续启动。一次查询至多唤醒
+    /// 一次，其余容器族与按 `pod_id` 定位的目标保持只读（缺席返回
+    /// `CONTAINER_NOT_FOUND`）。
     #[serde(default)]
     #[param(example = "user_123")]
     #[schema(example = "user_123")]

@@ -36,6 +36,7 @@ use crate::app_state::AppState;
 use crate::service::computer_container_manager::{
     ComputerContainerManager, ContainerCreateOptions,
 };
+use crate::service::computer_wake::WakeTouchThrottle as FileWakeTouchThrottle;
 
 use super::{TargetResolution, is_pass_through_path, resolve_target};
 
@@ -963,31 +964,8 @@ async fn ensure_running_agent_registered(
 }
 
 /// 文件访问刷新合成登记的活跃时间：每个用户 60 秒最多一次（本副本进程内）。
-const FILE_WAKE_TOUCH_INTERVAL: Duration = Duration::from_secs(60);
-
-struct FileWakeTouchThrottle {
-    last: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
-}
-
-impl FileWakeTouchThrottle {
-    fn allow(&self, key: &str, now: std::time::Instant) -> bool {
-        let mut last = self
-            .last
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(previous) = last.get(key)
-            && now.duration_since(*previous) < FILE_WAKE_TOUCH_INTERVAL
-        {
-            return false;
-        }
-        if last.len() >= 16_384 {
-            last.retain(|_, at| now.duration_since(*at) < FILE_WAKE_TOUCH_INTERVAL);
-        }
-        last.insert(key.to_string(), now);
-        true
-    }
-}
-
+/// 节流器与资源查询的续活共用同一实现（[`crate::service::computer_wake`]），
+/// 转发层保留自己的实例，行为不变。
 static FILE_WAKE_TOUCH_THROTTLE: std::sync::LazyLock<FileWakeTouchThrottle> =
     std::sync::LazyLock::new(|| FileWakeTouchThrottle {
         last: std::sync::Mutex::new(std::collections::HashMap::new()),

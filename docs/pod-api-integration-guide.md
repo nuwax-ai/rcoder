@@ -108,6 +108,13 @@ data: {"ts":"2026-11-18T12:43:45.082621157+00:00","container":{"alive":true,"cpu
 
 **如果不需要实时推送**，用 `GET /computer/pod/resources`（同参数、同数据、普通 GET），省掉重连逻辑。单次查询同样带 `disk`；容器没在运行时没有 CPU/内存，`disk` 也是 `null`。
 
+**容器不在时（自动唤醒）**：按 `user_id` 定位的 `computer-agent-runner`（缺省容器族）如果不存在，单次查询与 SSE 建流都会先经与 `/computer/pod/ensure` 相同的限额与创建路径把它拉起，并登记进闲置回收，然后在 **15 秒总预算**内等它就绪。"我的电脑"这类页面不必先调 ensure，直接查资源，首次成功响应返回的就是刚启动的容器。
+
+- 冷启动超过预算：返回 `503` + `ERR_CONTAINER_ADDRESS_NOT_READY`（`error_detail.retryable = true`）。容器在后台继续启动并完成登记，按 retry 重试即可读到它；**调用方的读超时要大于 15 秒**，否则超时会先于这个可重试响应到达。
+- 唤醒后每次成功读取资源（含 SSE 的每个采样）都会刷新该容器的闲置计时（每分钟至多一次），页面开着时被唤醒的容器不会被回收。
+- 一次查询至多唤醒一次。已经看到容器"启动中"之后它再消失，只报告、不重建。
+- 其它目标保持只读：按 `pod_id` 定位的共享容器、`computer-normal-project`、web/userapp 族缺席时等待 5 秒后返回 `404 CONTAINER_NOT_FOUND`。
+
 ### 2.2 `GET /computer/pod/overview` —— 命名空间概览
 
 **用途**：概览表格（全部 Pod 一行一条）+ 顶部汇总。
