@@ -12,6 +12,7 @@ enum Point {
     Preserve,
     RenameCapture,
     ReceiptCheck,
+    AfterClear,
     AfterSync,
 }
 
@@ -60,8 +61,16 @@ pub(super) fn register_receipt_check(root: &Path) -> Probe {
 
 /// Gate right after `sync_agents`, before the in-place rebuild re-verifies the
 /// visible skills path and reports success.
+#[cfg(target_os = "linux")]
 pub(super) fn register_after_sync(root: &Path) -> Probe {
     register_at(root, Point::AfterSync)
+}
+
+/// Gate right after the in-place clear, before install and sync run against the
+/// pinned skills directory.
+#[cfg(target_os = "linux")]
+pub(super) fn register_after_clear(root: &Path) -> Probe {
+    register_at(root, Point::AfterClear)
 }
 
 fn register_at(root: &Path, point: Point) -> Probe {
@@ -92,6 +101,10 @@ pub(super) fn after_receipt_check(root: &Path) -> AppResult<()> {
 
 pub(in crate::service::computer_ws) fn after_sync(root: &Path) -> AppResult<()> {
     wait_at(root, Point::AfterSync)
+}
+
+pub(in crate::service::computer_ws) fn after_clear(root: &Path) -> AppResult<()> {
+    wait_at(root, Point::AfterClear)
 }
 
 fn wait_at(root: &Path, point: Point) -> AppResult<()> {

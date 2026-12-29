@@ -435,8 +435,18 @@ pub async fn sync_agents_with_wait(
 /// [`sync_agents`] 的持锁执行体：调用方必须已持有该工作区的
 /// `service::workspace_lock`（进程内 tokio Mutex 不可重入，重复获取会死锁）。
 pub(crate) async fn sync_agents_locked(project_path: &Path) -> AppResult<()> {
+    sync_agents_locked_with_skills(project_path, &project_path.join(".agents").join("skills")).await
+}
+
+/// `sync_agents_locked` with an explicit authoritative skills directory. The
+/// in-place workspace rebuild passes the bound directory handle exposed through
+/// procfs so a rebound `.agents/skills` pathname cannot redirect the fan-out.
+pub(crate) async fn sync_agents_locked_with_skills(
+    project_path: &Path,
+    primary_skills: &Path,
+) -> AppResult<()> {
     let start = std::time::Instant::now();
-    let primary_skills = project_path.join(".agents").join("skills");
+    let primary_skills = primary_skills.to_path_buf();
     let primary_agents = project_path.join(".agents").join("agents");
     let has_skills = crate::service::fs_util::path_exists(&primary_skills).await?;
     let has_agents = crate::service::fs_util::path_exists(&primary_agents).await?;

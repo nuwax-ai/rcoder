@@ -536,9 +536,11 @@ pub(super) enum PreservedSkills {
     /// The filesystem refuses `renameat2(RENAME_NOREPLACE)` for directory
     /// moves. Locked skills stay in place; the rebuild only clears the other
     /// entries through the same bound `.agents/skills` directory object.
+    #[cfg_attr(all(unix, not(target_os = "linux")), allow(dead_code))]
     InPlace {
         /// Bound `.agents/skills` handle, captured without following links.
-        #[cfg(unix)]
+        /// Only Linux can pin later path-based stages to this handle.
+        #[cfg(target_os = "linux")]
         dir: std::fs::File,
         dir_identity: DirectoryIdentity,
         entries: Vec<ScannedEntry>,
@@ -557,9 +559,8 @@ impl PreservedSkills {
 #[derive(Clone)]
 pub(super) struct ScannedEntry {
     name: std::ffi::OsString,
-    /// `None` only on non-Unix platforms for entries whose identity cannot be
-    /// read (for example reparse points); such entries are removed without an
-    /// identity check.
+    /// `None` only on non-Linux platforms for entries whose identity cannot be
+    /// read (for example links); the clear stops with an error for them.
     identity: Option<DirectoryIdentity>,
     locked: bool,
 }
@@ -582,12 +583,14 @@ fn capture_skills_dir(workspace: &Path) -> AppResult<(std::fs::File, DirectoryId
 /// Identity of an entry from a `statat` result (device and inode).
 #[cfg(unix)]
 fn stat_identity(stat: &rustix::fs::Stat) -> AppResult<DirectoryIdentity> {
-    let device = u64::try_from(stat.st_dev)
+    // `st_dev`/`st_ino` widths differ per platform (signed 32-bit on macOS,
+    // unsigned 64-bit on Linux); widen first so the checked conversion is the
+    // same fallible step everywhere.
+    let device = u64::try_from(i128::from(stat.st_dev))
         .map_err(|_| AppError::system("skill entry device id is out of range"))?;
-    Ok(DirectoryIdentity::Unix {
-        device,
-        inode: stat.st_ino,
-    })
+    let inode = u64::try_from(i128::from(stat.st_ino))
+        .map_err(|_| AppError::system("skill entry inode is out of range"))?;
+    Ok(DirectoryIdentity::Unix { device, inode })
 }
 
 /// Lock marker state of a skills entry read through the bound handle.
@@ -657,7 +660,8 @@ fn scan_skills_at(dir: &std::fs::File) -> AppResult<Vec<ScannedEntry>> {
 }
 
 /// Path-based scan used on non-Unix platforms (no fd-relative capability).
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
+#[cfg_attr(all(unix, not(target_os = "linux")), allow(dead_code))]
 async fn scan_skills_path(skills_dir: &Path) -> AppResult<Vec<ScannedEntry>> {
     let mut entries = Vec::new();
     let mut read = fs::read_dir(skills_dir).await?;
@@ -706,7 +710,7 @@ async fn directory_noreplace_supported(dir: &std::fs::File, workspace: &Path) ->
 
 /// Reconcile the visible `.agents/skills` path with the captured directory: the
 /// path must still resolve (without following a final link) to the bound object.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn verify_inplace_binding(
     workspace: &Path,
     dir: &std::fs::File,
@@ -729,7 +733,7 @@ fn verify_inplace_binding(
 
 /// Verify the bound `.agents/skills` directory and every locked skill through the
 /// same directory handle, before anything is cleared or rebuilt.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn verify_inplace_skills(
     workspace: &Path,
     dir: &std::fs::File,
@@ -766,7 +770,7 @@ fn verify_inplace_skills(
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn verify_inplace_binding(workspace: &Path, dir_identity: &DirectoryIdentity) -> AppResult<()> {
     if identity(&workspace.join(".agents/skills"), true)? != *dir_identity {
         return Err(AppError::system(
@@ -776,7 +780,7 @@ fn verify_inplace_binding(workspace: &Path, dir_identity: &DirectoryIdentity) ->
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn verify_inplace_skills(
     workspace: &Path,
     dir_identity: &DirectoryIdentity,
@@ -805,7 +809,7 @@ pub(super) fn verify_inplace_after_rebuild(
     workspace: &Path,
 ) -> AppResult<()> {
     let PreservedSkills::InPlace {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         dir,
         dir_identity,
         ..
@@ -813,14 +817,37 @@ pub(super) fn verify_inplace_after_rebuild(
     else {
         return Ok(());
     };
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         verify_inplace_binding(workspace, dir, dir_identity)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         verify_inplace_binding(workspace, dir_identity)
     }
+}
+
+/// Path that later path-based stages (install, sync) must use in in-place mode:
+/// the bound directory handle exposed through procfs, so a rebound
+/// `.agents/skills` pathname cannot redirect those operations.
+#[cfg(target_os = "linux")]
+pub(super) fn pinned_skills_dir(preserved: &PreservedSkills) -> AppResult<Option<PathBuf>> {
+    use std::os::unix::io::AsRawFd;
+    let PreservedSkills::InPlace { dir, .. } = preserved else {
+        return Ok(None);
+    };
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    if std::fs::metadata(&pinned).is_err() {
+        return Err(AppError::system(
+            "procfs is required to pin the skills directory for an in-place rebuild",
+        ));
+    }
+    Ok(Some(pinned))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn pinned_skills_dir(_preserved: &PreservedSkills) -> AppResult<Option<PathBuf>> {
+    Ok(None)
 }
 
 pub(super) async fn preserve_locked_skills(
@@ -871,13 +898,34 @@ pub(super) async fn preserve_locked_skills(
     let supported = directory_noreplace_supported(&dir, workspace).await?;
     #[cfg(not(unix))]
     let supported = false;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let _ = dir_identity;
     if !supported {
-        return Ok(PreservedSkills::InPlace {
-            #[cfg(unix)]
-            dir,
-            dir_identity,
-            entries: scanned,
-        });
+        #[cfg(target_os = "linux")]
+        {
+            return Ok(PreservedSkills::InPlace {
+                dir,
+                dir_identity,
+                entries: scanned,
+            });
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            // Without procfs the later install and sync stages cannot be pinned
+            // to the bound directory, so refuse instead of running a weaker
+            // guarantee. Local filesystems answer the native flag; this only
+            // triggers on storage that refuses it.
+            return Err(AppError::system(
+                "filesystem refuses renameat2(RENAME_NOREPLACE); in-place locked-skill rebuild is only supported on Linux. Move the workspace to a filesystem that supports the flag",
+            ));
+        }
+        #[cfg(not(unix))]
+        {
+            return Ok(PreservedSkills::InPlace {
+                dir_identity,
+                entries: scanned,
+            });
+        }
     }
     let skills: Vec<Skill> = locked
         .into_iter()
@@ -931,7 +979,7 @@ pub(super) async fn clear_skills_except_locked(
     workspace: &Path,
 ) -> AppResult<()> {
     let PreservedSkills::InPlace {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         dir,
         dir_identity,
         entries,
@@ -939,7 +987,7 @@ pub(super) async fn clear_skills_except_locked(
     else {
         return Ok(());
     };
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let dir = dir
             .try_clone()
@@ -957,7 +1005,7 @@ pub(super) async fn clear_skills_except_locked(
         .await
         .map_err(|error| AppError::system(format!("skills cleanup worker interrupted: {error}")))?
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         let skills_dir = workspace.join(".agents/skills");
         verify_inplace_skills(workspace, dir_identity, entries)?;
@@ -972,13 +1020,20 @@ pub(super) async fn clear_skills_except_locked(
                     name.to_string_lossy()
                 )));
             };
+            // Identity is verified with the entry's actual type; a type change or
+            // an entry whose identity cannot be read stops the clear.
+            let current_identity = match (file_type.is_dir(), file_type.is_file()) {
+                (true, _) => Some(identity(&path, true)?),
+                (_, true) => Some(identity(&path, false)?),
+                _ => None,
+            };
+            if current_identity != scanned.identity {
+                return Err(AppError::system(format!(
+                    "skill entry {} changed since the scan; workspace not cleared",
+                    name.to_string_lossy()
+                )));
+            }
             if scanned.locked {
-                if optional_identity(&path)?.as_ref() != scanned.identity.as_ref() {
-                    return Err(AppError::system(format!(
-                        "locked skill {} changed before in-place clear; workspace not cleared",
-                        name.to_string_lossy()
-                    )));
-                }
                 continue;
             }
             if file_type.is_dir() {
@@ -988,23 +1043,14 @@ pub(super) async fn clear_skills_except_locked(
                         name.to_string_lossy()
                     )));
                 }
-                if optional_identity(&path)?.as_ref() != scanned.identity.as_ref() {
-                    return Err(AppError::system(format!(
-                        "skill entry {} changed since the scan; workspace not cleared",
-                        name.to_string_lossy()
-                    )));
-                }
                 fs::remove_dir_all(&path).await?;
-            } else {
-                if file_type.is_file()
-                    && optional_identity(&path)?.as_ref() != scanned.identity.as_ref()
-                {
-                    return Err(AppError::system(format!(
-                        "skill entry {} changed since the scan; workspace not cleared",
-                        name.to_string_lossy()
-                    )));
-                }
+            } else if file_type.is_file() {
                 fs::remove_file(&path).await?;
+            } else {
+                return Err(AppError::system(format!(
+                    "skill entry {} cannot be verified and is retained; workspace not cleared",
+                    name.to_string_lossy()
+                )));
             }
         }
         verify_inplace_binding(workspace, dir_identity)
@@ -1014,7 +1060,7 @@ pub(super) async fn clear_skills_except_locked(
 /// Enumerate the bound skills directory and remove every entry that is still
 /// unlocked and unchanged since the scan. All operations are relative to `dir`;
 /// symlinks are unlinked, never followed.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn clear_skills_at(dir: &std::fs::File, scanned: &[ScannedEntry]) -> AppResult<()> {
     use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
     use std::ffi::OsStr;
@@ -1053,7 +1099,7 @@ fn clear_skills_at(dir: &std::fs::File, scanned: &[ScannedEntry]) -> AppResult<(
             ))
         })?;
         let current_identity = stat_identity(&stat)?;
-        if Some(current_identity) != scanned.identity {
+        if Some(&current_identity) != scanned.identity.as_ref() {
             return Err(AppError::system(format!(
                 "skill entry {} changed since the scan; workspace not cleared",
                 name.to_string_lossy()
@@ -1071,18 +1117,25 @@ fn clear_skills_at(dir: &std::fs::File, scanned: &[ScannedEntry]) -> AppResult<(
                 name.to_string_lossy()
             )));
         }
-        remove_tree_at(dir, os_name).map_err(|error| {
+        remove_tree_at(dir, os_name, current_identity, true).map_err(|error| {
             AppError::system(format!("clear {}: {error}", os_name.to_string_lossy()))
         })?;
     }
     Ok(())
 }
 
-/// Remove a directory entry through the captured parent handle. Symlinks are
+/// Remove a directory entry through the captured parent handle. A directory
+/// must still be `expected` when opened (verified again on the opened handle),
+/// and a top-level skill must still be unlocked when opened; symlinks are
 /// unlinked, never followed; directories are emptied recursively without
 /// leaving the captured parent.
-#[cfg(unix)]
-fn remove_tree_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
+#[cfg(target_os = "linux")]
+fn remove_tree_at(
+    dir: &std::fs::File,
+    name: &std::ffi::OsStr,
+    expected: DirectoryIdentity,
+    top_level_skill: bool,
+) -> std::io::Result<()> {
     use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
@@ -1097,6 +1150,27 @@ fn remove_tree_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Resul
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?);
+    // Only the object just verified may be emptied: a replacement that slipped
+    // in between the check and the open is detected on the opened handle.
+    let opened = fs::fstat(&child)?;
+    if stat_identity(&opened).map_err(|error| std::io::Error::other(error.to_string()))? != expected
+    {
+        return Err(std::io::Error::other(
+            "skill entry was replaced before its contents were removed",
+        ));
+    }
+    if top_level_skill {
+        // Only a missing marker counts as unlocked; any other error stops here.
+        match fs::statat(&child, DYNAMIC_ADD_LOCK, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => {
+                return Err(std::io::Error::other(
+                    "skill gained a lock marker before its contents were removed",
+                ));
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     let readable = fs::openat(
         &child,
         ".",
@@ -1109,7 +1183,21 @@ fn remove_tree_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Resul
         if matches!(bytes, b"." | b"..") {
             continue;
         }
-        remove_tree_at(&child, OsStr::from_bytes(bytes))?;
+        let child_name = OsStr::from_bytes(bytes);
+        let child_stat = fs::statat(&child, child_name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let child_identity =
+            stat_identity(&child_stat).map_err(|error| std::io::Error::other(error.to_string()))?;
+        remove_tree_at(&child, child_name, child_identity, false)?;
+    }
+    // The name must still denote the directory that was just emptied before it
+    // is unlinked; `REMOVEDIR` additionally refuses anything but an empty one.
+    let remaining = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if stat_identity(&remaining).map_err(|error| std::io::Error::other(error.to_string()))?
+        != expected
+    {
+        return Err(std::io::Error::other(
+            "skill entry was replaced before it was removed",
+        ));
     }
     fs::unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(Into::into)
 }
@@ -1118,12 +1206,12 @@ pub(super) async fn before_rebuild(preserved: &PreservedSkills, workspace: &Path
     match preserved {
         PreservedSkills::Moved { handle } => before_rebuild_moved(handle, workspace),
         PreservedSkills::InPlace {
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             dir,
             dir_identity,
             entries,
         } => {
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             {
                 let dir = dir.try_clone().map_err(|error| {
                     AppError::system(format!("clone skills directory handle: {error}"))
@@ -1139,7 +1227,7 @@ pub(super) async fn before_rebuild(preserved: &PreservedSkills, workspace: &Path
                     AppError::system(format!("skills verification worker interrupted: {error}"))
                 })?
             }
-            #[cfg(not(unix))]
+            #[cfg(not(target_os = "linux"))]
             {
                 verify_inplace_skills(workspace, dir_identity, entries)
             }

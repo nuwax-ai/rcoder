@@ -154,6 +154,8 @@ async fn create_workspace_locked(
         preservation::clear_skills_except_locked(&preserved, workspace).await?;
         remove_dir_all_if_exists(&agents_dir).await?;
         fs::create_dir_all(&agents_dir).await?;
+        #[cfg(test)]
+        preservation::test_gate::after_clear(workspace)?;
     } else {
         remove_dir_all_if_exists(&skills_dir).await?;
         remove_dir_all_if_exists(&agents_dir).await?;
@@ -164,6 +166,10 @@ async fn create_workspace_locked(
         restore_locked_skills(&preserved, workspace).await?;
     }
     guard.validate()?;
+    // 原地保留下，安装与同步必须作用于绑定的目录对象（Linux 经 procfs 固定句柄），
+    // 而不是可被换绑的 `.agents/skills` 路径。
+    let install_skills_dir =
+        preservation::pinned_skills_dir(&preserved)?.unwrap_or_else(|| skills_dir.clone());
 
     // workspace 创建保持 nuwax 的 best-effort 语义，但明确记录 Hook 配置错误。
     if let Err(error) = crate::service::agent_hooks::write_agent_hook_configs(
@@ -183,10 +189,11 @@ async fn create_workspace_locked(
     // 无 file 且无 skillUrls → syncAgents + 早退 (对齐 nuwax)
     if !had_file && !has_urls {
         // 已持 workspace_lock (create_workspace 顶层 acquire)，走持锁执行体
-        crate::service::skills::sync_agents_locked(workspace).await?;
+        crate::service::skills::sync_agents_locked_with_skills(workspace, &install_skills_dir)
+            .await?;
         #[cfg(test)]
         preservation::test_gate::after_sync(workspace)?;
-        // 原地保留下，安装与同步仍按路径进行；返回成功前确认可见路径仍是绑定的目录。
+        // 原地保留下，返回成功前确认可见路径仍是绑定的目录。
         preservation::verify_inplace_after_rebuild(&preserved, workspace)?;
         tracing::info!(
             op = "create_workspace",
@@ -245,7 +252,7 @@ async fn create_workspace_locked(
                                     continue;
                                 }
                                 let name = entry.file_name().to_string_lossy().to_string();
-                                let dst = skills_dir.join(&name);
+                                let dst = install_skills_dir.join(&name);
                                 if let Err(e) = fs::remove_dir_all(&dst).await
                                     && e.kind() != std::io::ErrorKind::NotFound
                                 {
@@ -286,8 +293,14 @@ async fn create_workspace_locked(
         let downloader =
             downloader.ok_or_else(|| AppError::system("skill downloader is not configured"))?;
         let before = updated_skills.len();
-        if let Err(error) =
-            process_skill_url(url, &skills_dir, workspace, downloader, &mut updated_skills).await
+        if let Err(error) = process_skill_url(
+            url,
+            &install_skills_dir,
+            workspace,
+            downloader,
+            &mut updated_skills,
+        )
+        .await
         {
             tracing::warn!(error = %error, "skill URL failed; workspace creation continues");
             failed_skills.push(SkillFailure::from_error(
@@ -304,10 +317,10 @@ async fn create_workspace_locked(
 
     // syncAgents: .agents → SYNC_TARGET_DIRS 各家 ACP 目录 (grok/pi 临时屏蔽)
     // 已持 workspace_lock (create_workspace 顶层 acquire)，走持锁执行体
-    crate::service::skills::sync_agents_locked(workspace).await?;
+    crate::service::skills::sync_agents_locked_with_skills(workspace, &install_skills_dir).await?;
     #[cfg(test)]
     preservation::test_gate::after_sync(workspace)?;
-    // 原地保留下，安装与同步仍按路径进行；返回成功前确认可见路径仍是绑定的目录。
+    // 原地保留下，返回成功前确认可见路径仍是绑定的目录。
     preservation::verify_inplace_after_rebuild(&preserved, workspace)?;
 
     let mut message = if updated_dirs.is_empty() {
