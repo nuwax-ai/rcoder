@@ -136,14 +136,7 @@ async fn captured_skill_parents_do_not_follow_a_replaced_foreign_ancestor() {
     let gate = test_gate::register_rename_capture(&root);
     let scope = root.clone();
     let operation = tokio::spawn(async move {
-        super::move_exact_directory(
-            &scope,
-            &source,
-            &target,
-            &expected,
-            super::MoveKind::IntoPrivate,
-        )
-        .await
+        super::move_exact_directory(&scope, &source, &target, &expected).await
     });
     gate.entered().await;
     std::fs::rename(root.join("source"), root.join("detached-source")).unwrap();

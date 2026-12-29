@@ -3,7 +3,7 @@ name = "rename_noreplace"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "不覆盖已存在目标的 rename：renameat2(RENAME_NOREPLACE) 被文件系统拒绝时降级为检查后普通 rename"
+description = "不覆盖已存在目标的 rename：原子 RENAME_NOREPLACE、操作私有目标的检查后降级与目录能力探测"
 repository = "https://github.com/nuwax-ai/rcoder"
 publish = false
 
@@ -13,7 +13,10 @@ workspace = true
 # 整个 crate 以 `#![cfg(unix)]` 门控；Windows 上为空 crate，不引入依赖。
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
+
+# 真实实现与诊断日志仅在 rustix 暴露 renameat_with 的平台编译。
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))'.dependencies]
 tracing = { workspace = true }
 
-[target.'cfg(unix)'.dev-dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))'.dev-dependencies]
 tempfile = { workspace = true }

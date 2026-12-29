@@ -146,16 +146,23 @@ async fn create_workspace_locked(
     #[cfg(test)]
     preservation::test_gate::after_preserve(workspace)?;
 
-    // rm + 重建 skills/agents
+    // rm + 重建 skills/agents；文件系统拒绝 RENAME_NOREPLACE 时（InPlace）带锁技能
+    // 原地保留，只清非锁条目，避免向正式路径做非原子 rename。
     guard.validate()?;
     before_rebuild(&preserved, workspace)?;
-    remove_dir_all_if_exists(&skills_dir).await?;
-    remove_dir_all_if_exists(&agents_dir).await?;
-    fs::create_dir_all(&skills_dir).await?;
-    fs::create_dir_all(&agents_dir).await?;
+    if preserved.in_place() {
+        preservation::clear_skills_except_locked(&skills_dir).await?;
+        remove_dir_all_if_exists(&agents_dir).await?;
+        fs::create_dir_all(&agents_dir).await?;
+    } else {
+        remove_dir_all_if_exists(&skills_dir).await?;
+        remove_dir_all_if_exists(&agents_dir).await?;
+        fs::create_dir_all(&skills_dir).await?;
+        fs::create_dir_all(&agents_dir).await?;
 
-    // 还原保留 skills（幂等; 失败时唯一副本留在保留区, 重试入口按回执续行）
-    restore_locked_skills(&preserved, workspace).await?;
+        // 还原保留 skills（幂等; 失败时唯一副本留在保留区, 重试入口按回执续行）
+        restore_locked_skills(&preserved, workspace).await?;
+    }
     guard.validate()?;
 
     // workspace 创建保持 nuwax 的 best-effort 语义，但明确记录 Hook 配置错误。

@@ -87,24 +87,11 @@ fn optional_identity(path: &Path) -> AppResult<Option<DirectoryIdentity>> {
     }
 }
 
-/// Which side of the move a locked skill is heading to. The target semantics
-/// decide how a filesystem that refuses `RENAME_NOREPLACE` is handled.
-#[derive(Clone, Copy)]
-enum MoveKind {
-    /// Into the operation-owned `.operation-<uuid>` directory: no other writer
-    /// can reach the target name, so a checked plain rename is safe.
-    IntoPrivate,
-    /// Back into the live `.agents/skills/<name>` path: published as a
-    /// directory with an atomic `mkdir` claim (never replaces a foreign entry).
-    IntoWorkspace,
-}
-
 async fn move_exact_directory(
     workspace: &Path,
     source: &Path,
     target: &Path,
     expected: &DirectoryIdentity,
-    kind: MoveKind,
 ) -> AppResult<()> {
     let root = workspace.to_path_buf();
     let source = source.to_path_buf();
@@ -132,26 +119,10 @@ async fn move_exact_directory(
                     "preserved skill or its target changed before rename",
                 ));
             }
-            #[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "ios")))]
-            let moved = match (test_gate::rename_flag_refusal(&root), kind) {
-                (Some(refused), MoveKind::IntoPrivate) => {
-                    from.rename_to_private_target_forcing(&to, refused)
-                }
-                (Some(refused), MoveKind::IntoWorkspace) => {
-                    from.rename_directory_to_workspace_forcing(&to, refused)
-                }
-                (None, MoveKind::IntoPrivate) => from.rename_to_private_target(&to),
-                (None, MoveKind::IntoWorkspace) => from.rename_directory_to_workspace(&to),
-            };
-            #[cfg(not(all(
-                test,
-                any(target_os = "linux", target_os = "macos", target_os = "ios")
-            )))]
-            let moved = match kind {
-                MoveKind::IntoPrivate => from.rename_to_private_target(&to),
-                MoveKind::IntoWorkspace => from.rename_directory_to_workspace(&to),
-            };
-            moved.map_err(|error| {
+            // Both directions of this move touch live `.agents` paths (skills or
+            // the operation area a later restore reads from), so keep strict
+            // atomic no-replace semantics: no checked plain-rename fallback.
+            from.rename_to_noreplace(&to).map_err(|error| {
                 AppError::system(format!(
                     "move locked skill {} to {}: {error}; recovery evidence retained",
                     source.display(),
@@ -392,14 +363,7 @@ async fn restore_entries(workspace: &Path, value: &mut Receipt) -> AppResult<()>
                 value.skills[index].phase = SkillPhase::RestoreAccepted;
                 save_owned(workspace, value)?;
                 let expected = value.skills[index].identity.clone();
-                move_exact_directory(
-                    workspace,
-                    &source,
-                    &target,
-                    &expected,
-                    MoveKind::IntoWorkspace,
-                )
-                .await?;
+                move_exact_directory(workspace, &source, &target, &expected).await?;
                 if identity(&target, true)? != value.skills[index].identity {
                     return Err(AppError::system(format!(
                         "restored locked skill {:?} changed identity; receipt retained",
@@ -555,10 +519,47 @@ pub(super) struct PreserveAreaHandle {
     operation_id: String,
 }
 
+/// Outcome of scanning and preparing locked skills before a workspace rebuild.
+pub(super) enum PreservedSkills {
+    /// Locked skills were moved into the operation-owned preserve area (or there
+    /// were none); the rebuild deletes and recreates `.agents/{skills,agents}`
+    /// and restores them from the receipt.
+    Moved { handle: Option<PreserveAreaHandle> },
+    /// The filesystem refuses `renameat2(RENAME_NOREPLACE)` for directory
+    /// moves. Locked skills stay in place; the rebuild only clears the other
+    /// entries and never renames into the live `.agents/skills` path.
+    InPlace {
+        skills: Vec<(String, DirectoryIdentity)>,
+    },
+}
+
+impl PreservedSkills {
+    pub(super) fn in_place(&self) -> bool {
+        matches!(self, Self::InPlace { .. })
+    }
+}
+
+/// Probe whether the workspace filesystem accepts atomic `RENAME_NOREPLACE`
+/// for directory moves. When it does not, locked skills must not be moved
+/// through live paths at all; the caller keeps them in place instead.
+async fn directory_noreplace_supported(skills_dir: &Path, workspace: &Path) -> AppResult<bool> {
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+    if test_gate::noreplace_unsupported(workspace) {
+        return Ok(false);
+    }
+    #[cfg(not(all(test, any(target_os = "linux", target_os = "macos", target_os = "ios"))))]
+    let _ = workspace;
+    let dir = skills_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || rename_noreplace::directory_noreplace_supported(&dir))
+        .await
+        .map_err(|error| AppError::system(format!("rename probe worker interrupted: {error}")))?
+        .map_err(|error| AppError::system(format!("probe renameat2(RENAME_NOREPLACE): {error}")))
+}
+
 pub(super) async fn preserve_locked_skills(
     skills_dir: &Path,
     workspace: &Path,
-) -> AppResult<(Option<PreserveAreaHandle>, Vec<String>)> {
+) -> AppResult<PreservedSkills> {
     let mut names = Vec::new();
     let mut skills = Vec::new();
     let mut entries = fs::read_dir(skills_dir).await?;
@@ -580,7 +581,7 @@ pub(super) async fn preserve_locked_skills(
         }
     }
     if names.is_empty() {
-        return Ok((None, names));
+        return Ok(PreservedSkills::Moved { handle: None });
     }
     skills.sort_by(|left, right| left.name.cmp(&right.name));
     names.sort();
@@ -588,6 +589,14 @@ pub(super) async fn preserve_locked_skills(
         return Err(AppError::system(
             "previous skill preservation is unfinished; retry its recovery",
         ));
+    }
+    if !directory_noreplace_supported(skills_dir, workspace).await? {
+        return Ok(PreservedSkills::InPlace {
+            skills: skills
+                .into_iter()
+                .map(|skill| (skill.name, skill.identity))
+                .collect(),
+        });
     }
     let mut value = new_receipt(workspace, uuid::Uuid::now_v7().simple().to_string(), skills)?;
     receipt::write_json(workspace, &preserve_receipt_path(workspace), &value)?;
@@ -603,14 +612,7 @@ pub(super) async fn preserve_locked_skills(
             ));
         }
         let expected = value.skills[index].identity.clone();
-        move_exact_directory(
-            workspace,
-            &source,
-            &target,
-            &expected,
-            MoveKind::IntoPrivate,
-        )
-        .await?;
+        move_exact_directory(workspace, &source, &target, &expected).await?;
         if identity(&target, true)? != value.skills[index].identity {
             return Err(AppError::system(
                 "preserved skill identity changed; both locations retained for inspection",
@@ -621,19 +623,57 @@ pub(super) async fn preserve_locked_skills(
     }
     value.phase = Phase::Preserved;
     save_owned(workspace, &mut value)?;
-    Ok((
-        Some(PreserveAreaHandle {
+    Ok(PreservedSkills::Moved {
+        handle: Some(PreserveAreaHandle {
             operation_id: value.operation_id,
         }),
-        names,
-    ))
+    })
 }
 
-pub(super) fn before_rebuild(
-    preserved: &(Option<PreserveAreaHandle>, Vec<String>),
-    workspace: &Path,
-) -> AppResult<()> {
-    let Some(handle) = &preserved.0 else {
+/// Remove every entry under `skills_dir` except locked skill directories
+/// (directories carrying `.dynamic_add.lock`). Used when the filesystem refuses
+/// `RENAME_NOREPLACE`: locked skills stay in place and never move through a
+/// live path.
+pub(super) async fn clear_skills_except_locked(skills_dir: &Path) -> AppResult<()> {
+    let mut entries = fs::read_dir(skills_dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let file_type = entry.file_type().await?;
+        let locked = file_type.is_dir() && fs::try_exists(path.join(DYNAMIC_ADD_LOCK)).await?;
+        if locked {
+            continue;
+        }
+        if file_type.is_dir() {
+            fs::remove_dir_all(&path).await?;
+        } else {
+            fs::remove_file(&path).await?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn before_rebuild(preserved: &PreservedSkills, workspace: &Path) -> AppResult<()> {
+    match preserved {
+        PreservedSkills::Moved { handle, .. } => before_rebuild_moved(handle, workspace),
+        PreservedSkills::InPlace { skills, .. } => {
+            let skills_dir = workspace.join(".agents/skills");
+            for (name, expected) in skills {
+                let path = skills_dir.join(name);
+                if optional_identity(&path)?.as_ref() != Some(expected)
+                    || !path.join(DYNAMIC_ADD_LOCK).is_file()
+                {
+                    return Err(AppError::system(format!(
+                        "locked skill {name:?} changed before in-place rebuild; workspace not cleared"
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn before_rebuild_moved(handle: &Option<PreserveAreaHandle>, workspace: &Path) -> AppResult<()> {
+    let Some(handle) = handle else {
         return Ok(());
     };
     let Some(StoredReceipt::Current(mut value)) =
@@ -664,10 +704,13 @@ pub(super) fn before_rebuild(
 }
 
 pub(super) async fn restore_locked_skills(
-    preserved: &(Option<PreserveAreaHandle>, Vec<String>),
+    preserved: &PreservedSkills,
     workspace: &Path,
 ) -> AppResult<()> {
-    let Some(handle) = &preserved.0 else {
+    let PreservedSkills::Moved { handle, .. } = preserved else {
+        return Ok(());
+    };
+    let Some(handle) = handle else {
         return Ok(());
     };
     let Some(StoredReceipt::Current(mut value)) =

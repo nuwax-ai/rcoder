@@ -9,38 +9,43 @@
 //! safe where no other writer can reach the target name. The entry points
 //! therefore split by target semantics:
 //!
-//! - [`renameat_strict`]: atomic `renameat2(RENAME_NOREPLACE)` only, no
-//!   fallback. For live workspace paths that concurrent writers (uploads,
-//!   external workspace processes) can reach, such as version restore
-//!   publishing files back into the project. On a filesystem that refuses the
+//! - [`renameat_strict`] / [`rename_strict`]: atomic
+//!   `renameat2(RENAME_NOREPLACE)` only, no fallback. For live workspace paths
+//!   that concurrent writers (uploads, external workspace processes) can reach,
+//!   such as version restore publishing entries back into the project, skill
+//!   restore, or app-cli generation restore. On a filesystem that refuses the
 //!   flag the move fails and the caller keeps its evidence.
 //! - [`renameat_private`]: for operation-owned targets (a fresh random name in
 //!   an operation-owned directory) where no other writer can reach the target.
 //!   When the flag is refused the target is probed and a plain `renameat`
 //!   completes the move; a present target still fails with `EEXIST`.
-//! - [`renameat_directory`] / [`rename_directory`]: for publishing a directory
-//!   into a live workspace path. When the flag is refused the target name is
-//!   claimed atomically with `mkdirat` and the directory is renamed over our own
-//!   empty placeholder; an occupied target still fails with `EEXIST` and a
-//!   foreign entry is never replaced. The placeholder is removed again when the
-//!   final rename fails.
+//! - [`directory_noreplace_supported`]: probes whether a directory accepts the
+//!   atomic flag for directory moves, so callers can pick a strategy that needs
+//!   no rename into a contended path at all (for example keeping locked skills
+//!   in place instead of moving them out and back).
 //!
 //! Every fallback is reported once per process at warn level (with the device
 //! of the moved entry when it can be determined), then at debug level.
 //!
-//! The implementation is available where rustix exposes `renameat_with`
-//! (Linux, macOS and iOS). On other Unix platforms the entry points return
-//! `ErrorKind::Unsupported`; the crate is empty on non-Unix targets.
+//! The atomic implementation is available where rustix exposes
+//! `renameat_with` (Linux, macOS and iOS). On other Unix platforms the rename
+//! entry points return `ErrorKind::Unsupported` and the probe returns `false`;
+//! the crate is empty on non-Unix targets.
 
 #![cfg(unix)]
 
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::AsFd;
 use std::path::Path;
 
-use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
+use rustix::fs::{self, AtFlags};
 use rustix::io::Errno;
 use rustix::path::Arg;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+use rustix::fs::{Mode, OFlags, RenameFlags};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+use std::os::fd::BorrowedFd;
 
 /// How a conditional rename was performed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,10 +55,6 @@ pub enum RenameOutcome {
     /// The kernel or filesystem refused the syscall or flag; a checked plain
     /// rename completed the move into a private target.
     Checked(Errno),
-    /// The kernel or filesystem refused the syscall or flag; the target name
-    /// was claimed with `mkdirat` and the directory renamed over our own empty
-    /// placeholder.
-    Claimed(Errno),
 }
 
 /// Whether `path` does not exist under `dir`, resolved without following a
@@ -81,6 +82,12 @@ pub fn renameat_strict<Fd1: AsFd + Copy, Fd2: AsFd + Copy, P: Arg + Copy, Q: Arg
     strict_with(|| fs::renameat_with(old_dir, old, new_dir, new, RenameFlags::NOREPLACE))
 }
 
+/// [`renameat_strict`] for two paths resolved like [`std::fs::rename`] would.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+pub fn rename_strict(old: &Path, new: &Path) -> io::Result<()> {
+    renameat_strict(fs::CWD, old, fs::CWD, new)
+}
+
 /// [`renameat_strict`] with a caller-supplied atomic attempt (test injection).
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 fn strict_with(native: impl FnOnce() -> Result<(), Errno>) -> io::Result<()> {
@@ -94,8 +101,7 @@ fn strict_with(native: impl FnOnce() -> Result<(), Errno>) -> io::Result<()> {
 /// the plain rename; it must return `false` when `new` exists. [`absent_at`]
 /// is the usual choice. The target name must not be reachable by other writers
 /// (fresh random name inside an operation-owned directory); use
-/// [`renameat_strict`] for live workspace paths and [`renameat_directory`] for
-/// publishing a directory into them.
+/// [`renameat_strict`] for live workspace paths.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 pub fn renameat_private<Fd1: AsFd + Copy, Fd2: AsFd + Copy, P: Arg + Copy, Q: Arg + Copy>(
     old_dir: Fd1,
@@ -136,73 +142,48 @@ pub fn renameat_private_with<Fd1: AsFd, Fd2: AsFd, P: Arg + Copy, Q: Arg + Copy>
     Ok(RenameOutcome::Checked(refused))
 }
 
-/// Publish directory `old` as `new` without replacing an existing `new`.
+/// Probe whether directory `dir` accepts `renameat2(RENAME_NOREPLACE)` for
+/// directory moves. Creates and removes two temporary directories inside `dir`.
 ///
-/// Uses `renameat2(RENAME_NOREPLACE)` when available. When the flag is refused
-/// the target name is claimed atomically with `mkdirat` (an occupied target
-/// fails with `EEXIST`), and the directory is renamed over our own empty
-/// placeholder. A foreign entry is never replaced: a placeholder that gained
-/// contents or was swapped fails the rename and is left as evidence.
+/// `Ok(false)` means the kernel or filesystem refused the flag; callers must
+/// then choose a strategy that needs no rename into a contended path.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-pub fn renameat_directory<Fd1: AsFd + Copy, Fd2: AsFd + Copy, P: Arg + Copy, Q: Arg + Copy>(
-    old_dir: Fd1,
-    old: P,
-    new_dir: Fd2,
-    new: Q,
-) -> io::Result<()> {
-    renameat_directory_with(old_dir, old, new_dir, new, move || {
-        fs::renameat_with(old_dir, old, new_dir, new, RenameFlags::NOREPLACE)
-    })
-    .map(drop)
-}
+pub fn directory_noreplace_supported(dir: &Path) -> io::Result<bool> {
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-/// [`renameat_directory`] with a caller-supplied atomic attempt.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-pub fn renameat_directory_with<Fd1: AsFd + Copy, Fd2: AsFd + Copy, P: Arg + Copy, Q: Arg + Copy>(
-    old_dir: Fd1,
-    old: P,
-    new_dir: Fd2,
-    new: Q,
-    native: impl FnOnce() -> Result<(), Errno>,
-) -> io::Result<RenameOutcome> {
-    let refused = match native() {
-        Ok(()) => return Ok(RenameOutcome::Native),
-        Err(error) if refuses_flag(error) => error,
-        Err(error) => return Err(error.into()),
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let source = format!(".noreplace-probe-{pid}-{nanos}");
+    let target = format!(".noreplace-probe-{pid}-{nanos}-done");
+
+    let dir_fd = fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    fs::mkdirat(&dir_fd, source.as_str(), Mode::from_raw_mode(0o700)).map_err(io::Error::from)?;
+    let outcome = fs::renameat_with(
+        &dir_fd,
+        source.as_str(),
+        &dir_fd,
+        target.as_str(),
+        RenameFlags::NOREPLACE,
+    );
+    let supported = match outcome {
+        Ok(()) => true,
+        Err(error) if refuses_flag(error) => false,
+        Err(error) => {
+            let _ = fs::unlinkat(&dir_fd, source.as_str(), AtFlags::REMOVEDIR);
+            return Err(error.into());
+        }
     };
-    // Claim the target name atomically; an occupied target is never replaced.
-    match fs::mkdirat(new_dir, new, Mode::from_raw_mode(0o777)) {
-        Ok(()) => {}
-        Err(error) => return Err(error.into()),
-    }
-    // Record the placeholder identity so cleanup only removes our own entry.
-    let placeholder = placeholder_identity(&new_dir, new);
-    if let Err(error) = fs::renameat(old_dir, old, new_dir, new) {
-        remove_own_placeholder(&new_dir, new, placeholder);
-        return Err(error.into());
-    }
-    note_fallback(old_dir.as_fd(), new_dir.as_fd(), new, refused);
-    Ok(RenameOutcome::Claimed(refused))
-}
-
-/// Rename `old` to `new`, resolved like [`std::fs::rename`] would, publishing a
-/// directory without replacing an existing `new` (see [`renameat_directory`]).
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-pub fn rename_directory(old: &Path, new: &Path) -> io::Result<()> {
-    rename_directory_with(old, new, || {
-        fs::renameat_with(fs::CWD, old, fs::CWD, new, RenameFlags::NOREPLACE)
-    })
-    .map(drop)
-}
-
-/// [`rename_directory`] with a caller-supplied atomic attempt.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-pub fn rename_directory_with(
-    old: &Path,
-    new: &Path,
-    native: impl FnOnce() -> Result<(), Errno>,
-) -> io::Result<RenameOutcome> {
-    renameat_directory_with(fs::CWD, old, fs::CWD, new, native)
+    let leftover = if supported { target } else { source };
+    let _ = fs::unlinkat(&dir_fd, leftover.as_str(), AtFlags::REMOVEDIR);
+    Ok(supported)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
@@ -212,6 +193,11 @@ pub fn renameat_strict<Fd1: AsFd + Copy, Fd2: AsFd + Copy, P: Arg + Copy, Q: Arg
     _new_dir: Fd2,
     _new: Q,
 ) -> io::Result<()> {
+    Err(unsupported())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+pub fn rename_strict(_old: &Path, _new: &Path) -> io::Result<()> {
     Err(unsupported())
 }
 
@@ -227,18 +213,23 @@ pub fn renameat_private<Fd1: AsFd + Copy, Fd2: AsFd + Copy, P: Arg + Copy, Q: Ar
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
-pub fn renameat_directory<Fd1: AsFd + Copy, Fd2: AsFd + Copy, P: Arg + Copy, Q: Arg + Copy>(
+pub fn renameat_private_with<Fd1: AsFd, Fd2: AsFd, P: Arg + Copy, Q: Arg + Copy>(
     _old_dir: Fd1,
     _old: P,
     _new_dir: Fd2,
     _new: Q,
-) -> io::Result<()> {
-    Err(unsupported())
+    _target_absent: impl FnOnce() -> io::Result<bool>,
+    native: impl FnOnce() -> Result<(), Errno>,
+) -> io::Result<RenameOutcome> {
+    match native() {
+        Ok(()) => Ok(RenameOutcome::Native),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
-pub fn rename_directory(_old: &Path, _new: &Path) -> io::Result<()> {
-    Err(unsupported())
+pub fn directory_noreplace_supported(_dir: &Path) -> io::Result<bool> {
+    Ok(false)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
@@ -264,43 +255,6 @@ fn refuses_flag(error: Errno) -> bool {
         | Errno::PERM // seccomp; a real permission error fails the plain rename too.
     ) || error == Errno::OPNOTSUPP
         || error == Errno::NOTSUP
-}
-
-/// Identity `(device, inode)` of the placeholder directory just created at
-/// `new`, or `None` when it cannot be opened (then it is never removed).
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-fn placeholder_identity<Fd: AsFd, P: Arg>(dir: &Fd, path: P) -> Option<(i64, u64)> {
-    let fd = fs::openat(
-        dir,
-        path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()?;
-    let stat = fs::fstat(&fd).ok()?;
-    Some((stat.st_dev as i64, stat.st_ino))
-}
-
-/// Remove the empty placeholder we created, only when the entry at `new` still
-/// has the recorded identity. A placeholder that gained contents (or was
-/// replaced) is left in place as evidence.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-fn remove_own_placeholder<Fd: AsFd, P: Arg + Copy>(
-    dir: &Fd,
-    path: P,
-    placeholder: Option<(i64, u64)>,
-) {
-    let Some((device, inode)) = placeholder else {
-        return;
-    };
-    let Ok(stat) = fs::statat(dir, path, AtFlags::SYMLINK_NOFOLLOW) else {
-        return;
-    };
-    if stat.st_dev as i64 == device && stat.st_ino == inode {
-        // Fails with ENOTEMPTY when something was written into the placeholder;
-        // that foreign content is retained.
-        let _ = fs::unlinkat(dir, path, AtFlags::REMOVEDIR);
-    }
 }
 
 /// The fallback is reported once per process at warn level; later uses are
@@ -501,6 +455,15 @@ mod tests {
             renameat_strict(&root, OsStr::new("source"), &root, OsStr::new("target")).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(Errno::EXIST.raw_os_error()));
         assert!(source.is_dir(), "source must stay in place");
+
+        // Path variant shares the same strict semantics.
+        std::fs::remove_dir(&source).unwrap();
+        std::fs::create_dir(&source).unwrap();
+        let error = rename_strict(&source, &target).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(Errno::EXIST.raw_os_error()));
+        rename_strict(&source, &fixture.path().join("moved")).unwrap();
+        assert!(!source.exists());
+        assert!(fixture.path().join("moved").is_dir());
     }
 
     #[test]
@@ -549,88 +512,17 @@ mod tests {
     }
 
     #[test]
-    fn directory_publish_claims_the_name_and_never_replaces_a_foreign_entry() {
+    fn probe_reports_the_local_filesystem_and_leaves_no_entries() {
         let fixture = tempfile::tempdir().unwrap();
-        let root = std::fs::File::open(fixture.path()).unwrap();
-        let source = fixture.path().join("source");
-        let target = fixture.path().join("target");
-        std::fs::create_dir(&source).unwrap();
-        std::fs::write(source.join("marker"), b"payload").unwrap();
-        let identity = {
-            let metadata = std::fs::metadata(&source).unwrap();
-            (metadata.dev(), metadata.ino())
-        };
-
-        let outcome = renameat_directory_with(
-            &root,
-            OsStr::new("source"),
-            &root,
-            OsStr::new("target"),
-            || Err(Errno::NOTSUP),
-        )
-        .unwrap();
-        assert_eq!(outcome, RenameOutcome::Claimed(Errno::NOTSUP));
-        assert!(!source.exists());
-        let moved = std::fs::metadata(&target).unwrap();
-        assert_eq!((moved.dev(), moved.ino()), identity);
-        assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"payload");
-
-        // Occupied target: mkdirat fails EEXIST, the foreign directory and the
-        // source both stay untouched.
-        std::fs::create_dir(&source).unwrap();
-        std::fs::write(source.join("marker"), b"second").unwrap();
-        std::fs::write(target.join("foreign"), b"keep").unwrap();
-        let error = renameat_directory_with(
-            &root,
-            OsStr::new("source"),
-            &root,
-            OsStr::new("target"),
-            || Err(Errno::INVAL),
-        )
-        .unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(Errno::EXIST.raw_os_error()));
-        assert_eq!(std::fs::read(source.join("marker")).unwrap(), b"second");
-        assert_eq!(std::fs::read(target.join("foreign")).unwrap(), b"keep");
-    }
-
-    #[test]
-    fn directory_publish_removes_its_own_placeholder_when_the_rename_fails() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = std::fs::File::open(fixture.path()).unwrap();
-        let error = renameat_directory_with(
-            &root,
-            OsStr::new("missing-source"),
-            &root,
-            OsStr::new("target"),
-            || Err(Errno::INVAL),
-        )
-        .unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(Errno::NOENT.raw_os_error()));
         assert!(
-            !fixture.path().join("target").exists(),
-            "our empty placeholder must not be left behind"
+            directory_noreplace_supported(fixture.path()).unwrap(),
+            "temp directory filesystem must accept RENAME_NOREPLACE"
         );
-    }
-
-    #[test]
-    fn path_entry_moves_natively_and_refuses_an_occupied_destination() {
-        let fixture = tempfile::tempdir().unwrap();
-        let previous = fixture.path().join(".previous");
-        let workspace = fixture.path().join("code");
-        std::fs::create_dir(&previous).unwrap();
-        std::fs::write(previous.join("release.lock.toml"), b"lock").unwrap();
-
-        rename_directory(&previous, &workspace).expect("native renameat2 moves the directory");
-        assert!(!previous.exists());
         assert_eq!(
-            std::fs::read(workspace.join("release.lock.toml")).unwrap(),
-            b"lock"
+            std::fs::read_dir(fixture.path()).unwrap().count(),
+            0,
+            "probe must clean up its temporary directories"
         );
-
-        std::fs::create_dir(&previous).unwrap();
-        let error = rename_directory(&previous, &workspace).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(Errno::EXIST.raw_os_error()));
-        assert!(previous.is_dir(), "the source must stay in place");
     }
 
     #[test]

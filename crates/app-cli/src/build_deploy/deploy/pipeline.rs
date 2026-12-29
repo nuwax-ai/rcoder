@@ -255,7 +255,7 @@ pub(crate) fn restore_previous_generation(workspace: &Path, expected: &str) -> R
         "previous generation artifact mismatch"
     );
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    rename_noreplace::rename_directory(&previous, workspace)
+    rename_noreplace::rename_strict(&previous, workspace)
         .context("restore previous generation without replacement")?;
     // Windows directory rename fails if the destination already exists.
     #[cfg(windows)]

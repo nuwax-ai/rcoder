@@ -196,7 +196,12 @@ async fn interrupted_preservation_resumes_on_reentry() {
     let preserved = preserve_locked_skills(&workspace.join(".agents").join("skills"), &workspace)
         .await
         .expect("preserve");
-    assert_eq!(preserved.1, ["skill-a", "skill-b"]);
+    for name in ["skill-a", "skill-b"] {
+        assert!(
+            !workspace.join(".agents").join("skills").join(name).exists(),
+            "{name} must have moved into the preserve area"
+        );
+    }
     assert!(
         preserve_receipt_path(&workspace).is_file(),
         "receipt must be durable before any move"
@@ -370,20 +375,23 @@ async fn concurrent_reentry_keeps_single_copy_and_completes() {
 }
 
 /// 现场反例: 工作区所在文件系统 (NFS、FUSE 等) 拒绝 renameat2(RENAME_NOREPLACE)
-/// 时, 每次重建都以 "Invalid argument (os error 22)" 失败。降级为"探测目标不存在
-/// + 普通 rename"后, 带锁技能必须跨重建存活, 回执与保留区照常清理。
+/// 时, 重建改走原地保留: 带锁技能不被移动 (不经过正式路径的非原子 rename),
+/// 非锁条目被清掉, 不产生保留回执/保留区, 也不留下中间态。
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 #[tokio::test]
-async fn refused_noreplace_flag_keeps_locked_skills_across_rebuild() {
+async fn refused_noreplace_flag_keeps_locked_skills_in_place() {
     let parent = tempfile::tempdir().expect("parent");
     let workspace = parent.path().join("ws");
     fs::create_dir_all(&workspace).await.unwrap();
     seed_locked_skill(&workspace, "archive-and-memory", "keep-me");
-    let refusal = test_gate::refuse_rename_noreplace(&workspace, rustix::io::Errno::INVAL);
+    let stale = workspace.join(".agents").join("skills").join("stale-skill");
+    fs::create_dir_all(&stale).await.unwrap();
+    fs::write(stale.join("SKILL.md"), b"# stale").await.unwrap();
+    let _unsupported = test_gate::unsupported_noreplace(&workspace);
 
     create_workspace(&workspace, None, Vec::new(), None, None)
         .await
-        .expect("rebuild must complete through the checked fallback");
+        .expect("rebuild must complete through the in-place path");
 
     let skill = workspace
         .join(".agents")
@@ -397,12 +405,27 @@ async fn refused_noreplace_flag_keeps_locked_skills_across_rebuild() {
         fs::read_to_string(skill.join("SKILL.md")).await.unwrap(),
         "# keep-me"
     );
-    assert!(!preserve_receipt_path(&workspace).exists());
-    assert!(!preserve_area(&workspace).exists());
     assert!(
-        refusal.observed() >= 2,
-        "preserve and restore must both take the checked fallback"
+        !stale.exists(),
+        "non-locked entries must still be cleared during rebuild"
     );
+    assert!(
+        !preserve_receipt_path(&workspace).exists(),
+        "in-place path must not leave a preservation receipt"
+    );
+    assert!(
+        !preserve_area(&workspace).exists(),
+        "in-place path must not create a preservation area"
+    );
+    let mut remaining: Vec<String> = Vec::new();
+    let mut entries = fs::read_dir(workspace.join(".agents").join("skills"))
+        .await
+        .unwrap();
+    while let Some(entry) = entries.next_entry().await.unwrap() {
+        remaining.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    remaining.sort();
+    assert_eq!(remaining, ["archive-and-memory"]);
 }
 
 #[tokio::test]

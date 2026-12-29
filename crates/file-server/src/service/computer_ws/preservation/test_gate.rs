@@ -106,51 +106,37 @@ fn wait_at(root: &Path, point: Point) -> AppResult<()> {
     Ok(())
 }
 
-/// Workspaces whose conditional renames must behave as if the kernel refused
-/// `RENAME_NOREPLACE`, modelling NFS, FUSE-backed or seccomp-restricted storage.
+/// Workspaces whose directory rename probe must report that the filesystem
+/// refuses `RENAME_NOREPLACE` (models NFS, FUSE-backed or seccomp-restricted
+/// storage).
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-static RENAME_REFUSALS: LazyLock<Mutex<HashMap<PathBuf, rustix::io::Errno>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-static REFUSED_RENAMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NOREPLACE_UNSUPPORTED: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-pub(super) struct RenameRefusal {
+pub(super) struct NoreplaceUnsupported {
     root: PathBuf,
 }
 
-/// Refuse every conditional rename under `root` while the guard is alive.
+/// Report `renameat2(RENAME_NOREPLACE)` as unsupported under `root` while the
+/// guard is alive, so `create_workspace` takes the in-place preservation path.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-pub(super) fn refuse_rename_noreplace(root: &Path, refused: rustix::io::Errno) -> RenameRefusal {
+pub(super) fn unsupported_noreplace(root: &Path) -> NoreplaceUnsupported {
     let root = std::fs::canonicalize(root).unwrap();
-    RENAME_REFUSALS
-        .lock()
-        .unwrap()
-        .insert(root.clone(), refused);
-    RenameRefusal { root }
+    NOREPLACE_UNSUPPORTED.lock().unwrap().insert(root.clone());
+    NoreplaceUnsupported { root }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-impl RenameRefusal {
-    /// How many renames under this workspace took the fallback so far.
-    pub(super) fn observed(&self) -> usize {
-        REFUSED_RENAMES.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-impl Drop for RenameRefusal {
+impl Drop for NoreplaceUnsupported {
     fn drop(&mut self) {
-        RENAME_REFUSALS.lock().unwrap().remove(&self.root);
+        NOREPLACE_UNSUPPORTED.lock().unwrap().remove(&self.root);
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-pub(super) fn rename_flag_refusal(root: &Path) -> Option<rustix::io::Errno> {
-    let root = std::fs::canonicalize(root).ok()?;
-    let refused = RENAME_REFUSALS.lock().unwrap().get(&root).copied();
-    if refused.is_some() {
-        REFUSED_RENAMES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-    refused
+pub(super) fn noreplace_unsupported(root: &Path) -> bool {
+    std::fs::canonicalize(root)
+        .ok()
+        .is_some_and(|root| NOREPLACE_UNSUPPORTED.lock().unwrap().contains(&root))
 }
