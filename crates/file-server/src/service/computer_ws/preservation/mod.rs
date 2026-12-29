@@ -1156,11 +1156,14 @@ fn stat_identity_io(stat: &rustix::fs::Stat) -> std::io::Result<DirectoryIdentit
 /// recursively without leaving the captured parent.
 ///
 /// Concurrency boundary: the identity check and the by-name unlink are separate
-/// syscalls, so a writer that does not take the workspace lock can still swap
-/// an entry between them, and a lock marker written into a directory while its
-/// own contents are being removed is not detected. The workspace lock
-/// serialises every managed writer; these checks narrow the window for
-/// unmanaged ones and never widen what may be deleted.
+/// syscalls, so a writer can still swap an entry between them, and a lock
+/// marker written into a directory while its own contents are being removed is
+/// not detected. The workspace lock only serialises the paths that take it:
+/// the workspace rebuild, the agent fan-out sync, skill pushes to the
+/// authoritative source and agent-store workspace setup. The generic file APIs
+/// (files-update, upload, generate-file, import-project), the agent process
+/// and any direct filesystem write do not take it and stay inside this window;
+/// these checks narrow that window and never widen what may be deleted.
 #[cfg(target_os = "linux")]
 fn remove_tree_at(
     dir: &std::fs::File,
