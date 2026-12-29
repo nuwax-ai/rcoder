@@ -255,14 +255,8 @@ pub(crate) fn restore_previous_generation(workspace: &Path, expected: &str) -> R
         "previous generation artifact mismatch"
     );
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        &previous,
-        rustix::fs::CWD,
-        workspace,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .context("restore previous generation without replacement")?;
+    crate::platform::conditional_rename::directory_noreplace(&previous, workspace)
+        .context("restore previous generation without replacement")?;
     // Windows directory rename fails if the destination already exists.
     #[cfg(windows)]
     std::fs::rename(&previous, workspace).context("restore previous generation")?;

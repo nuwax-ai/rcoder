@@ -50,15 +50,20 @@ pub(super) fn remove_preparation(
 
 #[cfg(unix)]
 fn remove_children(directory: &File) -> std::io::Result<()> {
-    remove_children_with_hook(directory, &mut |_| Ok(()))
+    remove_children_with_hook(directory, &mut |_| Ok(()), None)
 }
 
+/// `hook` runs once after enumeration and `refusal` makes every conditional
+/// rename behave as if the kernel refused `RENAME_NOREPLACE`. Both exist for
+/// tests only; production passes a no-op hook and `None`.
 #[cfg(unix)]
 fn remove_children_with_hook(
     directory: &File,
     hook: &mut impl FnMut(&File) -> std::io::Result<()>,
+    refusal: Option<rustix::io::Errno>,
 ) -> std::io::Result<()> {
-    use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags};
+    use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     // ScopedParent intentionally captures O_PATH handles on Linux so identity
@@ -87,6 +92,25 @@ fn remove_children_with_hook(
         ));
     }
     hook(directory)?;
+    // Each child first moves to a fresh private name that nobody else races
+    // for, so the checked plain rename is a faithful NOREPLACE fallback here.
+    let rename_private = |from: &OsStr, to: &OsStr| -> std::io::Result<()> {
+        let absent = || match fs::statat(directory, to, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => Ok(true),
+            Ok(_) => Ok(false),
+            Err(error) => Err(error.into()),
+        };
+        #[cfg(test)]
+        if let Some(refused) = refusal {
+            return crate::path_safety::renameat_noreplace_forcing(
+                directory, from, directory, to, absent, refused,
+            )
+            .map(drop);
+        }
+        #[cfg(not(test))]
+        let _ = refusal;
+        crate::path_safety::renameat_noreplace(directory, from, directory, to, absent)
+    };
     for (name, device, inode, kind) in children {
         let current = fs::statat(directory, &name, AtFlags::SYMLINK_NOFOLLOW)?;
         if current.st_dev != device || current.st_ino != inode {
@@ -95,22 +119,10 @@ fn remove_children_with_hook(
             ));
         }
         let private = format!(".cleanup-{}", uuid::Uuid::now_v7().simple());
-        fs::renameat_with(
-            directory,
-            &name,
-            directory,
-            &private,
-            RenameFlags::NOREPLACE,
-        )?;
+        rename_private(&name, OsStr::new(&private))?;
         let moved = fs::statat(directory, &private, AtFlags::SYMLINK_NOFOLLOW)?;
         if moved.st_dev != device || moved.st_ino != inode {
-            let restored = fs::renameat_with(
-                directory,
-                &private,
-                directory,
-                &name,
-                RenameFlags::NOREPLACE,
-            );
+            let restored = rename_private(OsStr::new(&private), &name);
             return Err(std::io::Error::other(format!(
                 "restore cleanup child changed during capture; retained at {private}; restoring its name: {restored:?}"
             )));
@@ -133,7 +145,7 @@ fn remove_children_with_hook(
                     "restore cleanup child handle changed; evidence retained",
                 ));
             }
-            remove_children_with_hook(&child, hook)?;
+            remove_children_with_hook(&child, hook, refusal)?;
             let current = fs::statat(directory, &private, AtFlags::SYMLINK_NOFOLLOW)?;
             if current.st_dev != device || current.st_ino != inode {
                 return Err(std::io::Error::other(
@@ -195,14 +207,18 @@ mod tests {
         std::fs::write(root.path().join("child"), b"ORIGINAL").unwrap();
         let directory = File::open(root.path()).unwrap();
         let mut swapped = false;
-        let result = remove_children_with_hook(&directory, &mut |_| {
-            if !swapped {
-                std::fs::rename(root.path().join("child"), root.path().join("original"))?;
-                std::fs::write(root.path().join("child"), b"REPLACEMENT")?;
-                swapped = true;
-            }
-            Ok(())
-        });
+        let result = remove_children_with_hook(
+            &directory,
+            &mut |_| {
+                if !swapped {
+                    std::fs::rename(root.path().join("child"), root.path().join("original"))?;
+                    std::fs::write(root.path().join("child"), b"REPLACEMENT")?;
+                    swapped = true;
+                }
+                Ok(())
+            },
+            None,
+        );
         assert!(result.is_err());
         assert_eq!(
             std::fs::read(root.path().join("child")).unwrap(),
@@ -211,6 +227,31 @@ mod tests {
         assert_eq!(
             std::fs::read(root.path().join("original")).unwrap(),
             b"ORIGINAL"
+        );
+    }
+
+    #[test]
+    fn refused_noreplace_flag_still_cleans_nested_preparation() {
+        use rustix::io::Errno;
+
+        let root = tempfile::tempdir().unwrap();
+        let prepared = root.path().join("prepared");
+        std::fs::create_dir_all(prepared.join("nested/deeper")).unwrap();
+        std::fs::write(prepared.join("nested/deeper/owned"), b"OWNED").unwrap();
+        std::fs::write(prepared.join("nested/leaf"), b"LEAF").unwrap();
+        std::os::unix::fs::symlink("nested", prepared.join("link")).unwrap();
+        let directory = File::open(&prepared).unwrap();
+
+        remove_children_with_hook(&directory, &mut |_| Ok(()), Some(Errno::INVAL))
+            .expect("cleanup must complete when the filesystem refuses RENAME_NOREPLACE");
+
+        let remaining: Vec<_> = std::fs::read_dir(&prepared)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "no private `.cleanup-*` name may be left behind: {remaining:?}"
         );
     }
 }

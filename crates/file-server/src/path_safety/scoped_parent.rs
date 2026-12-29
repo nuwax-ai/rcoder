@@ -216,23 +216,43 @@ impl ScopedParent {
     }
 
     /// Move a leaf between captured parents without replacing a raced target.
+    /// Filesystems that refuse `RENAME_NOREPLACE` complete the move through a
+    /// checked plain rename (`path_safety::conditional_rename`).
     pub fn rename_to_noreplace(&self, target: &Self) -> std::io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
         {
-            fs::renameat_with(
+            super::renameat_noreplace(
                 &self.directory,
                 &self.leaf,
                 &target.directory,
                 &target.leaf,
-                fs::RenameFlags::NOREPLACE,
+                || target.leaf_exists().map(|exists| !exists),
             )
-            .map_err(Into::into)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "conditional captured-parent rename is unsupported on this Unix platform",
         ))
+    }
+
+    /// Test-only variant behaving as if the kernel refused the native rename;
+    /// the probe, the plain rename and the identity of the moved leaf stay real.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+    pub(crate) fn rename_to_noreplace_forcing(
+        &self,
+        target: &Self,
+        refused: rustix::io::Errno,
+    ) -> std::io::Result<()> {
+        super::renameat_noreplace_forcing(
+            &self.directory,
+            &self.leaf,
+            &target.directory,
+            &target.leaf,
+            || target.leaf_exists().map(|exists| !exists),
+            refused,
+        )
+        .map(drop)
     }
 
     /// Atomically replace a component-owned state file inside this parent.

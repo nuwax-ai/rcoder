@@ -19,6 +19,12 @@ use path_clean::PathClean;
 use crate::error::{AppError, AppResult};
 
 #[cfg(unix)]
+mod conditional_rename;
+#[cfg(unix)]
+pub(crate) use conditional_rename::renameat_noreplace;
+#[cfg(all(test, unix))]
+pub(crate) use conditional_rename::renameat_noreplace_forcing;
+#[cfg(unix)]
 mod scoped_parent;
 #[cfg(unix)]
 pub use scoped_parent::ScopedParent;

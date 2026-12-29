@@ -369,6 +369,41 @@ async fn concurrent_reentry_keeps_single_copy_and_completes() {
     assert!(!preserve_area(&workspace).exists());
 }
 
+/// 现场反例: 工作区所在文件系统 (NFS、FUSE 等) 拒绝 renameat2(RENAME_NOREPLACE)
+/// 时, 每次重建都以 "Invalid argument (os error 22)" 失败。降级为"探测目标不存在
+/// + 普通 rename"后, 带锁技能必须跨重建存活, 回执与保留区照常清理。
+#[tokio::test]
+async fn refused_noreplace_flag_keeps_locked_skills_across_rebuild() {
+    let parent = tempfile::tempdir().expect("parent");
+    let workspace = parent.path().join("ws");
+    fs::create_dir_all(&workspace).await.unwrap();
+    seed_locked_skill(&workspace, "archive-and-memory", "keep-me");
+    let refusal = test_gate::refuse_rename_noreplace(&workspace, rustix::io::Errno::INVAL);
+
+    create_workspace(&workspace, None, Vec::new(), None, None)
+        .await
+        .expect("rebuild must complete through the checked fallback");
+
+    let skill = workspace
+        .join(".agents")
+        .join("skills")
+        .join("archive-and-memory");
+    assert!(
+        skill.join(DYNAMIC_ADD_LOCK).is_file(),
+        "dynamically added skill keeps its lock marker"
+    );
+    assert_eq!(
+        fs::read_to_string(skill.join("SKILL.md")).await.unwrap(),
+        "# keep-me"
+    );
+    assert!(!preserve_receipt_path(&workspace).exists());
+    assert!(!preserve_area(&workspace).exists());
+    assert!(
+        refusal.observed() >= 2,
+        "preserve and restore must both take the checked fallback"
+    );
+}
+
 #[tokio::test]
 async fn create_workspace_writes_agents_skills() {
     let tmp = std::env::temp_dir().join(format!("fs_cw_{}", now_nanos()));
