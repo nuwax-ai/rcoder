@@ -192,6 +192,8 @@ fn job_script_runs_backfill_then_verifies_the_copied_scope() {
             "--stats",
             "60s",
             "--filter",
+            "- .cache/",
+            "--filter",
             "- .npm/_npx/",
             // 不带 `--only`：范围之下整个都要，源上的空目录也建
             "--create-empty-src-dirs",
@@ -397,6 +399,7 @@ fn only_patterns_and_odd_paths_reach_rclone_as_single_arguments() {
     assert_eq!(
         rules_of(&calls[1]),
         [
+            "- .cache/",
             "- .npm/_npx/",
             "+ proj-a/node_modules/**",
             "+ proj-a/**/node_modules/**",
@@ -406,6 +409,7 @@ fn only_patterns_and_odd_paths_reach_rclone_as_single_arguments() {
     assert_eq!(
         rules_of(&calls[2]),
         [
+            "- .cache/",
             "- .npm/_npx/",
             "+ it's proj/node_modules/**",
             "+ it's proj/**/node_modules/**",

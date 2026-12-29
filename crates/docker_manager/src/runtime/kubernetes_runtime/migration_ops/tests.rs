@@ -26,36 +26,33 @@ fn full_mode_args_carry_bwlimit_and_filters() {
     let args = plan(WorkspaceSyncMode::Full).rclone_args();
     assert!(args.starts_with("sync '/src/u_1' /dst --links --metadata --create-empty-src-dirs"));
     assert!(args.contains("--bwlimit '150M'"));
-    // .cache/ 不再排除：规则里只有 npm 的 _npx/
-    assert!(args.contains("--filter '- .npm/_npx/'"));
-    assert!(!args.contains(".cache/"));
+    assert!(args.contains("--filter '- .cache/' --filter '- .npm/_npx/'"));
 }
 
 #[test]
 fn incremental_mode_omits_bwlimit() {
     let args = plan(WorkspaceSyncMode::Incremental).rclone_args();
     assert!(!args.contains("--bwlimit"));
-    assert!(args.contains("--filter '- .npm/_npx/'"));
+    assert!(args.contains("--filter '- .cache/' --filter '- .npm/_npx/'"));
 }
 
 #[test]
-fn excluding_cache_puts_the_cache_rule_first_for_sync_and_backfill() {
-    // RCODER_MIGRATION_EXCLUDE_CACHE=true 时生效的规则：同步与补迁都带 `- .cache/`，且排在 `_npx/` 之前
-    let excluding: Vec<String> = shared_types::WORKSPACE_MIGRATION_FILTERS_EXCLUDING_CACHE
+fn keeping_cache_drops_the_cache_rule_for_sync_and_backfill() {
+    // RCODER_MIGRATION_KEEP_CACHE=true 时生效的规则：同步与补迁都不再带 `- .cache/`，`_npx/` 仍排除
+    let keeping: Vec<String> = shared_types::WORKSPACE_MIGRATION_FILTERS_KEEPING_CACHE
         .iter()
         .map(|s| s.to_string())
         .collect();
     let mut sync = plan(WorkspaceSyncMode::Full);
-    sync.filters = excluding.clone();
-    assert!(
-        sync.rclone_args()
-            .contains("--filter '- .cache/' --filter '- .npm/_npx/'")
-    );
+    sync.filters = keeping.clone();
+    let args = sync.rclone_args();
+    assert!(args.contains("--filter '- .npm/_npx/'"));
+    assert!(!args.contains(".cache/"));
     let mut backfill = backfill_plan();
-    backfill.filters = excluding;
+    backfill.filters = keeping;
     assert_eq!(
         backfill.backfill_args(),
-        "'/src/u_1' '/dst' '- .cache/' '- .npm/_npx/' '--'"
+        "'/src/u_1' '/dst' '- .npm/_npx/' '--'"
     );
 }
 
@@ -285,7 +282,7 @@ fn job_script_passes_the_filter_vocabulary_in_order() {
     let end = start + 2 * shared_types::WORKSPACE_MIGRATION_FILTERS.len();
     assert_eq!(
         argv[start..end].chunks(2).collect::<Vec<_>>(),
-        [["--filter", "- .npm/_npx/"]],
+        [["--filter", "- .cache/"], ["--filter", "- .npm/_npx/"]],
         "{stdout}"
     );
     assert_eq!(
@@ -607,7 +604,7 @@ fn backfill_args_carry_source_destination_filters_then_only_patterns_then_paths(
     };
     assert_eq!(
         p.backfill_args(),
-        "'/src/u_1' '/dst' '- .npm/_npx/' '--' \
+        "'/src/u_1' '/dst' '- .cache/' '- .npm/_npx/' '--' \
          '--only' 'node_modules/**' '--only' 'dist/**' '*' 'it'\\''s/proj node_modules'"
     );
     assert_eq!(
