@@ -18,6 +18,13 @@ enum ProbeMode {
     ColdUnavailable,
     FreshUnavailable,
     LegacyStopped,
+    /// 已停止、业务启动失败的应用：唤醒把容器拉起来，但等不到就绪。
+    StoppedFailed,
+    /// 工作负载启动中：业务未就绪，容器已在跑。
+    Starting,
+    /// 启动中，且登记的地址连不上（启动窗口内端口未监听或地址漂移）；入口的
+    /// 缓存判定仍认为不需要等待。
+    StartingAfterConnect,
 }
 
 struct ServingControl {
@@ -32,10 +39,22 @@ struct ServingControl {
     fresh_probes: AtomicUsize,
 }
 
+impl ServingControl {
+    const fn starting(&self) -> bool {
+        matches!(
+            self.mode,
+            ProbeMode::Starting | ProbeMode::StartingAfterConnect
+        )
+    }
+}
+
 #[async_trait::async_trait]
 impl shared_types::AppWakeControl for ServingControl {
     fn is_stopped(&self, _: &str) -> bool {
-        matches!(self.mode, ProbeMode::LegacyStopped)
+        matches!(
+            self.mode,
+            ProbeMode::LegacyStopped | ProbeMode::StoppedFailed
+        )
     }
 
     fn wake_timeout(&self) -> Duration {
@@ -43,6 +62,9 @@ impl shared_types::AppWakeControl for ServingControl {
     }
 
     async fn remote_wake_pending_result(&self, _: &str) -> Result<bool, WakeFailure> {
+        if self.starting() {
+            return Ok(false);
+        }
         Err(WakeFailure::new(
             shared_types::ERR_CONTAINER_NOT_FOUND,
             "wake_runtime_probe",
@@ -53,7 +75,7 @@ impl shared_types::AppWakeControl for ServingControl {
     async fn remote_serving_pending_result(&self, _: &str) -> Result<bool, WakeFailure> {
         self.serving_probes.fetch_add(1, Ordering::SeqCst);
         match self.mode {
-            ProbeMode::ColdMissing => Ok(true),
+            ProbeMode::ColdMissing | ProbeMode::Starting => Ok(true),
             ProbeMode::ColdUnavailable => Err(WakeFailure::new(
                 shared_types::ERR_RUNTIME_UNAVAILABLE,
                 "wake_runtime_probe",
@@ -67,6 +89,15 @@ impl shared_types::AppWakeControl for ServingControl {
         self.fresh_probes.fetch_add(1, Ordering::SeqCst);
         if matches!(self.mode, ProbeMode::FreshUnavailable) {
             RemoteWakeState::Unavailable
+        } else if self.starting() {
+            RemoteWakeState::Starting
+        } else if matches!(self.mode, ProbeMode::StoppedFailed) {
+            // 唤醒之前确实停着；唤醒之后容器在跑，只是业务没有就绪。
+            if self.legacy_calls.load(Ordering::SeqCst) == 0 {
+                RemoteWakeState::WakePending
+            } else {
+                RemoteWakeState::Starting
+            }
         } else {
             RemoteWakeState::Missing
         }
@@ -74,11 +105,17 @@ impl shared_types::AppWakeControl for ServingControl {
 
     async fn ensure_running(&self, _: &str) -> WakeOutcome {
         self.legacy_calls.fetch_add(1, Ordering::SeqCst);
+        if matches!(self.mode, ProbeMode::StoppedFailed) {
+            return WakeOutcome::Failed(startup_failed());
+        }
         WakeOutcome::AlreadyRunning
     }
 
     async fn ensure_serving(&self, app_id: &str) -> WakeOutcome {
         self.serving_calls.fetch_add(1, Ordering::SeqCst);
+        if matches!(self.mode, ProbeMode::StoppedFailed) {
+            return WakeOutcome::Failed(startup_failed());
+        }
         if let Some(stale_port) = self.stale_port {
             self.service.remove_app_backend(app_id, stale_port);
         }
@@ -86,6 +123,14 @@ impl shared_types::AppWakeControl for ServingControl {
             .add_app_backend(app_id, self.backend_port, self.backend_host.clone());
         WakeOutcome::Ready
     }
+}
+
+fn startup_failed() -> WakeFailure {
+    WakeFailure::new(
+        shared_types::ERR_BACKEND_ERROR,
+        "wake",
+        "Application startup failed",
+    )
 }
 
 #[derive(Default)]
@@ -151,7 +196,9 @@ impl Harness {
         service.set_error_pages(Arc::new(crate::error_page::ErrorPageRenderer::new(None)));
         let stale_port = if matches!(
             mode,
-            ProbeMode::MissingAfterConnect | ProbeMode::FreshUnavailable
+            ProbeMode::MissingAfterConnect
+                | ProbeMode::FreshUnavailable
+                | ProbeMode::StartingAfterConnect
         ) {
             let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = reservation.local_addr().unwrap().port();
@@ -329,4 +376,93 @@ async fn runtime_probe_failures_never_authorize_reconstruction() {
         assert_eq!(harness.requests.load(Ordering::SeqCst), 0);
         harness.finish().await;
     }
+}
+
+/// 工作负载启动中（业务未就绪、容器已在跑）：工具族不再被入口判成需要拉起，
+/// 不唤醒、不等应用就绪；只有应用业务流量等应用就绪。本夹具没有运行容器地址
+/// 查找，工具族请求止于上游定位（503），是否唤醒以计数为准。
+#[tokio::test]
+async fn starting_workload_never_wakes_for_tools_and_waits_for_app_traffic() {
+    let harness = Harness::start(ProbeMode::Starting).await;
+    for path in [
+        "/api/v1/userapp/proxy/ttyd/prod/user/serving-recovery/",
+        "/api/v1/userapp/proxy/dbx/prod/user/serving-recovery/",
+    ] {
+        let response = harness.get(path, Some(TEST_KEY)).await;
+        assert!(response.starts_with("HTTP/1.1 503"), "{path}: {response}");
+    }
+    assert_eq!(
+        harness.control.legacy_calls.load(Ordering::SeqCst),
+        0,
+        "a starting workload must not be woken for tool routes"
+    );
+    assert_eq!(harness.control.serving_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        harness.accesses.0.load(Ordering::SeqCst),
+        0,
+        "tool routes never count as business activity"
+    );
+
+    let response = harness.get(APP_PATH, Some(TEST_KEY)).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with("restored"), "{response}");
+    assert_eq!(harness.control.serving_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.control.legacy_calls.load(Ordering::SeqCst), 0);
+    harness.finish().await;
+}
+
+/// 已停止、业务启动失败的应用：工具族请求唤醒失败后不报错、改走直连。本夹具
+/// 没有运行容器地址查找，请求止于上游定位，但按原唤醒失败收尾（与不改走直连
+/// 同一响应）；之后的工具族请求按集群真实状态直连、不再唤醒。应用业务流量仍以
+/// 唤醒失败结束，工具族访问不计业务活跃。
+#[tokio::test]
+async fn stopped_failed_app_keeps_tool_access_after_the_failed_wake() {
+    let harness = Harness::start(ProbeMode::StoppedFailed).await;
+    let response = harness
+        .get(
+            "/api/v1/userapp/proxy/ttyd/prod/user/serving-recovery/",
+            Some(TEST_KEY),
+        )
+        .await;
+    assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+    assert_eq!(harness.control.legacy_calls.load(Ordering::SeqCst), 1);
+
+    let response = harness
+        .get(
+            "/api/v1/userapp/proxy/dbx/prod/user/serving-recovery/",
+            Some(TEST_KEY),
+        )
+        .await;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert_eq!(
+        harness.control.legacy_calls.load(Ordering::SeqCst),
+        1,
+        "a running container must not be woken again"
+    );
+    assert_eq!(harness.control.serving_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        harness.accesses.0.load(Ordering::SeqCst),
+        0,
+        "tool routes never count as business activity"
+    );
+
+    let response = harness.get(APP_PATH, Some(TEST_KEY)).await;
+    assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+    assert_eq!(harness.control.serving_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.control.legacy_calls.load(Ordering::SeqCst), 1);
+    harness.finish().await;
+}
+
+/// 入口缓存判定认为不需要等待、实际连接却被拒：恢复按集群真实状态决策，
+/// 启动中的应用流量等到就绪后重试成功，且只走业务流量的唤醒。
+#[tokio::test]
+async fn connect_recovery_waits_for_a_starting_app_until_it_is_ready() {
+    let harness = Harness::start(ProbeMode::StartingAfterConnect).await;
+    let response = harness.get(APP_PATH, Some(TEST_KEY)).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with("restored"), "{response}");
+    assert_eq!(harness.control.fresh_probes.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.control.serving_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.control.legacy_calls.load(Ordering::SeqCst), 0);
+    harness.finish().await;
 }

@@ -59,14 +59,14 @@ RUN echo "🔧 Cargo flags: ${CARGO_FLAGS}" && \
     cargo build --release --bin agent_runner ${CARGO_FLAGS}
 
 # 构建 app-cli（UserApp 容器编排器；对齐生产 build_config L70-77）：
-# app-cli 被 workspace exclude（独立 Cargo.lock），不能从根 --bin 构建，
-# 必须 cd 进 crate 目录单独编；输出在 crate 自己的 target 下。
+# app-cli 是根 workspace 成员（2026-11-18 并入，独立 Cargo.lock 已移除）；
+# 从 crate 目录构建便于沿用原命令，但产物在根 workspace 的 /build/target 下。
 # dev/start（manifest 引擎 spawn app-cli）的前置。
-RUN cd crates/app-cli && cargo build --release
+RUN cargo build --release -p app-cli
 
 # Export only the artifacts consumed by make; compiler layers remain build cache.
 # docker create needs a command, but the extraction container is never started.
 FROM scratch AS artifacts
 COPY --from=builder /build/target/release/agent_runner /build/target/release/agent_runner
-COPY --from=builder /build/crates/app-cli/target/release/app-cli /build/crates/app-cli/target/release/app-cli
+COPY --from=builder /build/target/release/app-cli /build/target/release/app-cli
 CMD ["/build/target/release/agent_runner"]

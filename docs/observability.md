@@ -137,6 +137,7 @@ Tokio API（零插桩），开=带 instrumented 标记记录 wake 因果（ready
 | agent_runner | SessionWorker 命令循环（`service/session_cache/worker.rs`） |
 | agent_runner | SubscribeProgress 订阅转发（`grpc/subscribe_progress.rs`，locale/清理原样） |
 | agent_runner | ACP 连接任务（`agent_abstraction/.../launcher_impl.rs`） |
+| agent_runner | Agent 启动预检后台任务（`agent_abstraction/.../startup_precheck/task.rs`，只写日志、不参与启动裁决） |
 
 **未覆盖（有意保留，勿混淆）**：Hyper H2 executor 内部任务（可选路径为本地
 `hyper::rt::Executor` impl 替换 `TokioExecutor`，按需再接）；Axum

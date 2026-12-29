@@ -16,6 +16,7 @@ pub mod files;
 pub mod files_read;
 pub mod multipart;
 pub mod packages;
+pub mod pg_command;
 pub mod process_capture;
 pub mod static_share;
 pub mod workspace;

@@ -98,6 +98,17 @@ fn parse_http_url(url: &str) -> AgentMgmtResult<reqwest::Url> {
     Ok(parsed)
 }
 
+/// 下载暂存文件路径。先确保安装根存在：全新的独占卷（fresh-init RBD、或刚迁移且尚未
+/// 安装过 agent 的用户）上 `$HOME/acp-agent` 还不存在，直接在其下建暂存文件会以 ENOENT
+/// 失败，表现为一条看不出缺什么的 "download failed: IO error: No such file or directory"
+/// （binary_installer 里的 `ensure_dirs` 发生在下载之后，来不及）。
+async fn new_staging_path(path_manager: &PathManager) -> AgentMgmtResult<std::path::PathBuf> {
+    path_manager.ensure_dirs().await?;
+    Ok(path_manager
+        .install_dir()
+        .join(format!(".download-staging-{}", uuid::Uuid::new_v4())))
+}
+
 /// 从 URL 下载并安装(下载完成后,二进制/解压逻辑复用 `binary_installer`)
 pub async fn install_from_url(
     registry: &AgentRegistry,
@@ -128,9 +139,7 @@ pub async fn install_from_url(
     );
 
     // 下载到临时文件(支持重试 + 断点续传)
-    let staging_path = path_manager
-        .install_dir()
-        .join(format!(".download-staging-{}", uuid::Uuid::new_v4()));
+    let staging_path = new_staging_path(path_manager).await?;
     let cancel = CancellationToken::new(); // install_from_url 不支持取消
     download_to_file(
         url,
@@ -294,10 +303,7 @@ async fn do_install_with_version_check(
 
     // 4. 下载到临时文件(支持重试 + 断点续传)
     let expected_sha256 = entry.sha256.as_deref().filter(|s| !s.is_empty());
-    let staging_path = params
-        .path_manager
-        .install_dir()
-        .join(format!(".download-staging-{}", uuid::Uuid::new_v4()));
+    let staging_path = new_staging_path(params.path_manager).await?;
     download_to_file(
         &entry.url,
         &staging_path,
@@ -447,6 +453,23 @@ mod tests {
     use axum::routing::get;
     use std::net::SocketAddr;
     use std::time::Duration;
+
+    /// 反例（K8s fresh-init RBD 实测）：全新独占卷上安装根不存在时，首个 install-from-url
+    /// 曾以 "download failed: IO error: No such file or directory" 失败——暂存文件写进了
+    /// 尚不存在的 `$HOME/acp-agent`。暂存路径必须先把目录建好。
+    #[tokio::test]
+    async fn staging_path_creates_missing_install_dir_on_a_fresh_volume() {
+        let root = std::env::temp_dir().join(format!("acp-staging-{}", uuid::Uuid::new_v4()));
+        let path_manager = PathManager::new_with_root(root.clone());
+        assert!(!root.exists(), "前置：全新独占卷上没有安装根目录");
+        let staging = new_staging_path(&path_manager)
+            .await
+            .expect("全新卷上也必须能准备出暂存路径");
+        assert_eq!(staging.parent(), Some(root.as_path()));
+        assert!(root.is_dir(), "安装根必须已被创建");
+        assert!(path_manager.bin_dir().is_dir(), "bin 子目录必须已被创建");
+        let _removed = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn rejects_non_http_scheme() {

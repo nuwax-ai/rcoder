@@ -107,6 +107,37 @@ pub(super) fn validate_start_request(app_id: &str, request: &StartAppRequest) ->
     if let Some(env) = &request.env {
         crate::release_flow::identity::ensure_business_env(env)?;
     }
+    if let Some(url) = request.dev_schema_sql_url.as_deref() {
+        validate_dev_schema_sql_url(url)?;
+    }
+    if let Some(options) = &request.schema_sync
+        && let Some(database) = options.database.as_deref()
+    {
+        shared_types::pg_utils::validate_pg_identifier(database)
+            .map_err(AppOperationError::Validation)?;
+    }
+    Ok(())
+}
+
+/// dev 快照 URL：仅 http/https、长度上限、无空白/控制字符（它会被单引号转义后交给容器内
+/// `sh -c`，控制字符一律拒绝）。校验按去首尾空白后的值进行，执行时同样使用 trim 后的 URL。
+pub(super) fn validate_dev_schema_sql_url(url: &str) -> AppResult<()> {
+    let trimmed = url.trim();
+    let invalid =
+        |reason: &str| AppOperationError::Validation(format!("dev_schema_sql_url {reason}"));
+    if trimmed.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if trimmed.len() > 4096 {
+        return Err(invalid("must not exceed 4096 bytes"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(invalid("must start with http:// or https://"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid("must not contain whitespace or control characters"));
+    }
     Ok(())
 }
 
@@ -416,6 +447,82 @@ mod env_contract_tests {
     use super::*;
     use crate::test_support::{MockRuntime, test_service};
     use std::{collections::HashMap, sync::Arc};
+
+    #[test]
+    fn dev_schema_sql_url_accepts_http_s_only_without_control_characters() {
+        for ok in [
+            "https://files.example/a.sql",
+            "http://10.0.0.1:8080/dev.sql",
+            "  https://x/y  ",
+        ] {
+            assert!(validate_dev_schema_sql_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "ftp://files.example/a.sql",
+            "file:///etc/passwd",
+            "https://files.example/a b.sql",
+            "https://files.example/a\n.sql",
+        ] {
+            assert!(validate_dev_schema_sql_url(bad).is_err(), "{bad:?}");
+        }
+        let long = format!("https://x/{}", "a".repeat(5000));
+        assert!(validate_dev_schema_sql_url(&long).is_err());
+    }
+
+    #[test]
+    fn schema_sync_options_default_to_non_strict_with_destructive_allowed() {
+        let options = SchemaSyncOptions::default();
+        assert!(!options.strict);
+        assert!(options.allow_destructive);
+        assert!(!options.index_concurrently);
+        assert_eq!(options.database, None);
+        // wire 契约缺省值随 serde 解析生效
+        let parsed: SchemaSyncOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed, options);
+        let explicit: SchemaSyncOptions =
+            serde_json::from_str(r#"{"strict":true,"database":"appdb"}"#).unwrap();
+        assert!(explicit.strict);
+        assert_eq!(explicit.database.as_deref(), Some("appdb"));
+        assert!(serde_json::from_str::<SchemaSyncOptions>(r#"{"unknown":1}"#).is_err());
+    }
+
+    #[test]
+    fn schema_sync_config_env_parsing_and_validation() {
+        use crate::config::{SchemaSyncConfig, schema_sync_from_env_with};
+        let defaults = schema_sync_from_env_with(|_| None).unwrap();
+        assert_eq!(defaults, SchemaSyncConfig::default());
+        let custom = schema_sync_from_env_with(|key| match key {
+            "RCODER_USERAPP_SCHEMA_DOWNLOAD_TIMEOUT_SECONDS" => Some("5".into()),
+            "RCODER_USERAPP_SCHEMA_APPLY_TIMEOUT_SECONDS" => Some("120".into()),
+            "RCODER_USERAPP_SCHEMA_MAX_BYTES" => Some("2048".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            (
+                custom.download_timeout_secs,
+                custom.apply_timeout_secs,
+                custom.max_snapshot_bytes
+            ),
+            (5, 120, 2048)
+        );
+        let error = schema_sync_from_env_with(|key| {
+            (key == "RCODER_USERAPP_SCHEMA_MAX_BYTES").then(|| "1".into())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("max_snapshot_bytes"), "{error}");
+        let error = schema_sync_from_env_with(|key| {
+            (key == "RCODER_USERAPP_SCHEMA_DOWNLOAD_TIMEOUT_SECONDS").then(|| "x".into())
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("RCODER_USERAPP_SCHEMA_DOWNLOAD_TIMEOUT_SECONDS")
+        );
+    }
 
     #[tokio::test]
     async fn hot_env_change_rejected_before_runtime_mutation_equal_env_retained_for_locked_check() {

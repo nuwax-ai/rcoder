@@ -325,6 +325,7 @@ async fn contract(store: &ToastyUserAppStore) {
                 collaborators: Vec::new(),
                 directories: None,
             }),
+            resume: None,
         };
         for stage in [
             UserAppDeletionStage::Captured,

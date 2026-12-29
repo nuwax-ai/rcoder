@@ -113,6 +113,9 @@ pub struct AppManagerConfig {
     /// Total pre-admission wait for an explicit production restart. This is
     /// independent from application shutdown grace and deployment execution.
     pub restart_admission_wait_secs: u64,
+    /// 部署链库表结构对齐（start/restart `dev_schema_sql_url`）的预算与上限。
+    #[serde(default)]
+    pub schema_sync: SchemaSyncConfig,
 }
 
 impl Default for AppManagerConfig {
@@ -139,6 +142,7 @@ impl Default for AppManagerConfig {
             // without an explicit budget section.
             deploy_budget: DeployBudgetConfig::default(),
             restart_admission_wait_secs: 30,
+            schema_sync: SchemaSyncConfig::default(),
         }
     }
 }
@@ -172,6 +176,108 @@ impl AppManagerConfig {
 }
 
 /// 部署预算配置。所有值单位为秒。
+/// 部署链库表结构对齐的预算与上限。与 rcoder-engine 的 schema HTTP 接口共用同名
+/// 环境变量（`RCODER_USERAPP_SCHEMA_APPLY_TIMEOUT_SECONDS` / `RCODER_USERAPP_SCHEMA_MAX_BYTES`），
+/// 容器内下载 dev 快照另有 `RCODER_USERAPP_SCHEMA_DOWNLOAD_TIMEOUT_SECONDS`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SchemaSyncConfig {
+    /// 容器内 `curl` 下载 dev 快照的超时（秒）。
+    pub download_timeout_secs: u64,
+    /// 执行差异 DDL 的超时（秒）；超出按结果未知处理，不重试。
+    pub apply_timeout_secs: u64,
+    /// dev 快照与导出快照的大小上限（字节），超出即失败不截断。
+    pub max_snapshot_bytes: usize,
+}
+
+impl Default for SchemaSyncConfig {
+    fn default() -> Self {
+        Self {
+            download_timeout_secs: 60,
+            apply_timeout_secs: 600,
+            max_snapshot_bytes: shared_types::DEFAULT_SCHEMA_SNAPSHOT_MAX_BYTES,
+        }
+    }
+}
+
+impl SchemaSyncConfig {
+    /// 字段范围校验（显式配置段与 env 来源共用）。
+    pub fn validate(&self) -> Result<(), shared_types::AppError> {
+        let invalid = |field: &str, range: &str| {
+            let detail = format!("Invalid schema sync configuration: {field} must be {range}");
+            shared_types::AppError::with_message(shared_types::ERR_RUNTIME_CONFIGURATION, &detail)
+                .with_error_detail(shared_types::ErrorDetail::new(
+                    shared_types::ERR_RUNTIME_CONFIGURATION,
+                    "schema_sync_configuration",
+                    detail,
+                ))
+        };
+        if !(1..=600).contains(&self.download_timeout_secs) {
+            return Err(invalid("download_timeout_secs", "in 1..=600"));
+        }
+        if !(1..=7200).contains(&self.apply_timeout_secs) {
+            return Err(invalid("apply_timeout_secs", "in 1..=7200"));
+        }
+        if !(1024..=1_073_741_824).contains(&self.max_snapshot_bytes) {
+            return Err(invalid("max_snapshot_bytes", "in 1024..=1073741824"));
+        }
+        Ok(())
+    }
+}
+
+/// 从 env 读取部署链结构对齐配置；无显式配置段时由配置加载器调用。
+pub fn schema_sync_from_env() -> Result<SchemaSyncConfig, shared_types::AppError> {
+    schema_sync_from_env_with(|key| std::env::var_os(key))
+}
+
+/// 显式 lookup 让 env 解析在测试里可确定，不改进程全局环境。
+pub fn schema_sync_from_env_with(
+    mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> Result<SchemaSyncConfig, shared_types::AppError> {
+    fn parse<T: std::str::FromStr>(
+        lookup: &mut impl FnMut(&str) -> Option<std::ffi::OsString>,
+        key: &str,
+        default: T,
+    ) -> Result<T, shared_types::AppError> {
+        let Some(value) = lookup(key) else {
+            return Ok(default);
+        };
+        let invalid = || {
+            let detail =
+                format!("Invalid schema sync configuration: {key} must be an unsigned integer");
+            shared_types::AppError::with_message(shared_types::ERR_RUNTIME_CONFIGURATION, &detail)
+                .with_error_detail(shared_types::ErrorDetail::new(
+                    shared_types::ERR_RUNTIME_CONFIGURATION,
+                    "schema_sync_configuration",
+                    detail,
+                ))
+        };
+        // 不回显环境值：误配字段可能带着复制错的凭据。
+        let text = value.into_string().map_err(|_| invalid())?;
+        text.parse::<T>().map_err(|_| invalid())
+    }
+    let defaults = SchemaSyncConfig::default();
+    let config = SchemaSyncConfig {
+        download_timeout_secs: parse(
+            &mut lookup,
+            "RCODER_USERAPP_SCHEMA_DOWNLOAD_TIMEOUT_SECONDS",
+            defaults.download_timeout_secs,
+        )?,
+        apply_timeout_secs: parse(
+            &mut lookup,
+            "RCODER_USERAPP_SCHEMA_APPLY_TIMEOUT_SECONDS",
+            defaults.apply_timeout_secs,
+        )?,
+        max_snapshot_bytes: parse(
+            &mut lookup,
+            "RCODER_USERAPP_SCHEMA_MAX_BYTES",
+            defaults.max_snapshot_bytes,
+        )?,
+    };
+    config.validate()?;
+    Ok(config)
+}
+
 /// 环境变量覆盖：`RCODER_USERAPP_DEPLOY_<FIELD>_SECS`（failure_restart_threshold
 /// 和 oom_restart_threshold 使用 `RCODER_USERAPP_DEPLOY_<FIELD>`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]

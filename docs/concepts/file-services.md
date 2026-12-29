@@ -28,6 +28,23 @@ UserApp 专属域拆分在独立 crate `file-server-userapp`（`/api/v1/userapp/
 
 agent 容器内同样内嵌 file-server（开关控制），容器侧的文件操作与本进程无差别。
 
+### 沙箱文件管理端点（`/api/sandbox-files/*`）
+
+沙箱文件管理（云电脑文件管理界面）的 12 个已登记端点只有 TS `nuwax-file-server` 实现，由 agent 镜像内随容器启动的 TS（`:60001`）提供（1.6.8 已包含）。这组端点**按进程角色定向，先于全局策略**，其余 Computer / Git / UserApp 路径不受影响：
+
+| 进程角色 | 请求去向 |
+|---|---|
+| rcoder 主实例（默认 `main_instance`，可在 `file_server_proxy.role` 指定） | Rust 转发层：按 `x-user-id` 定位或唤醒**该用户自己的** Computer agent 容器并原样流式转发（容器不在时自动经 ensure 拉起） |
+| agent 容器（固定 `managed_agent`） | 容器内本地 TS（全局策略为 `all_rust` 时也一样） |
+| 独立 npm 二进制（固定 `standalone`） | 本地 TS |
+
+- 主实例不在本地服务这组端点，也不回落到主实例的 TS 或共享目录；TS 以 agent 容器内的 `/home/user` 为根，路径都是相对根目录的相对路径。
+- 请求必须能定位用户：优先 `x-user-id`，也接受 `userId` query（与现有转发定位规则一致）；两者都没有或标识非法返回 400。
+- 目标暂时无法确认（容器启动中、卷状态读取失败、迁移进行中、工作负载刚换代）返回带 `Retry-After` 的可重试 503；agent 内 TS 不具备这组端点（版本过旧）返回 502 `ERR_BACKEND_ERROR`。
+- 变更类请求在目标就绪后取得该用户的迁移写准入再派发，与卷切换/回滚的排空互斥。
+- 文件访问会刷新该用户 agent 的闲置计时；只有文件访问（没有会话）拉起的容器同样会被闲置回收。
+- 选中 Rust 上游的路径仍受 60000 入口的路径白名单约束（按段精确匹配，不带尾斜杠）。
+
 ## workspace manifest（两级模型）
 
 UserApp 的 workspace 用两级 manifest 描述构建与启动配置：

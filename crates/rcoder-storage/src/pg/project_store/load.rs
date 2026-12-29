@@ -214,6 +214,90 @@ impl crate::pg::PgStore {
             .await
     }
 
+    /// Adopt the authoritative container identity after a rejected registration
+    /// when the DB row names the same physical container as `observed`.
+    ///
+    /// Only a live row (not tombstoned) with the same `container_id` +
+    /// `workload_uid` of the same container family is adopted, and only while
+    /// the local cursor has not moved since the read; anything else returns
+    /// `false` so callers keep refusing instead of guessing.
+    pub async fn refresh_container_registration_authoritative(
+        &self,
+        name: &str,
+        observed: &ContainerBasicInfo,
+        service_type: &ServiceType,
+    ) -> anyhow::Result<bool> {
+        let deadline = tokio::time::Instant::now() + self.durable_commit_budget();
+        // Baseline cursor before the read: a concurrent accepted registration
+        // may advance it meanwhile, and this fallback must not roll it back.
+        let baseline = {
+            let _registration = self.registration.lock().unwrap_or_else(|p| p.into_inner());
+            self.container_registration
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(name)
+                .cloned()
+        };
+        let key = name.to_owned();
+        let row = tokio::time::timeout_at(
+            deadline,
+            super::database::read(&self.database, move |tx| {
+                Box::pin(async move {
+                    let Some(row) = repo::fetch_container_registration(tx, &key).await? else {
+                        return Ok(None);
+                    };
+                    let retired = match row.container_id.as_deref() {
+                        Some(uid) if !uid.is_empty() => {
+                            repo::container_generation_is_retired(
+                                tx,
+                                &key,
+                                &row.container_generation,
+                                uid,
+                            )
+                            .await?
+                        }
+                        _ => false,
+                    };
+                    Ok(Some((row, retired)))
+                })
+            }),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("Container registration refresh exceeded the durable deadline")
+        })??;
+        let Some((row, retired)) = row else {
+            return Ok(false);
+        };
+        if retired {
+            return Ok(false);
+        }
+        if !super::authoritative::row_matches_observed_identity(
+            &row,
+            name,
+            observed,
+            Some(*service_type),
+        ) {
+            return Ok(false);
+        }
+        let target = row.persistence_identity();
+        let _registration = self.registration.lock().unwrap_or_else(|p| p.into_inner());
+        let mut registrations = self
+            .container_registration
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if registrations.get(name) == Some(&target) {
+            return Ok(true);
+        }
+        if registrations.get(name) != baseline.as_ref() {
+            // The cursor moved after the read (concurrent registration); leave
+            // the newer intent in place and let the caller retry or refuse.
+            return Ok(false);
+        }
+        registrations.insert(name.to_owned(), target);
+        Ok(true)
+    }
+
     /// Deadline-carrying variant for callers that own a SHARED budget (the
     /// user-scope read-through refreshes several candidates and must not let
     /// each one restart the clock).

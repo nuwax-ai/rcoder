@@ -19,21 +19,31 @@ use crate::{AppError, HttpResult, router::AppState, service};
 /// 随后立即更新活动时间，防止 gRPC 请求期间被 cleanup_task 误清理。
 pub(super) async fn resolve_container_target(
     state: &Arc<AppState>,
+    resource_limits: &service::resource_limits::ResourceLimitHeaders,
     request: &AgentChatRequest,
     project_id: &str,
     container_work_path: &str,
     service_type: &shared_types::ServiceType,
 ) -> Result<ContainerBasicInfo, AppError> {
+    let request_limits = request
+        .agent_config
+        .as_ref()
+        .and_then(|c| c.resource_limits.clone());
+    let merged_limits = resource_limits
+        .merged_with(request_limits)
+        .map_err(|error| {
+            AppError::with_message(
+                shared_types::error_codes::ERR_INVALID_RESOURCE_LIMITS,
+                format!("Invalid resource limits: {error}"),
+            )
+        })?;
     let container_options = service::container_manager::ContainerCreateOptions {
         project_id,
         service_type,
         request_resource_limits: resolve_resource_limits_from_config(
             state,
             service_type,
-            request
-                .agent_config
-                .as_ref()
-                .and_then(|c| c.resource_limits.clone()),
+            merged_limits,
         )?,
         pod_id: request.pod_id.as_deref(),
         isolation_type: request.isolation_type.as_deref(),

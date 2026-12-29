@@ -21,6 +21,7 @@ dial9 = ["rcoder-obs/dial9"]
 workspace = true
 
 [dependencies]
+process_utils = { workspace = true }
 # 依赖其他 crate
 agent_config = { workspace = true }
 shared_types = { workspace = true }
@@ -62,6 +63,11 @@ serde_json = { workspace = true }
 # 日志
 tracing = { workspace = true }
 
+# Agent 启动预检的后台任务要把日志归到发起它的那次请求的 trace 上：从当前请求 span 读出
+# OpenTelemetry 上下文（trace_id），记到预检自己的根 span 上并挂进同一条链路追踪。
+opentelemetry = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+
 # 兼容性
 tokio-util = { workspace = true }
 
@@ -72,8 +78,21 @@ agent-client-protocol = { workspace = true }
 which = { workspace = true }
 
 # MCP 协议 - rmcp 官方库: https://github.com/modelcontextprotocol/rust-sdk
-rmcp = { workspace = true }
 mcp-proxy-args = { workspace = true }
+
+# Agent 启动预检的模型探测（launcher/claude_code_sacp/startup_precheck）。
+# 探测用自己的 reqwest 客户端（带连接/总超时）经 rig-reqwest 注入 provider 客户端，
+# 所以不开 rig-core 的 reqwest 特性（它只提供无超时的进程级共享客户端）；默认的
+# derive 特性只提供 #[derive(Embed)] / #[rig_tool] 宏，这里用不到，关闭可少编一个
+# 过程宏 crate。rig-reqwest 开 rustls 是为了让传输自己声明 TLS 依赖。
+rig-core = { version = "0.47.1", default-features = false }
+rig-reqwest = { version = "0.47.1", default-features = false, features = ["rustls"] }
+
+# 预检客户端的构建，以及传输层错误的分类（is_timeout / is_dns / is_connect）
+reqwest = { workspace = true }
+
+# 预检传输层逐块读成功应答并计数（StreamExt::next），读到上限就停
+tokio-stream = { workspace = true }
 
 # 序列化
 serde = { workspace = true }
@@ -84,8 +103,9 @@ serde = { workspace = true }
 process-wrap = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-# Unix 信号处理
-nix = { workspace = true, features = ["signal"] }
+# Unix 信号处理。inotify / user 两个 feature 只给 agent 启动预检在 Linux 上用：
+# 创建 inotify 实例（sys::inotify）并读取当前 uid（unistd::getuid）。
+nix = { workspace = true, features = ["signal", "inotify", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 # process-wrap CreationFlags 需要 PROCESS_CREATION_FLAGS 类型
@@ -93,3 +113,7 @@ windows = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# 断言启动预检日志的级别、内容和 span 归属（把 tracing 事件记进内存）
+tracing-subscriber = { workspace = true }
+# 断言预检 span 能带上请求的 trace_id：需要一个会生成有效 span 上下文的 tracer
+opentelemetry_sdk = { workspace = true }

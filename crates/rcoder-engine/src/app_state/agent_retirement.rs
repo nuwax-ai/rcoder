@@ -159,8 +159,10 @@ impl AppState {
         // Both typed success outcomes prove compute is gone. Retire its exact
         // registration even when Services remain, otherwise inventory would
         // keep seeing canonical references and could never retry those routes.
-        // The partial result is still returned as an error after safe cleanup,
-        // so this Restart never proceeds to a second compute creation.
+        // The partial result is still returned as an error after safe cleanup:
+        // Stop must not report it as complete, and Restart decides separately
+        // whether the remnants allow the replacement (see
+        // [`Self::retire_pending_agent_services`]).
         let retirement = self
             .retire_stopped_agent_registration(guard, &frame)
             .await
@@ -193,6 +195,59 @@ impl AppState {
         Ok(was_existing)
     }
 
+    /// Second pass over the Services a confirmed stop could not delete. Compute
+    /// is already gone and its registration retired, so only remnants are
+    /// addressed; nothing here can stop or create compute. Returns the Services
+    /// still pending afterwards. An unknown result keeps the first pass's
+    /// failures: creation then re-fences whatever Service object still exists.
+    pub async fn retire_pending_agent_services(
+        &self,
+        identifier: &str,
+        service_type: &ServiceType,
+        pending: Vec<container_runtime_api::AgentServiceCleanupFailure>,
+    ) -> Vec<container_runtime_api::AgentServiceCleanupFailure> {
+        let mut snapshot = match self
+            .runtime()
+            .capture_agent_stop(identifier, service_type)
+            .await
+        {
+            Ok(snapshot) if snapshot.services.is_empty() => return Vec::new(),
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(
+                    identifier,
+                    %error,
+                    "Agent Service remnants were not re-observed after the confirmed stop"
+                );
+                return pending;
+            }
+        };
+        // A replacement Service with the same name is not a remnant from
+        // this stop. Re-observation may refresh RV, never the target's UID.
+        snapshot.services.retain(|service| {
+            pending
+                .iter()
+                .any(|failure| failure.name == service.name && failure.uid == service.uid)
+        });
+        if snapshot.services.is_empty() {
+            return Vec::new();
+        }
+        match self.runtime().retire_agent_remnants(&snapshot).await {
+            Ok(container_runtime_api::AgentStopOutcome::Complete) => Vec::new(),
+            Ok(container_runtime_api::AgentStopOutcome::ComputeGoneServicesPending { pending }) => {
+                pending
+            }
+            Err(error) => {
+                tracing::warn!(
+                    identifier,
+                    %error,
+                    "Agent Service remnants are still pending after the confirmed stop"
+                );
+                pending
+            }
+        }
+    }
+
     pub async fn acquire_agent_workload(
         &self,
         identifier: &str,
@@ -207,6 +262,17 @@ impl AppState {
             *service_type,
             &name,
         )?;
+        // 诊断:准入键是"期望侧"的事实源，与注册表行(实际侧)的 family 对不上时
+        // 光看 "another family" 无法定位，这里把键的三个分量都记下来。
+        tracing::debug!(
+            event = "workload.admission_key",
+            identifier = identifier,
+            namespace = key.namespace(),
+            family = %key.family(),
+            family_key = key.family().container_family_key(),
+            logical_name = key.logical_name(),
+            "resolved workload admission key"
+        );
         // Same wait budget as Computer creation admission; the caller acquires
         // once and reuses this guard through all internal stages.
         self.projects

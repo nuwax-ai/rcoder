@@ -310,6 +310,39 @@ impl ProjectAndContainerInfo {
         self.state.extended.request_id.as_deref()
     }
 
+    /// 带类型的内部身份：若这是转发层/编排重建写入的内部文件唤醒登记，返回归属 user_id。
+    ///
+    /// 必须同时满足：内部键（公共 project_id 命名空间之外）、持久化的类型标记、
+    /// 登记归属一致且是用户级 Computer agent。旧 `file-wake-*` 记录没有类型标记，
+    /// 返回 None，按普通项目保留（不批量认领/迁移/重命名）。
+    pub fn internal_wake_user_id(&self) -> Option<&str> {
+        let owner = self
+            .request_id()?
+            .strip_prefix(crate::INTERNAL_WAKE_RECORD_PREFIX)?;
+        if owner.is_empty()
+            || self.project_id() != crate::internal_wake_project_id(owner)
+            || self.user_id() != Some(owner)
+            || self.pod_id().is_some()
+            || !matches!(
+                self.service_type(),
+                Some(ServiceType::ComputerAgentRunner | ServiceType::ComputerNormalProject)
+            )
+        {
+            return None;
+        }
+        Some(owner)
+    }
+
+    /// 是否为可辨识的内部文件唤醒登记（见 [`Self::internal_wake_user_id`]）。
+    pub fn is_internal_wake_registration(&self) -> bool {
+        self.internal_wake_user_id().is_some()
+    }
+
+    /// 写入内部文件唤醒登记的类型标记（持久化在 request_id 槽位）。
+    pub fn mark_internal_wake_registration(&mut self, user_id: &str) {
+        self.set_request_id(Some(crate::internal_wake_record_marker(user_id)));
+    }
+
     pub fn status(&self) -> Option<&AgentStatus> {
         self.state.extended.status.as_ref()
     }

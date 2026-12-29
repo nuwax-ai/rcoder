@@ -595,6 +595,7 @@ pub(crate) mod tests_support {
         UserAppState {
             fs,
             build_tasks: Arc::new(BuildTaskStore::new()),
+            pg_command_receipts: Arc::new(crate::pg_command_receipts::PgCommandReceiptStore::new()),
         }
     }
 }

@@ -13,6 +13,10 @@
 //! ttyd 上游同 computer 族经 ws_terminal（17681）：协商 `tty` 子协议后由
 //! agent_runner 连容器内 ttyd，并按 `X-Ttyd-Service-Type: user-app-builder`
 //! 把终端 cwd 落到开发卷 `{USERAPP_WORKSPACE_ROOT}/{app_id}`。
+//!
+//! 拨号标识（`dial_peer` / `dial_addr` 的 host 入参）：宿主机形态是容器名——published
+//! 注册表只按容器名登记，`dial_peer` 在该形态把 host 当注册表键查，原始容器 IP 查不到；
+//! 其余形态是容器 IP。开发域见 `dial_host`，运行容器见 `find_runtime_addr`。
 
 use std::time::Duration;
 
@@ -26,7 +30,7 @@ use tracing::{debug, error, info, warn};
 use crate::service::types::{ProxyMetrics, TrackingCtx};
 use crate::service::utils;
 
-/// 按 app_id 解析 UserappBuilder 开发容器 IP（app_id 先过 identifier 白名单，
+/// 按 app_id 解析 UserappBuilder 开发容器的拨号标识（app_id 先过 identifier 白名单，
 /// 防 header 注入与路径拼接逃逸）。
 ///
 /// dev 工具族代理共享依赖（ttyd/vnc/audio/ime/dbx/app 六族一致）。
@@ -40,7 +44,8 @@ pub struct DevProxyDeps<'a> {
     pub dev_ensure: &'a arc_swap::ArcSwapOption<Arc<dyn shared_types::UserappDevEnsure>>,
 }
 
-/// 权威定位 + 懒启动：经 `UserappDevEnsure` 解析该 app 开发容器当前地址。
+/// 权威定位 + 懒启动：经 `UserappDevEnsure` 解析该 app 开发容器的当前实例，返回
+/// 代理数据面的拨号标识（[`dial_host`]）。
 ///
 /// F1 语义（V2-01 fail-closed）：
 /// - **权威定位优先**——运行时观测的当前地址是唯一可信值，内存注册表
@@ -79,7 +84,7 @@ pub(crate) async fn find_dev_container(
     }
     match locate {
         Ok(None) => ensure_dev_address(&ensurer, app_id).await,
-        Ok(Some(instance)) => Ok(instance.address),
+        Ok(Some(instance)) => dial_host(app_id, &instance.container_name, &instance.address),
         Err(error) => {
             warn!(
                 "[DEV_TERMINAL] locate dev container failed: app_id={app_id}: {}",
@@ -88,6 +93,29 @@ pub(crate) async fn find_dev_container(
             Err(map_dev_ensure_error(app_id, &error))
         }
     }
+}
+
+/// 代理数据面的拨号标识（`dial_peer` 的 host 入参）：宿主机形态是 published 注册表的
+/// 键（容器名——注册表只按容器名登记，容器 IP 不是键），其余形态是容器 IP。
+///
+/// 宿主机形态下容器名为空就没有可拨的键：明确报 503。不退回容器 IP——它不是键，
+/// 退回去只会得到一个看不出原因的 503。
+fn dial_host(
+    app_id: &str,
+    container_name: &str,
+    container_ip: &str,
+) -> Result<String, Box<pingora_core::Error>> {
+    if !shared_types::is_deploy_host() {
+        return Ok(container_ip.to_owned());
+    }
+    if container_name.is_empty() {
+        warn!("[DEV_TERMINAL] dev container has no name (registry key): app_id={app_id}");
+        return Err(dev_unavailable_error(
+            app_id,
+            "dev container has no name to look up",
+        ));
+    }
+    Ok(container_name.to_owned())
 }
 
 /// 确认不存在后的懒启动（开终端是使用语义；owner 走 metadata 链——
@@ -99,7 +127,7 @@ async fn ensure_dev_address(
     match ensurer.ensure_dev_container(app_id).await {
         Ok(info) if !info.container_ip.is_empty() => {
             info!("[DEV_TERMINAL] dev container ensured on demand: app_id={app_id}");
-            Ok(info.container_ip)
+            dial_host(app_id, &info.container_name, &info.container_ip)
         }
         Ok(info) => {
             warn!("[DEV_TERMINAL] ensured dev container has no ip: app_id={app_id}, info={info:?}");
@@ -241,7 +269,7 @@ pub async fn handle_dev_ttyd_upstream(
 ) -> PingoraResult<Box<HttpPeer>> {
     let app_id = require_app_id(&params)?;
     accept_placeholder_user_id(&params)?;
-    let container_ip = find_dev_container(deps.dev_ensure, &app_id).await?;
+    let upstream_host = find_dev_container(deps.dev_ensure, &app_id).await?;
 
     if !ctx.dev_request_recorded {
         deps.metrics.record_request();
@@ -251,17 +279,17 @@ pub async fn handle_dev_ttyd_upstream(
         deps.metrics.inc_active();
         ctx.dev_metrics_counted = true;
     }
-    ctx.vnc_target_ip = Some(container_ip.clone());
+    ctx.vnc_target_ip = Some(upstream_host.clone());
     debug!(
         "[DEV_TTYD] app_id={} -> {}:{}",
         app_id,
-        container_ip,
+        upstream_host,
         shared_types::WS_TERMINAL_PORT
     );
 
     // 与 computer 族同款 peer（WebSocket 长连接优化）
     let mut peer =
-        super::super::upstream::dial_peer(&container_ip, shared_types::WS_TERMINAL_PORT).await?;
+        super::super::upstream::dial_peer(&upstream_host, shared_types::WS_TERMINAL_PORT).await?;
     super::streaming_peer_options(&mut peer, Duration::from_secs(3600));
     Ok(Box::new(peer))
 }
@@ -297,7 +325,7 @@ pub async fn handle_dev_vnc_upstream(
 ) -> PingoraResult<Box<HttpPeer>> {
     let app_id = require_app_id(&params)?;
     accept_placeholder_user_id(&params)?;
-    let container_ip = find_dev_container(deps.dev_ensure, &app_id).await?;
+    let upstream_host = find_dev_container(deps.dev_ensure, &app_id).await?;
 
     if !ctx.dev_request_recorded {
         deps.metrics.record_request();
@@ -307,60 +335,39 @@ pub async fn handle_dev_vnc_upstream(
         deps.metrics.inc_active();
         ctx.dev_metrics_counted = true;
     }
-    ctx.vnc_target_ip = Some(container_ip.clone());
+    ctx.vnc_target_ip = Some(upstream_host.clone());
     debug!(
         "[DEV_VNC] app_id={} -> {}:{}",
         app_id,
-        container_ip,
+        upstream_host,
         shared_types::NOVNC_PORT
     );
 
     let mut peer =
-        super::super::upstream::dial_peer(&container_ip, shared_types::NOVNC_PORT).await?;
+        super::super::upstream::dial_peer(&upstream_host, shared_types::NOVNC_PORT).await?;
     super::streaming_peer_options(&mut peer, Duration::from_secs(3600));
     Ok(Box::new(peer))
 }
 
 // ── 音频 ────────────────────────────────────────────────────────────────────────
 
-/// `/userapp/audio/{app_id}/{*path}` 请求重写（ws → 6089 流，其余 → 6090 静态；
-/// 分流规则与 computer 族 audio 一致）。
+/// `/userapp/audio/{app_id}/{*path}` 请求重写（上游地址已在上游选择阶段定位）。
 pub async fn handle_dev_audio_request(
     upstream_request: &mut RequestHeader,
     original_uri: &http::Uri,
     params: Params<'_, '_>,
-    ctx: &mut TrackingCtx,
-    deps: &DevProxyDeps<'_>,
+    ctx: &TrackingCtx,
 ) -> PingoraResult<()> {
     let app_id = require_app_id(&params)?;
     let remaining = params.get("path").unwrap_or("");
-    let is_ws = remaining == "ws" || remaining.starts_with("ws/");
-    let target_port = if is_ws {
-        crate::service::types::AUDIO_WS_PORT
-    } else {
-        crate::service::types::AUDIO_HTTP_PORT
-    };
     let target_path = if remaining.is_empty() {
         "/".to_string()
     } else {
         format!("/{remaining}")
     };
 
-    accept_placeholder_user_id(&params)?;
-    let container_ip = find_dev_container(deps.dev_ensure, &app_id).await?;
-    deps.metrics.record_request();
-    deps.metrics.record_request_port(target_port);
-    ctx.target_port = Some(target_port);
-    ctx.upstream_host = Some(super::super::upstream::dial_addr(
-        &container_ip,
-        target_port,
-    )?);
-    info!(
-        "[DEV_AUDIO] app_id={}, path={}, target={}:{}",
-        app_id, remaining, container_ip, target_port
-    );
-
-    upstream_request.insert_header("Host", &container_ip)?;
+    let host = ctx.vnc_target_ip.as_deref().unwrap_or("127.0.0.1");
+    upstream_request.insert_header("Host", host)?;
     let new_uri = utils::rewrite_uri(original_uri, target_path)?;
     upstream_request.set_uri(new_uri);
     utils::set_common_headers(upstream_request)?;
@@ -369,57 +376,59 @@ pub async fn handle_dev_audio_request(
     Ok(())
 }
 
-/// 音频上游（由 request 阶段写入的 ctx.upstream_host 直连；音频流可持续数小时）。
+/// 音频上游：定位开发容器，按路径分流（`ws` → 6089 流，其余 → 6090 静态，与
+/// computer 族 audio 一致）；音频流可持续数小时。
 pub async fn handle_dev_audio_upstream(
     ctx: &mut TrackingCtx,
-    metrics: &Arc<ProxyMetrics>,
+    params: Params<'_, '_>,
+    deps: &DevProxyDeps<'_>,
 ) -> PingoraResult<Box<HttpPeer>> {
-    let host = ctx.upstream_host.clone().ok_or_else(|| {
-        error!("[DEV_AUDIO] upstream_host missing (request phase failed?)");
-        pingora_core::Error::new(pingora_core::ErrorType::HTTPStatus(502))
-    })?;
+    let app_id = require_app_id(&params)?;
+    accept_placeholder_user_id(&params)?;
+    let remaining = params.get("path").unwrap_or("");
+    let is_ws = remaining == "ws" || remaining.starts_with("ws/");
+    let target_port = if is_ws {
+        crate::service::types::AUDIO_WS_PORT
+    } else {
+        crate::service::types::AUDIO_HTTP_PORT
+    };
+    let upstream_host = find_dev_container(deps.dev_ensure, &app_id).await?;
+
+    if !ctx.dev_request_recorded {
+        deps.metrics.record_request();
+        ctx.dev_request_recorded = true;
+    }
     if !ctx.dev_metrics_counted {
-        metrics.inc_active();
+        deps.metrics.inc_active();
         ctx.dev_metrics_counted = true;
     }
+    deps.metrics.record_request_port(target_port);
+    ctx.target_port = Some(target_port);
+    ctx.vnc_target_ip = Some(upstream_host.clone());
+    info!(
+        "[DEV_AUDIO] app_id={}, path={}, target={}:{}",
+        app_id, remaining, upstream_host, target_port
+    );
 
-    let mut peer = super::super::upstream::ConnectBudget::streaming()
-        .peer_from_addr(&host)
-        .await?;
+    let mut peer = super::super::upstream::dial_peer(&upstream_host, target_port).await?;
     super::streaming_peer_options(&mut peer, Duration::from_secs(3600));
     Ok(Box::new(peer))
 }
 
 // ── IME ─────────────────────────────────────────────────────────────────────────
 
-/// `/userapp/ime/{app_id}/{*path}` 请求重写。
+/// `/userapp/ime/{app_id}/{*path}` 请求重写（上游地址已在上游选择阶段定位）。
 pub async fn handle_dev_ime_request(
     upstream_request: &mut RequestHeader,
     original_uri: &http::Uri,
     params: Params<'_, '_>,
-    ctx: &mut TrackingCtx,
-    deps: &DevProxyDeps<'_>,
+    ctx: &TrackingCtx,
 ) -> PingoraResult<()> {
     let app_id = require_app_id(&params)?;
-    accept_placeholder_user_id(&params)?;
     let target_path = target_path_of(&params);
 
-    let container_ip = find_dev_container(deps.dev_ensure, &app_id).await?;
-    deps.metrics.record_request();
-    deps.metrics.record_request_port(shared_types::IME_PORT);
-    ctx.target_port = Some(shared_types::IME_PORT);
-    ctx.upstream_host = Some(super::super::upstream::dial_addr(
-        &container_ip,
-        shared_types::IME_PORT,
-    )?);
-    debug!(
-        "[DEV_IME] app_id={} -> {}:{}",
-        app_id,
-        container_ip,
-        shared_types::IME_PORT
-    );
-
-    upstream_request.insert_header("Host", &container_ip)?;
+    let host = ctx.vnc_target_ip.as_deref().unwrap_or("127.0.0.1");
+    upstream_request.insert_header("Host", host)?;
     let new_uri = utils::rewrite_uri(original_uri, target_path)?;
     upstream_request.set_uri(new_uri);
     utils::set_common_headers(upstream_request)?;
@@ -428,23 +437,36 @@ pub async fn handle_dev_ime_request(
     Ok(())
 }
 
-/// IME 上游（WebSocket，由 ctx.upstream_host 直连）。
+/// IME 上游（WebSocket）：定位开发容器 + 直连 IME_PORT。
 pub async fn handle_dev_ime_upstream(
     ctx: &mut TrackingCtx,
-    metrics: &Arc<ProxyMetrics>,
+    params: Params<'_, '_>,
+    deps: &DevProxyDeps<'_>,
 ) -> PingoraResult<Box<HttpPeer>> {
-    let host = ctx.upstream_host.clone().ok_or_else(|| {
-        error!("[DEV_IME] upstream_host missing (request phase failed?)");
-        pingora_core::Error::new(pingora_core::ErrorType::HTTPStatus(502))
-    })?;
+    let app_id = require_app_id(&params)?;
+    accept_placeholder_user_id(&params)?;
+    let upstream_host = find_dev_container(deps.dev_ensure, &app_id).await?;
+
+    if !ctx.dev_request_recorded {
+        deps.metrics.record_request();
+        ctx.dev_request_recorded = true;
+    }
     if !ctx.dev_metrics_counted {
-        metrics.inc_active();
+        deps.metrics.inc_active();
         ctx.dev_metrics_counted = true;
     }
+    deps.metrics.record_request_port(shared_types::IME_PORT);
+    ctx.target_port = Some(shared_types::IME_PORT);
+    ctx.vnc_target_ip = Some(upstream_host.clone());
+    debug!(
+        "[DEV_IME] app_id={} -> {}:{}",
+        app_id,
+        upstream_host,
+        shared_types::IME_PORT
+    );
 
-    let mut peer = super::super::upstream::ConnectBudget::streaming()
-        .peer_from_addr(&host)
-        .await?;
+    let mut peer =
+        super::super::upstream::dial_peer(&upstream_host, shared_types::IME_PORT).await?;
     super::streaming_peer_options(&mut peer, Duration::from_secs(3600));
     Ok(Box::new(peer))
 }
@@ -460,12 +482,12 @@ pub async fn handle_dev_ime_upstream(
 // app 未部署 → 构造地址连接失败 502（语义见 trait 文档）；已停止（scale0）由
 // request_filter 的工具族流量唤醒拉起（不 touch，见 proxy_http）。
 
-/// 解析运行容器地址（app_id 先过 identifier 白名单）。
+/// 解析运行容器的拨号标识（app_id 先过 identifier 白名单）。
 ///
-/// Docker 模式优先经 `AppRuntimeIpResolver` 实时取容器 **IPv4**——dual-stack
+/// 容器形态的 Docker 模式优先经 `AppRuntimeIpResolver` 实时取容器 **IPv4**——dual-stack
 /// 网络下容器名 DNS 的 AAAA 记录会被 pingora 选中，而 app-runtime 的 ttyd 只
-/// bind IPv4（7681 ConnectRefused）；resolver 未注入/未命中时回退确定性命名构造
-/// （K8s = Service FQDN，Docker = 容器名）。
+/// bind IPv4（7681 ConnectRefused）；K8s 与宿主机形态不走它，resolver 未注入/未命中时
+/// 回退确定性命名构造（K8s = Service FQDN，Docker = 容器名，宿主机形态 = 注册表键）。
 pub(crate) async fn find_runtime_addr(
     ip_slot: &arc_swap::ArcSwapOption<Arc<dyn shared_types::AppRuntimeIpResolver>>,
     container_lookup: &Option<Arc<dyn shared_types::ContainerLookup>>,
@@ -478,6 +500,7 @@ pub(crate) async fn find_runtime_addr(
         ));
     }
     if !shared_types::is_kubernetes_runtime()
+        && !shared_types::is_deploy_host()
         && let Some(resolver) = ip_slot.load_full()
         && let Some(ip) = resolver.resolve_runtime_container_ip(app_id).await
     {

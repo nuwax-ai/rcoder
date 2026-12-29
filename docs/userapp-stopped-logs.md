@@ -10,7 +10,7 @@
 - `POST /api/v1/userapp/{app_id}/dev/logs/query?user_id=<用户ID>`：快照、日志读取错误和可续拉游标。
 - `POST /api/v1/userapp/{app_id}/dev/logs/stream?user_id=<用户ID>`：SSE，携带上次 checkpoint 的 cursor 续拉。
 
-dev 请求转发至同应用已有容器的 file-server，由共享读取器直接读取日志。prod 继续使用原 app-cli 日志管理接口及既有容器唤醒规则。
+dev 请求转发至同应用已有容器的 file-server，由共享读取器直接读取日志。prod 继续使用原 app-cli 日志管理接口：容器在跑（含启动中、业务已失败）时直接查询，已停止才按既有规则唤醒。启动中的容器若入口端口尚未监听，请求先等它监听（上限为唤醒超时预算 `userapp_recycle.wake_timeout_seconds`），超时返回可重试的 `ERR_RUNTIME_UNAVAILABLE`。唤醒没有等到就绪（业务启动失败，或等到超时）而运行容器已经在时，等到容器拿到实例 IP、入口开始监听后直接查询；等待只占本次唤醒剩余的预算，入口没起来才交回唤醒失败。
 
 开发容器已经停止或回收时，接口返回具体的容器不可达原因。本入口不提供容器外历史归档；内存构建任务也不承诺跨容器重启保存。
 

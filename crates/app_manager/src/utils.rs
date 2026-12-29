@@ -4,6 +4,7 @@ use container_runtime_api::{
     ContainerFailureReason, ContainerRuntimeError, CreationStage, DeploymentStatus,
     ExposeType as RtExposeType, HealthCheckType as RtHealthCheckType,
 };
+#[cfg(test)]
 use shared_types::ServiceType;
 
 use super::models::*;
@@ -123,6 +124,20 @@ pub(super) fn validate_upload_target(target: &str) -> AppResult<()> {
         ));
     }
     Ok(())
+}
+
+/// K8s 运行容器 Service 恒声明的平台端口里，与 `port` 同号的那一个（名字）；没有则 None。
+/// 应用自己的端口与它同号、名字又不同时，Service 会被 apiserver 以 "Duplicate value" 整个
+/// 拒掉，创建入口据此拒绝（同名同号按撞名处理，不在此列）。清单与 docker_manager
+/// `app_service_spec` 补的平台端口相同，改动要同步；宿主机形态的 Service 另声明 app-cli 管理口。
+pub(super) fn app_service_platform_port(port: u16) -> Option<&'static str> {
+    match port {
+        shared_types::TTYD_PORT => Some("ttyd"),
+        shared_types::DBX_PORT => Some("dbx"),
+        shared_types::AGENT_FILE_SERVER_PORT => Some("file-server"),
+        shared_types::APP_CLI_ADMIN_PORT if shared_types::is_deploy_host() => Some("app-cli-admin"),
+        _ => None,
+    }
 }
 
 /// 校验 app_id 格式（小写字母数字，≤ USERAPP_APP_ID_MAX_LEN）
@@ -261,11 +276,7 @@ pub(super) fn health_from_status(status: &DeploymentStatus) -> HealthInfo {
     HealthInfo {
         status: status.phase.clone(),
         instance: Some(InstanceInfo {
-            name: format!(
-                "{}-{}",
-                ServiceType::Userapp.container_prefix(),
-                status.app_id
-            ),
+            name: shared_types::app_runtime_container_name(&status.app_id),
             phase: status.phase.clone(),
             ready: status.ready_replicas > 0,
             restart_count: status.restart_count,
@@ -368,6 +379,25 @@ mod tests {
     fn validate_app_id_err_trailing_dash() {
         // 尾部 '-' 非法
         assert!(validate_app_id("apptrailing-").is_err());
+    }
+
+    // ---------------- app_service_platform_port ----------------
+
+    #[test]
+    fn platform_service_ports_are_recognised_by_number() {
+        assert_eq!(app_service_platform_port(7681), Some("ttyd"));
+        assert_eq!(app_service_platform_port(4224), Some("dbx"));
+        assert_eq!(app_service_platform_port(60000), Some("file-server"));
+        assert_eq!(app_service_platform_port(9080), None);
+        assert_eq!(app_service_platform_port(8080), None);
+    }
+
+    #[test]
+    fn admin_port_is_a_platform_port_only_in_the_host_form() {
+        assert_eq!(
+            app_service_platform_port(3010),
+            shared_types::is_deploy_host().then_some("app-cli-admin")
+        );
     }
 
     // ---------------- validate_upload_target ----------------

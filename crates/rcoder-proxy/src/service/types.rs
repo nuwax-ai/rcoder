@@ -56,6 +56,9 @@ pub struct ProxyMetrics {
     /// 单调 u64，不按用户/项目/operation ID 展开标签）。日志采样节奏由
     /// [`Self::note_client_disconnected`] 决定（首条 + 每 100 条采样）。
     pub client_disconnected_suppressed: AtomicU64,
+    /// UserApp app/dbx 客户端在响应头建立前取消的计数。每次取消仍完整
+    /// 输出 ERROR；该 counter 只用于诊断，不控制采样或日志级别。
+    pub client_cancelled_before_response: AtomicU64,
 }
 
 impl Default for ProxyMetrics {
@@ -69,6 +72,7 @@ impl Default for ProxyMetrics {
             port_map: DashMap::new(),
             active_connections: AtomicU64::new(0),
             client_disconnected_suppressed: AtomicU64::new(0),
+            client_cancelled_before_response: AtomicU64::new(0),
         }
     }
 }
@@ -162,6 +166,14 @@ impl ProxyMetrics {
         count == 1 || count.is_multiple_of(100)
     }
 
+    /// 记录一次 UserApp 客户端在响应头建立前取消。返回累计次数，仅用于
+    /// 结构化 ERROR 的诊断字段；不采样、不改变日志级别。
+    pub fn note_client_cancelled_before_response(&self) -> u64 {
+        self.client_cancelled_before_response
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    }
+
     /// 获取或创建端口指标
     ///
     /// 使用 DashMap entry API 实现，避免 TOCTOU 竞态条件
@@ -221,13 +233,24 @@ pub struct HealthInfo {
 
 /// 请求追踪上下文
 /// 连接恢复的目标阶段——两阶段恢复语义不同：
-/// - `Prod`：走 wake control（stopped/starting 触发 ensure_running 等待拉起）；
+/// - `Prod`：走 wake control（应用流量 stopped/starting 等待拉起；工具族仅
+///   stopped 拉起，starting 不等待直接重用运行中 Pod；工具族唤醒失败后运行
+///   容器已经在时同样直接重用，连不上再按唤醒失败收尾）；
 /// - `Dev`：无唤醒语义（流量只 ensure 容器，服务编排由显式操作驱动），
 ///   仅重解析地址 + 等待端口就绪。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectRecoveryStage {
     Dev,
     Prod,
+}
+
+impl ConnectRecoveryStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dev => shared_types::UserappStage::Dev.as_str(),
+            Self::Prod => shared_types::UserappStage::Prod.as_str(),
+        }
+    }
 }
 
 /// UserApp 连接恢复上下文（dev/prod 共用结构，按 [`ConnectRecoveryStage`]
@@ -245,6 +268,9 @@ pub struct AppConnectRecovery {
     /// 等待）：app-cli 业务快照状态，Starting → starting 文案，其余/无 →
     /// Generic。操作 kind 白名单级证据随 P1 的 app-cli 快照扩展收窄。
     pub dev_evidence_status: Option<shared_types::UserAppReadinessStatus>,
+    /// 工具族唤醒没等到就绪、改走直连时留下的原唤醒失败：请求最终没连上就按它
+    /// 收尾；连上即随本上下文丢弃。
+    pub deferred_wake_failure: Option<shared_types::WakeFailure>,
 }
 
 /// UserApp app 代理路由上下文（URI 改写前捕获；失败出口/响应阶段读取，
@@ -252,8 +278,7 @@ pub struct AppConnectRecovery {
 #[derive(Debug, Clone)]
 pub struct UserAppRouteCtx {
     pub app_id: String,
-    /// `prod` / `dev`
-    pub stage: &'static str,
+    pub stage: shared_types::UserappStage,
 }
 
 #[derive(Clone)]
@@ -297,6 +322,9 @@ pub struct TrackingCtx {
     pub preview_origin_port: Option<u16>,
     /// UserApp app 代理路由（request_filter 阶段捕获；错误页/来源识别只覆盖该域）
     pub userapp_route: Option<UserAppRouteCtx>,
+    /// DBX 代理路由（request_filter 阶段捕获）；仅用于客户端取消诊断，
+    /// 不复用 app 错误页/唤醒语义。
+    pub dbx_route: Option<UserAppRouteCtx>,
     /// 已知流式路由标记（request_filter 阶段捕获）：`"app"`（UserApp app
     /// dev/prod 预览，含 HMR/WS/SSE）或 `"dbx"`（数据库流式接口——生产
     /// 431 条 Downstream ConnectionClosed 的来源族）。客户端断开日志分类
@@ -337,6 +365,7 @@ impl TrackingCtx {
         Self {
             start: std::time::Instant::now(),
             userapp_route: None,
+            dbx_route: None,
             streaming_route: None,
             wake_failure: None,
             failure_hint: None,
@@ -371,8 +400,9 @@ impl TrackingCtx {
 // 端口常量
 // ============================================================================
 
-/// 音频服务端口（rcoder-proxy 专用，shared_types 未定义——builder 容器内无
-/// 音频服务，不进 K8s Service 端口清单）
+/// 音频服务端口（rcoder-proxy 专用，shared_types 未定义）。容器形态代理直连
+/// pod IP，不经 Service；deploy-host 宿主机形态经发布端口 / Service nodePort
+/// 拨上游，对应清单里要有这两个端口（`docker_manager::deploy_host_ports` 另有同名常量）。
 pub const AUDIO_HTTP_PORT: u16 = 6090; // 音频静态文件服务
 pub const AUDIO_WS_PORT: u16 = 6089; // 音频 WebSocket 流
 

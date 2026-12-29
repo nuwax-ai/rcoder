@@ -139,7 +139,11 @@ fn deadline() -> Instant {
 }
 
 #[test]
-fn pg_workload_connector_configuration_errors_preserve_reason_without_dsn_credentials() {
+fn pg_workload_connector_configuration_errors_keep_the_reason_and_the_configured_dsn() {
+    // Startup diagnostics are operator-facing and stay verbatim (脱敏已按 2026-12-01 的
+    // 决定整体移除). What this pins: the reason survives, and the connector's own
+    // invalid-URL text (which carries the complete DSN) is not hidden behind a
+    // generic message.
     let config = PostgresConfig {
         url: Some(
             "mysql://private_user:private_password@localhost/control?password=query_secret".into(),
@@ -152,9 +156,12 @@ fn pg_workload_connector_configuration_errors_preserve_reason_without_dsn_creden
     let message = format!("{error:#}");
     assert!(message.contains("configuration"), "{message}");
     assert!(message.contains("postgresql"), "{message}");
-    for secret in ["private_user", "private_password", "query_secret"] {
-        assert!(!message.contains(secret), "{message}");
-    }
+    assert!(
+        message.contains(
+            "mysql://private_user:private_password@localhost/control?password=query_secret"
+        ),
+        "the configured DSN must stay visible to the operator: {message}"
+    );
 }
 
 #[tokio::test]

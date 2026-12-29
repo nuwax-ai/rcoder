@@ -74,7 +74,11 @@ async fn workspace_submission_failure_keeps_real_failed_task_and_original_carrie
     )
     .await;
     assert!(sse.contains("event: failed"), "{sse}");
-    assert!(!body.to_string().contains("hidden-marker"));
+    // 脱敏已移除：诊断内容原样保留。
+    assert!(
+        body.to_string().contains("hidden-marker"),
+        "diagnostic must be forwarded verbatim: {body}"
+    );
 }
 use std::path::Path;
 use std::sync::Arc;

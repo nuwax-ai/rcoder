@@ -55,6 +55,12 @@ use crate::{AppError, HttpResult, router::AppState};
         description = "聊天请求，包含用户输入的 prompt 和可选的多媒体附件",
         content_type = "application/json"
     ),
+    params(
+        ("x-resource-memory" = Option<String>, Header, description = "可选：容器内存上限（字节）；请求体 agent_config.resource_limits 字段优先"),
+        ("x-resource-cpu" = Option<String>, Header, description = "可选：CPU 核心数；请求体 agent_config.resource_limits 字段优先"),
+        ("x-resource-storage" = Option<String>, Header, description = "可选：PVC 容量（如 100Gi）；请求体 agent_config.resource_limits 字段优先"),
+        ("x-resource-swap" = Option<String>, Header, description = "可选：Swap 上限（字节）；请求体 agent_config.resource_limits 字段优先")
+    ),
     responses(
         (
             status = 200,
@@ -99,11 +105,12 @@ use crate::{AppError, HttpResult, router::AppState};
 pub async fn handle_chat(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    resource_limits: crate::service::resource_limits::ResourceLimitHeaders,
     I18nJsonOrQuery(mut request): I18nJsonOrQuery<AgentChatRequest>,
 ) -> Result<HttpResult<ChatResponse>, AppError> {
     let flight = handler::utils::owned_operation_flight(&state)?;
     let outcome = handler::utils::spawn_owned_operation(flight, async move {
-        run_chat_flow(state, headers, &mut request).await
+        run_chat_flow(state, headers, resource_limits, &mut request).await
     })
     .await
     .map_err(|error| AppError::internal_server_error(&format!("Chat task failed: {error}")))?;
@@ -118,6 +125,7 @@ pub async fn handle_chat(
 async fn run_chat_flow(
     state: Arc<AppState>,
     headers: HeaderMap,
+    resource_limits: crate::service::resource_limits::ResourceLimitHeaders,
     request: &mut AgentChatRequest,
 ) -> Result<HttpResult<ChatResponse>, ChatFlowExit> {
     // 获取语言设置
@@ -150,6 +158,7 @@ async fn run_chat_flow(
         })?;
     let container_info = resolve_container_target(
         &state,
+        &resource_limits,
         request,
         &project_id,
         &container_work_path,

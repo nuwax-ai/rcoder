@@ -4,8 +4,18 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, anyhow};
 
-/// 所有客户端上传文件共享的硬上限：1 GiB。
-pub const MAX_UPLOAD_FILE_SIZE_BYTES: u64 = 1024 * 1024 * 1024;
+/// 所有客户端上传文件共享的硬上限：4 GiB。
+pub const MAX_UPLOAD_FILE_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// 需要整体读进内存的请求体（`Json` 等提取器）的共享上限：200 MiB。
+/// 流式落盘的 multipart 上传不在此列，见 [`MAX_UPLOAD_FILE_SIZE_BYTES`]。
+pub(super) const MAX_IN_MEMORY_BODY_BYTES: u64 = 200 * 1024 * 1024;
+
+const GIBIBYTE: u64 = 1024 * 1024 * 1024;
+
+fn max_upload_size_label() -> String {
+    format!("{} GiB", MAX_UPLOAD_FILE_SIZE_BYTES / GIBIBYTE)
+}
 
 pub(super) fn env_str(key: &str, default: &str) -> Result<String> {
     match std::env::var(key) {
@@ -111,7 +121,8 @@ pub(super) fn env_list(key: &str, default: &str) -> Result<Vec<String>> {
 pub(super) fn validate_upload_limit(value: u64) -> Result<()> {
     if value == 0 || value > MAX_UPLOAD_FILE_SIZE_BYTES {
         return Err(anyhow!(
-            "UPLOAD_MAX_FILE_SIZE_BYTES must be between 1 and {MAX_UPLOAD_FILE_SIZE_BYTES} bytes (1 GiB)"
+            "UPLOAD_MAX_FILE_SIZE_BYTES must be between 1 and {MAX_UPLOAD_FILE_SIZE_BYTES} bytes ({})",
+            max_upload_size_label()
         ));
     }
     Ok(())
@@ -120,7 +131,8 @@ pub(super) fn validate_upload_limit(value: u64) -> Result<()> {
 pub(super) fn validate_request_body_limit(value: u64) -> Result<()> {
     if value == 0 || value > MAX_UPLOAD_FILE_SIZE_BYTES {
         return Err(anyhow!(
-            "REQUEST_BODY_MAX_BYTES/REQUEST_BODY_LIMIT must be between 1 and {MAX_UPLOAD_FILE_SIZE_BYTES} bytes (1 GiB)"
+            "REQUEST_BODY_MAX_BYTES/REQUEST_BODY_LIMIT must be between 1 and {MAX_UPLOAD_FILE_SIZE_BYTES} bytes ({})",
+            max_upload_size_label()
         ));
     }
     Ok(())
@@ -157,16 +169,38 @@ mod tests {
     }
 
     #[test]
-    fn upload_limit_is_at_most_one_gibibyte() {
+    fn upload_limit_ceiling_is_four_gibibytes() {
+        assert_eq!(MAX_UPLOAD_FILE_SIZE_BYTES, 4 * 1024 * 1024 * 1024);
         assert!(validate_upload_limit(MAX_UPLOAD_FILE_SIZE_BYTES).is_ok());
         assert!(validate_upload_limit(MAX_UPLOAD_FILE_SIZE_BYTES + 1).is_err());
         assert!(validate_upload_limit(0).is_err());
     }
 
     #[test]
-    fn request_body_limit_is_at_most_one_gibibyte() {
+    fn request_body_limit_ceiling_matches_the_upload_limit() {
         assert!(validate_request_body_limit(MAX_UPLOAD_FILE_SIZE_BYTES).is_ok());
         assert!(validate_request_body_limit(MAX_UPLOAD_FILE_SIZE_BYTES + 1).is_err());
         assert!(validate_request_body_limit(0).is_err());
+    }
+
+    #[test]
+    fn in_memory_body_ceiling_is_two_hundred_mebibytes() {
+        assert_eq!(MAX_IN_MEMORY_BODY_BYTES, 200 * 1024 * 1024);
+    }
+
+    #[test]
+    fn limit_errors_name_the_ceiling() {
+        let ceiling = "4294967296 bytes (4 GiB)";
+        let messages = [
+            validate_upload_limit(MAX_UPLOAD_FILE_SIZE_BYTES + 1)
+                .expect_err("above the ceiling")
+                .to_string(),
+            validate_request_body_limit(MAX_UPLOAD_FILE_SIZE_BYTES + 1)
+                .expect_err("above the ceiling")
+                .to_string(),
+        ];
+        for message in messages {
+            assert!(message.ends_with(ceiling), "{message}");
+        }
     }
 }

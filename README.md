@@ -63,7 +63,7 @@ curl http://127.0.0.1:8090/health
 
 ## 开发与验证
 
-开发环境、构建、格式化、Clippy 和测试要求见 [CONTRIBUTING.md](CONTRIBUTING.md)。根 workspace 使用 `make test`；`crates/app-cli` 是独立 Cargo 项目，需要单独检查。
+开发环境、构建、格式化、Clippy 和测试要求见 [CONTRIBUTING.md](CONTRIBUTING.md)。根 workspace 使用 `make test`，覆盖包括 `crates/app-cli` 在内的全部成员。
 
 核心业务的真实 Compose 回归使用 `make test-e2e`，前置和验收边界见 [E2E 说明](tests-e2e/tools/README.md)。组件测试、部署验收和发布结果分别记录。
 

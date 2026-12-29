@@ -304,6 +304,7 @@ async fn fixture(recycle_enabled: bool, evidence: Evidence) -> Fixture {
     let adapter = crate::storage::ProjectAdapter::new("fixture".into(), "cluster.local".into());
     let (pod_created_tx, _) = tokio::sync::broadcast::channel(8);
     let state = Arc::new(AppState {
+        reconcile_store: None,
         userapp_store: store.clone(),
         userapp_store_control: store.clone(),
         userapp_op_flight: Arc::new(OperationFlightGate::default()),

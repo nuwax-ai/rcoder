@@ -278,7 +278,11 @@ pub(crate) async fn finalize_builder_creation_rejection(
         } else {
             !userapp_builder_creation_needs_runtime_receipt(&op)
         }
-        || !op.checkpoint.is_null()
+        // 已确认取消（rejection 为 None）发生在存储捕获之后时，checkpoint 携带
+        // retained_storage 属于合法历史；只接受经过校验的捕获对象。其它非空
+        // checkpoint 仍拒绝（独立评审 P1，2026-12-02）。
+        || !(op.checkpoint.is_null()
+            || userapp_builder_captured_storage_checkpoint_matches(&op))
         || rejection.is_some_and(|rejection| {
             RuntimeRequestRejection::from_status(rejection.status, String::new()).is_none()
         })
@@ -296,10 +300,19 @@ pub(crate) async fn finalize_builder_creation_rejection(
         executor_id: op.executor_id.clone().ok_or(Error::VersionConflict)?,
         state: UserAppOperationState::Failed,
         step: "creation_result".into(),
-        checkpoint: if rejection.is_none() {
-            serde_json::json!({"creation_cancelled": true})
-        } else {
-            serde_json::Value::Null
+        checkpoint: {
+            // 保留捕获到的存储身份作为历史；取消额外追加标记，明确拒绝只保留
+            // 原 checkpoint（原因写在 error 字段）。
+            let mut checkpoint = op.checkpoint.clone();
+            if rejection.is_none() {
+                if !checkpoint.is_object() {
+                    checkpoint = serde_json::json!({});
+                }
+                if let Some(object) = checkpoint.as_object_mut() {
+                    object.insert("creation_cancelled".into(), serde_json::Value::Bool(true));
+                }
+            }
+            checkpoint
         },
         error_code: Some("ERR_BACKEND_ERROR".into()),
         error_message: Some(rejection.map_or_else(

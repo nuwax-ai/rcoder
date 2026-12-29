@@ -175,11 +175,12 @@ pub async fn pod_list(
         // 获取项目ID和用户ID（从存储或Docker容器信息）
         let project_id = stored_record
             .and_then(|r| {
-                // 尝试从存储关联的项目中获取project_id
+                // 尝试从存储关联的项目中获取 project_id（内部唤醒登记不是公共项目）
                 state
                     .projects
                     .get_projects_by_container_id(&r.container_id)
-                    .first()
+                    .into_iter()
+                    .find(|p| !p.is_internal_wake_registration())
                     .map(|p| p.project_id().to_string())
             })
             .or_else(|| {
@@ -196,7 +197,8 @@ pub async fn pod_list(
                 state
                     .projects
                     .get_projects_by_container_id(&r.container_id)
-                    .first()
+                    .into_iter()
+                    .find(|p| !p.is_internal_wake_registration())
                     .and_then(|p| p.user_id().map(|s| s.to_string()))
             })
         });

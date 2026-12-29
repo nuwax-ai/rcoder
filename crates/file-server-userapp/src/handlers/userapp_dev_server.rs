@@ -20,7 +20,7 @@ use crate::models::{
     BuildTaskStatus, DevAdmissionData, DevOpBody, DevOperationRecovery, UserappDevList,
     UserappDevListQuery, UserappDevProcess, UserappDevStopped, UserappDevTaskCreated,
     UserappFrameworkDetection, UserappFrameworkInfo, UserappFrameworkInfoQuery,
-    UserappServiceFrameworkInfo,
+    UserappOptionalUserQuery, UserappServiceFrameworkInfo,
 };
 use std::future::Future;
 use std::path::PathBuf;
@@ -125,6 +125,7 @@ fn map_app_cli_evt(json: &str) -> Option<EvtOutcome> {
     post,
     path = "/dev/start",
     request_body = DevOpBody,
+    params(UserappOptionalUserQuery),
     responses(
         (status = 200, body = HttpResult<DevAdmissionData>, description = "成功时创建 Pending 任务；预检或受理失败时 HTTP 200、success=false，保留原 code/message，data 含 Failed task_id 和 typed diagnostics 供 GET/SSE 回查。容量耗尽时 task_id=null；RuntimeRecovery 原字段保留。"),
     ),
@@ -132,8 +133,12 @@ fn map_app_cli_evt(json: &str) -> Option<EvtOutcome> {
 )]
 pub(crate) async fn dev_start(
     State(state): State<UserAppState>,
+    Query(query): Query<UserappOptionalUserQuery>,
     Json(body): Json<DevOpBody>,
 ) -> UserAppReply<UserappDevTaskCreated> {
+    if let Err(error) = query.validate() {
+        return reply(Err(AppError::validation(error)));
+    }
     // 参数校验最先：非法入参不触发 workspace IO（precheck 含目录扫描/discover）
     if let Err(e) = body.validate() {
         return reply(Err(file_server::error::from_garde(e)));
@@ -197,13 +202,18 @@ pub(crate) async fn dev_start(
     post,
     path = "/dev/stop",
     request_body = DevOpBody,
+    params(UserappOptionalUserQuery),
     responses((status = 200, body = HttpResult<UserappDevStopped>, description = "成功信封表示已确认停止；冲突返回 ERR_CONFLICT。监督恢复受阻时 data 包含 supervisor_id、generation、operation_id、phase 和 problem.code/message；不能将未确认清理或超时当作停止成功")),
     tag = "Userapp · dev · 进程管理"
 )]
 pub(crate) async fn dev_stop(
     State(state): State<UserAppState>,
+    Query(query): Query<UserappOptionalUserQuery>,
     Json(body): Json<DevOpBody>,
 ) -> UserAppReply<UserappDevStopped> {
+    if let Err(error) = query.validate() {
+        return reply(Err(AppError::validation(error)));
+    }
     if let Err(error) = body.validate().map_err(file_server::error::from_garde) {
         return reply(Err(error));
     }
@@ -308,6 +318,7 @@ pub(crate) async fn dev_stop(
     post,
     path = "/dev/restart",
     request_body = DevOpBody,
+    params(UserappOptionalUserQuery),
     responses(
         (status = 200, body = HttpResult<DevAdmissionData>, description = "成功时创建 Pending 任务；预检或受理失败时 HTTP 200、success=false，data 含 Failed task_id 和 typed diagnostics。容量耗尽时 task_id=null；RuntimeRecovery 原字段保留。"),
     ),
@@ -315,8 +326,12 @@ pub(crate) async fn dev_stop(
 )]
 pub(crate) async fn dev_restart(
     State(state): State<UserAppState>,
+    Query(query): Query<UserappOptionalUserQuery>,
     Json(body): Json<DevOpBody>,
 ) -> UserAppReply<UserappDevTaskCreated> {
+    if let Err(error) = query.validate() {
+        return reply(Err(AppError::validation(error)));
+    }
     // 参数校验最先（同 dev/start），再受理前置校验：空 workspace / 无可用
     // 服务同步拒绝。
     if let Err(e) = body.validate() {
@@ -1279,6 +1294,7 @@ http.server.HTTPServer(('127.0.0.1',{}),Handler).serve_forever()
 
         let reply = dev_start(
             State(state.clone()),
+            Query(UserappOptionalUserQuery::default()),
             Json(DevOpBody {
                 app_id: "app-7".into(),
                 base_path: None,

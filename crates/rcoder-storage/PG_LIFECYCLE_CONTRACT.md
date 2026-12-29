@@ -14,7 +14,7 @@
 
 | 组件 | 基线 | 当前追加迁移 |
 |---|---|---|
-| Project | [project-pg-v1.sql](schema/project-pg-v1.sql) | [agent bindings v2](schema/project-agent-bindings-v2.sql) |
+| Project | [project-pg-v1.sql](schema/project-pg-v1.sql) | [agent bindings v2](schema/project-agent-bindings-v2.sql)、[reconcile v3](schema/project-reconcile-v3.sql)（沙箱镜像追平的操作记录 `sandbox_reconcile_operations`，整条记录以 JSON 存一列，保留 30 天） |
 | UserApp | [userapp-pg-v1.sql](schema/userapp-pg-v1.sql) | [compute control v2](schema/userapp-compute-control-v2.sql)、[recovery witness v3](schema/userapp-recovery-witness-v3.sql) |
 | Preview | [preview-pg-v1.sql](schema/preview-pg-v1.sql) | 无 |
 

@@ -17,7 +17,7 @@ mod version_response;
 pub use agent_model::*;
 pub use agent_project_runner_model::*;
 pub use agent_session_notify::*;
-pub use app_error::{AppError, status_from_code as error_status_from_code};
+pub use app_error::{AppError, StructuredErrorDetail, status_from_code as error_status_from_code};
 pub use attachment::*;
 pub use chat_prompt::*;
 pub use chat_response::*;

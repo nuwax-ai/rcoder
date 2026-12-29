@@ -29,7 +29,7 @@ mod cleanup;
 mod cleanup_empty_tests;
 #[cfg(all(test, unix))]
 mod current_domain_recovery_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod deadline_tests;
 mod legacy;
 mod official_host;
@@ -38,10 +38,12 @@ mod relative_bootstrap;
 #[cfg(all(test, unix))]
 mod relative_bootstrap_tests;
 mod resident;
+mod start_failure_capture;
 mod withdrawn;
 
 use legacy::*;
 use receipt::*;
+use start_failure_capture::StartFailureSlot;
 
 /// 动态 program 名前缀（与镜像固定 program 命名空间隔离）。
 pub(crate) const SVC_PROGRAM_PREFIX: &str = "app-svc-";
@@ -61,6 +63,7 @@ type FixtureArgvObserver = std::sync::Arc<dyn Fn(i64) -> Result<Vec<String>> + S
 pub(crate) struct SupervisordHost {
     client: SupervisorClient,
     conf_path: PathBuf,
+    start_failure: StartFailureSlot,
     #[cfg(test)]
     fixture_argv: Option<FixtureArgvObserver>,
 }
@@ -91,6 +94,7 @@ impl SupervisordHost {
         Ok(Some(Self {
             client,
             conf_path: CONF_PATH.into(),
+            start_failure: StartFailureSlot::default(),
             #[cfg(test)]
             fixture_argv: None,
         }))
@@ -107,11 +111,12 @@ impl SupervisordHost {
     pub(crate) fn mutations_pending() -> Result<bool> {
         SupervisorClient::mutations_pending()
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn protocol_fixture(socket: PathBuf, conf_path: PathBuf) -> Self {
         Self {
             client: SupervisorClient::new(socket),
             conf_path,
+            start_failure: StartFailureSlot::default(),
             fixture_argv: None,
         }
     }
@@ -168,6 +173,7 @@ impl SupervisordHost {
         Ok(Some(Self {
             client,
             conf_path: PathBuf::from(CONF_PATH),
+            start_failure: StartFailureSlot::default(),
             #[cfg(test)]
             fixture_argv: None,
         }))
@@ -185,6 +191,7 @@ impl SupervisordHost {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<()> {
         anyhow::ensure!(!cancel.is_cancelled(), "Orchestration cancelled");
+        self.clear_start_failure();
         let supervisor::RunProfile {
             run_migrations,
             dev_profile,
@@ -331,7 +338,7 @@ impl SupervisordHost {
                 // run 兜底），不再恒用 run.command。
                 // R08：profile 来自**本次操作**（请求 Source 形态）显式传递，
                 // env 仅作操作未指定时的兜底
-                argv: crate::supervisor::effective_run_argv(spec, dev_profile).to_vec(),
+                argv: supervisor::effective_run_argv(spec, dev_profile).to_vec(),
                 env: supervisor::service_environment(spec, pg.as_ref())?,
                 port: Some(spec.port),
             };
@@ -446,6 +453,17 @@ impl SupervisordHost {
                             error: format!("{error:#}"),
                         },
                     );
+                    // 结果未确认（丢回复/超时/未确认变更）不是确定失败证据，
+                    // 也不在未确认窗口里追加 RPC 探测；只采集确定的启动失败。
+                    if error
+                        .downcast_ref::<supervisor::ShutdownUnconfirmed>()
+                        .is_none()
+                    {
+                        let record = self
+                            .collect_start_failure(spec, &name, &error, &args.log_dir)
+                            .await;
+                        self.store_start_failure(record);
+                    }
                     return Err(error).with_context(|| format!("start {name}"));
                 }
             }
@@ -514,7 +532,7 @@ impl SupervisordHost {
         }
         runtime_status.set_ready(ready);
         ServiceSpecFile::prune_other_generations(&release.release_id);
-        let _ = started; // 全部成功；失败路径由外层 stop_all 清理
+        let _unused = started; // 全部成功；失败路径由外层 stop_all 清理
         Ok(())
     }
 
@@ -581,7 +599,7 @@ impl SupervisordHost {
 async fn settle_start_mutation<T>(
     deadline: tokio::time::Instant,
     cancel: &tokio_util::sync::CancellationToken,
-    future: impl std::future::Future<Output = Result<T>>,
+    future: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     anyhow::ensure!(!cancel.is_cancelled(), "Startup check cancelled");
     tokio::pin!(future);

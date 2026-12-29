@@ -14,6 +14,7 @@ pub mod userapp_files;
 mod task_diagnostics_tests;
 
 pub mod userapp_logs;
+pub mod userapp_pg;
 
 #[cfg(test)]
 mod stopped_logs_tests;

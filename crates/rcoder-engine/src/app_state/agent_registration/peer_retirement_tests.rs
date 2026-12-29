@@ -410,3 +410,70 @@ async fn peer_retirement_does_not_authorize_a_request_with_a_different_owner() {
     );
     f.shutdown().await;
 }
+
+/// 方案二兜底：本副本残留一个「同物理容器、错代次」的容器游标（上一次失败
+/// 尝试留下的形态）时，新项目的注册先被 PG 换代 CAS 判 Superseded；引擎入口
+/// 按权威容器行刷新游标、丢掉失败尝试留下的未提交本地投影后重试成功。
+#[tokio::test]
+async fn superseded_fresh_registration_rebases_stale_same_physical_cursor_and_retries() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    // 旧容器/项目已退休：peer 侧删权威行，本副本也清掉旧镜像。
+    f.delete_from_peer().await;
+    assert_eq!(
+        f.local
+            .delete_container_with_projects_durable(&f.old.container_id)
+            .await,
+        (true, 1)
+    );
+    // peer 用同一台物理新容器先登记（生产里是唤醒路径的 internal-wake 项目）。
+    let peer_project = format!("peer-wake-{}", f.project_id);
+    assert_eq!(
+        f.peer
+            .insert_project_registration_durable(
+                peer_project.clone(),
+                Arc::new(f.incoming(&peer_project)),
+            )
+            .await
+            .unwrap(),
+        PersistenceWriteOutcome::Committed
+    );
+    // 模拟失败尝试留下的乐观游标：同一物理容器、DB 不认识的代次。
+    f.local.seed_container_registration_cursor_for_test(
+        &f.observed.container_name,
+        shared_types::persistence::ContainerPersistenceIdentity {
+            generation: format!("stale-generation-{}", f.project_id),
+            revision: 1,
+            physical_uid: Some(f.observed.container_id.clone()),
+            predecessor: None,
+            predecessor_revision: None,
+        },
+    );
+    let fresh = format!("retry-fresh-{}", f.project_id);
+    let registered = f
+        .state
+        .ensure_computer_project_mapping(
+            &f.params(),
+            Arc::new(f.incoming(&fresh)),
+            RegistrationMetadata::UpdateChatMetadata,
+        )
+        .await
+        .expect("a stale same-physical cursor must be refreshed and retried to commit");
+    assert_eq!(registered.project_id(), fresh);
+    assert_eq!(
+        registered.container_info().unwrap().container_id,
+        f.observed.container_id
+    );
+    assert_eq!(
+        registered.container_info().unwrap().workload_uid,
+        f.observed.workload_uid
+    );
+    assert_eq!(
+        f.runtime
+            .agent_replacement_verifications
+            .load(Ordering::SeqCst),
+        0
+    );
+    f.shutdown().await;
+}

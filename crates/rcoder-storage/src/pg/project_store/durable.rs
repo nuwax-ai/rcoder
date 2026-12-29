@@ -65,6 +65,9 @@ impl PgStore {
             project_id == info.project_id(),
             "Project registration key differs from its payload"
         );
+        // 本次注册之前本地是否已有同名项目投影：只有「全新项目」在 SQL 拒绝
+        // 后才允许清理本次尝试插入的投影（已存在的项目继续走既有刷新/同步）。
+        let previous_local = self.inner.get(project_id.as_str());
         if let Some(reconciled) = self
             .reconcile_rejected_container_intent(&container_entry_key(&info), deadline)
             .await?
@@ -82,10 +85,11 @@ impl PgStore {
             }
             Ok(Err(error)) => return Err(error),
         }
-        // 门禁惰性权威验证：常规路径零额外 DB 读（挂起点与既有语义不变）；
-        // 仅当镜像判定同名 workload 被替换时，出锁读权威快照（DB 行 +
-        // tombstone）裁决一次——peer 已退役则先失效本地旧代次镜像、以全新
-        // 身份重试，保证事故路径（peer 删除 + 本副本镜像残留）首次注册即可
+        // 门禁惰性权威验证：本地已有容器游标且无换代迹象时零额外 DB 读；
+        // 镜像判定同名 workload 被替换、或本地缺少该容器的注册游标（新增容器
+        // 首次注册、闲置退休清掉游标等）时，出锁读权威快照（DB 行 + tombstone）
+        // 裁决一次——同物理沿用其代次；peer 已退役则先失效本地旧代次镜像、以
+        // 全新身份重试，保证事故路径（peer 删除 + 本副本镜像残留）首次注册即可
         // 落库。准入（prepare/op/镜像写入/op 登记）与权威读严格分段持锁。
         let mut authority = super::authoritative::GateAuthority::Deferred;
         let (pending, captured) = 'admission: {
@@ -140,6 +144,14 @@ impl PgStore {
             .execute_durable_before(pending, "register_project", deadline)
             .await;
         if outcome == PersistenceWriteOutcome::Superseded {
+            // 全新项目的乐观投影随 SQL 回滚撤掉，且只认本次发布的那一份
+            // （并发登记替换过的保留）；须先于下面的游标对账——对账会把它改写成新 Arc。
+            if previous_local.is_none() {
+                self.inner
+                    .remove_if_projection(project_id.as_str(), |current| {
+                        Arc::ptr_eq(current, &captured)
+                    });
+            }
             // RegisterProject's SQL savepoint rolled back its container write
             // too. Do not let this rejected optimistic cursor permanently block
             // a proven same-physical project-epoch refresh.

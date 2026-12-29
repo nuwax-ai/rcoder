@@ -149,6 +149,23 @@ def cleanup_case(case_id, run_id, directory, existing_ids=()):
             (receipt_path.parent / 'fallback-cleanup.json').write_text(json.dumps(result, indent=2))
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
             errors.append('Turso isolated runtime cleanup failed: ' + type(error).__name__)
+    # An image reconcile contract owns an isolated control plane and its sandboxes. They are
+    # removed through that plane and by captured identifiers, never by the daily RCODER_URL.
+    reconcile_root = directory / 'reconcile-runtime' / 'runtime'
+    if (reconcile_root / 'ownership.json').exists():
+        try:
+            receipt = json.loads((reconcile_root / 'ownership.json').read_text())
+            managed_names.add(receipt['project'] + '-rcoder-1')
+            # Sandbox names are stable across a reconcile (the reference changes, the name
+            # does not): anything still carrying one needs the fixture's own cleanup.
+            managed_names.update(receipt.get('sandbox_names', []))
+            from reconcile_runtime_contract import cleanup as cleanup_reconcile
+            result = cleanup_reconcile(reconcile_root, run_id, case_id, existing_ids)
+            (reconcile_root / 'fallback-cleanup.json').write_text(json.dumps(result, indent=2))
+            if not result.get('ok'):
+                errors.append('Reconcile isolated runtime cleanup incomplete')
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+            errors.append('Reconcile isolated runtime cleanup failed: ' + type(error).__name__)
     compute_root = directory / 'compute-failure-contract'
     if (compute_root / 'ownership.json').exists():
         try:

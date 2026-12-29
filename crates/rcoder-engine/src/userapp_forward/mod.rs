@@ -5,6 +5,7 @@
 //!   （`X-Service-Type: userapp` 分流时反向代理转来的 TS 老路径原样透传）
 //! - `workspace`：`POST /api/v1/userapp/workspace` 创建项目显式入口
 //! - `db`：`POST /api/v1/userapp/db/{app_stage}/reset-password|create-database`
+//! - `db_schema`：`POST /api/v1/userapp/db/{app_stage}/schema/export|apply`、`POST /api/v1/userapp/db/schema/diff`
 //!   PG 账号/库管理（凭据对齐已内嵌 start 部署链，独立接口下线）
 //! - 本模块：路由聚合 + 开发容器 ensure-workspace 公共调用
 //!
@@ -13,6 +14,7 @@
 
 pub mod db;
 mod db_password;
+pub mod db_schema;
 #[cfg(test)]
 mod dev_access_route_tests;
 mod dev_request;
@@ -77,7 +79,7 @@ pub const CONTAINER_PASS_THROUGH_PATHS: &[&str] = &[
     // 与 dev storage/clear 面（容器契约端点保留，对外平铺不再注册）
     // 开发工具链
     "/api/v1/userapp/ensure-workspace",
-    "/api/v1/userapp/execute-command",
+    // "/api/v1/userapp/execute-command", // 对外已下线（仅保留容器侧内部供 userapp_forward::db 调用）
     "/api/v1/userapp/get-logs",
     "/api/v1/userapp/zip-workspace",
     "/api/v1/userapp/download-all-files",
@@ -92,6 +94,9 @@ pub const CONTAINER_PASS_THROUGH_PATHS: &[&str] = &[
     "/api/v1/userapp/dev/framework-info",
     // 静态资源（按 releaseId 取包；注解侧另挂 OPTIONS，any 已覆盖）
     "/api/v1/userapp/static/{app_id}",
+    // 静态资源元数据（下载前预检：size_bytes 判下载阈值；回传解析出的
+    // release_id 供调用方钉版本——与下载接口同参同源定位）
+    "/api/v1/userapp/static/{app_id}/meta",
 ];
 
 /// userapp 路径快照等守卫夹具（openapi 守卫测试消费——引擎拆分后跨 crate
@@ -99,7 +104,7 @@ pub const CONTAINER_PASS_THROUGH_PATHS: &[&str] = &[
 pub mod guard_tables {
     /// rcoder 本地实现的 userapp 路径快照（`routes()` 显式入口部分；
     /// 守卫闭包比对用——改动路由须同步）。
-    pub const LOCAL_USERAPP_PATHS: [&str; 19] = [
+    pub const LOCAL_USERAPP_PATHS: [&str; 22] = [
         "/api/v1/userapp/{app_id}/builder/adopt",
         "/api/v1/userapp/{app_id}/prod/adopt",
         "/api/v1/userapp/workspace",
@@ -107,6 +112,9 @@ pub mod guard_tables {
         "/api/v1/userapp/db/{app_stage}/reset-password/recover",
         "/api/v1/userapp/deploy-pg/recover",
         "/api/v1/userapp/db/{app_stage}/create-database",
+        "/api/v1/userapp/db/{app_stage}/schema/export",
+        "/api/v1/userapp/db/schema/diff",
+        "/api/v1/userapp/db/{app_stage}/schema/apply",
         // `{app_stage}` 门面折叠路由（dev-only 构建链；URI 还原容器平铺契约转发）
         "/api/v1/userapp/{app_id}/{app_stage}/projects/detect",
         "/api/v1/userapp/{app_id}/{app_stage}/projects/confirm",
@@ -202,6 +210,18 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route(
             "/api/v1/userapp/db/{app_stage}/create-database",
             post(db::create_database),
+        )
+        .route(
+            "/api/v1/userapp/db/{app_stage}/schema/export",
+            post(db_schema::export_schema),
+        )
+        .route(
+            "/api/v1/userapp/db/schema/diff",
+            post(db_schema::diff_schema),
+        )
+        .route(
+            "/api/v1/userapp/db/{app_stage}/schema/apply",
+            post(db_schema::apply_schema),
         );
     for path in CONTAINER_PASS_THROUGH_PATHS {
         router = router.route(path, any(forward::forward_userapp));

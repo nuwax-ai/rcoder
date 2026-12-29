@@ -11,6 +11,12 @@ use axum::response::IntoResponse;
     post,
     path = "/computer/pod/ensure",
     request_body(content = EnsurePodRequest, description = "启动容器请求"),
+    params(
+        ("x-resource-memory" = Option<String>, Header, description = "可选：容器内存上限（字节）；请求体 resource_limits 字段优先"),
+        ("x-resource-cpu" = Option<String>, Header, description = "可选：CPU 核心数；请求体 resource_limits 字段优先"),
+        ("x-resource-storage" = Option<String>, Header, description = "可选：PVC 容量（如 100Gi）；请求体 resource_limits 字段优先"),
+        ("x-resource-swap" = Option<String>, Header, description = "可选：Swap 上限（字节）；请求体 resource_limits 字段优先")
+    ),
     responses(
         (status = 200, description = "容器已存在或普通容器已同步创建；UserApp 只表示计算资源已请求运行，不代表业务 Ready", body = HttpResult<EnsurePodResponse>),
         (status = 202, description = "已有 UserApp 计算资源需要物理启动；返回持久操作 ID 和查询地址，不等待业务服务 Ready。受理后有界等待（≤15s）物理工作负载对象出现：creation_observed=true 表示创建已观察；false 表示仍在创建中（已受理，非失败），凭 operation_id 查询/重试", body = HttpResult<crate::userapp_builder::compute_control::ComputeOperationView>),
@@ -28,7 +34,8 @@ use axum::response::IntoResponse;
 #[instrument(skip(state), fields(user_id = %request.user_id, project_id = %request.project_id))]
 pub async fn pod_ensure(
     State(state): State<Arc<AppState>>,
-    I18nJsonOrQuery(request): I18nJsonOrQuery<EnsurePodRequest>,
+    resource_limits: crate::service::resource_limits::ResourceLimitHeaders,
+    I18nJsonOrQuery(mut request): I18nJsonOrQuery<EnsurePodRequest>,
 ) -> Result<axum::response::Response, AppError> {
     let locale = shared_types::current_request_locale();
 
@@ -40,7 +47,7 @@ pub async fn pod_ensure(
     ) {
         Ok(AppTarget::NotApp) => {}
         Ok(AppTarget::Dev(app_id)) => {
-            return ensure_userapp_dev(&state, app_id, request.user_id.as_str()).await;
+            return ensure_userapp_dev(&state, locale, app_id, request.user_id.as_str()).await;
         }
         Ok(AppTarget::Prod(app_id)) => {
             return ensure_userapp_prod(&state, locale, app_id, request.user_id.as_str()).await;
@@ -50,6 +57,19 @@ pub async fn pod_ensure(
             return Ok(invalid_app_target_response::<EnsurePodResponse>(locale, &e).into_response());
         }
     }
+
+    request.resource_limits = match resource_limits.merged_with(request.resource_limits.clone()) {
+        Ok(limits) => limits,
+        Err(e) => {
+            error!("[POD_ENSURE] resource limits header invalid: {}", e);
+            return Ok(HttpResult::<EnsurePodResponse>::error_with_message(
+                shared_types::error_codes::ERR_INVALID_RESOURCE_LIMITS,
+                locale,
+                &e,
+            )
+            .into_response());
+        }
+    };
 
     ensure_ordinary_pod(&state, &request, locale)
         .await
@@ -90,7 +110,7 @@ async fn ensure_ordinary_pod_inner(
 
     // 1.1 验证资源限制
     if let Some(ref limits) = request.resource_limits
-        && let Err(e) = validate_resource_limits(limits)
+        && let Err(e) = rcoder_engine::service::resource_limits::validate_resource_limits(limits)
     {
         error!("[POD_ENSURE] resources update failed: {}", e);
         return Ok(HttpResult::<EnsurePodResponse>::error_with_message(
@@ -205,9 +225,11 @@ pub(super) async fn ensure_ordinary_pod_with_admission(
 /// created 由探活版判定（复用=false / 重建或新建=true）。
 async fn ensure_userapp_dev(
     state: &Arc<AppState>,
+    locale: &str,
     app_id: String,
     _user_id: &str,
 ) -> Result<axum::response::Response, AppError> {
+    let msg = |code: &str| shared_types::error_codes::get_error_message(code, locale);
     match crate::userapp_builder::inspect_builder_compute(state, &app_id)
         .await
         .map_err(|error| crate::userapp_builder::control_error(&error))?
@@ -219,7 +241,7 @@ async fn ensure_userapp_dev(
                     container_id: info.container_id,
                     status: info.status,
                 },
-                message: "UserApp dev 计算容器正在运行；业务服务状态请单独查询".into(),
+                message: msg(shared_types::error_codes::ERR_USERAPP_BUILDER_RUNNING),
             })
             .into_response());
         }
@@ -256,7 +278,7 @@ async fn ensure_userapp_dev(
                     container_id: info.container_id,
                     status: info.status,
                 },
-                message: "UserApp dev 计算容器已使用原工作区重建".into(),
+                message: msg(shared_types::error_codes::ERR_USERAPP_BUILDER_REBUILT),
             })
             .into_response());
         }
@@ -278,7 +300,7 @@ async fn ensure_userapp_dev(
             container_id: info.container_id.clone(),
             status: info.status.clone(),
         },
-        message: "Userapp dev 容器已就绪（虚拟终端/文件服务经反向代理访问）".to_string(),
+        message: msg(shared_types::error_codes::ERR_USERAPP_BUILDER_READY).to_string(),
     })
     .into_response())
 }
@@ -342,7 +364,10 @@ async fn ensure_userapp_prod(
                 container_id: app_id,
                 status: runtime.phase,
             },
-            message: "UserApp prod 计算资源已请求运行；业务服务状态请单独查询".into(),
+            message: shared_types::error_codes::get_error_message(
+                shared_types::error_codes::ERR_USERAPP_PROD_REQUESTED,
+                locale,
+            ),
         })
         .into_response());
     }
@@ -541,7 +566,11 @@ async fn ensure_userapp_prod_created(
                     container_id: app_id.clone(),
                     status: format!("{:?}", result.runtime.status),
                 },
-                message: "Userapp 生产容器已预创建（应用未部署，PG/终端服务可用）".to_string(),
+                message: shared_types::error_codes::get_error_message(
+                    shared_types::error_codes::ERR_USERAPP_PROD_PRECREATED,
+                    locale,
+                )
+                .to_string(),
             }))
         }
         Err(e) => {

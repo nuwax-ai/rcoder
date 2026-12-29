@@ -116,6 +116,31 @@ REQUIRED['userapp_deploy_full_chain'] |= {
     )
 }
 
+# C5b 热部署 + 库表结构自动对齐（dev_schema_sql_url）：缺省不阻断契约与收敛证据
+REQUIRED['userapp_deploy_full_chain'] |= {
+    'C5b dev 库建表',
+    'C5b dev 快照导出含新表',
+    'C5b dev 快照 HTTP 托管就绪（rcoder 容器内）',
+    'C5b 热部署受理前相位 running',
+    'C5b hot 部署 + dev_schema_sql_url 受理',
+    'C5b 结构对齐报告 applied + converged',
+    'C5b 结构对齐报告变更数覆盖表与索引',
+    'C5b 对齐热部署容器未换（started_at 不变）',
+    'C5b prod 导出含 dev 新表',
+    'C5b prod 与 dev 快照零差异',
+    'C5b 下载失败缺省不阻断（部署成功 + 报告 stage=download）',
+    # C5c 冷部署 + 包内 database SQL 结构语句过滤：结构由对齐负责、数据照常执行
+    'C5c 包内 SQL 过滤前置：dev 容器存在',
+    'C5c 包内 SQL 写入 dev 工作区',
+    'C5c dev 快照 HTTP 托管就绪（rcoder 容器内）',
+    'C5c 冷部署 + 包内 SQL 过滤受理',
+    'C5c 结构对齐报告 applied + converged',
+    'C5c 包内两个 SQL 文件按序执行（保留部分）',
+    'C5c sql_report.filtered 逐文件记录被过滤的结构语句',
+    'C5c prod 只有 dev 快照里的表（包内结构 DDL 未执行）',
+    'C5c 包内种子数据照常执行',
+}
+
 # Frozen acceptance steps from reviewed baseline runs; never inferred at runtime.
 for _scenario, _steps in json.loads(Path(__file__).with_name('acceptance_steps.json').read_text()).items():
     REQUIRED.setdefault(_scenario, set()).update(_steps)
@@ -358,6 +383,38 @@ REQUIRED['host_agent_lifecycle_no_llm'] = {
     'host_container_ports_published',
     'host_ensure_idempotent_reuse',
     'host_owned_cleanup_reclaims_container',
+}
+
+# Sandboxes on old image tags are reconciled onto new ones by a recreated isolated rcoder.
+REQUIRED['sandbox_image_reconcile_contract'] = {
+    'Reconcile contract process completed',
+    'build receipt matches the frozen source',
+    'isolated rcoder image binary matches the receipt',
+    'old and new image tags resolve to the same image IDs',
+    'isolated rcoder healthy on the previous configuration',
+    'computer agent 0 created', 'computer agent 1 created', 'web agent created',
+    'userapp builder created', 'userapp production instance created',
+    'every sandbox runs on the previous image',
+    'marker files are visible inside every sandbox through its data mounts',
+    'dry run before the upgrade reports every sandbox current',
+    'isolated rcoder healthy on the new configuration',
+    'dry run after the upgrade reports every sandbox stale and idle',
+    'the in-memory record of the previous rcoder process is gone',
+    'execution is accepted with an operation id',
+    'execution succeeds and reports every sandbox restarted',
+    'no sandbox is left with a second container',
+    'marker files survived every restart',
+    'dry run after the reconcile reports every sandbox current',
+    'every agent answers its task-state query after the restart',
+    'userapp sandboxes are running with no operation in flight after their restarts',
+    'limit restarts one named sandbox and leaves the other pending',
+    'a later run reconciles the sandbox the limit left pending and nothing already current',
+    'every sandbox is back on the configured image',
+    'owned cleanup',
+} | {
+    label + ' is a new container on the new image over the same data mounts'
+    for label in ('computer agent 0', 'computer agent 1', 'web agent', 'userapp builder',
+                  'userapp production instance')
 }
 
 

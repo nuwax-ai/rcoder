@@ -88,14 +88,26 @@ fn app_manager_routes(state: &Arc<AppState>) -> Router {
 /// 排除 /api/v1/userapp——由 rcoder 转发层接管。显式服务 key 与主接口同源；computer 域拦截层：
 /// header X-Service-Type=userapp 的请求短路转发到该 app 开发容器
 /// （反向代理转来的 TS 老路径，body 零解析）。
+/// 另含沙箱文件管理族（/api/sandbox-files/*）的本地终点：这个族 Rust 未实现、主 pod
+/// 只转发，没有这条路由请求就进不了 per-agent RBD 拦截层。
 fn file_server_routes_with_intercept(
     state: &Arc<AppState>,
     merged: crate::file_server_embed::MergedFileServer,
 ) -> Router {
-    merged.router.layer(axum::middleware::from_fn_with_state(
-        state.clone(),
-        crate::userapp_forward::computer_intercept,
-    ))
+    merged
+        .router
+        // 沙箱文件管理族（/api/sandbox-files/*）只有转发、没有本地实现：先登记它的本地
+        // 终点，请求才会进入下面的 computer 拦截层（axum 的层不覆盖未注册的路径）。
+        .merge(crate::computer_forward::sandbox_files_local_routes())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::userapp_forward::computer_intercept,
+        ))
+        // per-agent RBD 转发拦截（flag 关闭时逐字节放行; 详见 computer_forward::intercept）
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::computer_forward::computer_rbd_intercept,
+        ))
 }
 
 /// 创建 Axum 路由
@@ -110,6 +122,7 @@ pub fn create_router(
         .merge(computer::computer_routes(state.clone()))
         .merge(devcomputer::devcomputer_routes(state.clone()))
         .merge(userapp_proxy::proxy_api_routes(state.clone()))
+        .merge(handler::migration_api::routes().with_state(state.clone()))
         .merge(agent_mgmt::agent_mgmt_routes(state.clone()))
         .merge(app_manager_routes(&state))
         .merge(crate::userapp_builder::adoption::routes().with_state(state.clone()))
@@ -143,7 +156,7 @@ pub fn create_router(
     // 🆕 克隆共享的 API Key 配置用于中间件
     let api_key_config = Arc::clone(&state.api_key_config);
 
-    hotpath::axum!(apply_route_security(
+    let app = hotpath::axum!(apply_route_security(
         router,
         create_internal_routes(state.clone()),
         merged_fs
@@ -152,8 +165,8 @@ pub fn create_router(
             .map_or_else(Router::new, preview_coordinator::internal_router),
         file_server_routes_with_intercept(&state, merged_fs),
         api_key_config,
-    ))
-    .layer(axum::middleware::from_fn_with_state(
+    ));
+    app.layer(axum::middleware::from_fn_with_state(
         state.userapp_op_flight.clone(),
         admission_during_shutdown,
     ))
@@ -218,6 +231,23 @@ mod assembly_guard {
                 "create_router 装配缺路由面: {family}（对照拆分前 router.rs merge 链）"
             );
         }
+    }
+
+    /// 沙箱文件管理族没有本地实现：它的本地终点必须先并入 file-server 入口路由、再挂
+    /// 拦截层，请求才会被 computer 转发层处理（axum 的层不覆盖未注册的路径）。
+    #[test]
+    fn sandbox_file_terminal_is_merged_before_the_intercept_layers() {
+        let src = include_str!("mod.rs");
+        let terminal = src
+            .find("computer_forward::sandbox_files_local_routes()")
+            .expect("file-server 入口路由缺少沙箱文件管理族的本地终点");
+        let intercept = src
+            .find("crate::computer_forward::computer_rbd_intercept")
+            .expect("file-server 入口路由缺少 computer 转发拦截层");
+        assert!(
+            terminal < intercept,
+            "本地终点必须先于拦截层并入，否则不会被层覆盖"
+        );
     }
 }
 

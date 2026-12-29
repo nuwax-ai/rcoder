@@ -258,6 +258,7 @@ impl Fixture {
                     kind: destruction.command().kind(),
                     production,
                     development: Some(development),
+                    resume: None,
                 })
                 .unwrap(),
             ),

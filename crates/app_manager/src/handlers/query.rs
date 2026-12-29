@@ -10,7 +10,7 @@ use axum::{
 };
 use garde::Validate as _;
 use serde::Deserialize;
-use tracing::{info, instrument};
+use tracing::{debug, info, instrument};
 
 use shared_types::{AppError, HttpResult};
 
@@ -131,7 +131,7 @@ pub async fn get_app_readiness(
     {
         return error.into_response();
     }
-    info!(
+    debug!(
         "[APP] getting app readiness: {} (user_id={})",
         app_id, params.user_id
     );

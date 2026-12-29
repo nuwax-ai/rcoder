@@ -109,8 +109,9 @@ impl AdmissionPool {
 }
 
 fn connector_error(stage: &str, error: impl std::fmt::Display) -> anyhow::Error {
-    // Do not attach the original error as a source: the official connector's
-    // invalid-URL diagnostics can contain the complete credential-bearing URL.
+    // Startup diagnostics stay verbatim (脱敏按 2026-12-01 的决定整体移除), but the
+    // connector's invalid-URL text carries the complete DSN: keep it in the
+    // message only, never as a source, or `{error:#}` repeats the DSN.
     anyhow::anyhow!(
         "Workload admission {stage}: {}",
         shared_types::sanitize_error_text(&error.to_string())

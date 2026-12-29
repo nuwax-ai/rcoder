@@ -102,6 +102,17 @@ impl AppOperationError {
         Some(data)
     }
 
+    /// 入口唤醒没带来可用入口：与各入口对唤醒结果的分派一致（被别的操作挡住 →
+    /// 409 带 blocker；超时/失败 → 结构化诊断）。
+    pub(crate) fn entry_setback(setback: shared_types::WakeSetback) -> Self {
+        match setback {
+            shared_types::WakeSetback::Blocked { message, blocker } => {
+                Self::ConflictBlocked { message, blocker }
+            }
+            shared_types::WakeSetback::Failed(failure) => Self::Diagnostic(failure),
+        }
+    }
+
     pub(crate) fn with_operation_id(self, operation_id: String) -> Self {
         // Preserve the first known operation rather than replacing it with a
         // caller's later lookup or a newly generated candidate identity.

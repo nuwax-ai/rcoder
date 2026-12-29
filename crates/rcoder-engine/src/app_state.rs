@@ -64,6 +64,8 @@ pub struct AppState {
     ///   使 /web/ttyd、/computer/ttyd 等路由能解析容器 IP
     ///   （DashMap 的 clone 是深拷贝，必须共享同一 Arc 实例才能保证数据一致）
     pub projects: Arc<ProjectStoreBackend>,
+    /// 沙箱镜像追平的操作记录。PG 后端才有；`None` 时接口返回不支持。
+    pub reconcile_store: Option<Arc<dyn shared_types::ReconcileOperationStore>>,
     /// Pingora 代理服务引用（用于读取真实指标）
     pub pingora_service: Option<Arc<rcoder_proxy::PingoraProxyService>>,
     /// UserApp 错误页存储/加载服务（配置了 `userapp_error_page` 段才装配；
@@ -197,8 +199,10 @@ impl AppState {
         ))?;
 
         let app_service: Arc<dyn app_manager::AppServiceTrait> = app_service_arc.clone();
+        let reconcile_store = projects.reconcile_store();
 
         let state = Arc::new(Self {
+            reconcile_store,
             userapp_store,
             userapp_store_control,
             userapp_op_flight: app_service_arc.operation_flight(),
@@ -295,14 +299,24 @@ impl AppState {
 
     /// 插入项目信息（替代 project_and_agent_map.insert）
     ///
+    /// 内部文件唤醒登记的保留键（[`shared_types::is_internal_wake_key`]）
+    /// 只接受带类型标记的内部记录：公共登记若占住该键，该用户的文件唤醒登记会一直
+    /// 冲突（可重试 503 永不收敛），在这里统一拒绝。
+    ///
     /// # Errors
-    /// 如果 `service_type` 未设置，透传错误。
+    /// 如果 `service_type` 未设置，透传错误；保留键上写入非内部记录时返回错误。
     #[inline]
     pub fn insert_project(
         &self,
         project_id: String,
         info: Arc<ProjectAndContainerInfo>,
     ) -> anyhow::Result<()> {
+        if shared_types::is_internal_wake_key(&project_id) && info.internal_wake_user_id().is_none()
+        {
+            anyhow::bail!(
+                "refusing to register an untyped project under the reserved internal wake key: {project_id}"
+            );
+        }
         self.projects.insert(project_id.clone(), info)
     }
 

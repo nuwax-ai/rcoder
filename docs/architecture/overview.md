@@ -34,7 +34,7 @@ RCoder（gRPC 流转换为 SSE）
 
 ## 分层与 crate 地图
 
-整个仓库是一个 Cargo workspace（`crates/app-cli` 除外——它是独立 workspace）。按层分组：
+整个仓库是一个 Cargo workspace，下表各 crate 均为其成员。按层分组：
 
 ### 组合根与引擎
 
@@ -61,7 +61,7 @@ RCoder（gRPC 流转换为 SSE）
 | crate | 职责 |
 |-------|------|
 | `app_manager` | UserApp 生命周期 / 存储 / 文件管理（REST API） |
-| `app-cli` | UserApp 构建与服务管理器（**独立 Cargo 项目**，npm 分发 `@nuwax-ai/app-cli`）；`run` 经常驻单 owner 处理源码启动与恢复 |
+| `app-cli` | UserApp 构建与服务管理器（workspace 成员，npm 分发 `@nuwax-ai/app-cli`）；`run` 经常驻单 owner 处理源码启动与恢复 |
 | `workspace-manifest` | UserApp workspace 两级 manifest 类型 |
 | `frontend-detector` | 前端项目框架探测（纯函数） |
 | `preview-coordinator` | WebAgentRunner 开发阶段的 Vite 预览协调 |

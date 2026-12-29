@@ -454,6 +454,32 @@ impl UserAppDeploymentRuntime for KubernetesRuntime {
             .await
     }
 
+    async fn prepare_creation_settlement_handoff(
+        &self,
+        context: &shared_types::UserAppExecutionContext,
+        receipt: Option<&shared_types::UserAppOperationLeaseReceipt>,
+    ) -> ContainerRuntimeResult<container_runtime_api::ComputeHandoff> {
+        self.prepare_creation_settlement_k8s_handoff(context, receipt)
+            .await
+    }
+
+    async fn clear_expired_registered_creation_fence(
+        &self,
+        context: &shared_types::UserAppExecutionContext,
+        observed: &shared_types::UserAppOperationLeaseReceipt,
+    ) -> ContainerRuntimeResult<bool> {
+        self.clear_expired_registered_creation_k8s_fence(context, observed)
+            .await
+    }
+
+    async fn register_absent_compute_fence(
+        &self,
+        context: &shared_types::UserAppExecutionContext,
+        scope: shared_types::UserAppOperationScope,
+    ) -> ContainerRuntimeResult<Option<Box<dyn shared_types::AppOperationLease>>> {
+        self.register_absent_compute_k8s_fence(context, scope).await
+    }
+
     async fn release_previous_compute_lease(
         &self,
         current: &shared_types::UserAppExecutionContext,
@@ -893,6 +919,34 @@ impl UserAppDeploymentRuntime for KubernetesRuntime {
         target: &shared_types::UserAppComputeStartTarget,
     ) -> ContainerRuntimeResult<Option<shared_types::UserAppComputeStartTarget>> {
         self.prepare_captured_compute_retry(target).await
+    }
+
+    async fn list_userapp_workload_images(
+        &self,
+    ) -> ContainerRuntimeResult<Vec<shared_types::UserAppWorkloadImageInfo>> {
+        self.list_userapp_workload_images().await
+    }
+
+    async fn start_userapp_image_drift_watch(
+        &self,
+        mut config: shared_types::UserAppImageDriftWatchConfig,
+        shutdown: tokio::sync::broadcast::Receiver<()>,
+    ) -> ContainerRuntimeResult<Option<tokio::task::JoinHandle<()>>> {
+        if config.platform_image.trim().is_empty() {
+            tracing::warn!(
+                "[IMAGE_DRIFT_WATCH] platform image reference missing; watch not started"
+            );
+            return Ok(None);
+        }
+        if config.namespace.trim().is_empty() {
+            config.namespace = self.namespace.clone();
+        }
+        Ok(Some(crate::runtime::k8s_drift_watch::spawn_drift_watch(
+            self.client.clone(),
+            config.namespace.clone(),
+            config,
+            shutdown,
+        )))
     }
 
     async fn fence_app_compute_start(

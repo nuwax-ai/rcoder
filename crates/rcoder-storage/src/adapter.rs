@@ -102,6 +102,8 @@ pub struct ProjectAdapter {
     container_locks: Arc<LockMap<String, ()>>,
     pub(crate) userapp_agents: Arc<std::sync::Mutex<crate::userapp_agent::MemoryBindings>>,
     pub(crate) workload_admission: Arc<crate::workload_admission::memory::AdmissionMap>,
+    /// 沙箱镜像追平的操作记录。和项目数据一样只在本进程里。
+    pub(crate) reconcile: Arc<crate::memory_reconcile::MemoryReconcileStore>,
 }
 
 impl ProjectAdapter {
@@ -122,6 +124,7 @@ impl ProjectAdapter {
             container_locks: Arc::new(LockMap::new()),
             userapp_agents: Arc::new(std::sync::Mutex::new(Default::default())),
             workload_admission: Arc::new(Default::default()),
+            reconcile: Arc::new(crate::memory_reconcile::MemoryReconcileStore::new()),
         };
         info!("[STORAGE] ProjectAdapter initialized (DashMap, metadata-only retirement)");
         adapter
@@ -221,6 +224,17 @@ impl ProjectAdapter {
                         Some(Arc::clone(ce)) // 回指权威条目
                     }
                     Entry::Vacant(e) => {
+                        // 诊断:首次登记容器行时记录落库的 service_type。
+                        // 这是"实际侧" family 的来源，与准入键不匹配时靠它定位。
+                        debug!(
+                            event = "workload.container_registered",
+                            container = %key,
+                            project_id = %project_id,
+                            service_type = %st,
+                            family_key = st.container_family_key(),
+                            container_id = %temp_entry.info().container_id,
+                            "registered canonical container"
+                        );
                         e.insert(Arc::clone(&temp_entry)); // 共享 temp Arc
                         None // info 已持 temp，无需回指
                     }
@@ -249,6 +263,16 @@ impl ProjectAdapter {
                     if previous != replacement {
                         // 注册表恒存族代表值（防御归一——st 虽经 facade setter
                         // 已归一，此权威 Arc 刷新点保持同一约定）
+                        debug!(
+                            event = "workload.container_refreshed",
+                            container = %key,
+                            project_id = %project_id,
+                            service_type = %st,
+                            family_key = st.container_family_key(),
+                            stored_family = %st.family_representative(),
+                            container_id = %replacement.container_id,
+                            "refreshed canonical container"
+                        );
                         existing_ref.update(replacement.clone(), st.family_representative());
                     }
                     drop(existing_ref); // 释放读锁后再操作其他 map
@@ -453,6 +477,25 @@ impl ProjectAdapter {
         self.remove_locked(project_id)
     }
 
+    /// Remove only the projection `matches` still accepts, under the same
+    /// per-project lock as insert/remove.
+    #[cfg(feature = "pg")]
+    pub(crate) fn remove_if_projection(
+        &self,
+        project_id: &str,
+        matches: impl FnOnce(&Arc<ProjectAndContainerInfo>) -> bool,
+    ) -> Option<Arc<ProjectAndContainerInfo>> {
+        let _project_guard = self.project_locks.entry_by_ref(project_id);
+        if !self
+            .projects
+            .view(project_id, |_, info| matches(info))
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        self.remove_locked(project_id)
+    }
+
     fn remove_locked(&self, project_id: &str) -> Option<Arc<ProjectAndContainerInfo>> {
         // 1. 先从主存储移除，获取 info 所有权（避免后续从 map 读取时被并发修改）
         let (_, info) = self.projects.remove(project_id)?;
@@ -545,6 +588,33 @@ impl ProjectAdapter {
             self.containers.view(&ck, |_, ce| ce.update_activity());
         }
 
+        result
+    }
+
+    /// 仅当登记当前容器物理代次（container_id + workload_uid）匹配时刷新活跃时间；
+    /// 判定与更新在同一 entry 写锁内完成，迟到响应不能续命接替者。
+    pub fn update_activity_if_container_current(
+        &self,
+        project_id: &str,
+        container_id: &str,
+        workload_uid: Option<&str>,
+    ) -> Option<DateTime<Utc>> {
+        let mut result = None;
+        let mut container_key = None;
+        if let Entry::Occupied(mut e) = self.projects.entry(project_id.to_string()) {
+            let matches = e.get().container_info().is_some_and(|basic| {
+                basic.container_id == container_id && basic.workload_uid.as_deref() == workload_uid
+            });
+            if matches {
+                let info = Arc::make_mut(e.get_mut());
+                info.update_activity();
+                result = Some(info.last_activity());
+                container_key = Some(container_entry_key(info));
+            }
+        }
+        if let Some(ck) = container_key {
+            self.containers.view(&ck, |_, ce| ce.update_activity());
+        }
         result
     }
 

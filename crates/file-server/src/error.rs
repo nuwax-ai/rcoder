@@ -537,8 +537,9 @@ mod tests {
                 .unwrap()
                 .contains("project lookup")
         );
+        // 脱敏已移除：错误消息原样保留。
         assert!(
-            !String::from_utf8(bytes.to_vec())
+            String::from_utf8(bytes.to_vec())
                 .unwrap()
                 .contains("controlled-secret")
         );

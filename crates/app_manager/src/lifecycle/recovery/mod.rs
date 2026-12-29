@@ -10,6 +10,7 @@
 )]
 
 mod control;
+pub(crate) mod database_write;
 mod hot;
 #[cfg(test)]
 mod identity_tests;

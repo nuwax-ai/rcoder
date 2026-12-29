@@ -6,6 +6,9 @@
 
 use std::path::PathBuf;
 
+use container_runtime_api::{ContainerRuntime, ContainerRuntimeError};
+use shared_types::{ServiceType, WorkspaceMigrationState};
+
 // 路径常量已下沉到 shared_types::paths (单一事实源, 所有 crate 共用)。
 // 这里 re-export 保持本模块 API (paths::WORKSPACE_ROOT / paths::COMPUTER_WORKSPACE_ROOT) 不破坏。
 // 文档与目录结构见 crates/shared_types/src/paths.rs。
@@ -26,6 +29,216 @@ pub fn workspace_root_path(container_root: &str) -> PathBuf {
         return host;
     }
     PathBuf::from(container_root)
+}
+
+/// 是否处于 per-agent 卷模式：K8s 形态（编译期 feature 与运行时 `CONTAINER_RUNTIME`
+/// 双判定，与 `computer_forward::intercept` 同口径）+ per-agent PVC/RBD 开关任一开启。
+///
+/// 该模式下 computer 族的 agent 容器挂独占卷（挂载点 `/home/user`），主容器侧的
+/// 共享卷路径 `{COMPUTER_WORKSPACE_ROOT}/{user_id}` 不是该用户的数据面。
+/// 开关未设/未知值解析为 false（fail-open：保持共享卷旧行为）。
+pub fn is_per_agent_volume_mode() -> bool {
+    is_per_agent_volume_mode_for(
+        is_kubernetes_deployment(),
+        shared_types::per_agent_pvc_enabled(),
+        shared_types::per_agent_rbd_enabled(),
+    )
+}
+
+/// [`is_per_agent_volume_mode`] 的前半判据：K8s 部署形态（编译期 feature + 运行时
+/// `CONTAINER_RUNTIME` 都认 K8s；进程内只判定一次，避免每次调用重复读 env + 打日志）。
+pub fn is_kubernetes_deployment() -> bool {
+    crate::service::workspace_disk::deployment_form()
+        == crate::service::workspace_disk::DeploymentForm::Kubernetes
+}
+
+/// [`is_per_agent_volume_mode`] 的纯判定（K8s 形态与开关由调用方传入，便于单测）。
+pub fn is_per_agent_volume_mode_for(
+    kubernetes_deployment: bool,
+    per_agent_pvc: bool,
+    per_agent_rbd: bool,
+) -> bool {
+    kubernetes_deployment && (per_agent_pvc || per_agent_rbd)
+}
+
+/// 主容器侧共享卷 computer 用户路径（`{COMPUTER_WORKSPACE_ROOT}/{user_id}`）是否
+/// 仍是该用户 agent 的实际数据面（per-agent 卷模式收口判据，单一事实源）。
+///
+/// 返回 `false` 仅当同时满足：per-agent 卷模式 + Computer 族 `service_type` +
+/// 非 pod_id 共享容器（pod_id 容器恒挂共享卷）。此时 agent 容器挂独占卷，主容器
+/// 不得在共享卷用户路径下预创建、写入或读取（只会留孤儿目录、写进旧副本或读到
+/// 旧数据）：应跳过、转给 agent 容器（gRPC/转发层）或由容器内自理。
+/// `true` 时沿用共享卷旧行为。
+pub fn shared_computer_workspace_is_live(
+    per_agent_volume_mode: bool,
+    service_type: &ServiceType,
+    pod_id_scoped: bool,
+) -> bool {
+    !(per_agent_volume_mode
+        && !pod_id_scoped
+        && matches!(
+            service_type,
+            ServiceType::ComputerAgentRunner | ServiceType::ComputerNormalProject
+        ))
+}
+
+/// 请求对应用户的 Computer 工作区**实际卷归属**（不是全局开关的别名）。
+///
+/// 全局开关只决定“这种运行时可能用哪种卷”，具体用户是共享卷还是独占卷要看
+/// 运行时迁移状态与 pod_id：RBD 未迁移/预同步/回滚用户仍挂共享卷，已迁移用户
+/// 与 PVC-only 用户挂独占卷。无法确认时必须是 [`Self::Unknown`]，调用方不得
+/// 按共享卷授权写入（fail-closed，返回可重试错误）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputerVolumeOwnership {
+    /// 主容器 `{COMPUTER_WORKSPACE_ROOT}/{user_id}` 仍是该用户的数据面（与 agent
+    /// `/home/user` 同源）。
+    Shared,
+    /// 独占卷（per-agent PVC 或已迁移 RBD）：只有该用户的 agent 容器挂载。
+    PerAgent,
+    /// 无法确认（缺迁移状态、运行时查询失败或输入不足以定位用户）。
+    Unknown,
+}
+
+impl ComputerVolumeOwnership {
+    pub const fn is_shared(self) -> bool {
+        matches!(self, Self::Shared)
+    }
+
+    pub const fn is_per_agent(self) -> bool {
+        matches!(self, Self::PerAgent)
+    }
+
+    pub const fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+}
+
+/// 判定卷归属所需的全局形态/开关输入（运行期读取或测试注入）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeModeInputs {
+    /// K8s 部署形态（编译期 feature 与运行时 `CONTAINER_RUNTIME` 双判定）。
+    pub kubernetes_deployment: bool,
+    /// per-agent PVC (subvolume) 开关。
+    pub per_agent_pvc: bool,
+    /// per-agent RBD 开关。
+    pub per_agent_rbd: bool,
+}
+
+impl VolumeModeInputs {
+    /// 当前进程生效的全局形态/开关。
+    pub fn current() -> Self {
+        Self {
+            kubernetes_deployment: is_kubernetes_deployment(),
+            per_agent_pvc: shared_types::per_agent_pvc_enabled(),
+            per_agent_rbd: shared_types::per_agent_rbd_enabled(),
+        }
+    }
+}
+
+fn is_computer_agent_family(service_type: &ServiceType) -> bool {
+    match service_type {
+        ServiceType::ComputerAgentRunner | ServiceType::ComputerNormalProject => true,
+        ServiceType::WebAgentRunner | ServiceType::Userapp | ServiceType::UserappBuilder => false,
+    }
+}
+
+/// 该判定是否需要查询用户迁移状态（K8s + RBD 开关 + Computer 族 + 非 pod_id 共享容器
+/// + 非 PVC-only）。不需要时 `migration_state` 传 None 也足够得出明确归属。
+pub fn computer_volume_ownership_needs_migration_state(
+    inputs: VolumeModeInputs,
+    service_type: &ServiceType,
+    pod_id_scoped: bool,
+) -> bool {
+    inputs.kubernetes_deployment
+        && inputs.per_agent_rbd
+        && !inputs.per_agent_pvc
+        && !pod_id_scoped
+        && is_computer_agent_family(service_type)
+}
+
+/// 纯判定：全局形态/开关 + 用户实际迁移状态 → 实际卷归属。
+///
+/// - Web 域、pod_id 共享容器、非 K8s：保持共享卷旧分派（`Shared`）。
+/// - PVC-only（K8s + `per_agent_pvc`）：按该模式的实际选卷规则为 `PerAgent`。
+/// - RBD：`Migrated` → `PerAgent`；`NotMigrated`（未迁移/预同步中/已回滚）→
+///   `Shared`；状态缺失 → `Unknown`（不得默认共享）。
+/// - 两个开关都关：按当前运行时创建规则仍挂共享卷 → `Shared`。
+///
+/// 已缓存布局 hint 只供观察分类，不在本判定的输入里，不能单独授权共享卷写入。
+pub fn computer_volume_ownership_for(
+    inputs: VolumeModeInputs,
+    service_type: &ServiceType,
+    pod_id_scoped: bool,
+    migration_state: Option<WorkspaceMigrationState>,
+) -> ComputerVolumeOwnership {
+    if !is_computer_agent_family(service_type) {
+        return ComputerVolumeOwnership::Shared;
+    }
+    if pod_id_scoped || !inputs.kubernetes_deployment {
+        return ComputerVolumeOwnership::Shared;
+    }
+    if inputs.per_agent_pvc {
+        return ComputerVolumeOwnership::PerAgent;
+    }
+    if inputs.per_agent_rbd {
+        return match migration_state {
+            Some(WorkspaceMigrationState::Migrated) => ComputerVolumeOwnership::PerAgent,
+            Some(WorkspaceMigrationState::NotMigrated) => ComputerVolumeOwnership::Shared,
+            None => ComputerVolumeOwnership::Unknown,
+        };
+    }
+    ComputerVolumeOwnership::Shared
+}
+
+/// 共享卷归属的用户是否需要主容器侧预创建用户目录。
+///
+/// 存量共享卷用户（目录已存在，`create_dir_all` 幂等）与 pod_id 共享容器沿用旧行为。
+/// RBD 模式下"归属为共享但目录尚不存在"只可能是还没做首次启动决策的全新用户——
+/// 运行时会直接把它初始化到独占卷，此时在共享卷上建目录只会留下孤儿空目录，跳过
+/// （空目录本就不改变 fresh-init 判定，不建更干净）。非 RBD 形态保持原有的预创建。
+pub fn should_precreate_shared_user_dir(
+    ownership: ComputerVolumeOwnership,
+    per_agent_rbd_enabled: bool,
+    pod_id_scoped: bool,
+    user_dir_exists: bool,
+) -> bool {
+    match ownership {
+        ComputerVolumeOwnership::Shared => {
+            user_dir_exists || pod_id_scoped || !per_agent_rbd_enabled
+        }
+        ComputerVolumeOwnership::PerAgent | ComputerVolumeOwnership::Unknown => false,
+    }
+}
+
+/// 读取实际卷归属：需要时向运行时查询该用户的迁移状态（真实运行时对象，不读
+/// 只供观察的布局 hint）。运行时读失败原样返回错误，调用方映射为有上下文的可重试
+/// 错误；缺 user_id 而仍需要迁移状态时返回 `Unknown`。
+pub async fn resolve_computer_volume_ownership(
+    runtime: &dyn ContainerRuntime,
+    user_id: Option<&str>,
+    service_type: &ServiceType,
+    pod_id_scoped: bool,
+) -> Result<ComputerVolumeOwnership, ContainerRuntimeError> {
+    let inputs = VolumeModeInputs::current();
+    let migration_state =
+        if computer_volume_ownership_needs_migration_state(inputs, service_type, pod_id_scoped) {
+            let Some(user_id) = user_id.map(str::trim).filter(|value| !value.is_empty()) else {
+                return Ok(ComputerVolumeOwnership::Unknown);
+            };
+            Some(
+                runtime
+                    .workspace_migration_state(user_id, service_type)
+                    .await?,
+            )
+        } else {
+            None
+        };
+    Ok(computer_volume_ownership_for(
+        inputs,
+        service_type,
+        pod_id_scoped,
+        migration_state,
+    ))
 }
 
 /// 路径标识符验证错误
@@ -501,6 +714,225 @@ mod tests {
         assert_eq!(
             map_container_work_dir_to_host("/home/userspace/p1", "user_123").unwrap(),
             None
+        );
+    }
+
+    // ── per-agent 卷模式收口判据 ──
+
+    #[test]
+    fn per_agent_volume_mode_requires_kubernetes_and_a_flag() {
+        assert!(is_per_agent_volume_mode_for(true, true, false));
+        assert!(is_per_agent_volume_mode_for(true, false, true));
+        // 开关未设/未知（false）或非 K8s 形态（Compose/Docker runtime）→ 关闭（fail-open）
+        for (kubernetes, pvc, rbd) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, true, true),
+        ] {
+            assert!(
+                !is_per_agent_volume_mode_for(kubernetes, pvc, rbd),
+                "kubernetes={kubernetes} pvc={pvc} rbd={rbd} must not be per-agent volume mode"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_computer_workspace_is_not_live_in_per_agent_volume_mode() {
+        // 反例（修复前）：per-agent 卷模式下主容器仍读写共享卷用户路径
+        for service_type in [
+            ServiceType::ComputerAgentRunner,
+            ServiceType::ComputerNormalProject,
+        ] {
+            assert!(
+                !shared_computer_workspace_is_live(true, &service_type, false),
+                "{service_type:?}: per-agent volume container must not use the shared user path"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_computer_workspace_stays_live_outside_per_agent_volume_mode() {
+        // 共享卷模式（开关关/非 K8s）→ 旧行为
+        assert!(shared_computer_workspace_is_live(
+            false,
+            &ServiceType::ComputerAgentRunner,
+            false
+        ));
+        // pod_id 共享容器恒挂共享卷
+        assert!(shared_computer_workspace_is_live(
+            true,
+            &ServiceType::ComputerAgentRunner,
+            true
+        ));
+        // Web 域不走 per-agent 卷
+        assert!(shared_computer_workspace_is_live(
+            true,
+            &ServiceType::WebAgentRunner,
+            false
+        ));
+    }
+
+    // ── 实际卷归属判定（Shared / PerAgent / Unknown） ──
+
+    fn mode(kubernetes: bool, pvc: bool, rbd: bool) -> VolumeModeInputs {
+        VolumeModeInputs {
+            kubernetes_deployment: kubernetes,
+            per_agent_pvc: pvc,
+            per_agent_rbd: rbd,
+        }
+    }
+
+    #[test]
+    fn ownership_follows_actual_migration_state_not_the_global_switch() {
+        // RBD 开关开启但用户未迁移/预同步/已回滚：实际仍挂共享卷 →
+        // 反例（修复前）：全局开关把未迁移用户当独占卷，主容器离线能力退化
+        assert_eq!(
+            computer_volume_ownership_for(
+                mode(true, false, true),
+                &ServiceType::ComputerAgentRunner,
+                false,
+                Some(WorkspaceMigrationState::NotMigrated),
+            ),
+            ComputerVolumeOwnership::Shared
+        );
+        assert_eq!(
+            computer_volume_ownership_for(
+                mode(true, false, true),
+                &ServiceType::ComputerNormalProject,
+                false,
+                Some(WorkspaceMigrationState::NotMigrated),
+            ),
+            ComputerVolumeOwnership::Shared
+        );
+        // 已迁移用户：独占卷
+        assert_eq!(
+            computer_volume_ownership_for(
+                mode(true, false, true),
+                &ServiceType::ComputerAgentRunner,
+                false,
+                Some(WorkspaceMigrationState::Migrated),
+            ),
+            ComputerVolumeOwnership::PerAgent
+        );
+    }
+
+    #[test]
+    fn ownership_handles_pod_id_pvc_only_non_k8s_and_web() {
+        // pod_id 共享容器恒共享（即使开关+RBD 状态为 Migrated）
+        assert_eq!(
+            computer_volume_ownership_for(
+                mode(true, false, true),
+                &ServiceType::ComputerAgentRunner,
+                true,
+                Some(WorkspaceMigrationState::Migrated),
+            ),
+            ComputerVolumeOwnership::Shared
+        );
+        // PVC-only 按该模式实际选卷规则：K8s + per_agent_pvc → 独占；非 K8s → 共享
+        assert_eq!(
+            computer_volume_ownership_for(
+                mode(true, true, false),
+                &ServiceType::ComputerAgentRunner,
+                false,
+                None,
+            ),
+            ComputerVolumeOwnership::PerAgent
+        );
+        assert_eq!(
+            computer_volume_ownership_for(
+                mode(false, true, true),
+                &ServiceType::ComputerAgentRunner,
+                false,
+                Some(WorkspaceMigrationState::Migrated),
+            ),
+            ComputerVolumeOwnership::Shared
+        );
+        // 两个开关都关 → 共享（即使旧 PVC 注解仍是 migrated，创建规则挂共享）
+        assert_eq!(
+            computer_volume_ownership_for(
+                mode(true, false, false),
+                &ServiceType::ComputerAgentRunner,
+                false,
+                Some(WorkspaceMigrationState::Migrated),
+            ),
+            ComputerVolumeOwnership::Shared
+        );
+        // Web 域沿原有共享分派
+        assert_eq!(
+            computer_volume_ownership_for(
+                mode(true, false, true),
+                &ServiceType::WebAgentRunner,
+                false,
+                Some(WorkspaceMigrationState::Migrated),
+            ),
+            ComputerVolumeOwnership::Shared
+        );
+    }
+
+    /// K8s fresh-init 实测：RBD 开启后全新用户会被直接初始化到独占卷，此前主容器仍按
+    /// "NotMigrated=共享"为其在共享卷上预创建了一个空的孤儿目录。目录尚不存在的用户
+    /// 不再预创建；存量共享用户与 pod_id 共享容器不受影响。
+    #[test]
+    fn shared_dir_precreate_skips_brand_new_users_under_rbd() {
+        use ComputerVolumeOwnership::{PerAgent, Shared, Unknown};
+        // RBD 关闭：沿用旧的预创建（目录是否存在都幂等）
+        assert!(should_precreate_shared_user_dir(
+            Shared, false, false, false
+        ));
+        assert!(should_precreate_shared_user_dir(Shared, false, false, true));
+        // RBD 开启：目录尚不存在的用户即将 fresh-init 到独占卷，不在共享卷留孤儿目录
+        assert!(!should_precreate_shared_user_dir(
+            Shared, true, false, false
+        ));
+        // RBD 开启：存量共享用户（目录已存在）与 pod_id 共享容器照旧
+        assert!(should_precreate_shared_user_dir(Shared, true, false, true));
+        assert!(should_precreate_shared_user_dir(Shared, true, true, false));
+        // 独占/未知归属从不预创建
+        assert!(!should_precreate_shared_user_dir(
+            PerAgent, true, false, true
+        ));
+        assert!(!should_precreate_shared_user_dir(
+            Unknown, true, false, true
+        ));
+    }
+
+    #[test]
+    fn ownership_is_unknown_without_a_migration_state_when_rbd_needs_one() {
+        // 无法确认归属时不得默认共享（fail-closed）
+        assert_eq!(
+            computer_volume_ownership_for(
+                mode(true, false, true),
+                &ServiceType::ComputerAgentRunner,
+                false,
+                None,
+            ),
+            ComputerVolumeOwnership::Unknown
+        );
+        assert!(computer_volume_ownership_needs_migration_state(
+            mode(true, false, true),
+            &ServiceType::ComputerAgentRunner,
+            false
+        ));
+        // 不需要查询迁移状态的形态（共享/独占已确定）不视为 Unknown
+        assert!(!computer_volume_ownership_needs_migration_state(
+            mode(true, true, false),
+            &ServiceType::ComputerAgentRunner,
+            false
+        ));
+        assert!(!computer_volume_ownership_needs_migration_state(
+            mode(true, false, true),
+            &ServiceType::ComputerAgentRunner,
+            true
+        ));
+        assert!(
+            !computer_volume_ownership_for(
+                mode(true, false, true),
+                &ServiceType::ComputerAgentRunner,
+                false,
+                None,
+            )
+            .is_shared()
         );
     }
 }

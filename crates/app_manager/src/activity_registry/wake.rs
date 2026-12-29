@@ -4,8 +4,11 @@
 //! - [`AppWakeControl::ensure_running`]：hold-and-wait 拉起（scale→1 + 轮询
 //!   Ready ≤ wake_timeout），并发请求经 watch channel 合流为一次 scale-up
 //!   （Leader/Follower + WakeGuard RAII 广播）；
-//! - [`AppWakeControl::remote_wake_pending`]：多副本兜底——内存状态不知情
-//!   其他副本的 stop/start 时查集群真实状态（moka TTL 缓存节流）。
+//! - [`AppWakeControl::remote_wake_pending`] / [`AppWakeControl::remote_serving_pending_result`]：
+//!   多副本兜底——内存状态不知情其他副本的 stop/start 时查集群真实状态（moka TTL
+//!   缓存节流）；前者只认 stopped，后者把 starting 和物理缺失也算挂起；
+//! - [`AppWakeControl::remote_wake_state_fresh`]：连接失败后的首次重试前绕过缓存
+//!   重查，区分 stopped/starting/running/missing/unavailable。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -276,10 +279,11 @@ impl AppWakeControl for AppActivityRegistry {
 
     /// The advisory proxy trait only carries a boolean. Errors are not cached;
     /// the control entry below uses the fallible probe and never reports success
-    /// from a failed runtime query.
+    /// from a failed runtime query. Starting workloads are not "pending": their
+    /// pod is already running and tool/read traffic connects to it directly.
     async fn remote_wake_pending(&self, app_id: &str) -> bool {
         match self.probe_remote_state(app_id).await {
-            Ok(state) => self.backfill_remote_state(app_id, state) || state.starting,
+            Ok(state) => self.backfill_remote_state(app_id, state),
             Err(error) => {
                 warn!(%app_id, %error, "Remote application state probe failed");
                 false
@@ -295,7 +299,7 @@ impl AppWakeControl for AppActivityRegistry {
             if state.missing {
                 Err(missing_runtime(app_id))
             } else {
-                Ok(self.backfill_remote_state(app_id, state) || state.starting)
+                Ok(self.backfill_remote_state(app_id, state))
             }
         })
     }
@@ -321,9 +325,13 @@ impl AppWakeControl for AppActivityRegistry {
                 self.remote_state.invalidate(app_id);
                 RemoteWakeState::Unavailable
             }
-            Ok(Some(status)) if status.replicas <= 0 || status.is_starting() => {
+            Ok(Some(status)) if status.replicas <= 0 => {
                 self.remote_state.invalidate(app_id);
                 RemoteWakeState::WakePending
+            }
+            Ok(Some(status)) if status.is_starting() => {
+                self.remote_state.invalidate(app_id);
+                RemoteWakeState::Starting
             }
             Ok(Some(_)) => {
                 self.remote_state.invalidate(app_id);

@@ -271,10 +271,22 @@ async fn preflight(report: &JsonlReporter) -> Option<()> {
     Some(())
 }
 
-/// 模板初始化：execute-command 跑 template-cli 全量组合（7 服务——next 占根
-/// 路由 + react/vue 双前端 + go/java/python/rust 四后端，与模板仓"最复杂组合"一致）。
+/// 模板初始化：在 dev 容器内跑 template-cli 全量组合（7 服务——next 占根路由 +
+/// react/vue 双前端 + go/java/python/rust 四后端，与模板仓"最复杂组合"一致）。
+///
+/// 经 `docker exec` 进入 `rcoder-app-builder-{app}` 执行：rcoder 对外的 `execute-command`
+/// 已随安全加固下线（防任意命令执行），测试不再借用产品接口跑命令。
 async fn init_full_template(env: &Env, report: &JsonlReporter, app: &str, user: &str) -> bool {
-    let command = [
+    let _ = (env, user);
+    let Some(dev_uid) = docker_inspect_id(&format!("rcoder-app-builder-{app}")) else {
+        report.assert_hard(
+            "template-cli 全量模板初始化（init --next + 6×add）",
+            false,
+            format!("dev builder rcoder-app-builder-{app} missing"),
+        );
+        return false;
+    };
+    let script = [
         "template-cli init . --next --force",
         "template-cli add frontend-react-vite",
         "template-cli add frontend-vue3-vite",
@@ -284,30 +296,31 @@ async fn init_full_template(env: &Env, report: &JsonlReporter, app: &str, user: 
         "template-cli add backend-rust",
     ]
     .join(" && ");
-    let resp = env
-        .http
-        .post(format!("{}/api/v1/userapp/execute-command", env.rcoder))
-        .timeout(Duration::from_secs(300))
-        .header("X-App-Id", app)
-        .json(&json!({"app_id": app, "user_id": user, "command": command}))
-        .send()
-        .await
-        .expect("exec post");
-    let status = resp.status();
-    let body: Value = resp.json().await.unwrap_or(Value::Null);
-    // snake wire：exit_code 表达命令结果（外层恒 success）
-    let ok = status.is_success()
-        && body["success"].as_bool() == Some(true)
-        && body["exit_code"].as_i64() == Some(0);
-    report.assert_hard(
-        "template-cli 全量模板初始化（init --next + 6×add）",
-        ok,
-        format!(
-            "HTTP {status}, exit_code={:?}, stderr 尾部: {}",
-            body["exit_code"].as_i64(),
-            body["stderr"]
-                .as_str()
-                .unwrap_or("")
+    let script = format!("cd \"$USERAPP_WORKSPACE_DIR/{app}\" && {script}");
+    let child = tokio::process::Command::new("docker")
+        .args(["exec", dev_uid.as_str(), "sh", "-c", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let output = match child {
+        Ok(child) => tokio::time::timeout(Duration::from_secs(300), child.wait_with_output()).await,
+        Err(error) => {
+            report.assert_hard(
+                "template-cli 全量模板初始化（init --next + 6×add）",
+                false,
+                format!("spawn docker exec failed: {error}"),
+            );
+            return false;
+        }
+    };
+    let ok = matches!(&output, Ok(Ok(output)) if output.status.success());
+    let detail = match output {
+        Ok(Ok(output)) => format!(
+            "exit_code={:?}, stderr 尾部: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
                 .chars()
                 .rev()
                 .take(300)
@@ -316,6 +329,13 @@ async fn init_full_template(env: &Env, report: &JsonlReporter, app: &str, user: 
                 .rev()
                 .collect::<String>()
         ),
+        Ok(Err(error)) => format!("docker exec failed: {error}"),
+        Err(_) => "template-cli did not finish within 300s".to_owned(),
+    };
+    report.assert_hard(
+        "template-cli 全量模板初始化（init --next + 6×add）",
+        ok,
+        detail,
     );
     ok
 }
@@ -903,6 +923,710 @@ async fn deploy_and_verify_traffic(
         }
     }
     deployed && pending2.is_empty()
+}
+
+/// 等 app-cli 相位到 running 后发 start；`ERR_OPERATION_IN_PROGRESS`（上一次 hot 的
+/// 所有权释放与相位收敛有竞态窗口，与 C5 同因）在预算内重试同一请求体。
+async fn post_start_when_running(
+    env: &Env,
+    app: &str,
+    body: Value,
+    budget: Duration,
+) -> (reqwest::StatusCode, Value) {
+    let cname = format!("rcoder-app-{app}");
+    let deadline = Instant::now() + budget;
+    loop {
+        let phase_deadline = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < phase_deadline {
+            let ph = std::process::Command::new("docker")
+                .args([
+                    "exec",
+                    &cname,
+                    "wget",
+                    "-qO-",
+                    "http://127.0.0.1:3010/v1/deploy/status",
+                ])
+                .output();
+            if ph.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(r#""phase":"running""#))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        let (s, b) = post_json(env, &format!("/api/v1/userapp/{app}/start"), body.clone()).await;
+        if b["code"].as_str() == Some("ERR_OPERATION_IN_PROGRESS") && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        }
+        return (s, b);
+    }
+}
+
+/// C5b 热部署 + 库表结构自动对齐（`dev_schema_sql_url`）：
+/// dev 库建表 → `db/dev/schema/export` 导出 dev 快照 → 托管到 rcoder 容器内 HTTP（compose
+/// 网络内 `<rcoder_internal>:<port>/dev.sql`，prod 容器可下载）→ hot 重部署带
+/// `dev_schema_sql_url` → 报告 applied/converged、容器不换（started_at 不变）、prod 导出与
+/// dev 快照零差异；下载 404 缺省不阻断（报告 stage=download）。
+async fn verify_hot_redeploy_syncs_schema(
+    env: &Env,
+    report: &JsonlReporter,
+    app: &str,
+    user: &str,
+    release_id: &str,
+    sha256: &str,
+) {
+    fn docker_output(args: &[&str]) -> Result<std::process::Output, std::io::Error> {
+        std::process::Command::new("docker").args(args).output()
+    }
+    /// rcoder 容器名：优先显式环境变量，其次 compose 服务标签，最后本仓 compose 默认名。
+    fn rcoder_compose_container() -> String {
+        if let Ok(name) = std::env::var("E2E_RCODER_CONTAINER")
+            && !name.trim().is_empty()
+        {
+            return name.trim().to_owned();
+        }
+        if let Ok(out) = docker_output(&[
+            "ps",
+            "--filter",
+            "label=com.docker.compose.service=rcoder",
+            "--format",
+            "{{.Names}}",
+        ]) && out.status.success()
+            && let Some(name) = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+        {
+            return name.to_owned();
+        }
+        "rcoder-rcoder-1".to_owned()
+    }
+    /// 与 `rcoder_internal()` 同 host、换端口：app 容器按服务名回拉 rcoder 的网络路径一致。
+    fn rcoder_internal_host() -> String {
+        let base = rcoder_internal();
+        match base.rsplit_once(':') {
+            Some((prefix, port)) if port.parse::<u16>().is_ok() => prefix.to_owned(),
+            _ => base,
+        }
+    }
+    let dev_name = format!("rcoder-app-builder-{app}");
+    let Some(dev_uid) = docker_inspect_id(&dev_name) else {
+        report.assert_hard(
+            "C5b 结构对齐前置：dev 容器存在",
+            false,
+            format!("dev builder {dev_name} missing; skip schema sync chain"),
+        );
+        return;
+    };
+    // 1) dev 库建表 + 主键 + 索引（手写 DDL，不含单引号）
+    let ddl = "CREATE TABLE e2e_sync_t (id integer NOT NULL, note text); \
+               ALTER TABLE e2e_sync_t ADD CONSTRAINT e2e_sync_t_pkey PRIMARY KEY (id); \
+               CREATE INDEX e2e_sync_t_note_idx ON e2e_sync_t (note);";
+    let created = docker_output(&[
+        "exec",
+        dev_uid.as_str(),
+        "sh",
+        "-c",
+        &format!(
+            "PGPASSWORD=\"$POSTGRES_PASSWORD\" psql -X -q -w -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -v ON_ERROR_STOP=1 -c '{ddl}'"
+        ),
+    ]);
+    let dev_ddl_ok = created.as_ref().is_ok_and(|o| o.status.success());
+    report.assert_hard(
+        "C5b dev 库建表",
+        dev_ddl_ok,
+        match &created {
+            Ok(o) => format!(
+                "exit={:?}, stderr 尾部: {}",
+                o.status.code(),
+                trunc(
+                    &Value::String(String::from_utf8_lossy(&o.stderr).to_string()),
+                    300
+                )
+            ),
+            Err(error) => format!("docker exec failed: {error}"),
+        },
+    );
+    if !dev_ddl_ok {
+        return;
+    }
+    // 2) 导出 dev 快照
+    let (s, b) = post_json(
+        env,
+        "/api/v1/userapp/db/dev/schema/export",
+        json!({"app_id": app}),
+    )
+    .await;
+    let dev_sql = b["data"]["sql"].as_str().unwrap_or("").to_owned();
+    let exported = s.is_success() && http_ok(&b) && dev_sql.contains("e2e_sync_t");
+    report.assert_hard(
+        "C5b dev 快照导出含新表",
+        exported,
+        format!("HTTP {s}, {} bytes", dev_sql.len()),
+    );
+    if !exported {
+        return;
+    }
+    // 3) 托管到 rcoder 容器内 HTTP（prod 容器经 compose 网络按服务名下载）
+    let rcoder_container = rcoder_compose_container();
+    // 端口按进程随机化，避免与上次残留的托管进程冲突；Drop 时停进程并清理目录。
+    let port = 18000u16 + (std::process::id() % 1000) as u16;
+    struct HttpGuard {
+        container: String,
+    }
+    impl Drop for HttpGuard {
+        fn drop(&mut self) {
+            // 清理结果无法向上传播（Drop 里不能失败）；绑定变量只为显式持有到语句结束。
+            let _cleanup = std::process::Command::new("docker")
+                .args([
+                    "exec",
+                    &self.container,
+                    "sh",
+                    "-c",
+                    "[ -f /tmp/e2e-schema/http.pid ] && kill \"$(cat /tmp/e2e-schema/http.pid)\" 2>/dev/null; rm -rf /tmp/e2e-schema",
+                ])
+                .output();
+        }
+    }
+    let guard = HttpGuard {
+        container: rcoder_container.clone(),
+    };
+    let mut write = std::process::Command::new("docker")
+        .args([
+            "exec",
+            "-i",
+            &rcoder_container,
+            "sh",
+            "-c",
+            "mkdir -p /tmp/e2e-schema && cat > /tmp/e2e-schema/dev.sql",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn docker exec");
+    use std::io::Write as _;
+    // 写完必须先丢弃 stdin 句柄（cat 收到 EOF 才落盘退出），再回收子进程避免僵尸。
+    let written = {
+        let mut stdin = write.stdin.take().expect("stdin");
+        stdin.write_all(dev_sql.as_bytes())
+    };
+    let reaped = write.wait();
+    if let Err(error) = written {
+        report.assert_hard(
+            "C5b dev 快照 HTTP 托管就绪（rcoder 容器内）",
+            false,
+            format!("write dev.sql failed: {error}"),
+        );
+        return;
+    }
+    if let Err(error) = reaped {
+        report.assert_hard(
+            "C5b dev 快照 HTTP 托管就绪（rcoder 容器内）",
+            false,
+            format!("reap docker exec failed: {error}"),
+        );
+        return;
+    }
+    let started = docker_output(&[
+        "exec",
+        &rcoder_container,
+        "sh",
+        "-c",
+        &format!(
+            "cd /tmp/e2e-schema && (nohup python3 -m http.server {port} --bind 0.0.0.0 >/tmp/e2e-schema/http.log 2>&1 & echo $! > /tmp/e2e-schema/http.pid)"
+        ),
+    ]);
+    let mut served = false;
+    let t0 = Instant::now();
+    while started.as_ref().is_ok_and(|o| o.status.success())
+        && t0.elapsed() < Duration::from_secs(20)
+    {
+        let probe = docker_output(&[
+            "exec",
+            &rcoder_container,
+            "sh",
+            "-c",
+            &format!("wget -qO- http://127.0.0.1:{port}/dev.sql 2>/dev/null | grep -c e2e_sync_t"),
+        ]);
+        if probe
+            .as_ref()
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() != "0")
+        {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    report.assert_hard(
+        "C5b dev 快照 HTTP 托管就绪（rcoder 容器内）",
+        served,
+        format!("container={rcoder_container} port={port}"),
+    );
+    if !served {
+        return;
+    }
+    let hosted = rcoder_internal_host();
+    let dev_sql_url = format!("{hosted}:{port}/dev.sql");
+    let artifact_url = format!(
+        "{}/api/v1/userapp/static/{app}?release_id={release_id}&user_id={user}",
+        rcoder_internal()
+    );
+    // 与 C5 同样的热部署语义前置：相位 running
+    let cname = format!("rcoder-app-{app}");
+    let mut phase_ready = false;
+    let pt0 = Instant::now();
+    while pt0.elapsed() < Duration::from_secs(180) {
+        let ph = docker_output(&[
+            "exec",
+            &cname,
+            "wget",
+            "-qO-",
+            "http://127.0.0.1:3010/v1/deploy/status",
+        ]);
+        if ph
+            .as_ref()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(r#""phase":"running""#))
+        {
+            phase_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    report.assert_hard(
+        "C5b 热部署受理前相位 running",
+        phase_ready,
+        format!("{:.0}s", pt0.elapsed().as_secs_f64()),
+    );
+    if !phase_ready {
+        return;
+    }
+    // 4) hot 重部署 + 结构对齐
+    let (_, before_b) = get_json(env, &format!("/api/v1/userapp/{app}?user_id={user}")).await;
+    let before = before_b["data"]["started_at"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let hot_release = format!("hot-sync-{}", uuid::Uuid::new_v4().simple());
+    let (s, b) = post_json(
+        env,
+        &format!("/api/v1/userapp/{app}/start"),
+        json!({
+            "user_id": user,
+            "url": artifact_url,
+            "release_id": hot_release,
+            "sha256": sha256,
+            "deploy_mode": "hot",
+            "dev_schema_sql_url": dev_sql_url,
+        }),
+    )
+    .await;
+    let accepted = s.is_success() && http_ok(&b);
+    report.assert_hard(
+        "C5b hot 部署 + dev_schema_sql_url 受理",
+        accepted,
+        format!("HTTP {s}, body 截断: {}", trunc(&b, 300)),
+    );
+    let sync = b["data"]["schema_sync"].clone();
+    report.assert_hard(
+        "C5b 结构对齐报告 applied + converged",
+        sync["applied"] == json!(true) && sync["converged"] == json!(true),
+        format!("{sync}"),
+    );
+    report.assert_hard(
+        "C5b 结构对齐报告变更数覆盖表与索引",
+        sync["changes_total"].as_u64().is_some_and(|n| n >= 2),
+        format!("changes_total={}", sync["changes_total"]),
+    );
+    let (_, after_b) = get_json(env, &format!("/api/v1/userapp/{app}?user_id={user}")).await;
+    let after = after_b["data"]["started_at"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    report.assert_hard(
+        "C5b 对齐热部署容器未换（started_at 不变）",
+        !before.is_empty() && before == after,
+        format!("before={before} after={after}"),
+    );
+    // 5) prod 导出含新表，且与 dev 快照零差异
+    let (ps, pb) = post_json(
+        env,
+        "/api/v1/userapp/db/prod/schema/export",
+        json!({"app_id": app}),
+    )
+    .await;
+    let prod_sql = pb["data"]["sql"].as_str().unwrap_or("").to_owned();
+    report.assert_hard(
+        "C5b prod 导出含 dev 新表",
+        ps.is_success() && http_ok(&pb) && prod_sql.contains("e2e_sync_t"),
+        format!("HTTP {ps}, {} bytes", prod_sql.len()),
+    );
+    let (ds, db) = post_json(
+        env,
+        "/api/v1/userapp/db/schema/diff",
+        json!({"current": {"sql": prod_sql}, "target": {"sql": dev_sql}}),
+    )
+    .await;
+    let changes = db["data"]["changes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    report.assert_hard(
+        "C5b prod 与 dev 快照零差异",
+        ds.is_success() && http_ok(&db) && changes.is_empty(),
+        format!(
+            "{} remaining changes: {}",
+            changes.len(),
+            trunc(&db["data"]["changes"], 600)
+        ),
+    );
+    // 6) 下载失败缺省不阻断：hot 部署成功、报告 stage=download
+    let (s, b) = post_start_when_running(
+        env,
+        app,
+        json!({
+            "user_id": user,
+            "url": artifact_url,
+            "release_id": format!("hot-sync-missing-{}", uuid::Uuid::new_v4().simple()),
+            "sha256": sha256,
+            "deploy_mode": "hot",
+            "dev_schema_sql_url": format!("{hosted}:{port}/missing.sql"),
+        }),
+        Duration::from_secs(240),
+    )
+    .await;
+    let sync = b["data"]["schema_sync"].clone();
+    report.assert_hard(
+        "C5b 下载失败缺省不阻断（部署成功 + 报告 stage=download）",
+        s.is_success()
+            && http_ok(&b)
+            && sync["stage"] == json!("download")
+            && sync["error_code"] == json!("ERR_PG_SCHEMA_DOWNLOAD_FAILED")
+            && sync["applied"] == json!(false),
+        format!("HTTP {s}, sync={sync}"),
+    );
+    // 收尾：等本次操作到终态再离开——hot 操作的所有权释放晚于 /ready（C5 靠后续流量
+    // 探测天然等待），后面紧跟的轻量部署不重试，这里显式收敛，避免把释放竞态带出去。
+    if let Some(operation_id) = b["data"]["operation_id"].as_str() {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut state = String::new();
+        while Instant::now() < deadline {
+            let (os, ob) = get_json(
+                env,
+                &format!("/api/v1/userapp/{app}/operations/{operation_id}"),
+            )
+            .await;
+            state = ob["data"]["state"].as_str().unwrap_or("").to_owned();
+            if os.is_success() && http_ok(&ob) && state != "Running" && !state.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        report.diagnostic("C5b 收尾操作终态", &state, operation_id);
+    }
+    drop(guard);
+}
+
+/// C5c 冷部署 + 包内 `database/` SQL 结构语句过滤：dev 工作区写入两个包内 SQL
+/// （根：建表 + 种子 + 索引；子项目：另一张表的结构 DDL + 对同步表的种子数据），
+/// 重新构建后带 `dev_schema_sql_url` 冷部署 → 对齐只从 dev 快照建 `e2e_pkg`；
+/// 包内结构 DDL 被过滤（`e2e_pkg2` 不会出现），种子数据照常执行（计数 2），
+/// `sql_report.filtered` 逐文件列出被过滤语句。
+async fn verify_cold_deploy_filters_package_sql(
+    env: &Env,
+    report: &JsonlReporter,
+    app: &str,
+    user: &str,
+) {
+    fn rcoder_compose_container() -> String {
+        if let Ok(name) = std::env::var("E2E_RCODER_CONTAINER")
+            && !name.trim().is_empty()
+        {
+            return name.trim().to_owned();
+        }
+        if let Ok(out) = std::process::Command::new("docker")
+            .args([
+                "ps",
+                "--filter",
+                "label=com.docker.compose.service=rcoder",
+                "--format",
+                "{{.Names}}",
+            ])
+            .output()
+            && out.status.success()
+            && let Some(name) = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+        {
+            return name.to_owned();
+        }
+        "rcoder-rcoder-1".to_owned()
+    }
+    let dev_uid = docker_inspect_id(&format!("rcoder-app-builder-{app}"));
+    report.assert_hard(
+        "C5c 包内 SQL 过滤前置：dev 容器存在",
+        dev_uid.is_some(),
+        format!("dev builder rcoder-app-builder-{app} missing"),
+    );
+    let Some(dev_uid) = dev_uid else {
+        return;
+    };
+    // 1) 包内 SQL：根 database（建表 + 种子 + 索引）、子项目 database（另一张表 + 种子）
+    let root_sql = "CREATE TABLE public.e2e_pkg (id integer PRIMARY KEY, note text);\n\
+                    INSERT INTO public.e2e_pkg (id, note) VALUES (1, 'seed');\n\
+                    CREATE INDEX e2e_pkg_note_idx ON public.e2e_pkg (note);\n";
+    // 子文件：结构 DDL 被过滤（e2e_pkg2 不在 dev → 不建），数据 INSERT 落到 dev 同步表（保留执行）
+    let sub_sql = "CREATE TABLE public.e2e_pkg2 (id integer PRIMARY KEY);\n\
+                   INSERT INTO public.e2e_pkg (id, note) VALUES (2, 'from-sub');\n";
+    let write = |path: &str, content: &str| {
+        std::process::Command::new("docker")
+            .args([
+                "exec",
+                "-i",
+                dev_uid.as_str(),
+                "sh",
+                "-c",
+                &format!("mkdir -p $(dirname {path}) && cat > {path}"),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|mut child| {
+                use std::io::Write as _;
+                let written = child
+                    .stdin
+                    .take()
+                    .expect("stdin")
+                    .write_all(content.as_bytes());
+                let _ignored = child.wait();
+                written
+            })
+    };
+    let ws = "$USERAPP_WORKSPACE_DIR";
+    let written = [
+        write(&format!("{ws}/{app}/database/001_e2e_pkg.sql"), root_sql),
+        write(
+            &format!("{ws}/{app}/backend-go/database/002_e2e_pkg.sql"),
+            sub_sql,
+        ),
+    ];
+    let written_ok = written.iter().all(|r| r.as_ref().is_ok_and(|_| true));
+    report.assert_hard(
+        "C5c 包内 SQL 写入 dev 工作区",
+        written_ok,
+        format!("{written:?}"),
+    );
+    if !written_ok {
+        return;
+    }
+    // 2) 重新构建（制品带上两个 database SQL）
+    let Some((release_id, sha256)) = build_to_completion(env, report, app, user).await else {
+        return;
+    };
+    // 3) dev 快照：只有 e2e_pkg（对齐从 dev 建；e2e_pkg2 只存在于包内 SQL → 必须被过滤）
+    let dev_sql = "CREATE TABLE public.e2e_pkg (id integer NOT NULL, note text);\n\
+                   ALTER TABLE ONLY public.e2e_pkg ADD CONSTRAINT e2e_pkg_pkey PRIMARY KEY (id);\n\
+                   CREATE INDEX e2e_pkg_note_idx ON public.e2e_pkg (note);\n";
+    let rcoder_container = rcoder_compose_container();
+    let port = 18500u16 + (std::process::id() % 400) as u16;
+    struct HttpGuard {
+        container: String,
+    }
+    impl Drop for HttpGuard {
+        fn drop(&mut self) {
+            let _cleanup = std::process::Command::new("docker")
+                .args([
+                    "exec",
+                    &self.container,
+                    "sh",
+                    "-c",
+                    "[ -f /tmp/e2e-schema-c5c/http.pid ] && kill \"$(cat /tmp/e2e-schema-c5c/http.pid)\" 2>/dev/null; rm -rf /tmp/e2e-schema-c5c",
+                ])
+                .output();
+        }
+    }
+    let guard = HttpGuard {
+        container: rcoder_container.clone(),
+    };
+    let mut write = std::process::Command::new("docker")
+        .args([
+            "exec",
+            "-i",
+            &rcoder_container,
+            "sh",
+            "-c",
+            "mkdir -p /tmp/e2e-schema-c5c && cat > /tmp/e2e-schema-c5c/dev.sql",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn docker exec");
+    let written = {
+        use std::io::Write as _;
+        // 句柄在块内释放：`cat` 见到 EOF 才会退出，否则 wait() 死锁
+        let mut stdin = write.stdin.take().expect("stdin");
+        stdin.write_all(dev_sql.as_bytes())
+    };
+    let reaped = write.wait();
+    let _ignored = std::process::Command::new("docker")
+        .args([
+            "exec",
+            &rcoder_container,
+            "sh",
+            "-c",
+            &format!(
+                "cd /tmp/e2e-schema-c5c && (nohup python3 -m http.server {port} --bind 0.0.0.0 >/tmp/e2e-schema-c5c/http.log 2>&1 & echo $! > /tmp/e2e-schema-c5c/http.pid)"
+            ),
+        ])
+        .output();
+    let mut served = false;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(20) {
+        let probe = std::process::Command::new("docker")
+            .args([
+                "exec",
+                &rcoder_container,
+                "sh",
+                "-c",
+                &format!("wget -qO- http://127.0.0.1:{port}/dev.sql 2>/dev/null | grep -c e2e_pkg"),
+            ])
+            .output();
+        if probe
+            .as_ref()
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() != "0")
+        {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    report.assert_hard(
+        "C5c dev 快照 HTTP 托管就绪（rcoder 容器内）",
+        served && written.is_ok() && reaped.is_ok(),
+        format!("container={rcoder_container} port={port}"),
+    );
+    if !served {
+        return;
+    }
+    let artifact_url = format!(
+        "{}/api/v1/userapp/static/{app}?release_id={release_id}&user_id={user}",
+        rcoder_internal()
+    );
+    // 4) 冷部署（带 dev_schema_sql_url）：结构由对齐负责，包内结构 DDL 被过滤
+    let (s, b) = post_start_when_running(
+        env,
+        app,
+        json!({
+            "user_id": user,
+            "url": artifact_url,
+            "release_id": release_id,
+            "sha256": sha256,
+            "request_id": format!("cold-pkg-{app}"),
+            "dev_schema_sql_url": format!("http://rcoder:{port}/dev.sql"),
+        }),
+        Duration::from_secs(240),
+    )
+    .await;
+    report.assert_hard(
+        "C5c 冷部署 + 包内 SQL 过滤受理",
+        s.is_success() && http_ok(&b),
+        format!("HTTP {s}, body 截断: {}", trunc(&b, 300)),
+    );
+    let sync = b["data"]["schema_sync"].clone();
+    report.assert_hard(
+        "C5c 结构对齐报告 applied + converged",
+        sync["applied"] == json!(true) && sync["converged"] == json!(true),
+        format!("{sync}"),
+    );
+    let sql_report = b["data"]["sql_report"].clone();
+    let executed = sql_report["executed"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let executed_ok = executed
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        == vec![
+            "database/001_e2e_pkg.sql",
+            "backend-go/database/002_e2e_pkg.sql",
+        ];
+    report.assert_hard(
+        "C5c 包内两个 SQL 文件按序执行（保留部分）",
+        executed_ok && sql_report["failed"].as_array().is_none_or(|f| f.is_empty()),
+        format!("{sql_report}"),
+    );
+    let filtered = sql_report["filtered"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let record = |file: &str| {
+        filtered
+            .iter()
+            .find(|f| f["file"] == json!(file))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let root = record("database/001_e2e_pkg.sql");
+    let sub = record("backend-go/database/002_e2e_pkg.sql");
+    let kinds = |value: &Value| -> Vec<String> {
+        value["dropped"]
+            .as_array()
+            .map(|d| {
+                d.iter()
+                    .filter_map(|x| x["kind"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    report.assert_hard(
+        "C5c sql_report.filtered 逐文件记录被过滤的结构语句",
+        root["mode"] == json!("filtered")
+            && sub["mode"] == json!("filtered")
+            && kinds(&root) == ["CreateStmt", "IndexStmt"]
+            && kinds(&sub) == ["CreateStmt"]
+            && root["dropped"][0]["line"] == json!(1),
+        format!("root={root} sub={sub}"),
+    );
+    // 5) prod：e2e_pkg 由对齐建出、种子行在；e2e_pkg2（只在包内 SQL）不存在
+    let (ps, pb) = post_json(
+        env,
+        "/api/v1/userapp/db/prod/schema/export",
+        json!({"app_id": app}),
+    )
+    .await;
+    let prod_sql = pb["data"]["sql"].as_str().unwrap_or("").to_owned();
+    report.assert_hard(
+        "C5c prod 只有 dev 快照里的表（包内结构 DDL 未执行）",
+        ps.is_success()
+            && http_ok(&pb)
+            && prod_sql.contains("e2e_pkg")
+            && !prod_sql.contains("e2e_pkg2"),
+        format!("HTTP {ps}, {} bytes", prod_sql.len()),
+    );
+    let cname = format!("rcoder-app-{app}");
+    let seed = std::process::Command::new("docker")
+        .args([
+            "exec",
+            &cname,
+            "sh",
+            "-c",
+            "PGPASSWORD=\"$POSTGRES_PASSWORD\" psql -X -w -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -Atc \"select count(*) from public.e2e_pkg\"",
+        ])
+        .output();
+    report.assert_hard(
+        "C5c 包内种子数据照常执行",
+        seed.as_ref()
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "2"),
+        format!(
+            "{:?}",
+            seed.map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        ),
+    );
+    drop(guard);
 }
 
 /// 轻量部署不传请求 release_id；请求身份与 manifest 身份不同源也必须完成。
@@ -2324,6 +3048,8 @@ async fn userapp_deploy_full_chain() {
         verify_app_files_prod(&env, &report, &app, user).await;
         verify_failed_image_update_preserves_runtime(&env, &report, &app, user).await;
         verify_hot_redeploy(&env, &report, &app, user, &release_id, &sha256).await;
+        verify_hot_redeploy_syncs_schema(&env, &report, &app, user, &release_id, &sha256).await;
+        verify_cold_deploy_filters_package_sql(&env, &report, &app, user).await;
         // 轻量部署（无 release_id，独立操作身份确认），同样在独立账号改密后验证。
         let lightweight_ready = verify_url_lightweight_deploy_without_release_id(
             &env,

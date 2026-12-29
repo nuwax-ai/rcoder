@@ -8,7 +8,7 @@ use utoipa_axum::routes;
 use crate::UserAppState;
 use crate::handlers::{
     static_files, userapp, userapp_app_files, userapp_dev, userapp_dev_server, userapp_files,
-    userapp_logs,
+    userapp_logs, userapp_pg,
 };
 
 /// `/api/v1/userapp` 路由（workspace 多项目打包 + 文件操作镜像族 + 取整体包）。
@@ -39,7 +39,6 @@ fn userapp_router() -> OpenApiRouter<UserAppState> {
         .routes(routes!(userapp_app_files::clear))
         .routes(routes!(userapp_app_files::clear_target))
         .routes(routes!(userapp_dev::ensure_workspace))
-        .routes(routes!(userapp_dev::execute_command))
         .routes(routes!(userapp_dev::get_logs))
         .routes(routes!(userapp_dev::install_project))
         .routes(routes!(userapp_dev::zip_workspace))
@@ -53,7 +52,37 @@ fn userapp_router() -> OpenApiRouter<UserAppState> {
         .routes(routes!(userapp_dev_server::dev_list))
         .routes(routes!(userapp_dev_server::framework_info))
         .routes(routes!(static_files::serve_userapp))
+        .routes(routes!(static_files::artifact_meta))
         .route("/static/{app_id}", options(static_files::serve_userapp))
+}
+
+/// rcoder 通道专用的类型化 PostgreSQL 命令接口（取代已下线的 `execute-command`）。
+///
+/// dev 构建容器（[`crate::container_router`]）与 prod 运行容器（全量 router）都装配：
+/// 两条通道都是容器间网络，信任边界与既有文件接口相同。rcoder 主服务的路由表与透传
+/// 白名单里都没有这条路径，外部无法经 rcoder 到达。
+pub(crate) fn pg_command_router() -> OpenApiRouter<UserAppState> {
+    OpenApiRouter::new()
+        .routes(routes!(userapp_pg::pg_command))
+        // 与 userapp 子树同一错误信封约定（正式路径的 4xx/5xx 归一为 HttpResult）
+        .layer(axum::middleware::from_fn(
+            shared_types::userapp_http::envelope_errors,
+        ))
+}
+
+/// 容器内部写协议路由：两种容器的 router 都装配，不进入对外 OpenAPI。
+///
+/// rcoder 是经容器入口（file-server-proxy）调用它们的，所以每条路由都必须登记在
+/// [`shared_types::file_entry_policy`]：入口先过白名单再到这里，漏登记时入口回 404，
+/// rcoder 会判成“运行镜像不支持”并在任何 PG 写入之前失败。外部不可达由 rcoder 主服务
+/// 的路由表与透传白名单保证，与 [`pg_command_router`] 相同。
+pub(crate) fn pg_command_internal_router() -> OpenApiRouter<UserAppState> {
+    OpenApiRouter::new()
+        .routes(routes!(userapp_pg::pg_command_instance))
+        .routes(routes!(userapp_pg::pg_command_receipt))
+        .layer(axum::middleware::from_fn(
+            shared_types::userapp_http::envelope_errors,
+        ))
 }
 
 /// userApp 域顶层：nest `/api/v1/userapp` 前缀（路径注解为相对路径，文档收集时
@@ -74,7 +103,8 @@ pub(crate) fn userapp_top_router() -> OpenApiRouter<UserAppState> {
     info(title = "file-server-userapp", description = "Userapp 域接口（构建任务 / dev server 进程 / 文件镜像 / 工作区与工具链）——容器内 file-server 服务，由 rcoder 门面与透传面转发"),
     tags(
         (name = "Userapp · dev · 构建任务", description = "dev 专属（目标容器恒为 UserappBuilder 开发容器）：构建触发、任务查询/取消与进度 SSE、制品包下载"),
-        (name = "Userapp · dev · 工作区与工具链", description = "dev 专属（目标容器 UserappBuilder 开发容器）：workspace 创建、命令执行、打包下载、模板与技能安装、项目类型探测确认"),
+        (name = "Userapp · dev · 工作区与工具链", description = "dev 专属（目标容器 UserappBuilder 开发容器）：workspace 创建、打包下载、模板与技能安装、项目类型探测确认"),
+        (name = "Userapp · dev · 数据库", description = "dev 专属（目标容器 UserappBuilder 开发容器）：rcoder 通道专用的类型化 PostgreSQL 命令（不经 shell）"),
         (name = "Userapp · dev · 日志查询", description = "只读磁盘日志；业务和管理服务未运行时仍可查询"),
         (name = "Userapp · dev · 进程管理", description = "dev 专属（目标容器 UserappBuilder 开发容器，路径自带 dev）：dev server 进程启停/列表/日志"),
         (name = "Userapp · 双态 · 文件镜像", description = "dev/prod 双态（X-App-Stage header 分派，缺省 dev）：TS 老接口族文件操作（wire 键已随 userApp 域 snake 统一）"),
@@ -88,6 +118,7 @@ pub fn document() -> utoipa::openapi::OpenApi {
     use utoipa::OpenApi as _;
     let mut doc = ApiDoc::openapi();
     doc.merge(userapp_top_router().into_openapi());
+    doc.merge(pg_command_router().into_openapi());
     doc
 }
 
@@ -137,7 +168,7 @@ mod tests {
             "/api/v1/userapp/app-files/clear",
             "/api/v1/userapp/app-files/clear-target",
             "/api/v1/userapp/ensure-workspace",
-            "/api/v1/userapp/execute-command",
+            "/api/v1/userapp/pg-command",
             "/api/v1/userapp/get-logs",
             "/api/v1/userapp/{app_id}/{app_stage}/install-project",
             "/api/v1/userapp/zip-workspace",
@@ -151,13 +182,14 @@ mod tests {
             "/api/v1/userapp/dev/list",
             "/api/v1/userapp/dev/framework-info",
             "/api/v1/userapp/static/{app_id}",
+            "/api/v1/userapp/static/{app_id}/meta",
         ] {
             assert!(
                 document.paths.paths.contains_key(path),
                 "userapp path missing: {path}"
             );
         }
-        assert_eq!(document.paths.paths.len(), 39);
+        assert_eq!(document.paths.paths.len(), 40);
         assert!(document.paths.paths.keys().all(|path| !path.contains("{*")));
     }
 
@@ -183,6 +215,48 @@ mod tests {
         push(&mut ops, "patch", &item.patch);
         push(&mut ops, "trace", &item.trace);
         ops
+    }
+
+    /// 路径模板的参数段换成样例值：入口白名单按具体路径判定，参数段要求非空。
+    fn instantiate(template: &str) -> String {
+        template
+            .split('/')
+            .map(|segment| {
+                if segment.starts_with('{') && segment.ends_with('}') {
+                    "sample"
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// pg-command 的每条已注册路由都要能过容器入口（file-server-proxy 先按
+    /// `shared_types::file_entry_policy` 放行，再到这里）。2026-12-24 app 312 的部署失败：
+    /// 能力查询与回执查询注册在这里却没进白名单，入口回 404，rcoder 判成“运行镜像不支持
+    /// 绝对期限的 PostgreSQL 写入”，带 SQL 的部署全部失败。以后在这里新增路由而漏登记，
+    /// 本用例直接报错。
+    #[test]
+    fn pg_command_operations_pass_the_container_entry() {
+        use utoipa::OpenApi as _;
+        let mut document = ApiDoc::openapi();
+        document.merge(pg_command_router().into_openapi());
+        document.merge(pg_command_internal_router().into_openapi());
+        let mut checked = 0usize;
+        for (template, item) in &document.paths.paths {
+            let path = instantiate(template);
+            for (method, _) in operations_of(item) {
+                let method = axum::http::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+                    .unwrap_or_else(|error| panic!("{method} is not a valid HTTP method: {error}"));
+                assert!(
+                    shared_types::file_entry_policy::allows(&method, &path),
+                    "container entry rejects {method} {path}"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 3, "pg-command registers three operations");
     }
 
     /// operation summary 适配文档 UI（Scalar 左侧菜单与详情区标题显示它）：
@@ -435,13 +509,13 @@ mod tests {
 
     /// 新契约接口响应必须包 HttpResult 信封（`{code, message, data, tid, success}`），
     /// 防响应形态漂移回裸 JSON / TS 风格。TS 迁移镜像族（userapp_files/app_files、
-    /// execute-command 等 15 个）豁免——保持 nuwax-file-server 原形态。
+    /// get-logs 等 14 个）豁免——保持 nuwax-file-server 原形态。
     /// 自 file-server openapi.rs 迁入。
     #[test]
     fn userapp_new_contract_endpoints_are_http_result_enveloped() {
         let value = serde_json::to_value(document()).expect("serialize OpenAPI");
         let paths = value["paths"].as_object().expect("paths object");
-        // 6 个 Rust 新契约接口（TS 无对应端点）：dev 生命周期 5 + ensure-workspace
+        // 7 个 Rust 新契约接口（TS 无对应端点）：dev 生命周期 5 + ensure-workspace + pg-command
         let expected_refs = [
             ("/api/v1/userapp/dev/start", "HttpResult_DevAdmissionData"),
             ("/api/v1/userapp/dev/stop", "HttpResult_UserappDevStopped"),
@@ -454,6 +528,10 @@ mod tests {
             (
                 "/api/v1/userapp/ensure-workspace",
                 "HttpResult_UserappEnsureWorkspaceData",
+            ),
+            (
+                "/api/v1/userapp/pg-command",
+                "HttpResult_UserappPgCommandData",
             ),
         ];
         for (path, expected_schema) in expected_refs {

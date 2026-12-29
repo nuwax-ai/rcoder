@@ -11,6 +11,7 @@ mod launch_spawn;
 mod launcher_impl;
 mod mcp;
 mod process;
+mod startup_precheck;
 mod types;
 
 #[allow(unused_imports)]

@@ -647,36 +647,41 @@ fn build_host_config(
     }
 
     if let Some(limits) = resource_limits {
-        config.memory = limits.memory.and_then(|v| {
-            if v.is_finite() && v >= 0.0 && v <= i64::MAX as f64 {
-                Some(v as i64)
-            } else {
-                warn!("[DOCKER_MGR] memory {} out of range, skipping", v);
-                None
-            }
-        });
-        config.memory_swap = limits.swap.and_then(|v| {
-            if v.is_finite() && v >= 0.0 && v <= i64::MAX as f64 {
-                Some(v as i64)
-            } else {
-                warn!("[DOCKER_MGR] swap {} out of range, skipping", v);
-                None
-            }
-        });
-        if let Some(cpu_limit) = limits.cpu {
-            let nano_cpus = cpu_limit * 1e9;
-            if nano_cpus.is_finite() && nano_cpus >= 0.0 && nano_cpus <= i64::MAX as f64 {
-                config.nano_cpus = Some(nano_cpus as i64);
-            } else {
-                warn!(
-                    "[DOCKER_MGR] cpu_limit {} results in nano_cpus {} out of range, skipping",
-                    cpu_limit, nano_cpus
-                );
-            }
-        }
+        let fields = docker_resource_fields(limits);
+        config.memory = fields.memory;
+        config.memory_swap = fields.memory_swap;
+        config.nano_cpus = fields.nano_cpus;
     }
 
     config
+}
+
+/// 资源上限落进 Docker `HostConfig` 的三个字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct DockerResourceFields {
+    pub memory: Option<i64>,
+    pub memory_swap: Option<i64>,
+    pub nano_cpus: Option<i64>,
+}
+
+/// 资源上限到 Docker `HostConfig` 字段的映射。创建容器和镜像追平的预演共用：
+/// 追平用同一份映射算出"重建后会是什么"，和现有容器比，才知道 limits 会不会变。
+pub(crate) fn docker_resource_fields(
+    limits: &shared_types::ServiceResourceLimits,
+) -> DockerResourceFields {
+    let in_range = |value: f64, name: &str| {
+        if value.is_finite() && value >= 0.0 && value <= i64::MAX as f64 {
+            Some(value as i64)
+        } else {
+            warn!("[DOCKER_MGR] {name} {value} out of range, skipping");
+            None
+        }
+    };
+    DockerResourceFields {
+        memory: limits.memory.and_then(|v| in_range(v, "memory")),
+        memory_swap: limits.swap.and_then(|v| in_range(v, "swap")),
+        nano_cpus: limits.cpu.and_then(|cpu| in_range(cpu * 1e9, "nano_cpus")),
+    }
 }
 
 #[cfg(test)]

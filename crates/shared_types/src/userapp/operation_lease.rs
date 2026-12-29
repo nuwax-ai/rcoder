@@ -65,6 +65,16 @@ pub struct UserAppOperationLeaseBinding {
 
 /// Creation may have returned before the control-store checkpoint was saved.
 /// Only a runtime receipt for this exact executor can resolve these stages.
+///
+/// `creation_storage_captured` was previously excluded: its checkpoint holds the
+/// captured retained storage instead of a bare predecessor, so an executor that
+/// died right after capturing storage left a `Running` orphan that neither the
+/// runtime-receipt recovery nor the stale settler would ever look at (production
+/// app 54, 2026-12-02: every later builder restart stayed `draining_previous`).
+/// The stage is eligible only with a checkpoint that provably belongs to this
+/// operation: `retained_storage` must validate and match the operation's app,
+/// dev scope and lifecycle; `builder_creation_predecessor`, when present, must
+/// validate too; no other keys are accepted.
 pub fn userapp_builder_creation_needs_runtime_receipt(op: &crate::UserAppOperationRecord) -> bool {
     op.kind == crate::UserAppOperationKind::EnsureBuilder
         && matches!(
@@ -72,26 +82,86 @@ pub fn userapp_builder_creation_needs_runtime_receipt(op: &crate::UserAppOperati
             crate::UserAppOperationState::Running | crate::UserAppOperationState::RecoveryRequired
         )
         && op.executor_id.is_some()
-        && (op.checkpoint.is_null()
-            || op.checkpoint.as_object().is_some_and(|checkpoint| {
-                checkpoint.len() == 1
-                    && checkpoint
-                        .get("builder_creation_predecessor")
-                        .is_some_and(|value| {
-                            serde_json::from_value::<crate::BuilderCreationPredecessor>(
-                                value.clone(),
-                            )
-                            .is_ok_and(|source| source.validate_operation(op).is_ok())
-                        })
-            }))
-        && matches!(
-            op.step.as_str(),
-            "claimed"
-                | "creation_source_captured"
-                | "creation_confirmation_timed_out"
-                | "worker_interrupted"
-                | "creation_result"
-        )
+        && match op.step.as_str() {
+            // 只有该阶段承载捕获到的存储；其余阶段保持原有"空或仅前代"的准入，
+            // 不因本修复放宽（独立评审 P2，2026-12-02）。
+            "creation_storage_captured" => userapp_builder_captured_storage_checkpoint_matches(op),
+            // 超时会保留已捕获的 checkpoint；让该阶段优先进入运行时回执恢复，
+            // 结果未知时再由陈旧收束的权威/围栏检查决定是否保持（独立评审 P1/P2）。
+            "creation_confirmation_timed_out" => {
+                op.checkpoint.is_null()
+                    || predecessor_only_checkpoint(op)
+                    || userapp_builder_captured_storage_checkpoint_matches(op)
+            }
+            "claimed" | "creation_source_captured" | "worker_interrupted" | "creation_result" => {
+                op.checkpoint.is_null() || predecessor_only_checkpoint(op)
+            }
+            _ => false,
+        }
+}
+
+/// EnsureBuilder 的创建阶段：这些阶段可能仍有未确认的创建写在途，
+/// 围栏与收束都必须先核对原执行的物理权威（独立评审 P1，2026-12-02）。
+pub fn userapp_builder_creation_stage(step: &str) -> bool {
+    matches!(
+        step,
+        "claimed"
+            | "creation_source_captured"
+            | "creation_storage_captured"
+            | "creation_confirmation_timed_out"
+            | "worker_interrupted"
+            | "creation_result"
+    )
+}
+
+/// `creation_storage_captured` 的 checkpoint 准入：必须携带属于本操作的
+/// 存储捕获（取消收束同样复用它，独立评审 P1，2026-12-02）。
+pub fn userapp_builder_captured_storage_checkpoint_matches(
+    op: &crate::UserAppOperationRecord,
+) -> bool {
+    let Some(checkpoint) = op.checkpoint.as_object() else {
+        return false;
+    };
+    if !checkpoint
+        .keys()
+        .all(|key| key == "retained_storage" || key == "builder_creation_predecessor")
+    {
+        return false;
+    }
+    if let Some(predecessor) = checkpoint.get("builder_creation_predecessor")
+        && !serde_json::from_value::<crate::BuilderCreationPredecessor>(predecessor.clone())
+            .is_ok_and(|source| source.validate_operation(op).is_ok())
+    {
+        return false;
+    }
+    checkpoint
+        .get("retained_storage")
+        .is_some_and(|value| retained_storage_matches_operation(op, value))
+}
+
+fn retained_storage_matches_operation(
+    op: &crate::UserAppOperationRecord,
+    value: &serde_json::Value,
+) -> bool {
+    serde_json::from_value::<crate::UserAppRetainedStorage>(value.clone()).is_ok_and(|storage| {
+        storage.validate().is_ok()
+            && storage.app_id == op.app_id
+            && storage.scope == crate::UserAppOperationScope::Dev
+            && storage.lifecycle_id.as_deref() == Some(op.lifecycle_id.as_str())
+    })
+}
+
+/// 历史阶段只接受空 checkpoint 或仅记录前代的单键对象。
+fn predecessor_only_checkpoint(op: &crate::UserAppOperationRecord) -> bool {
+    op.checkpoint.as_object().is_some_and(|checkpoint| {
+        checkpoint.len() == 1
+            && checkpoint
+                .get("builder_creation_predecessor")
+                .is_some_and(|value| {
+                    serde_json::from_value::<crate::BuilderCreationPredecessor>(value.clone())
+                        .is_ok_and(|source| source.validate_operation(op).is_ok())
+                })
+    })
 }
 
 /// Evidence sufficient to drain an interrupted writer. A returned creation

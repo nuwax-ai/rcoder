@@ -58,6 +58,11 @@ pub(super) async fn control_result<T>(
 /// A wake with a persisted acknowledged start may finalize its failed read-only
 /// observation and release its original lease. This returns the original Failed
 /// operation, not a new application start; fetch the current revision before retry.
+///
+/// A deployment fenced by an unknown database write is reconciled here: schema sync
+/// is re-exported and diffed read-only; package SQL requires
+/// `accept_unknown_database_write=true` after the operator verifies the affected
+/// files. Neither path replays the write.
 #[utoipa::path(post, path="/api/v1/userapp/{app_id}/operations/{operation_id}/retry",
     params(("app_id"=String, Path, description="Application identifier"), ("operation_id"=String, Path, description="Durable operation identifier")),
     request_body=shared_types::UserAppRetryRequest,
@@ -326,6 +331,7 @@ mod builder_retry_tests {
             let request = shared_types::UserAppRetryRequest {
                 lifecycle_id: record.lifecycle_id.clone(),
                 expected_revision: record.revision,
+                accept_unknown_database_write: false,
             };
             let state = Arc::new(AppManagerState {
                 app_service: Arc::new(service),
@@ -401,6 +407,7 @@ mod builder_retry_tests {
                     Path((record.app_id.clone(), record.operation_id.clone())),
                     Ok(Json(shared_types::UserAppRetryRequest {
                         expected_revision: running.revision,
+                        accept_unknown_database_write: false,
                         ..request.clone()
                     }))
                 )

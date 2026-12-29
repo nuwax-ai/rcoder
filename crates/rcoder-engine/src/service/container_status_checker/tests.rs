@@ -221,6 +221,7 @@ async fn test_state(runtime: Arc<ProbeRuntime>) -> (Arc<AppState>, tempfile::Tem
         Arc::new(AgentDownloadManager::new(download_dir.path()).expect("下载管理器构造失败"));
     let (pod_created_tx, _) = broadcast::channel(32);
     let state = Arc::new(AppState {
+        reconcile_store: None,
         userapp_store: metadata_store.clone(),
         userapp_store_control: metadata_store,
         userapp_op_flight: Arc::new(

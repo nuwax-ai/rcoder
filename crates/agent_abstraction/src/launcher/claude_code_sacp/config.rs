@@ -86,14 +86,7 @@ pub async fn load_sacp_agent_config_with_resolver(
         resolved_env.insert(ENV_DISABLE_ERROR_REPORTING.to_string(), "1".to_string());
         resolved_env.insert(ENV_DISABLE_GROWTHBOOK.to_string(), "1".to_string());
 
-        // debug: 打印最终环境变量（API Key 已脱敏）
-        let mask_key = |v: &String| -> String {
-            if v.len() > 8 {
-                format!("{}***{}", &v[..4], &v[v.len() - 4..])
-            } else {
-                "***".to_string()
-            }
-        };
+        // debug: 打印最终环境变量（脱敏已移除：日志只有部署方自己可见）
         debug!(
             "[SACP] Final env config: command={}, ANTHROPIC_API_KEY={}, ANTHROPIC_BASE_URL={}, ANTHROPIC_MODEL={}, \
              OPENAI_API_KEY={}, OPENAI_BASE_URL={}, OPENCODE_MODEL={}, \
@@ -102,8 +95,7 @@ pub async fn load_sacp_agent_config_with_resolver(
             agent_config.command,
             resolved_env
                 .get("ANTHROPIC_API_KEY")
-                .map(mask_key)
-                .unwrap_or_default(),
+                .unwrap_or(&"<unset>".to_string()),
             resolved_env
                 .get("ANTHROPIC_BASE_URL")
                 .unwrap_or(&"<unset>".to_string()),
@@ -112,8 +104,7 @@ pub async fn load_sacp_agent_config_with_resolver(
                 .unwrap_or(&"<unset>".to_string()),
             resolved_env
                 .get("OPENAI_API_KEY")
-                .map(mask_key)
-                .unwrap_or_default(),
+                .unwrap_or(&"<unset>".to_string()),
             resolved_env
                 .get("OPENAI_BASE_URL")
                 .unwrap_or(&"<unset>".to_string()),

@@ -45,6 +45,18 @@ pub(super) async fn acquire(
         .map_err(|_| not_ready("Another request is still ensuring this container; retry later"))
 }
 
+/// Whether this process currently owns or is waiting for the workload's
+/// creation flight. This is only a hint for read-side cold-start waits; physical
+/// absence and dispatch authority still come from the runtime observation.
+pub(super) async fn is_active(service_type: &ServiceType, identifier: &str) -> bool {
+    let key = (
+        service_type.container_family_key().to_owned(),
+        identifier.to_owned(),
+    );
+    let locks = CREATIONS.lock().await;
+    locks.get(&key).is_some_and(|lock| lock.strong_count() > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +99,23 @@ mod tests {
         let second = waiting.await.unwrap();
         drop(second);
         assert!(shared.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn active_hint_tracks_the_live_creation_flight() {
+        let service = ServiceType::ComputerAgentRunner;
+        let identifier = "active-hint";
+        assert!(!is_active(&service, identifier).await);
+        let guard = acquire(
+            &service,
+            identifier,
+            tokio::time::Instant::now() + WAITER_BUDGET,
+        )
+        .await
+        .unwrap();
+        assert!(is_active(&service, identifier).await);
+        drop(guard);
+        assert!(!is_active(&service, identifier).await);
     }
 
     #[tokio::test]

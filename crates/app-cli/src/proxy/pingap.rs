@@ -1,6 +1,6 @@
 //! 用 `pingap-config` crate 官方类型组装 pingap 配置 + `toml` 序列化。
 //!
-//! pingap-config 的 bollard/regex 依赖隔离在 app-cli 自己的 Cargo.lock（app-cli 独立于 rcoder workspace）。
+//! pingap-config 的 bollard/regex 等传递依赖随根 Cargo.lock 统一解析（app-cli 已并入 rcoder workspace）。
 
 use pingap_config::{LocationConf, PingapConfig, ServerConf, UpstreamConf};
 use workspace_manifest::ProxySection;

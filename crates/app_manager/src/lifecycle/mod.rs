@@ -5,6 +5,7 @@ mod create;
 mod delete;
 mod deletion_recovery;
 mod deploy_control;
+mod deploy_schema_sync;
 mod deploy_signals;
 mod deploy_wait;
 mod hot_deploy;
@@ -12,9 +13,14 @@ mod ops;
 mod policy;
 mod query;
 mod readiness;
-mod recovery;
+pub(crate) mod recovery;
 mod start;
 mod stats;
 mod status;
 mod update;
 mod wake;
+
+pub(crate) use status::prod_entry_address;
+
+#[cfg(test)]
+pub(crate) use status::set_runtime_entry_probe;

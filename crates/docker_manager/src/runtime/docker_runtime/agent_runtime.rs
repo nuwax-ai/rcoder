@@ -1,4 +1,5 @@
 use super::*;
+use tracing::warn;
 
 #[async_trait]
 impl AgentContainerRuntime for DockerRuntime {
@@ -113,11 +114,33 @@ impl AgentContainerRuntime for DockerRuntime {
             .await
     }
 
-    async fn get_bound_builder_file_credentials(
+    async fn list_agent_workloads(
         &self,
-        target: &shared_types::BuilderControlTarget,
-    ) -> ContainerRuntimeResult<shared_types::FileServerRequestCredentials> {
-        self.read_builder_file_credentials(target).await
+    ) -> ContainerRuntimeResult<Vec<container_runtime_api::ManagedWorkload>> {
+        self.list_agent_workloads_inner().await
+    }
+
+    fn verify_preserved_limits(
+        &self,
+        workload: &container_runtime_api::ManagedWorkload,
+        resolved: &shared_types::ServiceResourceLimits,
+    ) -> Result<(), String> {
+        crate::runtime::docker_workload_inventory::verify_preserved_limits(workload, resolved)
+    }
+
+    async fn get_agent_workload(
+        &self,
+        name: &str,
+    ) -> ContainerRuntimeResult<Option<container_runtime_api::ManagedWorkload>> {
+        self.get_agent_workload_inner(name).await
+    }
+
+    async fn agent_env_drift(
+        &self,
+        workload: &container_runtime_api::ManagedWorkload,
+        params: &ContainerCreateParams,
+    ) -> ContainerRuntimeResult<Option<container_runtime_api::EnvDrift>> {
+        self.agent_env_drift_inner(workload, params).await
     }
 
     async fn start_builder_control_with_options(
@@ -467,6 +490,48 @@ impl AgentContainerRuntime for DockerRuntime {
         }
     }
 
+    async fn verify_absent_builder_recovery(
+        &self,
+        context: &shared_types::UserAppExecutionContext,
+    ) -> ContainerRuntimeResult<bool> {
+        #[cfg(unix)]
+        {
+            use container_runtime_api::UnboundBuilderCreationAuthority;
+            // 仅用于"已核验的历史预检拒绝"围栏收束：要求计算缺席，且没有
+            // 任何原生创建授权（.app-operation-locks 的 flock 标记）。
+            // 活持有者 / 过期但未清理的原持有者 / 他人持有 / 查询失败
+            // 一律保持围栏——它们证明不了"没有写入被派发过"。
+            //
+            // 只读探针只能缩小窗口，无法把物理缺席保护到 SQL 清槽：探针之后
+            // 仍可能有新身份拿到同一 flock。本条路径的放行前提是"旧 dev 槽
+            // 仍被这条围栏占着"——正常 Ensure 走耐久受理边界、计算控制先排干
+            // 旧操作，所以窗口内没有合法写入方。若将来把本探针复用到更宽的
+            // kind/step，应改用 docker_builder_deletion 的 handoff guard：
+            // 持有 flock、复验计算缺席，并保持到 SQL CAS 完成。
+            if !matches!(
+                self.observe_unbound_builder_creation_authority(context)
+                    .await?,
+                UnboundBuilderCreationAuthority::Absent
+            ) {
+                return Ok(false);
+            }
+            if !self.builder_compute_absent(context).await? {
+                return Ok(false);
+            }
+            // 探针期间可能有新创建拿到标记：发布缺席前再核一次授权面。
+            Ok(matches!(
+                self.observe_unbound_builder_creation_authority(context)
+                    .await?,
+                UnboundBuilderCreationAuthority::Absent
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = context;
+            Ok(false)
+        }
+    }
+
     async fn exec_builder_control_target(
         &self,
         target: &shared_types::BuilderControlTarget,
@@ -574,6 +639,13 @@ impl AgentContainerRuntime for DockerRuntime {
         template: &shared_types::BuilderRestartTemplate,
     ) -> ContainerRuntimeResult<shared_types::BuilderControlTarget> {
         self.restore_builder_template(template).await
+    }
+
+    async fn builder_restart_mount_witness(
+        &self,
+        template: &shared_types::BuilderRestartTemplate,
+    ) -> ContainerRuntimeResult<Option<shared_types::BuilderRestartMountWitness>> {
+        self.restart_mount_witness(template).await
     }
 
     async fn capture_builder_compute_volumes(
@@ -836,14 +908,39 @@ impl AgentContainerRuntime for DockerRuntime {
         service_type: &ServiceType,
     ) -> ContainerRuntimeResult<Option<ContainerBasicInfo>> {
         match service_type {
-            ServiceType::WebAgentRunner => self
-                .inner
-                .get_agent_info(identifier)
-                .await
-                .map_err(|e| ContainerRuntimeError::ConnectionError(e.to_string())),
-            // 使用 find_container 实时查询 Docker API 获取 IP，
-            // 避免 get_user_container_info → get_agent_info → get_container_info 只查缓存
-            // 导致服务重启后缓存丢失返回 None。
+            // 注册表里有就用它，连"容器已经没了就清掉登记"的语义一起保留。rcoder 重启之后
+            // 注册表是空的，而容器还在：按名字问 Docker，和下面 computer、builder 两类一样。
+            // 只查注册表的话，升级之后 web agent 对任务状态查询、停止和取消都是"不存在"。
+            ServiceType::WebAgentRunner => {
+                match self
+                    .inner
+                    .get_agent_info(identifier)
+                    .await
+                    .map_err(|e| ContainerRuntimeError::ConnectionError(e.to_string()))?
+                {
+                    Some(info) => Ok(Some(info)),
+                    None => {
+                        let Some(pod) = self.find_container(identifier, service_type).await? else {
+                            return Ok(None);
+                        };
+                        let service_url =
+                            web_agent_server_url(&pod.container_name, &pod.container_ip)?;
+                        Ok(Some(ContainerBasicInfo {
+                            container_id: pod.container_id,
+                            service_url,
+                            container_name: pod.container_name,
+                            container_ip: pod.container_ip,
+                            // web agent 的 HTTP 接口在 8086；gRPC 地址由调用方按默认端口推导。
+                            internal_port: shared_types::HTTP_DEFAULT_PORT,
+                            external_port: 0,
+                            project_id: identifier.to_string(),
+                            status: String::from(pod.status),
+                            created_at: pod.created_at,
+                            workload_uid: None,
+                        }))
+                    }
+                }
+            }
             // UserappBuilder 复用 agent-runner 镜像(有 gRPC),同样走实时查询。
             // ComputerNormalProject（常规项目）与 Computer 共享容器，同走实时查询。
             ServiceType::ComputerAgentRunner
@@ -889,6 +986,124 @@ impl AgentContainerRuntime for DockerRuntime {
         }
     }
 
+    async fn observe_computer_workload(
+        &self,
+        identifier: &str,
+        service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<container_runtime_api::AgentWorkloadObservation> {
+        use container_runtime_api::AgentWorkloadObservation;
+
+        let name = self.agent_retirement_name(identifier, service_type)?;
+        let details = match self
+            .inner
+            .inspect_with_timeout(
+                &name,
+                Duration::from_secs(self.inner.config.api_timeout_quick_seconds),
+            )
+            .await
+        {
+            Ok(details) => details,
+            Err(crate::DockerError::BollardError(
+                bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                },
+            )) => return Ok(AgentWorkloadObservation::Absent),
+            Err(error) => {
+                return Err(ContainerRuntimeError::ConnectionError(error.to_string()));
+            }
+        };
+        let container_id = details
+            .id
+            .clone()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                ContainerRuntimeError::ConfigurationError(
+                    "Docker Computer inspect returned no physical container identity".into(),
+                )
+            })?;
+        let container_name = details
+            .name
+            .clone()
+            .map(|value| value.trim_start_matches('/').to_owned())
+            .unwrap_or_else(|| name.clone());
+        let paused = details
+            .state
+            .as_ref()
+            .and_then(|state| state.status.as_ref())
+            .is_some_and(|status| {
+                matches!(status, bollard::models::ContainerStateStatusEnum::PAUSED)
+            });
+        let status = details
+            .state
+            .and_then(|state| state.status)
+            .map(|status| {
+                map_container_status(&crate::types::ContainerStatus::from(status.to_string()))
+            })
+            .unwrap_or_else(|| ContainerRuntimeStatus::Unknown("no status".to_owned()));
+        let created_at = details
+            .created
+            .as_deref()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.with_timezone(&chrono::Utc))
+            .unwrap_or_else(chrono::Utc::now);
+        let mut container_ip = String::new();
+        if let Some(networks) = details
+            .network_settings
+            .and_then(|settings| settings.networks)
+        {
+            let main_network = self.inner.get_main_network_name().await;
+            container_ip = networks
+                .get(&main_network)
+                .and_then(|network| network.ip_address.clone())
+                .filter(|ip| !ip.is_empty())
+                .or_else(|| {
+                    networks.values().find_map(|network| {
+                        network
+                            .ip_address
+                            .as_ref()
+                            .filter(|ip| !ip.is_empty())
+                            .cloned()
+                    })
+                })
+                .unwrap_or_default();
+        }
+        let slots = container_runtime_api::slots_from_identifier(service_type, identifier);
+        let info = RuntimeContainerInfo {
+            container_id,
+            container_name,
+            container_ip,
+            status: status.clone(),
+            created_at,
+            env_vars: None,
+            service_type: Some(*service_type),
+            project_id: slots.project_id,
+            user_id: slots.user_id,
+            pod_id: slots.pod_id,
+            app_id: slots.app_id,
+            workload_uid: None,
+        };
+        Ok(match status {
+            ContainerRuntimeStatus::Running if info.container_ip.trim().is_empty() => {
+                AgentWorkloadObservation::Starting { workload_uid: None }
+            }
+            ContainerRuntimeStatus::Running => AgentWorkloadObservation::Running(info),
+            ContainerRuntimeStatus::Pending => {
+                AgentWorkloadObservation::Starting { workload_uid: None }
+            }
+            ContainerRuntimeStatus::Succeeded | ContainerRuntimeStatus::Failed => {
+                AgentWorkloadObservation::Terminal(info)
+            }
+            ContainerRuntimeStatus::Unknown(_) if paused => {
+                AgentWorkloadObservation::Terminal(info)
+            }
+            ContainerRuntimeStatus::Unknown(reason) => {
+                return Err(ContainerRuntimeError::ConfigurationError(format!(
+                    "Docker Computer workload state is unknown: {reason}"
+                )));
+            }
+        })
+    }
+
     async fn find_container(
         &self,
         project_id: &str,
@@ -932,6 +1147,31 @@ impl AgentContainerRuntime for DockerRuntime {
                 workload_uid: None,
             }
         }))
+    }
+
+    /// 一次列表调用拿到全部容器的挂载源，因此周期调用方只需一次请求。
+    /// 改名后的容器依然持有原挂载，按名字判断会把它误判成已消失。
+    async fn mounted_host_paths(
+        &self,
+    ) -> ContainerRuntimeResult<std::collections::HashSet<std::path::PathBuf>> {
+        self.inner
+            .mounted_host_paths()
+            .await
+            .map_err(log_dir_mounts::list_error)
+    }
+
+    async fn mounted_log_directories(
+        &self,
+        candidates: &[std::path::PathBuf],
+    ) -> ContainerRuntimeResult<container_runtime_api::LogDirectoryMounts> {
+        log_dir_mounts::mounted_log_directories(self, candidates).await
+    }
+
+    async fn begin_log_directory_reclaim(
+        &self,
+        candidate: &std::path::Path,
+    ) -> Result<container_runtime_api::ReclaimPermit, container_runtime_api::ReclaimRefused> {
+        log_dir_mounts::begin_reclaim(self, candidate).await
     }
 
     /// Docker 基础诊断：find_container → docker inspect → 读 State(OOMKilled/exit_code/running)。
@@ -1074,6 +1314,13 @@ impl AgentContainerRuntime for DockerRuntime {
             .unwrap_or(false))
     }
 
+    async fn observe_namespace_pods(
+        &self,
+        events_limit: usize,
+    ) -> ContainerRuntimeResult<container_runtime_api::pod_overview::PodOverviewSnapshot> {
+        self.pod_overview_inner(events_limit).await
+    }
+
     async fn list_containers(&self) -> ContainerRuntimeResult<Vec<RuntimeContainerInfo>> {
         let epoch = self.inner.containers.list_epoch();
         // 命中且代次一致才可用；状态已变更（创建/删除/更新）则强制刷新
@@ -1090,7 +1337,28 @@ impl AgentContainerRuntime for DockerRuntime {
         Ok(result)
     }
 
+    async fn container_health(
+        &self,
+        identifier: &str,
+        _service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<Option<container_runtime_api::ContainerHealth>> {
+        self.container_health_inner(identifier).await
+    }
+
+    async fn container_termination_history(
+        &self,
+        identifier: &str,
+    ) -> ContainerRuntimeResult<Option<container_runtime_api::LastTermination>> {
+        self.termination_history_inner(identifier).await
+    }
+
     async fn sync_states(&self) -> ContainerRuntimeResult<(u32, Vec<RemovedContainerInfo>)> {
+        // 先按 Docker 真实列表回收超期的 stopped agent 容器（不依赖任何
+        // 注册表——agent 容器在 rcoder-engine 的 projects 表里，
+        // DockerManager.containers 是另一套缓存，挂那里永远不会触发）。
+        if let Err(e) = self.inner.reap_stopped_agents().await {
+            warn!("[SYNC] reclaim stopped agent containers failed: {e}");
+        }
         self.inner
             .sync_all_container_states()
             .await
@@ -1110,6 +1378,29 @@ impl AgentContainerRuntime for DockerRuntime {
         })?;
         Ok(())
     }
+}
+
+/// web agent 的 HTTP 地址，和 `get_agent_info` 同一个口径：deploy-host 形态下宿主机路由不到
+/// 容器网段，地址一律经发布端口注册表解析，没登记就明确报"地址未就绪"，不猜本机端口；
+/// 其余形态用容器 IP。
+#[cfg_attr(not(feature = "deploy-host"), allow(unused_variables))]
+fn web_agent_server_url(
+    container_name: &str,
+    container_ip: &str,
+) -> ContainerRuntimeResult<String> {
+    #[cfg(feature = "deploy-host")]
+    if shared_types::is_deploy_host() {
+        return shared_types::published::resolve_published_addr(
+            container_name,
+            shared_types::HTTP_DEFAULT_PORT,
+        )
+        .map(|address| format!("http://{address}"))
+        .map_err(|error| ContainerRuntimeError::ConnectionError(error.to_string()));
+    }
+    Ok(format!(
+        "http://{container_ip}:{}",
+        shared_types::HTTP_DEFAULT_PORT
+    ))
 }
 
 fn docker_diagnostic_evidence(

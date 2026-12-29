@@ -347,6 +347,13 @@ pub async fn computer_agent_status(
                 "[COMPUTER_AGENT_STATUS] Self-healing skipped: project record concurrently inserted by another request: project_id={}",
                 project_id
             );
+        } else if shared_types::is_internal_wake_key(project_id) {
+            // 内部文件唤醒登记的保留键：状态查询不得用未带类型标记的记录占位，
+            // 否则该用户的文件唤醒登记会一直冲突。按“无登记”返回，不写存储。
+            warn!(
+                "[COMPUTER_AGENT_STATUS] Self-healing skipped: project_id uses the reserved internal registration namespace: project_id={}",
+                project_id
+            );
         } else {
             let mut project_info =
                 shared_types::ProjectAndContainerInfo::new(project_id.to_string());

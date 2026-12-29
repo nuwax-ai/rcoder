@@ -151,7 +151,11 @@ mod tests {
                 "zh-CN"
             )
         );
-        assert!(!body.to_string().contains("hidden-marker"));
+        // 脱敏已移除：诊断内容原样保留。
+        assert!(
+            body.to_string().contains("hidden-marker"),
+            "diagnostic must be forwarded verbatim: {body}"
+        );
         assert!(
             body.get("error").is_none(),
             "preserve UserApp HttpResult shape"

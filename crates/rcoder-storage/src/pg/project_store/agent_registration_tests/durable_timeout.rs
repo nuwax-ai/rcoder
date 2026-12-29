@@ -5,7 +5,7 @@ use super::*;
 use crate::db::owner::DatabaseOwner;
 
 struct CommitFixture {
-    store: PgStore,
+    store: Arc<PgStore>,
     observer: DatabaseOwner,
     project_id: String,
     lock_key: String,
@@ -69,7 +69,7 @@ impl CommitFixture {
             Ok(())
         }).await.unwrap();
         Some(Self {
-            store,
+            store: Arc::new(store),
             observer,
             project_id,
             lock_key,
@@ -78,6 +78,20 @@ impl CommitFixture {
 
     fn info(&self) -> Arc<ProjectAndContainerInfo> {
         project(&self.project_id, &self.project_id, &basic(&self.project_id))
+    }
+
+    /// Spawn the registration write on the runtime: it may perform an
+    /// authoritative read before it submits the transaction, so a single manual
+    /// poll no longer drives it all the way to the blocked COMMIT.
+    fn spawn_write(&self) -> tokio::task::JoinHandle<anyhow::Result<PersistenceWriteOutcome>> {
+        let store = Arc::clone(&self.store);
+        let project_id = self.project_id.clone();
+        let info = self.info();
+        tokio::spawn(async move {
+            store
+                .insert_project_registration_durable(project_id, info)
+                .await
+        })
     }
 
     async fn hold_commit_lock(
@@ -254,20 +268,19 @@ async fn default_budget_waits_for_real_commit_beyond_the_old_600ms_budget() {
         );
     }
     let (release, held) = f.hold_commit_lock().await;
-    let mut write = Box::pin(
-        f.store
-            .insert_project_registration_durable(f.project_id.clone(), f.info()),
-    );
-    assert!(futures::poll!(write.as_mut()).is_pending());
+    let write = f.spawn_write();
     f.reached_commit().await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert!(
-        futures::poll!(write.as_mut()).is_pending(),
+        !write.is_finished(),
         "no Committed response before SQL COMMIT"
     );
     release.send(()).unwrap();
     held.await.unwrap();
-    assert_eq!(write.await.unwrap(), PersistenceWriteOutcome::Committed);
+    assert_eq!(
+        write.await.unwrap().unwrap(),
+        PersistenceWriteOutcome::Committed
+    );
     f.assert_one_commit().await;
     f.finish().await;
 }
@@ -278,14 +291,11 @@ async fn commit_timeout_reconciles_the_original_receipt_without_reapplying() {
         return;
     };
     let (release, held) = f.hold_commit_lock().await;
-    let mut write = Box::pin(
-        f.store
-            .insert_project_registration_durable(f.project_id.clone(), f.info()),
-    );
-    assert!(futures::poll!(write.as_mut()).is_pending());
+    let write = f.spawn_write();
     f.reached_commit().await;
     let outcome = tokio::time::timeout(Duration::from_secs(2), write)
         .await
+        .unwrap()
         .unwrap()
         .unwrap();
     assert!(matches!(outcome, PersistenceWriteOutcome::Deferred { .. }));
@@ -301,13 +311,13 @@ async fn caller_cancellation_during_commit_keeps_the_same_registered_operation()
         return;
     };
     let (release, held) = f.hold_commit_lock().await;
-    let mut write = Box::pin(
-        f.store
-            .insert_project_registration_durable(f.project_id.clone(), f.info()),
-    );
-    assert!(futures::poll!(write.as_mut()).is_pending());
+    let write = f.spawn_write();
     f.reached_commit().await;
-    drop(write);
+    write.abort();
+    let cancelled = write
+        .await
+        .expect_err("aborting the caller must cancel its pending write");
+    assert!(cancelled.is_cancelled());
     release.send(()).unwrap();
     held.await.unwrap();
     f.assert_one_commit().await;

@@ -12,6 +12,7 @@ pub(super) async fn discover_compute_leases(
         return Ok(());
     }
     let query_cursor = cursor.clone();
+    let scan_started = tokio::time::Instant::now();
     let read = tokio::time::timeout(
         SCAN_READ_TIMEOUT,
         store.scan_compute_controls(query_cursor.as_deref(), SCAN_PAGE_SIZE),
@@ -19,7 +20,13 @@ pub(super) async fn discover_compute_leases(
     tokio::pin!(read);
     let page = loop {
         tokio::select! {
-            result = &mut read => break result.map_err(|_| anyhow::anyhow!("Compute control scan timed out"))??,
+            result = &mut read => break result.map_err(|_| {
+                anyhow::anyhow!(
+                    "Compute control scan timed out after {:?} (cursor={:?}, page_size={SCAN_PAGE_SIZE})",
+                    scan_started.elapsed(),
+                    query_cursor
+                )
+            })??,
             result = tasks.next(), if !tasks.active.is_empty() => {
                 if let Some((operation_id, Err(error))) = result {
                     tracing::warn!(%error, %operation_id, "Recovery task failed during compute scan");

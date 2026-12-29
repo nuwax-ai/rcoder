@@ -123,8 +123,17 @@ impl AppService {
             return Ok(None);
         };
 
-        // 受理
-        let base = format!("http://{ip}:{APP_CLI_ADMIN_PORT}");
+        // 受理。app-cli 管理口按运行形态寻址（宿主机形态经 published 注册表）；
+        // 没有可拨地址（存量容器未发布该端口等）与“没有可路由 IP”同样回退换 Pod。
+        let base = match crate::lifecycle::prod_entry_address(&app, ip, APP_CLI_ADMIN_PORT) {
+            Ok(address) => format!("http://{address}"),
+            Err(error) => {
+                warn!(
+                    "[APP] hot deploy fallback: app {app_id} has no dialable app-cli admin address ({error})"
+                );
+                return Ok(None);
+            }
+        };
         let client = admin_client()?;
         let capability = client
             .get(format!("{base}/v1/deploy/status"))

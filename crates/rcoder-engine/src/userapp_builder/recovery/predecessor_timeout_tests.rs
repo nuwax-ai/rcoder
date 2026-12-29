@@ -317,9 +317,11 @@ async fn predecessor_volume_observation_cannot_hold_all_scanner_slots_forever() 
         );
     }
     discover(&state, &mut tasks, &mut cursor).await.unwrap();
-    let (operation_id, result) = tasks.next().await.unwrap();
-    assert_eq!(operation_id, healthy.operation_id);
-    result.unwrap();
+    // discover polls tasks while reading later pages and drops their results.
+    while let Some((operation_id, result)) = tasks.next().await {
+        assert_eq!(operation_id, healthy.operation_id);
+        result.unwrap();
+    }
     assert_eq!(runtime.healthy_receipts.load(Ordering::SeqCst), 1);
     assert_eq!(
         store
@@ -371,8 +373,10 @@ async fn receipt_without_predecessor_does_not_require_a_volume_probe() {
             .await;
     let mut tasks = RecoveryTasks::default();
     discover(&state, &mut tasks, &mut None).await.unwrap();
-    let (_, result) = tasks.next().await.unwrap();
-    result.unwrap();
+    // discover polls tasks while reading later pages and drops their results.
+    while let Some((_, result)) = tasks.next().await {
+        result.unwrap();
+    }
     assert_eq!(runtime.volume_reads.load(Ordering::SeqCst), 0);
     assert_eq!(runtime.mutations.load(Ordering::SeqCst), 0);
     assert_eq!(

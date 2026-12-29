@@ -600,6 +600,7 @@ async fn retire_and_recreate(fixture: &Fixture) -> (String, shared_types::UserAp
             collaborators: vec![],
             directories: None,
         }),
+        resume: None,
     };
     for stage in [
         UserAppDeletionStage::Captured,

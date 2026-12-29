@@ -45,6 +45,10 @@ pub trait UserappDevLocator: Send + Sync {
 pub struct DevBuilderInstance {
     /// 当前实例 IP（权威运行时观测值；Pending 等无地址场景为空串）。
     pub address: String,
+    /// 当前实例容器名（权威运行时观测值）。宿主机形态的数据面按它查 published
+    /// 注册表取拨号地址（键即容器名；注册表在 `crate::published`，随 deploy-host
+    /// 特性编译）；其余形态不参与拨号。
+    pub container_name: String,
     /// 物理容器 ID（诊断与日志对账锚点）。
     pub container_id: String,
 }
@@ -113,8 +117,8 @@ pub trait UserappDevEnsure: Send + Sync {
         app_id: &str,
     ) -> Result<Option<DevBuilderInstance>, DevEnsureError>;
 
-    /// ensure（幂等，探活自愈）开发容器并返回容器信息（`container_ip`
-    /// 供代理拨流）。失败为类型化 [`DevEnsureError`]，调用方按族映射。
+    /// ensure（幂等，探活自愈）开发容器并返回容器信息（`container_ip` 与
+    /// `container_name` 供代理拨流）。失败为类型化 [`DevEnsureError`]，调用方按族映射。
     async fn ensure_dev_container(
         &self,
         app_id: &str,

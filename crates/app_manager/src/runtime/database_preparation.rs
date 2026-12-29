@@ -725,6 +725,7 @@ mod tests {
         let retry = || UserAppRetryRequest {
             lifecycle_id: app.lifecycle_id.clone(),
             expected_revision: op.revision,
+            accept_unknown_database_write: false,
         };
         // An unavailable observation neither releases the fence nor starts again.
         assert!(
@@ -820,7 +821,8 @@ mod tests {
                     &op.operation_id,
                     UserAppRetryRequest {
                         lifecycle_id: app.lifecycle_id.clone(),
-                        expected_revision: op.revision
+                        expected_revision: op.revision,
+                        accept_unknown_database_write: false,
                     }
                 )
                 .await
@@ -869,7 +871,8 @@ mod tests {
                     &op.operation_id,
                     UserAppRetryRequest {
                         lifecycle_id: app.lifecycle_id.clone(),
-                        expected_revision: op.revision
+                        expected_revision: op.revision,
+                        accept_unknown_database_write: false,
                     }
                 )
                 .await

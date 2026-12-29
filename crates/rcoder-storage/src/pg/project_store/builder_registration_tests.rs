@@ -451,6 +451,7 @@ impl Fixture {
                 collaborators: vec![],
                 directories: None,
             }),
+            resume: None,
         };
         for stage in [
             UserAppDeletionStage::Captured,

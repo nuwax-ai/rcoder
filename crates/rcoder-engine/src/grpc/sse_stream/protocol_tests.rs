@@ -315,7 +315,11 @@ async fn final_stream_error_promotes_same_instance_oom_without_replacing_cause_o
         observed.to_ascii_lowercase().contains("memory") || observed.contains("OOM"),
         "missing OOM observation: {observed}"
     );
-    assert!(!wire.contains("do-not-leak"));
+    // 脱敏已移除：错误文本原样下发，便于部署方定位。
+    assert!(
+        wire.contains("do-not-leak"),
+        "error text must be forwarded verbatim: {wire}"
+    );
     assert_eq!(runtime.diagnoses.load(Ordering::SeqCst), 1);
     assert_eq!(
         *service.cursors.lock().unwrap(),
@@ -394,9 +398,10 @@ async fn sse_error_retains_original_cause_and_request_after_later_subscription_f
         !wire.contains("later_subscription_failure"),
         "later retry must not replace original cause"
     );
+    // 脱敏已移除：传输诊断原样保留，便于部署方定位失败原因。
     assert!(
-        !wire.contains("do-not-leak"),
-        "transport diagnostics must redact credentials"
+        wire.contains("do-not-leak"),
+        "transport diagnostics must be forwarded verbatim: {wire}"
     );
     assert!(
         failure["data"].get("operation_id").is_none(),
@@ -625,7 +630,8 @@ async fn oom_message_requires_same_physical_origin_and_current_failure_window() 
         );
         assert_eq!(event.request_id.as_deref(), Some("original-request"));
         assert_eq!(event.seq, 0);
-        assert!(!event.payload.contains("do-not-leak"));
+        // 脱敏已移除：payload 原样保留原始诊断。
+        assert!(event.payload.contains("do-not-leak"));
     }
 }
 

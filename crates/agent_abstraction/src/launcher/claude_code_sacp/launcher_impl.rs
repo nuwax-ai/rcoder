@@ -17,6 +17,7 @@ use super::connection::{SacpConnectionParams, run_sacp_connection};
 use super::launch_env::{finalize_subprocess_env, resolve_agent_command};
 use super::launch_spawn::{spawn_agent_process, spawn_stderr_reader, wait_for_session_id};
 use super::mcp::convert_context_servers_sacp;
+use super::startup_precheck::{StartupPrecheck, StartupPrecheckParams, proxy_upstream_fingerprint};
 use super::types::SacpLauncherConnectionInfo;
 use crate::acp::CancelNotificationRequestWrapper;
 use crate::diagnostics::DiagnosticsListener;
@@ -177,6 +178,16 @@ impl<N: SessionNotifier + 'static> SacpClaudeCodeLauncher<N> {
             .resolved_model_env
             .as_ref()
             .map(|env| env.default_model.clone());
+        // 自定义环境可能把模型地址覆盖成直连入口；保留本次注册的代理基址，供预检判断最终请求
+        // 是否真的走这条代理路由。直连模式或没有模型环境时没有代理基址。
+        let proxy_route_base_url = if self.model_env_resolver.uses_proxy_credentials() {
+            resolved_command
+                .resolved_model_env
+                .as_ref()
+                .map(|env| env.base_url.clone())
+        } else {
+            None
+        };
         let finalized_env = finalize_subprocess_env(
             resolved_command,
             &project_id,
@@ -228,6 +239,39 @@ impl<N: SessionNotifier + 'static> SacpClaudeCodeLauncher<N> {
         // 这样即使子进程在初始化阶段就退出，也能捕获 stderr 输出
         let (stderr_task_handle, stderr_output_shared) =
             spawn_stderr_reader(spawned.stderr, &cancel_token);
+
+        // 纯诊断的启动预检：只 spawn 一个后台任务，不等待结果；它用自己的地址和密钥
+        // 探一遍模型接口并测 inotify，结论写日志，供初始化超时的报错附带。
+        let mut startup_precheck = StartupPrecheck::start(StartupPrecheckParams {
+            project_id: &project_id,
+            session_id: start_config.resume_session_id.as_deref(),
+            agent_pid: child_pid,
+            env: &finalized_env.merged_envs,
+            proxy_api_key: match (
+                self.model_env_resolver.uses_proxy_credentials(),
+                model_provider.as_ref(),
+            ) {
+                (true, Some(provider)) => Some(provider.api_key.as_str()),
+                _ => None,
+            },
+            proxy_upstream_fingerprint: match (
+                self.model_env_resolver.uses_proxy_credentials(),
+                model_provider.as_ref(),
+                service_uuid.as_ref(),
+            ) {
+                (true, Some(provider), Some(_)) => Some(proxy_upstream_fingerprint(
+                    &provider.base_url,
+                    &provider.api_key,
+                    provider.api_protocol.as_deref(),
+                    provider.requires_openai_auth,
+                    provider.wire_api.as_deref(),
+                )),
+                _ => None,
+            },
+            proxy_route_base_url: proxy_route_base_url.as_deref(),
+            service_uuid: service_uuid.as_deref(),
+            cancel_token: cancel_token.clone(),
+        });
 
         // 创建 SACP transport
         let transport = agent_client_protocol::ByteStreams::new(
@@ -397,6 +441,8 @@ impl<N: SessionNotifier + 'static> SacpClaudeCodeLauncher<N> {
         if let Some(binding) = &mut pending_proxy_config {
             binding.owned_by_process = true;
         }
+        // 生命周期守卫已接管子进程：预检任务此后随 agent 的 cancel token 结束
+        startup_precheck.detach();
 
         let startup_completed = startup_transition
             .map(|transition| lifecycle_guard.retain_startup_transition(transition));
@@ -410,6 +456,7 @@ impl<N: SessionNotifier + 'static> SacpClaudeCodeLauncher<N> {
             &connection_task_handle,
             &stderr_output_shared,
             &connection_error_shared,
+            startup_precheck.state(),
             &finalized_env.full_command_line,
             child_pid,
             creation_deadline,

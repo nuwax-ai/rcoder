@@ -298,7 +298,7 @@ fn synchronous_transport_fallback_is_friendly_without_losing_h2_cause() {
 }
 
 #[test]
-fn typed_sse_error_payload_preserves_wire_shape_and_omits_unknown_observation() {
+fn typed_sse_error_payload_preserves_wire_shape_and_keeps_full_detail() {
     let payload = StreamErrorPayload::new(
         Code::Unavailable,
         "original \"cause\"\npassword=hidden-marker",
@@ -324,7 +324,11 @@ fn typed_sse_error_payload_preserves_wire_shape_and_omits_unknown_observation() 
     assert!(wire["error_detail"].get("task_id").is_none());
     assert!(wire["error_detail"].get("service_id").is_none());
     assert!(wire.get("observed_container_state").is_none());
-    assert!(!encoded.contains("hidden-marker"));
+    // 脱敏已移除：错误详情原样透传，便于部署方直接看到失败原因。
+    assert!(
+        encoded.contains("hidden-marker"),
+        "error detail must keep the original text: {encoded}"
+    );
     assert!(
         wire["error_detail"]["detail"]
             .as_str()
@@ -364,7 +368,12 @@ fn typed_sse_observation_preserves_original_error_fields() {
         serde_json::from_str::<serde_json::Value>(&event.payload).unwrap(),
         normal
     );
-    assert!(!event.payload.contains("hidden-marker"));
+    // 脱敏已移除：payload 保留原始错误文本。
+    assert!(
+        event.payload.contains("hidden-marker"),
+        "payload must keep the original text: {}",
+        event.payload
+    );
 }
 
 #[test]

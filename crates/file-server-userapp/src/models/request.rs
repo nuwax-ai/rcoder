@@ -8,6 +8,7 @@ use garde::Validate;
 use serde::Deserialize;
 
 use file_server::models::BinaryFile;
+use shared_types::PgCommand;
 
 // ── 构建任务域（userapp.rs）─────────────────────────────────────────────────────
 
@@ -19,6 +20,32 @@ pub struct BuildUserAppBody {
     #[serde(deserialize_with = "file_server::extract::deserialize_id_string")]
     #[garde(custom(file_server::validation_rules::not_blank))]
     pub app_id: String,
+}
+
+/// 构建与 dev 进程管理族共用的可选 query 参数。
+///
+/// `user_id` 当前不参与容器侧定位（按 body `app_id` 定位 workspace/进程），
+/// 作为宿主目录分区与后续场景的预留入参；给出即过标识符白名单，缺省兼容存量调用方。
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(default)]
+pub struct UserappOptionalUserQuery {
+    /// 可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）
+    pub user_id: Option<String>,
+}
+
+impl UserappOptionalUserQuery {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(user_id) = self
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            shared_types::validate_identifier(user_id, "user_id")?;
+        }
+        Ok(())
+    }
 }
 
 /// detect/confirm 门面同构 body（`{app_id}/{app_stage}` 新形态）：**不含
@@ -113,16 +140,40 @@ pub struct UserappEnsureWorkspaceBody {
     pub app_id: String,
 }
 
+/// `POST /api/v1/userapp/pg-command` 请求体：rcoder dev 通道的类型化 PostgreSQL 命令。
+///
+/// 取代已下线的 `execute-command`：请求里只有命令**类型与参数**，没有任何 shell 文本；
+/// 容器侧按变体直接起 `psql`/`pg_dump` 进程。
 #[derive(Deserialize, Validate, utoipa::ToSchema)]
 #[garde(allow_unvalidated)]
-pub struct UserappExecCommandBody {
-    #[serde(deserialize_with = "file_server::extract::deserialize_id_string")]
-    #[garde(custom(file_server::validation_rules::not_blank))]
-    /// Userapp 应用 ID（workspace 定位 = `{USERAPP_WORKSPACE_DIR}/{app_id}`）
-    pub app_id: String,
-    #[garde(custom(file_server::validation_rules::not_blank))]
-    /// shell 命令串（经 shell -c 执行，cwd=workspace）
-    pub command: String,
+#[serde(deny_unknown_fields)]
+pub struct UserappPgCommandBody {
+    /// 发起方应用 ID（仅用于请求追踪与日志归属，不参与授权，也不定位 workspace）
+    #[serde(default)]
+    pub app_id: Option<String>,
+    /// 整条命令（含 apply 的多步）的执行预算，秒，1..=7200（与
+    /// `shared_types::PG_COMMAND_MAX_TIMEOUT_SECS` 一致，单测钉住）；超时按非零退出码
+    /// 汇报，调用方按结果未知处理
+    #[garde(range(min = 1, max = 7200))]
+    pub timeout_secs: u64,
+    /// 写命令协议：command-id / 绝对期限 / 期望容器实例必须同时提供。
+    #[serde(default)]
+    #[garde(skip)]
+    /// 本次写命令的唯一身份；用于查询容器执行回执。
+    pub command_id: Option<String>,
+    #[serde(default)]
+    #[garde(skip)]
+    /// rcoder 墙钟下的绝对截止时间（Unix 毫秒）；容器转成单调期限，调度不重新计时。
+    pub deadline_unix_ms: Option<i64>,
+    #[serde(default)]
+    #[garde(skip)]
+    /// 派发前取得的容器进程代次；容器实例变化时拒绝写入。
+    pub instance_id: Option<String>,
+    /// 类型化 PostgreSQL 命令（`op` 取值：wait_ready / current_database / dump_schema /
+    /// apply_schema / database_exists / create_database / download_snapshot / run_sql_file /
+    /// apply_sql_script / verify_credentials / role_exists / alter_password / create_role；
+    /// 未知字段与未知 op 一律拒绝）
+    pub command: PgCommand,
 }
 
 #[derive(Deserialize, Validate, utoipa::IntoParams)]
@@ -451,4 +502,38 @@ fn pg_credential(pg: &Option<shared_types::StartPgCredential>, _: &()) -> garde:
         return Err(garde::Error::new("pg.password must not be empty"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod optional_user_query_tests {
+    use super::*;
+
+    #[test]
+    fn optional_user_id_is_whitelisted_when_present() {
+        assert!(UserappOptionalUserQuery::default().validate().is_ok());
+        assert!(
+            UserappOptionalUserQuery {
+                user_id: Some("u-1".into()),
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            UserappOptionalUserQuery {
+                user_id: Some("  ".into()),
+            }
+            .validate()
+            .is_ok()
+        );
+        for bad in ["../evil", "u/1", "u 1", "a;b"] {
+            assert!(
+                UserappOptionalUserQuery {
+                    user_id: Some(bad.into()),
+                }
+                .validate()
+                .is_err(),
+                "user_id should be rejected: {bad}"
+            );
+        }
+    }
 }

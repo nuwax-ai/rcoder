@@ -23,6 +23,97 @@ use super::kubernetes_runtime::{
     CachedPod, KubernetesRuntime, POD_CACHE_TTL, RUNTIME_MANAGED_LABEL,
 };
 
+fn pod_workload_observation(
+    info: RuntimeContainerInfo,
+    ready: bool,
+) -> ContainerRuntimeResult<container_runtime_api::AgentWorkloadObservation> {
+    use container_runtime_api::AgentWorkloadObservation;
+
+    Ok(match info.status {
+        ContainerRuntimeStatus::Running if ready && !info.container_ip.trim().is_empty() => {
+            AgentWorkloadObservation::Running(info)
+        }
+        ContainerRuntimeStatus::Running | ContainerRuntimeStatus::Pending => {
+            AgentWorkloadObservation::Starting {
+                workload_uid: info.workload_uid,
+            }
+        }
+        ContainerRuntimeStatus::Succeeded | ContainerRuntimeStatus::Failed => {
+            AgentWorkloadObservation::Terminal(info)
+        }
+        ContainerRuntimeStatus::Unknown(reason) => {
+            return Err(ContainerRuntimeError::K8sError(format!(
+                "Computer Pod state is unknown: {reason}"
+            )));
+        }
+    })
+}
+
+fn pod_ready_for_resources(pod: &Pod, controller_deleting: bool) -> bool {
+    if controller_deleting || pod.metadata.deletion_timestamp.is_some() {
+        return false;
+    }
+    pod.status.as_ref().is_some_and(|status| {
+        status.conditions.as_ref().is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+        })
+    })
+}
+
+fn controller_workload_observation(
+    workload_uid: Option<String>,
+    replicas: Option<i32>,
+    deleting: bool,
+) -> ContainerRuntimeResult<container_runtime_api::AgentWorkloadObservation> {
+    use container_runtime_api::AgentWorkloadObservation;
+
+    if !deleting && replicas == Some(0) {
+        return Ok(AgentWorkloadObservation::Absent);
+    }
+    // A deleting controller is still live execution until its objects are gone.
+    Ok(AgentWorkloadObservation::Starting { workload_uid })
+}
+
+fn computer_pod_identity_matches(
+    pod: &Pod,
+    namespace: &str,
+    expected_workload: &str,
+    expected_labels: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let labels_match = expected_labels.iter().all(|(key, value)| {
+        pod.metadata
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get(key))
+            == Some(value)
+    });
+    let has_controller = pod
+        .metadata
+        .owner_references
+        .as_ref()
+        .is_some_and(|owners| owners.iter().any(|owner| owner.controller == Some(true)));
+    let owner_matches = pod
+        .metadata
+        .owner_references
+        .as_ref()
+        .is_some_and(|owners| {
+            owners.iter().any(|owner| {
+                owner.controller == Some(true)
+                    && owner.kind == "StatefulSet"
+                    && owner.name == expected_workload
+                    && !owner.uid.is_empty()
+            })
+        });
+    pod.metadata.namespace.as_deref() == Some(namespace)
+        && if has_controller {
+            owner_matches
+        } else {
+            labels_match
+        }
+}
+
 impl KubernetesRuntime {
     pub(crate) async fn get_container_info_inner(
         &self,
@@ -143,6 +234,111 @@ impl KubernetesRuntime {
             }
         }
         Ok(info)
+    }
+
+    pub(crate) async fn observe_computer_workload_inner(
+        &self,
+        identifier: &str,
+        service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<container_runtime_api::AgentWorkloadObservation> {
+        match self.resolve_pod(identifier, service_type).await {
+            super::k8s_resolution::PodResolution::Present { info, pod } => {
+                let expected_workload = self.pod_name(identifier, service_type)?;
+                let expected_labels =
+                    super::k8s_service::build_selector_labels(identifier, service_type);
+                if !computer_pod_identity_matches(
+                    &pod,
+                    &self.namespace,
+                    &expected_workload,
+                    &expected_labels,
+                ) {
+                    return Err(ContainerRuntimeError::Conflict(
+                        "Computer Pod has unverified ownership".into(),
+                    ));
+                }
+                let controller_uid = pod
+                    .metadata
+                    .owner_references
+                    .as_ref()
+                    .and_then(|owners| owners.iter().find(|owner| owner.controller == Some(true)))
+                    .map(|owner| owner.uid.as_str());
+                let mut controller_deleting = false;
+                if let Some(controller_uid) = controller_uid {
+                    let controller = self
+                        .statefulsets()
+                        .get_opt(&expected_workload)
+                        .await
+                        .map_err(|error| {
+                            ContainerRuntimeError::K8sError(format!(
+                                "Inspect Computer Pod controller: {error}"
+                            ))
+                        })?;
+                    let Some(controller) = controller else {
+                        return Ok(container_runtime_api::AgentWorkloadObservation::Starting {
+                            workload_uid: Some(controller_uid.to_owned()),
+                        });
+                    };
+                    if controller.metadata.uid.as_deref() != Some(controller_uid) {
+                        return Err(ContainerRuntimeError::Conflict(
+                            "Computer Pod owner StatefulSet UID no longer matches".into(),
+                        ));
+                    }
+                    controller_deleting = controller.metadata.deletion_timestamp.is_some();
+                }
+                let ready = pod_ready_for_resources(&pod, controller_deleting);
+                pod_workload_observation(*info, ready)
+            }
+            super::k8s_resolution::PodResolution::Absent { .. } => {
+                Ok(container_runtime_api::AgentWorkloadObservation::Absent)
+            }
+            super::k8s_resolution::PodResolution::WorkloadWithoutPod { workload_name } => {
+                let Some(workload) =
+                    self.statefulsets()
+                        .get_opt(&workload_name)
+                        .await
+                        .map_err(|error| {
+                            ContainerRuntimeError::K8sError(format!(
+                                "Inspect Computer controller without Pod: {error}"
+                            ))
+                        })?
+                else {
+                    // resolve_pod observed the controller and then it was
+                    // deleted before this read. This is a replacement window,
+                    // not an API error; keep waiting within the caller budget.
+                    return Ok(container_runtime_api::AgentWorkloadObservation::Starting {
+                        workload_uid: None,
+                    });
+                };
+                let labels = super::k8s_service::build_selector_labels(identifier, service_type);
+                if workload.metadata.namespace.as_deref() != Some(self.namespace.as_str())
+                    || workload.metadata.name.as_deref() != Some(workload_name.as_str())
+                    || workload.metadata.uid.as_deref().is_none_or(str::is_empty)
+                    || !labels.iter().all(|(key, value)| {
+                        workload
+                            .metadata
+                            .labels
+                            .as_ref()
+                            .and_then(|labels| labels.get(key))
+                            == Some(value)
+                    })
+                {
+                    return Err(ContainerRuntimeError::Conflict(
+                        "Computer controller without Pod has unverified ownership".into(),
+                    ));
+                }
+                controller_workload_observation(
+                    workload.metadata.uid,
+                    workload.spec.as_ref().and_then(|spec| spec.replicas),
+                    workload.metadata.deletion_timestamp.is_some(),
+                )
+            }
+            super::k8s_resolution::PodResolution::Conflict { reason } => {
+                Err(ContainerRuntimeError::Conflict(reason))
+            }
+            super::k8s_resolution::PodResolution::Unknown { reason } => {
+                Err(ContainerRuntimeError::K8sError(reason))
+            }
+        }
     }
 
     pub(crate) async fn find_container_inner(
@@ -429,25 +625,40 @@ fn pod_diagnostic(pod: &Pod) -> AgentPodDiagnostic {
             ..Default::default()
         };
     };
+    let mut diagnostic = pod_container_diagnostic(cs);
+    // evidence（Pod UID + 终止时间戳）属于 Pod 级信息，在这里补上
+    let current = cs.state.as_ref().and_then(|s| s.terminated.as_ref());
+    let terminated = current.or_else(|| cs.last_state.as_ref().and_then(|s| s.terminated.as_ref()));
+    diagnostic.evidence = pod
+        .metadata
+        .uid
+        .clone()
+        .filter(|id| !id.is_empty())
+        .map(
+            |physical_id| container_runtime_api::AgentPodDiagnosticEvidence {
+                physical_id,
+                termination_finished_at: terminated
+                    .and_then(|t| t.finished_at.as_ref())
+                    .and_then(|t| chrono::DateTime::from_timestamp_millis(t.0.as_millisecond())),
+                current_termination: current.is_some(),
+            },
+        );
+    diagnostic
+}
+
+/// 纯函数：单个 ContainerStatus → AgentPodDiagnostic（不含 Pod 级 evidence）。
+///
+/// 从 `pod_diagnostic` 抽出：`/computer/pod/overview` 要对**任意主容器**
+/// （agent/app/rcoder/第一个）做同样的健康提取，写死 "agent" 会漏掉
+/// mysql/redis 等非 agent Pod。原 `pod_diagnostic` 改为委托本函数 +
+/// 补 evidence，行为零变化（现有 diagnostic_tests 即回归网）。
+pub(crate) fn pod_container_diagnostic(
+    cs: &k8s_openapi::api::core::v1::ContainerStatus,
+) -> AgentPodDiagnostic {
     let current = cs.state.as_ref().and_then(|s| s.terminated.as_ref());
     let terminated = current.or_else(|| cs.last_state.as_ref().and_then(|s| s.terminated.as_ref()));
     AgentPodDiagnostic {
-        evidence: pod
-            .metadata
-            .uid
-            .clone()
-            .filter(|id| !id.is_empty())
-            .map(
-                |physical_id| container_runtime_api::AgentPodDiagnosticEvidence {
-                    physical_id,
-                    termination_finished_at: terminated
-                        .and_then(|t| t.finished_at.as_ref())
-                        .and_then(|t| {
-                            chrono::DateTime::from_timestamp_millis(t.0.as_millisecond())
-                        }),
-                    current_termination: current.is_some(),
-                },
-            ),
+        evidence: None,
         exists: true,
         ready: cs.ready,
         restart_count: u32::try_from(cs.restart_count).unwrap_or(0),
@@ -465,3 +676,6 @@ fn pod_diagnostic(pod: &Pod) -> AgentPodDiagnostic {
 #[cfg(test)]
 #[path = "k8s_agent_query/diagnostic_tests.rs"]
 mod diagnostic_tests;
+#[cfg(test)]
+#[path = "k8s_agent_query/observation_tests.rs"]
+mod observation_tests;

@@ -167,6 +167,25 @@ pub trait ProjectStore: Send + Sync {
     /// 刷新 project（及其容器）活跃时间；返回刷新后的时间
     fn update_activity(&self, project_id: &str) -> Option<DateTime<Utc>>;
 
+    /// 仅当登记当前容器物理代次（container_id + workload_uid）与给定一致时刷新
+    /// 活跃时间。用于内部唤醒登记的延迟响应：旧容器响应不得续命已经接管的
+    /// 新工作负载。不匹配/缺失返回 None。
+    fn update_activity_if_container_current(
+        &self,
+        project_id: &str,
+        container_id: &str,
+        workload_uid: Option<&str>,
+    ) -> Option<DateTime<Utc>> {
+        let project = self.get(project_id)?;
+        let container = project.container_info()?;
+        if container.container_id != container_id
+            || container.workload_uid.as_deref() != workload_uid
+        {
+            return None;
+        }
+        self.update_activity(project_id)
+    }
+
     /// **热路径**：按 session 刷新所属 project + 容器活跃时间（SSE 每事件回调，
     /// 实现内部节流持久化）；session 未知返回 false
     fn update_session_activity(&self, session_id: &str) -> bool;

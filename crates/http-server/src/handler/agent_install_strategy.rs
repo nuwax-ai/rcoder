@@ -193,6 +193,8 @@ pub fn create_strategy(service_type: &ServiceType) -> Option<Box<dyn AgentInstal
 ///
 /// 在 chat handler 启动 agent 前调用。如果 agent_id + version 已在缓存中，
 /// 直接跳过（零延迟）。否则下载 → 复制到安装目录 → 更新 registry。
+/// 实际卷归属为 PerAgent 的 Computer 用户由 agent 容器内 prepare 兜底自装，主容器
+/// 直接跳过；归属无法确认时返回可重试错误，不向共享卷写入。
 pub async fn ensure_agent_installed(
     state: &Arc<crate::router::AppState>,
     project_id: &str,
@@ -210,13 +212,23 @@ pub async fn ensure_agent_installed(
             format!("project not found: {}", project_id),
         )
     })?;
+    let effective_service_type = project.service_type().unwrap_or(*service_type);
 
-    let strategy = create_strategy(service_type).ok_or_else(|| {
+    let ownership = crate::handler::utils::resolve_request_volume_ownership(
+        state,
+        project.user_id(),
+        &effective_service_type,
+        project.pod_id().is_some(),
+        &format!("chat auto-install project={project_id}"),
+    )
+    .await?;
+
+    let strategy = create_strategy(&effective_service_type).ok_or_else(|| {
         AppError::with_message(
             shared_types::error_codes::ERR_VALIDATION,
             format!(
                 "agent installation not supported for service type: {:?}",
-                service_type
+                effective_service_type
             ),
         )
     })?;
@@ -228,6 +240,42 @@ pub async fn ensure_agent_installed(
     let install_ctx = strategy.resolve_install_context(&project, &routing)?;
     let install_dir = &install_ctx.install_dir;
     let identifier = &install_ctx.identifier;
+
+    if ownership.is_per_agent() {
+        info!(
+            "📦 [CHAT] per-agent volume owner, skip main-container agent install (agent_runner installs into its container volume): identifier={}, agent_id={}, version={}",
+            identifier, agent_id, version
+        );
+        return Ok(());
+    }
+
+    // 共享卷写入：取得写准入后复核归属仍为共享（与切卷/回滚排空对齐）。Web 域与
+    // pod_id 共享容器保持原行为，不进 Computer 卷迁移门禁。
+    let _shared_write_guard = if matches!(
+        effective_service_type,
+        ServiceType::ComputerAgentRunner | ServiceType::ComputerNormalProject
+    ) && project.pod_id().is_none()
+    {
+        let user_id = project.user_id().ok_or_else(|| {
+            AppError::with_message(
+                shared_types::error_codes::ERR_VALIDATION,
+                "user_id is required for ComputerAgentRunner agent installation",
+            )
+        })?;
+        let guard =
+            crate::handler::utils::admit_shared_workspace_write(user_id, "chat auto-install")?;
+        crate::handler::utils::confirm_shared_ownership_after_admission(
+            state,
+            user_id,
+            &effective_service_type,
+            false,
+            "chat auto-install",
+        )
+        .await?;
+        Some(guard)
+    } else {
+        None
+    };
 
     // 2. per-user/per-project 判定：以 (identifier, agent_id, version) 为 key
     //    ★ 不能用全局 is_cached：它只判 cache_dir/{agent_id}/{version}（下载缓存），与 user 无关，

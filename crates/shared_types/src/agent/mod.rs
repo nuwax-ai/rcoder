@@ -7,6 +7,7 @@
 //! - `http_handlers`：通用 HTTP Handlers（基于 trait；模块名经 lib.rs 根部 re-export 保留）
 //! - `mgmt_types`：Agent 二进制安装/管理类型（agent_runner 的 agent_mgmt 消费）
 //! - `chat_config`：Chat Agent 配置（模型环境绑定 / 工具审批规则等）
+//! - `workspace_disk`：工作区磁盘用量（资源接口的 `disk` 字段）
 //!
 //! 对外统一经 crate 根部 re-export 暴露（如 `shared_types::AgentHttpService`），
 //! 下游不应依赖 `shared_types::agent::` 路径。
@@ -21,3 +22,4 @@ pub mod mgmt_proto;
 pub mod mgmt_types;
 pub mod rcoder_types;
 pub mod types;
+pub mod workspace_disk;

@@ -137,19 +137,6 @@ impl ConnectBudget {
         self.peer(address, tls, sni)
     }
 
-    pub(super) async fn peer_from_addr(&self, target: &str) -> Result<HttpPeer> {
-        let address = match target.parse::<SocketAddr>() {
-            Ok(address) => address,
-            Err(_) => {
-                self.resolve_with(target, AddressSelection::FirstResolved, async {
-                    tokio::net::lookup_host(target).await.map(Iterator::collect)
-                })
-                .await?
-            }
-        };
-        self.peer(address, false, String::new())
-    }
-
     pub(super) fn peer(&self, address: SocketAddr, tls: bool, sni: String) -> Result<HttpPeer> {
         let elapsed = self.started.elapsed();
         let remaining = |budget: Option<Duration>| -> Result<Option<Duration>> {
@@ -329,15 +316,20 @@ mod tests {
     #[tokio::test]
     async fn concrete_ipv4_ipv6_and_context_addresses_need_no_dns() {
         let budget = ConnectBudget::streaming();
-        for target in ["127.0.0.1:4321", "[::1]:4321"] {
-            let peer = budget.peer_from_addr(target).await.unwrap();
-            assert_eq!(
-                peer._address.as_inet(),
-                Some(&target.parse::<SocketAddr>().unwrap())
-            );
+        for (host, expected) in [("127.0.0.1", "127.0.0.1:4321"), ("::1", "[::1]:4321")] {
+            let address = budget
+                .resolve_host(host, 4321, AddressSelection::FirstResolved)
+                .await
+                .unwrap();
+            assert_eq!(address, expected.parse().expect("socket address"));
+            let peer = budget.peer(address, false, String::new()).unwrap();
+            assert_eq!(peer._address.as_inet(), Some(&address));
         }
-        let peer = budget.peer_from_addr("localhost:4321").await.unwrap();
-        assert!(peer._address.as_inet().unwrap().ip().is_loopback());
+        let resolved = budget
+            .resolve_host("localhost", 4321, AddressSelection::FirstResolved)
+            .await
+            .unwrap();
+        assert!(resolved.ip().is_loopback());
     }
 
     #[tokio::test]

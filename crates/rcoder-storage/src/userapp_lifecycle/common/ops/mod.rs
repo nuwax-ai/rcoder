@@ -59,6 +59,7 @@ fn validate_input(
 
 mod application;
 mod deletion_recovery;
+mod deletion_settlement;
 mod deployment_update;
 mod hot_recovery;
 mod observed;
@@ -67,6 +68,7 @@ mod recovery;
 
 pub(crate) use application::*;
 pub(crate) use deletion_recovery::*;
+pub(crate) use deletion_settlement::*;
 pub(crate) use deployment_update::*;
 pub(crate) use hot_recovery::*;
 pub(crate) use observed::*;

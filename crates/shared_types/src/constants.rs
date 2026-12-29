@@ -14,6 +14,9 @@ use std::sync::OnceLock;
 pub struct FeatureFlags {
     /// 主线 Web/Computer per-agent PVC (per-agent subvolume + 配额 + lazy mv + batch migrate)
     pub per_agent_pvc: bool,
+    /// 主线 Web/Computer per-agent RBD (RWO 块盘 + 转发层 + wake-on-forward;
+    /// 与 per_agent_pvc(subvolume 变体)互斥 —— 挂根聚合/懒迁移与 RBD 转发路径冲突)
+    pub per_agent_rbd: bool,
     /// Userapp per-app PVC (新功能, 独立于主线; 依赖 cephfs-root 派生挂载 + SC Immediate)
     pub userapp_per_app_pvc: bool,
     /// rcoder 嵌入 Rust file-server (替代 nuwax-file-server 独立进程)
@@ -26,6 +29,7 @@ impl FeatureFlags {
     fn from_env() -> Self {
         Self {
             per_agent_pvc: env_flag("RCODER_PER_AGENT_PVC_ENABLED"),
+            per_agent_rbd: env_flag("RCODER_PER_AGENT_RBD_ENABLED"),
             userapp_per_app_pvc: env_flag("RCODER_USERAPP_PER_APP_PVC_ENABLED"),
             embed_file_server: env_flag("RCODER_EMBED_FILE_SERVER"),
             batch_migrate_on_startup: env_flag("RCODER_BATCH_MIGRATE_ON_STARTUP"),
@@ -36,9 +40,21 @@ impl FeatureFlags {
     /// 重复调用安全 (幂等, 日志会重复打印 — main 只调一次)。
     pub fn init() {
         let f = FEATURE_FLAGS.get_or_init(Self::from_env);
+        // 互斥 fail-fast: 双开必出数据路由错乱(subvolume 挂根聚合读 vs RBD 转发),
+        // 启动即死好过运行期静默写错卷。
+        if f.per_agent_pvc && f.per_agent_rbd {
+            panic!(
+                "RCODER_PER_AGENT_PVC_ENABLED 与 RCODER_PER_AGENT_RBD_ENABLED 互斥, \
+                 不允许同时开启 (subvolume 聚合路径与 RBD 转发路径冲突)"
+            );
+        }
         eprintln!(
-            "🔧 [FEATURE_FLAGS] per_agent_pvc={} userapp_per_app_pvc={} embed_file_server={} batch_migrate_on_startup={}",
-            f.per_agent_pvc, f.userapp_per_app_pvc, f.embed_file_server, f.batch_migrate_on_startup
+            "🔧 [FEATURE_FLAGS] per_agent_pvc={} per_agent_rbd={} userapp_per_app_pvc={} embed_file_server={} batch_migrate_on_startup={}",
+            f.per_agent_pvc,
+            f.per_agent_rbd,
+            f.userapp_per_app_pvc,
+            f.embed_file_server,
+            f.batch_migrate_on_startup
         );
     }
 
@@ -52,13 +68,172 @@ static FEATURE_FLAGS: OnceLock<FeatureFlags> = OnceLock::new();
 
 /// 读 bool env (`true`/`1` → true, 其余含未设 → false)。
 fn env_flag(key: &str) -> bool {
-    matches!(std::env::var(key).ok().as_deref(), Some("true") | Some("1"))
+    parse_env_flag(std::env::var(key).ok().as_deref())
+}
+
+/// bool env 取值解析：仅 `true`/`1` 视为开启；未设或未知值一律 false
+/// （fail-open：开关判不出来时按未开启处理，保持旧行为）。
+fn parse_env_flag(value: Option<&str>) -> bool {
+    matches!(value, Some("true") | Some("1"))
 }
 
 /// 主线 per-agent PVC 开关 (便捷访问, 内部读 [`FeatureFlags`] 单例)。
 pub fn per_agent_pvc_enabled() -> bool {
     FeatureFlags::get().per_agent_pvc
 }
+
+/// 主线 per-agent RBD 开关 (便捷访问, 内部读 [`FeatureFlags`] 单例)。
+pub fn per_agent_rbd_enabled() -> bool {
+    FeatureFlags::get().per_agent_rbd
+}
+
+/// per-agent workspace 的迁移状态（PVC annotation 投影, 判据层单一事实源）。
+///
+/// 两阶段迁移的状态机:
+/// ```text
+/// (无 PVC) ──phase-a──► PVC 存在 + NotMigrated ──cutover──► PVC 存在 + Migrated
+///                              │                                │
+///                        用户照常共享卷读写               agent 挂 RBD + 请求转发
+///                        (预同步期双份共存)               (共享卷保留作回滚)
+/// ```
+/// `Migrated` 是 agent 卷选择与转发判据的**唯一**开关——不是"PVC 存在"
+/// (预同步期 PVC 已存在但用户仍在共享卷, agent 重建若挂 RBD 旧副本即丢写)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceMigrationState {
+    /// 未迁移: PVC 可能存在(phase-a 预同步中)或不存在; 用户走共享卷。
+    NotMigrated,
+    /// 已迁移: cutover 完成; agent 挂 RBD, 请求走转发层。
+    Migrated,
+}
+
+impl WorkspaceMigrationState {
+    /// PVC annotation 值词表（持久化形态）。
+    pub fn as_annotation(self) -> Option<&'static str> {
+        match self {
+            Self::NotMigrated => None, // 不写 annotation = 未迁移（缺省语义）
+            Self::Migrated => Some("migrated"),
+        }
+    }
+
+    /// 从 PVC annotation 值解析; 无法识别的值按 [`Self::NotMigrated`]（fail-safe:
+    /// 认不出的一律按未迁移, 不会把用户误切到 RBD）。
+    pub fn from_annotation(value: Option<&str>) -> Self {
+        match value {
+            Some("migrated") => Self::Migrated,
+            _ => Self::NotMigrated,
+        }
+    }
+}
+
+/// per-agent workspace PVC 的迁移状态 annotation key。
+pub const WORKSPACE_MIGRATION_ANNOTATION: &str = "rcoder.io/workspace-migration";
+
+/// agent 容器的"绑定用户"环境变量：值为这个容器独占的 per-agent 卷所属的 user_id。
+///
+/// rcoder 只在 per-agent 卷形态 + computer 族时注入；容器内各组件据此切换到
+/// "单用户卷"视角（工作区根就是 `/home/user`，没有 `{user_id}` 这一层）。
+/// 不存在即共享卷形态。
+pub const AGENT_BOUND_USER_ID_ENV: &str = "RCODER_AGENT_BOUND_USER_ID";
+
+/// 读 [`AGENT_BOUND_USER_ID_ENV`]：去掉首尾空白后非空才算绑定了用户。
+///
+/// 容器里判断"我是不是 per-agent 卷形态"的唯一入口——文件服务器切换单用户
+/// 布局、磁盘采样决定采不采，都走这里，不各自解析环境变量。
+pub fn agent_bound_user_id() -> Option<String> {
+    std::env::var(AGENT_BOUND_USER_ID_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// 迁移同步模式（rclone sync 的两种档）。
+///
+/// - `Full`：phase-a 预同步（首轮全量, 限速 `--bwlimit` 防 OSD 写风暴）
+/// - `Incremental`：cutover 切换增量（只补变化, 不限速求快; agent 已停,
+///   数据面冻结, 增量体积极小）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceSyncMode {
+    Full,
+    Incremental,
+}
+
+impl WorkspaceSyncMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Incremental => "incremental",
+        }
+    }
+}
+
+/// 迁移 Job 的 rclone 过滤规则（有序，rclone 先匹配先生效）——与 k8s/migration 脚本同词表。
+///
+/// 只排除纯缓存：`.cache/`（任何层级）与 npm 的 `_npx/`。其余一律迁，包括 node_modules 与
+/// dist：它们不是无引用的"可重建数据"——工具链自己就靠它们（pnpm 只凭
+/// `.tools/pnpm/<版本>/bin` 目录存在就当已安装，node_modules 没迁过来就报
+/// `spawnSync …/bin/pnpm ENOENT`），项目也要靠它们才能直接跑起来。
+pub const WORKSPACE_MIGRATION_FILTERS: &[&str] = &["- .cache/", "- .npm/_npx/"];
+
+/// 补迁请求：往**已迁移**用户的 per-agent 卷上，从共享卷只补目标上没有的文件
+/// （`rclone copy --ignore-existing`——不覆盖、不删除；与 k8s/migration 的 backfill 同语义）。
+///
+/// 过滤规则与同步共用 [`WORKSPACE_MIGRATION_FILTERS`]，所以重跑幂等，也不会把缓存带回来。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceBackfill {
+    /// 范围：用户目录下的相对路径，或两种通配写法——[`WORKSPACE_BACKFILL_ALL`]（整棵树）、
+    /// [`WORKSPACE_BACKFILL_PROJECTS`]（顶层非点开头的目录=项目，只取源与目标都有的）。
+    /// 空 = 顶层点目录里源与目标都有的（工具链状态：pnpm 的版本切换目录与全局包、编辑器扩展…）。
+    pub paths: Vec<String>,
+    /// 只补匹配这些模式的条目（相对范围之下任意层级，如 `node_modules/**`）。空 = 范围之内全部。
+    pub only: Vec<String>,
+}
+
+/// 补迁范围的通配写法：整棵树。切换之后用户删掉的东西都会被补回来，只在明确要这样做时用。
+pub const WORKSPACE_BACKFILL_ALL: &str = ".";
+
+/// 补迁范围的通配写法：home 顶层非点开头的目录（项目）里源与目标都有的。
+/// 切换后用户删掉的项目不会复活。
+pub const WORKSPACE_BACKFILL_PROJECTS: &str = "*";
+
+impl WorkspaceBackfill {
+    /// 入口校验（纯函数，供 HTTP 层与运行时层各拦一次）：范围与模式的形态、数量上限。
+    /// 错误必须是确定性拒绝——调用方在任何副作用之前就把它拒掉。
+    pub fn validate(&self) -> Result<(), String> {
+        let paths = crate::validation::WORKSPACE_BACKFILL_MAX_PATHS;
+        if self.paths.len() > paths {
+            return Err(format!(
+                "backfill accepts at most {paths} paths, got {}",
+                self.paths.len()
+            ));
+        }
+        let patterns = crate::validation::WORKSPACE_BACKFILL_MAX_ONLY_PATTERNS;
+        if self.only.len() > patterns {
+            return Err(format!(
+                "backfill accepts at most {patterns} only-patterns, got {}",
+                self.only.len()
+            ));
+        }
+        for path in &self.paths {
+            crate::validation::validate_workspace_backfill_path(path)?;
+        }
+        for pattern in &self.only {
+            crate::validation::validate_workspace_backfill_only_pattern(pattern)?;
+        }
+        Ok(())
+    }
+}
+
+/// 补迁 Job 的结果（从 Job 日志里读出来的）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceBackfillReport {
+    /// 拷过的范围（相对用户目录）。
+    pub copied: Vec<String>,
+    /// 源上没有、跳过的范围。
+    pub skipped: Vec<String>,
+}
+
+/// 迁移同步 Job 的 label（运维识别/清理用）。
+pub const WORKSPACE_MIGRATION_JOB_LABEL: &str = "rcoder.io/workspace-migration";
 
 // Userapp K8s 永远 per-app (代码不读开关, 无分裂);
 // FeatureFlags.userapp_per_app_pvc 字段保留供启动日志 + chart cephfs-root 派生标记。
@@ -318,6 +493,60 @@ pub fn build_container_port_addr(
     Ok(format!("{}:{}", backend_addr, port))
 }
 
+/// 运行容器 file-server 的拨号地址（`host:port`）：即 [`runtime_port_addr`] 在 file-server
+/// 端口上的取值，供 prod 容器 HTTP（文件转发、PG 命令通道）在各形态共用；运行容器入口的
+/// 监听探测也拨它。
+pub fn runtime_file_server_addr(
+    container_name: &str,
+    container_ip: &str,
+) -> Result<String, ReachNotReady> {
+    runtime_port_addr(container_name, container_ip, AGENT_FILE_SERVER_PORT)
+}
+
+/// 运行容器某个平台端口（file-server、app-cli 管理口等）的拨号地址（`host:port`）：
+/// - deploy-host 宿主机形态：经 published 注册表解析（Docker Published 拨
+///   `127.0.0.1:{host_port}`、宿主机 K8s 拨 `{node}:{node_port}`、Direct 拨容器 IP）——容器
+///   网段对宿主机不一定可路由，发布端口是唯一保证可达的路径；
+/// - 容器 / K8s 形态：容器 IP 直拨（pod 网络内直达）。
+///
+/// `container_name` 是注册表键（[`app_runtime_container_name`]），`container_ip` 取自运行态
+/// 观测。与 dev 侧 `dev_file_server_addr`（`build_container_port_addr`）同一收敛语义。
+pub fn runtime_port_addr(
+    container_name: &str,
+    container_ip: &str,
+    port: u16,
+) -> Result<String, ReachNotReady> {
+    #[cfg(feature = "deploy-host")]
+    if is_deploy_host() {
+        return crate::published::resolve_published_addr(container_name, port)
+            .map(|addr| addr.to_string());
+    }
+    let _ = container_name;
+    Ok(format!("{container_ip}:{port}"))
+}
+
+/// 运行容器（`ServiceType::Userapp`）的确定性容器名：published 注册表的键，也是各形态
+/// 确定性命名构造（K8s Service 名、Docker 容器名）的基名。
+pub fn app_runtime_container_name(app_id: &str) -> String {
+    format!(
+        "{}-{app_id}",
+        crate::ServiceType::Userapp.container_prefix()
+    )
+}
+
+/// 运行容器的主 Service 名：创建、更新、撤销登记与启动回填共用的登记来源。
+pub fn app_service_name(app_id: &str) -> String {
+    format!("{}-svc", app_runtime_container_name(app_id))
+}
+
+/// 运行容器 file-server 基址（`http://` + [`runtime_file_server_addr`]）。
+pub fn runtime_file_server_base(
+    container_name: &str,
+    container_ip: &str,
+) -> Result<String, ReachNotReady> {
+    runtime_file_server_addr(container_name, container_ip).map(|addr| format!("http://{addr}"))
+}
+
 /// 服务 bind 地址单一事实源：env `RCODER_BIND_HOST` 永远优先；deploy-host
 /// 默认 127.0.0.1（宿主机安全边界），其余形态 0.0.0.0。listener（http-server
 /// server.rs）与本机自拨（rcoder-proxy dispatch HealthCheck）共用，保证
@@ -458,4 +687,75 @@ pub const BUILTIN_AGENT_IDS: &[&str] = &[DEFAULT_AGENT_ID, "nuwaxcode"];
 /// 判断是否为内置 agent
 pub fn is_builtin_agent(agent_id: &str) -> bool {
     BUILTIN_AGENT_IDS.contains(&agent_id)
+}
+
+#[cfg(test)]
+mod migration_state_tests {
+    use super::*;
+
+    #[test]
+    fn annotation_roundtrip() {
+        assert_eq!(
+            WorkspaceMigrationState::Migrated.as_annotation(),
+            Some("migrated")
+        );
+        assert_eq!(WorkspaceMigrationState::NotMigrated.as_annotation(), None);
+    }
+
+    #[test]
+    fn from_annotation_fails_safe_to_not_migrated() {
+        // 认不出的一律按未迁移——不会把用户误切到 RBD
+        assert_eq!(
+            WorkspaceMigrationState::from_annotation(Some("migrated")),
+            WorkspaceMigrationState::Migrated
+        );
+        assert_eq!(
+            WorkspaceMigrationState::from_annotation(None),
+            WorkspaceMigrationState::NotMigrated
+        );
+        assert_eq!(
+            WorkspaceMigrationState::from_annotation(Some("MIGRATED")),
+            WorkspaceMigrationState::NotMigrated
+        );
+        assert_eq!(
+            WorkspaceMigrationState::from_annotation(Some("garbage")),
+            WorkspaceMigrationState::NotMigrated
+        );
+    }
+}
+
+#[cfg(test)]
+mod feature_flag_tests {
+    use super::*;
+
+    #[test]
+    fn unset_or_unknown_flag_value_stays_off() {
+        // fail-open：未设/未知值一律按未开启处理（保持旧行为），仅 true/1 开启
+        assert!(!parse_env_flag(None));
+        for unknown in ["", "false", "0", "yes", "TRUE", "on", "garbage"] {
+            assert!(
+                !parse_env_flag(Some(unknown)),
+                "{unknown:?} must be treated as disabled"
+            );
+        }
+        assert!(parse_env_flag(Some("true")));
+        assert!(parse_env_flag(Some("1")));
+    }
+}
+
+#[cfg(all(test, not(feature = "deploy-host")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_file_server_base_uses_container_ip_without_deploy_host() {
+        assert_eq!(
+            runtime_file_server_base("rcoder-app-x", "10.1.2.3").expect("base"),
+            format!("http://10.1.2.3:{}", AGENT_FILE_SERVER_PORT)
+        );
+        assert_eq!(
+            runtime_file_server_addr("rcoder-app-x", "10.1.2.3").expect("address"),
+            format!("10.1.2.3:{}", AGENT_FILE_SERVER_PORT)
+        );
+    }
 }

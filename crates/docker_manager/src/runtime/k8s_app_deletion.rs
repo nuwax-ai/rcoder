@@ -153,10 +153,25 @@ impl KubernetesRuntime {
                 // The old executor was revoked before this method. Advance the
                 // exact captured RV so a late, already-authorized DELETE cannot
                 // remove storage/workloads after the application slot is released.
+                let mut annotations = serde_json::json!({"rcoder.io/deletion-retired-operation": context.operation_id});
+                let already_retired = current
+                    .metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.get("rcoder.io/deletion-retired-operation"))
+                    .is_some_and(|operation| operation == &context.operation_id);
+                if already_retired {
+                    // A repeated retirement of the same operation (a resumed
+                    // capture already carries its annotation) would be a no-op
+                    // merge patch, leaving the captured RV in place; a fresh
+                    // nonce keeps the write real so the version advances.
+                    annotations["rcoder.io/deletion-retired-nonce"] =
+                        serde_json::json!(uuid::Uuid::new_v4().to_string());
+                }
                 let patch = serde_json::json!({"metadata":{
                     "uid":captured.uid,
                     "resourceVersion":captured.resource_version,
-                    "annotations":{"rcoder.io/deletion-retired-operation":context.operation_id}
+                    "annotations":annotations
                 }});
                 match api
                     .patch(
@@ -322,6 +337,15 @@ impl KubernetesRuntime {
             .map_err(|_| {
                 Error::Timeout("captured application resource is still terminating".into())
             })??;
+            // deploy-host：app Service 是运行容器在 published 注册表里的登记来源
+            // （nodePort 映射）；删掉后撤登记，避免残留映射指向日后复用该端口的别的 Service。
+            #[cfg(feature = "deploy-host")]
+            if shared_types::is_deploy_host()
+                && resource.kind == Kind::Service
+                && resource.name == self.app_service_name(&snapshot.app_id)
+            {
+                shared_types::published::unregister(&self.app_deployment_name(&snapshot.app_id));
+            }
             if storage {
                 self.subvolume_path_cache
                     .write()
@@ -481,3 +505,7 @@ fn map_error(context: &str, error: kube::Error) -> Error {
         _ => Error::K8sError(format!("{context}: {error}")),
     }
 }
+
+#[cfg(all(test, feature = "kubernetes", feature = "deploy-host"))]
+#[path = "k8s_app_deletion_tests.rs"]
+mod tests;

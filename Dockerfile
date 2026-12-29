@@ -1,7 +1,9 @@
 # DevSpace 开发专用 Dockerfile
 # 基于 Rust 官方镜像，支持增量编译
+# 镜像里的 rustc 不能低于 workspace 依赖声明的 rust-version（目前最高是 rig-core 0.47.1 的
+# 1.97.1，低于它会直接编不过）；trixie 跟随最新 stable，与 docker/ 下其它 Dockerfile 一致。
 
-FROM rust:1.95
+FROM rust:trixie
 
 # 设置环境变量
 ENV TZ=Asia/Shanghai
@@ -42,6 +44,8 @@ RUN apt-get update && apt-get install -y \
     # protobuf 编译器（gRPC 项目必需）
     protobuf-compiler \
     libprotobuf-dev \
+    # libclang：pg-schema-diff 依赖 pg_query（libpg_query），bindgen 生成绑定
+    libclang-dev \
     # 其他工具
     vim \
     htop \

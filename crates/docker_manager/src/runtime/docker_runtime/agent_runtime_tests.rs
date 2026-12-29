@@ -22,42 +22,18 @@ impl Drop for Fixture {
 }
 
 async fn fixture(service_type: ServiceType, replies: Vec<(u16, Value)>) -> Fixture {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let recorded = requests.clone();
-    let server = tokio::spawn(async move {
-        for (status, response) in replies {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(stream.read_u8().await.unwrap());
-            }
-            let request = String::from_utf8(request).unwrap();
-            let request = request.lines().next().unwrap().to_owned();
-            assert!(
-                request.starts_with("GET "),
-                "read-only discovery: {request}"
-            );
-            recorded.lock().unwrap().push(request);
-            let body = response.to_string();
-            stream.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
-        }
-    });
-    let (actor, containers) = crate::container_state_actor::ContainerStateActor::new();
-    tokio::spawn(actor.run());
-    let manager = Arc::new(DockerManager {
-        docker: bollard::Docker::connect_with_http(
-            &format!("http://{address}"),
-            5,
-            bollard::API_DEFAULT_VERSION,
-        )
-        .unwrap(),
-        config: DockerManagerConfig::default(),
-        containers,
-        main_network_name: Arc::new(tokio::sync::RwLock::new("test".into())),
-        api_cache: Arc::new(crate::api_cache::DockerApiCache::new(600, 600, 100)),
-    });
+    fixture_with_hook(service_type, replies, None).await
+}
+
+/// 变体：可在指定应答序号（0 起）返回后执行一次回调，用于构造"探测期间
+/// 世界发生变化"的交错用例。
+async fn fixture_with_hook(
+    service_type: ServiceType,
+    replies: Vec<(u16, Value)>,
+    after_reply: Option<Box<dyn FnMut(usize) + Send + 'static>>,
+) -> Fixture {
+    let (address, requests, server) = daemon(replies, after_reply).await;
+    let manager = manager_at(address).await;
     let name =
         crate::utils::DockerUtils::generate_container_name(service_type.container_prefix(), APP)
             .unwrap();
@@ -98,6 +74,61 @@ async fn fixture(service_type: ServiceType, replies: Vec<(u16, Value)>) -> Fixtu
         requests,
         server,
     }
+}
+
+/// 只读的假 daemon：按顺序应答，记下每个请求行
+async fn daemon(
+    replies: Vec<(u16, Value)>,
+    mut after_reply: Option<Box<dyn FnMut(usize) + Send + 'static>>,
+) -> (
+    std::net::SocketAddr,
+    Arc<Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let server = tokio::spawn(async move {
+        for (index, (status, response)) in replies.into_iter().enumerate() {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap();
+            let request = request.lines().next().unwrap().to_owned();
+            assert!(
+                request.starts_with("GET "),
+                "read-only discovery: {request}"
+            );
+            recorded.lock().unwrap().push(request);
+            let body = response.to_string();
+            stream.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            if let Some(hook) = after_reply.as_mut() {
+                hook(index);
+            }
+        }
+    });
+    (address, requests, server)
+}
+
+/// 连到假 daemon 的管理器，内存注册表和缓存都是空的：rcoder 刚重启时的样子
+async fn manager_at(address: std::net::SocketAddr) -> Arc<DockerManager> {
+    let (actor, containers) = crate::container_state_actor::ContainerStateActor::new();
+    tokio::spawn(actor.run());
+    Arc::new(DockerManager {
+        docker: bollard::Docker::connect_with_http(
+            &format!("http://{address}"),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap(),
+        config: DockerManagerConfig::default(),
+        containers,
+        main_network_name: Arc::new(tokio::sync::RwLock::new("test".into())),
+        api_cache: Arc::new(crate::api_cache::DockerApiCache::new(600, 600, 100)),
+    })
 }
 
 fn context() -> shared_types::UserAppExecutionContext {
@@ -502,6 +533,117 @@ async fn other_agent_families_keep_the_existing_cached_find_path() {
     assert!(f.requests.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn computer_observation_uses_authoritative_inspect_and_keeps_paused_terminal() {
+    let paused = inspect(OLD_ID, "paused");
+    let f = fixture(
+        ServiceType::ComputerAgentRunner,
+        vec![(200, paused.clone()), (200, paused)],
+    )
+    .await;
+    let observed = f
+        .runtime
+        .observe_computer_workload(APP, &ServiceType::ComputerAgentRunner)
+        .await
+        .unwrap();
+    assert!(matches!(
+        observed,
+        container_runtime_api::AgentWorkloadObservation::Terminal(info)
+            if info.container_id == OLD_ID
+    ));
+    let requests = f.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests.iter().all(|request| request.starts_with("GET ")));
+}
+
+#[tokio::test]
+async fn computer_observation_uses_this_inspects_network_not_the_network_cache() {
+    let mut running = inspect(OLD_ID, "running");
+    running["NetworkSettings"]["Networks"]["test"]["IPAddress"] = json!("192.0.2.55");
+    let f = fixture(ServiceType::ComputerAgentRunner, vec![(200, running)]).await;
+    let observed = f
+        .runtime
+        .observe_computer_workload(APP, &ServiceType::ComputerAgentRunner)
+        .await
+        .unwrap();
+    assert!(matches!(
+        observed,
+        container_runtime_api::AgentWorkloadObservation::Running(info)
+            if info.container_ip == "192.0.2.55"
+    ));
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
+}
+
+/// rcoder 重启之后内存注册表是空的，web agent 容器还在。只查注册表的话，升级之后它对任务
+/// 状态查询、停止和取消都是"没有登记"。注册表里没有时按名字问 Docker。
+#[tokio::test]
+async fn web_agent_is_found_by_name_once_the_registry_no_longer_knows_it() {
+    let name = crate::utils::DockerUtils::generate_container_name(
+        ServiceType::WebAgentRunner.container_prefix(),
+        APP,
+    )
+    .unwrap();
+    let running = json!({
+        "Id": "web-physical-id",
+        "Name": format!("/{name}"),
+        "Created": "2026-01-01T00:00:00Z",
+        "State": {"Status": "running", "Running": true},
+        "NetworkSettings": {"Networks": {"test": {"IPAddress": "192.0.2.30"}}}
+    });
+    // 先按名字读一次，再按物理 ID 读网络信息
+    let (address, requests, server) =
+        daemon(vec![(200, running.clone()), (200, running)], None).await;
+    let manager = manager_at(address).await;
+    let runtime = DockerRuntime::new(manager.clone());
+    // deploy-host 形态下地址经发布端口注册表解析：容器建出来时登记的是直拨到它的 IP。
+    #[cfg(feature = "deploy-host")]
+    shared_types::published::register_direct(&name, "192.0.2.30".parse().unwrap());
+
+    let info = runtime
+        .get_container_info_by_identifier(APP, &ServiceType::WebAgentRunner)
+        .await
+        .unwrap()
+        .expect("the container outlived the registry");
+
+    assert_eq!(info.container_id, "web-physical-id");
+    assert_eq!(info.container_ip, "192.0.2.30");
+    assert_eq!(info.project_id, APP);
+    assert_eq!(info.internal_port, shared_types::HTTP_DEFAULT_PORT);
+    assert!(info.service_url.ends_with(":8086"), "{}", info.service_url);
+    let recorded = requests.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    assert!(recorded[0].contains(&format!("/containers/{name}/json")));
+    assert!(recorded.iter().all(|request| request.starts_with("GET ")));
+    assert!(
+        manager.containers.get(APP).await.is_none(),
+        "looking the container up does not register it"
+    );
+    drop(runtime);
+    drop(manager);
+    server.abort();
+}
+
+/// 注册表里还有它的时候照旧走注册表，不发请求。
+#[tokio::test]
+async fn web_agent_still_comes_from_the_registry_while_it_is_registered() {
+    let f = fixture(ServiceType::WebAgentRunner, vec![]).await;
+    #[cfg(feature = "deploy-host")]
+    shared_types::published::register_direct(
+        &f.manager.containers.get(APP).await.unwrap().container_name,
+        "192.0.2.10".parse().unwrap(),
+    );
+    let info = f
+        .runtime
+        .get_container_info_by_identifier(APP, &ServiceType::WebAgentRunner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.container_id, OLD_ID);
+    assert_eq!(info.container_ip, "192.0.2.10");
+    assert!(info.service_url.ends_with(":8086"), "{}", info.service_url);
+    assert!(f.requests.lock().unwrap().is_empty());
+}
+
 #[test]
 fn docker_diagnostic_evidence_uses_actual_cid_and_library_time() {
     let mut inspect: bollard::models::ContainerInspectResponse = serde_json::from_value(json!({
@@ -524,4 +666,157 @@ fn docker_diagnostic_evidence_uses_actual_cid_and_library_time() {
     );
     inspect.id = None;
     assert!(docker_diagnostic_evidence(&inspect).is_none());
+}
+
+/// 隔离环境（租约标记根）后跑真实的 verify_absent_builder_recovery 断言。
+/// 子进程保持环境变量不污染并发测试。
+#[cfg(unix)]
+fn run_in_lease_root_child(test_name: &str) {
+    if std::env::var_os("RCODER_RECEIPT_ROOT_TEST_CHILD").is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("runtime::docker_runtime::agent_runtime::tests::{test_name}"),
+                "--nocapture",
+            ])
+            .env("RCODER_RECEIPT_ROOT_TEST_CHILD", "1")
+            .env("RCODER_OPERATION_RECEIPT_ROOT", root.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        // 防止测试名漂移导致子进程 0 匹配、断言空跑。
+        assert!(
+            stdout.contains("1 passed"),
+            "child test filter matched nothing:\n{stdout}\n{stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn verify_absent_builder_recovery_accepts_absent_compute_and_authority() {
+    if std::env::var_os("RCODER_RECEIPT_ROOT_TEST_CHILD").is_none() {
+        run_in_lease_root_child(
+            "verify_absent_builder_recovery_accepts_absent_compute_and_authority",
+        );
+        return;
+    }
+    // inspect 404 → list 空 → recheck 404：计算确实缺席且无残留标记。
+    let f = fixture(
+        ServiceType::UserappBuilder,
+        vec![
+            (404, json!({"message":"not found"})),
+            (200, json!([])),
+            (404, json!({"message":"not found"})),
+        ],
+    )
+    .await;
+    assert!(
+        f.runtime
+            .verify_absent_builder_recovery(&context())
+            .await
+            .unwrap(),
+        "缺席计算 + 无原生授权必须发布缺席"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn verify_absent_builder_recovery_rejects_present_compute() {
+    if std::env::var_os("RCODER_RECEIPT_ROOT_TEST_CHILD").is_none() {
+        run_in_lease_root_child("verify_absent_builder_recovery_rejects_present_compute");
+        return;
+    }
+    let f = fixture(
+        ServiceType::UserappBuilder,
+        vec![(200, inspect(OLD_ID, "running"))],
+    )
+    .await;
+    assert!(
+        !f.runtime
+            .verify_absent_builder_recovery(&context())
+            .await
+            .unwrap(),
+        "builder 容器在时必须保持围栏"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn verify_absent_builder_recovery_rejects_live_authority() {
+    if std::env::var_os("RCODER_RECEIPT_ROOT_TEST_CHILD").is_none() {
+        run_in_lease_root_child("verify_absent_builder_recovery_rejects_live_authority");
+        return;
+    }
+    // 无 Docker 应答需求：活持有者的判断在原生锁探针处就返回 false。
+    let f = fixture(ServiceType::UserappBuilder, vec![]).await;
+    let lease = f
+        .runtime
+        .acquire_application_file_lease(&context().app_id, &ServiceType::UserappBuilder)
+        .await
+        .expect("hold builder family lease");
+    assert!(
+        !f.runtime
+            .verify_absent_builder_recovery(&context())
+            .await
+            .unwrap(),
+        "活持有者的原生锁在时必须保持围栏"
+    );
+    drop(lease);
+}
+
+/// Codex 复审点：探针读之间世界会变。第一次授权探测 Absent、计算也缺席，
+/// 但在第二次授权探测之前另一个身份拿到了 flock 标记——第二次检查必须
+/// 把这个窗口关掉（删掉第二次检查本用例会挂）。
+#[cfg(unix)]
+#[tokio::test]
+async fn verify_absent_builder_recovery_closes_flock_window_between_probes() {
+    if std::env::var_os("RCODER_RECEIPT_ROOT_TEST_CHILD").is_none() {
+        run_in_lease_root_child(
+            "verify_absent_builder_recovery_closes_flock_window_between_probes",
+        );
+        return;
+    }
+    let held: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
+    let hook_state = held.clone();
+    let f = fixture_with_hook(
+        ServiceType::UserappBuilder,
+        vec![
+            (404, json!({"message":"not found"})),
+            (200, json!([])),
+            (404, json!({"message":"not found"})),
+        ],
+        Some(Box::new(move |served: usize| {
+            if served != 2 {
+                return;
+            }
+            // 第二次授权探测之前：另一个身份拿到 builder 族的 flock 标记。
+            let root = std::path::PathBuf::from(
+                std::env::var_os("RCODER_OPERATION_RECEIPT_ROOT").expect("child lease root"),
+            );
+            let dir = root.join(".app-operation-locks");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("builder-{APP}.lock"));
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&path)
+                .unwrap();
+            file.try_lock().expect("hook acquires the free flock");
+            *hook_state.lock().unwrap() = Some(file);
+        })),
+    )
+    .await;
+    assert!(
+        !f.runtime
+            .verify_absent_builder_recovery(&context())
+            .await
+            .unwrap(),
+        "探测窗口内出现的活持有者必须让缺席判定失败"
+    );
 }

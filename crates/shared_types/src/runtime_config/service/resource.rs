@@ -33,7 +33,7 @@ pub struct ServiceResourceLimits {
     /// PVC 存储空间大小（仅 K8s 模式生效，Docker 模式忽略）
     ///
     /// 格式：`<数字><单位>`，支持 Mi/Gi/Ti（二进制）和 M/G/T（十进制）
-    /// 范围：最小 1Gi，最大 100Ti，默认 10Gi
+    /// 范围：最小 1Gi，最大 100Ti；未指定时由运行时默认 PVC 兜底（100Gi）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_size: Option<String>,
     /// 临时存储限制（overlay 可写层，仅 K8s 模式生效）

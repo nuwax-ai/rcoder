@@ -45,11 +45,6 @@ impl PortProxy {
             upstream_request,
             ctx,
         } = req;
-        let dev_deps = handlers::dev_terminal::DevProxyDeps {
-            metrics: &self.metrics,
-            container_lookup: &self.container_lookup,
-            dev_ensure: &self.dev_ensure_slot,
-        };
         match route {
             RouteType::VncProxy => {
                 handlers::vnc::handle_vnc_request(upstream_request, original_uri, params, ctx)
@@ -172,7 +167,6 @@ impl PortProxy {
                     original_uri,
                     params,
                     ctx,
-                    &dev_deps,
                 )
                 .await?;
             }
@@ -182,7 +176,6 @@ impl PortProxy {
                     original_uri,
                     params,
                     ctx,
-                    &dev_deps,
                 )
                 .await?;
             }
@@ -332,10 +325,10 @@ impl PortProxy {
                 handlers::dev_terminal::handle_dev_vnc_upstream(ctx, params, &dev_deps).await
             }
             RouteType::DevAudioProxy => {
-                handlers::dev_terminal::handle_dev_audio_upstream(ctx, &self.metrics).await
+                handlers::dev_terminal::handle_dev_audio_upstream(ctx, params, &dev_deps).await
             }
             RouteType::DevImeProxy => {
-                handlers::dev_terminal::handle_dev_ime_upstream(ctx, &self.metrics).await
+                handlers::dev_terminal::handle_dev_ime_upstream(ctx, params, &dev_deps).await
             }
             RouteType::RuntimeTtydProxy => {
                 handlers::dev_terminal::handle_runtime_ttyd_upstream(

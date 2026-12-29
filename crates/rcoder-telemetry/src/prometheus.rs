@@ -40,6 +40,21 @@ pub const AGENT_ACTIVE_TASKS: &str = "agent_active_tasks";
 
 /// 容器操作总数（op=ensure/create/destroy，result=ok/fail）
 pub const CONTAINER_OPS_TOTAL: &str = "container_ops_total";
+// 沙箱镜像追平（/computer/pod/restart-all）
+pub const SANDBOX_RECONCILE_STALE: &str = "sandbox_reconcile_stale";
+pub const SANDBOX_RECONCILE_RUNNING: &str = "sandbox_reconcile_running";
+pub const SANDBOX_RECONCILE_LAST_RUN_TIMESTAMP_SECONDS: &str =
+    "sandbox_reconcile_last_run_timestamp_seconds";
+pub const SANDBOX_RECONCILE_LAST_RUN_STATUS: &str = "sandbox_reconcile_last_run_status";
+/// 操作状态的全集。`last_run_status` 按它整体重设，旧状态的 1 会被清掉。
+pub const SANDBOX_RECONCILE_STATUSES: [&str; 6] = [
+    "planned",
+    "running",
+    "succeeded",
+    "failed",
+    "incomplete",
+    "interrupted",
+];
 /// 容器 ensure（就绪/唤醒/创建）端到端耗时——chat 冷启动观测核心指标
 pub const CONTAINER_ENSURE_DURATION_SECONDS: &str = "container_ensure_duration_seconds";
 /// SSE 在线订阅数（客户端连接 gauge，连接建立 +1 / 断开 -1）
@@ -131,6 +146,26 @@ fn register_metric_descriptions() {
         CONTAINER_OPS_TOTAL,
         Unit::Count,
         "Total number of container operations"
+    );
+    describe_gauge!(
+        SANDBOX_RECONCILE_STALE,
+        Unit::Count,
+        "Sandboxes still running an image behind the platform image (last inventory)"
+    );
+    describe_gauge!(
+        SANDBOX_RECONCILE_RUNNING,
+        Unit::Count,
+        "1 while an image reconcile execution is running"
+    );
+    describe_gauge!(
+        SANDBOX_RECONCILE_LAST_RUN_TIMESTAMP_SECONDS,
+        Unit::Seconds,
+        "Unix time of the last image reconcile operation update"
+    );
+    describe_gauge!(
+        SANDBOX_RECONCILE_LAST_RUN_STATUS,
+        Unit::Count,
+        "1 for the status of the last image reconcile operation, 0 for the others"
     );
     describe_histogram!(
         CONTAINER_ENSURE_DURATION_SECONDS,
@@ -277,6 +312,35 @@ pub fn record_container_op(op: &str, result: &str) {
         "result" => result.to_string()
     )
     .increment(1);
+}
+
+// ============= 沙箱镜像追平指标 =============
+
+/// 镜像落后且在运行的沙箱数。每次盘点后整体重设。
+pub fn set_sandbox_reconcile_stale(count: u64) {
+    gauge!(SANDBOX_RECONCILE_STALE).set(count as f64);
+}
+
+/// 是否有追平正在执行。
+pub fn set_sandbox_reconcile_running(running: bool) {
+    gauge!(SANDBOX_RECONCILE_RUNNING).set(u8::from(running) as f64);
+}
+
+/// 最近一次操作的状态和时间。传入的 `status` 必须是
+/// [`SANDBOX_RECONCILE_STATUSES`] 之一，否则不改指标。
+pub fn record_sandbox_reconcile_run(status: &str, at: std::time::SystemTime) {
+    if !SANDBOX_RECONCILE_STATUSES.contains(&status) {
+        return;
+    }
+    let seconds = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as f64)
+        .unwrap_or(0.0);
+    gauge!(SANDBOX_RECONCILE_LAST_RUN_TIMESTAMP_SECONDS).set(seconds);
+    for known in SANDBOX_RECONCILE_STATUSES {
+        gauge!(SANDBOX_RECONCILE_LAST_RUN_STATUS, "status" => known.to_string())
+            .set(u8::from(known == status) as f64);
+    }
 }
 
 // ============= SSE 订阅指标 =============

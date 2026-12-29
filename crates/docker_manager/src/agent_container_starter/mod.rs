@@ -12,6 +12,7 @@ use super::manager::DockerManager;
 
 mod mounts;
 use super::{DockerError, DockerResult};
+pub(crate) use mounts::is_per_creation_log_mount;
 
 /// Agent 容器启动器
 ///
@@ -30,6 +31,118 @@ pub(crate) struct PreparedAgentConfig {
     service_config: shared_types::ServiceImageConfig,
     image: String,
     container_id: String,
+}
+
+/// 创建 agent 容器时用到的身份参数。
+pub(crate) struct AgentEnvIdentity<'a> {
+    pub service_type: &'a ServiceType,
+    pub project_id: Option<&'a str>,
+    pub user_id: Option<&'a str>,
+    pub tenant_id: Option<&'a str>,
+    pub space_id: Option<&'a str>,
+    pub isolation_type: Option<&'a str>,
+}
+
+impl<'a> AgentEnvIdentity<'a> {
+    /// 从一份创建参数里取身份。字段和 [`AgentContainerStarter::start_prepared`] 读的是同一批。
+    pub fn from_params(params: &'a ContainerCreateParams) -> Self {
+        Self {
+            service_type: &params.service_type,
+            project_id: params.project_id.as_deref(),
+            user_id: params.user_id.as_deref(),
+            tenant_id: params.tenant_id.as_deref(),
+            space_id: params.space_id.as_deref(),
+            isolation_type: params.isolation_type.as_deref(),
+        }
+    }
+}
+
+/// rcoder 给 agent 容器注入的环境变量（不含镜像自带的）。按设置顺序返回，后面的覆盖前面的。
+///
+/// 创建容器和镜像追平共用这一份：追平要判断"现有容器的环境变量和当前配置一不一致"，
+/// 期望值必须和创建时走同一段逻辑，另写一套迟早对不上。只取决于服务配置、身份参数和
+/// rcoder 自己进程里和 dial9 有关的几个变量；带操作身份的 builder 管理模式变量不在此列。
+pub(crate) fn agent_env(
+    service_config: &shared_types::ServiceImageConfig,
+    identity: AgentEnvIdentity<'_>,
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = Vec::new();
+    // 服务配置里的环境变量：模板先替换（project_id / user_id 的值后面还要用）。
+    for (key, value) in &service_config.environment {
+        let mut processed = value.clone();
+        if let Some(project_id) = identity.project_id {
+            processed = processed.replace("{project_id}", project_id);
+        }
+        if let Some(user_id) = identity.user_id {
+            processed = processed.replace("{user_id}", user_id);
+        }
+        env.push((key.clone(), processed));
+    }
+    // 身份变量（agent_runner 用来构建工作目录路径）。最后设置，覆盖模板处理的值。
+    for (key, value) in [
+        ("PROJECT_ID", identity.project_id),
+        ("USER_ID", identity.user_id),
+        ("TENANT_ID", identity.tenant_id),
+        ("SPACE_ID", identity.space_id),
+        ("ISOLATION_TYPE", identity.isolation_type),
+    ] {
+        if let Some(value) = value {
+            env.push((key.to_string(), value.to_string()));
+        }
+    }
+    // 部署模式标识: start-up.sh 据此 source extra (Docker Compose 下 /home/user 是 bind mount, 需修权限)
+    env.push(("DEPLOY_MODE".to_string(), "docker".to_string()));
+
+    // dial9 事件级 tracing 转发：rcoder 主进程 DIAL9_ENABLED 开启（与 dial9
+    // 布尔解析同集）时透传全部 DIAL9_* 给 agent 容器（agent_runner 恒编入
+    // dial9 feature，关闭时纯 passthrough 零开销）。DIAL9_TRACE_DIR 不透传：
+    // rcoder 的 /app/logs/dial9 在 agent 容器内不可见，agent 侧固定写
+    // /app/container-logs/dial9（bind 宿主，CONTAINER_LOGS_DIR 同源），宿主
+    // 可直接 `dial9 serve --local-dir` 查看。
+    if std::env::var("DIAL9_ENABLED").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "t" | "true" | "1" | "y" | "yes" | "on"
+        )
+    }) {
+        for (key, value) in std::env::vars() {
+            if key.starts_with("DIAL9_") && key != "DIAL9_TRACE_DIR" {
+                env.push((key, value));
+            }
+        }
+        env.push((
+            "DIAL9_TRACE_DIR".to_string(),
+            "/app/container-logs/dial9".to_string(),
+        ));
+    }
+
+    // UserappBuilder 挂载压平契约 env（与 mounts.rs 三 bind 挂载点绑定, 值为
+    // shared_types::paths 单一事实源; 最后设置覆盖 config environment——否则
+    // PGDATA 落 overlay, builder 重建丢库）。PGDATA/DBX_DATA_DIR 使 dev 数据
+    // 落卷持久（镜像 start-up.sh 均为 ${VAR:-...} 覆盖模式）。
+    if *identity.service_type == ServiceType::UserappBuilder {
+        env.push((
+            "APP_CLI_REQUIRE_PG".to_string(),
+            service_config
+                .environment
+                .get("APP_CLI_REQUIRE_PG")
+                .map(String::as_str)
+                .unwrap_or("1")
+                .to_string(),
+        ));
+        for (key, value) in [
+            (
+                "USERAPP_WORKSPACE_DIR",
+                shared_types::paths::USERAPP_DEV_HOME,
+            ),
+            ("USERAPP_LOG_DIR", shared_types::paths::USERAPP_DEV_LOGS),
+            ("PGDATA", shared_types::paths::USERAPP_DEV_PGDATA),
+            ("DBX_DATA_DIR", shared_types::paths::USERAPP_DEV_DBX_DATA),
+        ] {
+            env.push((key.to_string(), value.to_string()));
+        }
+    }
+    env
 }
 
 impl<'a> AgentContainerStarter<'a> {
@@ -182,7 +295,15 @@ impl<'a> AgentContainerStarter<'a> {
             .name_prefix(service_config.container_prefix())
             .work_dir(service_config.work_dir.clone())
             .network_mode(service_config.network_mode.clone())
-            .auto_remove(true)
+            // **不自动删除**：auto_remove=true 会让 OOM 的容器连同
+            // `State.OOMKilled / ExitCode / FinishedAt` 一起消失，OOM 归因
+            // 只能退回 Docker events（只回放最近 256 条，繁忙 daemon 上仅
+            // 覆盖几分钟）。保留尸体让 /computer/pod/health 能直接 inspect
+            // 真实死因；由 60s 的容器对账任务在保留窗口（10 分钟）后回收，
+            // 见 docker_manager/src/manager/sync.rs::reap_stopped_agent。
+            // 不会导致"复用旧镜像"：start_prepared 每次创建前都会
+            // clear_previous_container_for_rebuild 删掉旧容器。
+            .auto_remove(false)
             // 结构化身份 label（对齐 K8s build_standard_labels / Docker Userapp
             // 容器的身份载体）：rcoder 重启后 Docker API list 按 label 还原身份
             // （消费侧暂未切换，铺重启窗口的 label 直读）
@@ -250,81 +371,19 @@ impl<'a> AgentContainerStarter<'a> {
             }
         }
 
-        // 添加环境变量
-        // 处理其他环境变量中的模板（先处理，因为后续需要使用 project_id/user_id 的值）
-        for (key, value) in &service_config.environment {
-            let mut processed_value = value.clone();
-            if let Some(ref pid) = project_id {
-                processed_value = processed_value.replace("{project_id}", pid);
-            }
-            if let Some(ref uid) = user_id {
-                processed_value = processed_value.replace("{user_id}", uid);
-            }
-            builder = builder.env(key, &processed_value);
-        }
-
-        // 根据服务类型设置相应的环境变量（最后设置，覆盖模板处理的值）
-        if let Some(ref pid) = project_id {
-            builder = builder.env("PROJECT_ID", pid);
-        }
-        if let Some(ref uid) = user_id {
-            builder = builder.env("USER_ID", uid);
-        }
-        // 隔离模式相关环境变量（agent_runner 用于构建工作目录路径）
-        if let Some(ref tid) = tenant_id {
-            builder = builder.env("TENANT_ID", tid);
-        }
-        if let Some(ref sid) = space_id {
-            builder = builder.env("SPACE_ID", sid);
-        }
-        if let Some(ref it) = isolation_type {
-            builder = builder.env("ISOLATION_TYPE", it);
-        }
-
-        // 部署模式标识: start-up.sh 据此 source extra (Docker Compose 下 /home/user 是 bind mount, 需修权限)
-        builder = builder.env("DEPLOY_MODE", "docker");
-
-        // dial9 事件级 tracing 转发：rcoder 主进程 DIAL9_ENABLED 开启（与 dial9
-        // 布尔解析同集）时透传全部 DIAL9_* 给 agent 容器（agent_runner 恒编入
-        // dial9 feature，关闭时纯 passthrough 零开销）。DIAL9_TRACE_DIR 不透传：
-        // rcoder 的 /app/logs/dial9 在 agent 容器内不可见，agent 侧固定写
-        // /app/container-logs/dial9（bind 宿主，CONTAINER_LOGS_DIR 同源），宿主
-        // 可直接 `dial9 serve --local-dir` 查看。
-        if std::env::var("DIAL9_ENABLED").is_ok_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "t" | "true" | "1" | "y" | "yes" | "on"
-            )
-        }) {
-            for (key, value) in std::env::vars() {
-                if key.starts_with("DIAL9_") && key != "DIAL9_TRACE_DIR" {
-                    builder = builder.env(key, value);
-                }
-            }
-            builder = builder.env("DIAL9_TRACE_DIR", "/app/container-logs/dial9");
-        }
-
-        // UserappBuilder 挂载压平契约 env（与 mounts.rs 三 bind 挂载点绑定, 值为
-        // shared_types::paths 单一事实源; 最后设置覆盖 config environment——否则
-        // PGDATA 落 overlay, builder 重建丢库）。PGDATA/DBX_DATA_DIR 使 dev 数据
-        // 落卷持久（镜像 start-up.sh 均为 ${VAR:-...} 覆盖模式）。
-        if matches!(service_type, ServiceType::UserappBuilder) {
-            builder = builder.env(
-                "APP_CLI_REQUIRE_PG",
-                service_config
-                    .environment
-                    .get("APP_CLI_REQUIRE_PG")
-                    .map(String::as_str)
-                    .unwrap_or("1"),
-            );
-            builder = builder
-                .env(
-                    "USERAPP_WORKSPACE_DIR",
-                    shared_types::paths::USERAPP_DEV_HOME,
-                )
-                .env("USERAPP_LOG_DIR", shared_types::paths::USERAPP_DEV_LOGS)
-                .env("PGDATA", shared_types::paths::USERAPP_DEV_PGDATA)
-                .env("DBX_DATA_DIR", shared_types::paths::USERAPP_DEV_DBX_DATA);
+        // 环境变量：和镜像追平的比较共用同一份（见 `agent_env`），顺序即覆盖顺序。
+        for (key, value) in agent_env(
+            &service_config,
+            AgentEnvIdentity {
+                service_type: &service_type,
+                project_id: project_id.as_deref(),
+                user_id: user_id.as_deref(),
+                tenant_id: tenant_id.as_deref(),
+                space_id: space_id.as_deref(),
+                isolation_type: isolation_type.as_deref(),
+            },
+        ) {
+            builder = builder.env(key, value);
         }
 
         // 注意：子容器以 root 用户运行，不再需要 UID/GID 匹配
@@ -344,9 +403,16 @@ impl<'a> AgentContainerStarter<'a> {
         let network_name = self.manager.get_main_network_name().await;
         builder = builder.network_name(network_name);
 
-        let builder = mounts::apply_auto_mounts(
+        // 给容器加挂载。判断哪些 bind 源落在可回收的日志根里用的是清理器那个路径空间；判不出
+        // 来的不拒绝创建，那条源登记到创建结束
+        let mounts::AppliedMounts {
+            builder,
+            mut pending_binds,
+        } = mounts::prepare_auto_mounts(
+            self.manager,
             builder,
             &mounts::MountContext {
+                log_reclaim_root: &self.manager.config.log_reclaim_root,
                 container_id: &container_id,
                 container_prefix: &container_prefix,
                 service_config: &service_config,
@@ -361,6 +427,7 @@ impl<'a> AgentContainerStarter<'a> {
                 tenant_id: tenant_id.as_deref(),
                 space_id: space_id.as_deref(),
             },
+            &mounts::ProcessMounts,
         )
         .await?;
 
@@ -381,7 +448,12 @@ impl<'a> AgentContainerStarter<'a> {
         }
         // Never cancel this future: Docker may still be creating or starting
         // the container. Only acknowledged writes permit handing over the lease.
-        let created = self.manager.create_container(config).await?;
+        // 请求马上发出，登记跟着结果走：建出来了就注销；请求报错或者这个 future 等应答时被
+        // 取消，登记转去"结果不明"、保留到过期——Docker 可能已经建出了容器，正绑着这些目录
+        let created = pending_binds
+            .until_settled(self.manager.create_container(config))
+            .await?;
+        drop(pending_binds);
         if is_cancelled() {
             return Err(DockerError::BuilderCreationCancelled);
         }

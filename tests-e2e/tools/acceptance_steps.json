@@ -448,6 +448,17 @@
     "重启窗口内转发失败分类呈现（无裸 reqwest 连接错误文案）",
     "容器 Id 不变（remediate Alive 保容器，非杀重建）"
   ],
+  "userapp_dev_schema_snapshot_ignored_relation": [
+    "create-workspace（ensure 开发容器+建目录+owner 注册）",
+    "开发库私有 PG 就绪",
+    "开发库写入物化视图+唯一索引+注释",
+    "导出开发库表结构快照成功（含物化视图索引）",
+    "导出原文包含物化视图及其唯一索引",
+    "删除物化视图后导出成功",
+    "物化视图及其索引/注释不产生变更计划",
+    "被忽略语句清单列出物化视图与索引",
+    "场景对象已清理"
+  ],
   "userapp_dev_server_lifecycle": [
     "create-workspace（ensure 开发容器+建目录+owner 注册）",
     "dev server 前置：init 模板 zip",

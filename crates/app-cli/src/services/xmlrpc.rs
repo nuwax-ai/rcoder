@@ -118,6 +118,11 @@ pub(crate) struct SupervisordProcessInfo {
     pub pid: Option<i64>,
     #[serde(default)]
     pub start: Option<i64>,
+    /// 最近一次退出状态（supervisord `exitstatus`；信号终止为负）。进程启动即
+    /// 退出时 supervisord 置 None、XML-RPC 以 0 顶替——只有 EXITED 终态的值
+    /// 可信（启动失败诊断消费）
+    #[serde(default)]
+    pub exitstatus: Option<i64>,
     #[serde(default)]
     pub description: Option<String>,
 }
@@ -222,18 +227,18 @@ fn decode_reload_changes(value: serde_json::Value) -> Result<ReloadChanges> {
 #[derive(Clone)]
 pub(crate) struct SupervisorClient {
     socket: std::path::PathBuf,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     dispatch_hook: Option<std::sync::Arc<TestDispatchHook>>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DispatchHookPhase {
     BeforeAttempt,
     AfterAttempt,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 struct TestDispatchHook {
     phase: DispatchHookPhase,
     reached: tokio::sync::Barrier,
@@ -258,7 +263,7 @@ impl SupervisorClient {
     pub(crate) fn new(socket: impl Into<std::path::PathBuf>) -> Self {
         Self {
             socket: socket.into(),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             dispatch_hook: None,
         }
     }
@@ -666,7 +671,7 @@ impl SupervisorClient {
         self.transport("").await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     async fn dispatch_stage(&self, phase: DispatchHookPhase) {
         if let Some(hook) = &self.dispatch_hook
             && hook.phase == phase

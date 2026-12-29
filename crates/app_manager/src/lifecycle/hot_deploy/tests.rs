@@ -164,16 +164,41 @@ async fn confirmed_hot_failure_releases_ownership_while_pending_and_foreign_stat
             )
             .await;
             assert!(result.is_err());
-            let next = service
-                .try_acquire_process_release_lock("hotterminal")
-                .await;
-            assert_eq!(
-                next.is_ok(),
-                release,
-                "k8s={kubernetes}, phase={phase}, recovery={recovery:?}, persisted={persisted}, stage={stage}"
-            );
-            if let Ok(next) = next {
-                next.finish().await.expect("release next");
+            if kubernetes {
+                // K8s 形态无文件 marker:保留/释放由运行时租约承载,语义不变
+                // (未释放的持有可能仍在变更,获取按租约围栏拒绝)。
+                let next = service
+                    .try_acquire_process_release_lock("hotterminal")
+                    .await;
+                assert_eq!(
+                    next.is_ok(),
+                    release,
+                    "k8s={kubernetes}, phase={phase}, recovery={recovery:?}, persisted={persisted}, stage={stage}"
+                );
+                if let Ok(next) = next {
+                    next.finish().await.expect("release next");
+                }
+            } else {
+                let marker = std::path::Path::new(&service.config.operation_lock_root)
+                    .join(".app-operation-locks/prod-hotterminal.lock");
+                // Docker 形态:释放区分仍由完成路径决定——确认的终局失败清
+                // marker,未决/外来状态保留物理证据(文件非空)。
+                assert_eq!(
+                    std::fs::read(&marker)
+                        .map(|content| content.is_empty())
+                        .unwrap_or(true),
+                    release,
+                    "k8s={kubernetes}, phase={phase}, recovery={recovery:?}, persisted={persisted}, stage={stage}"
+                );
+                // 保留的孤儿 marker 不再永久拦截(修复前未释放分支在此永久
+                // Conflict):下一次获取受控回收并继续,对账由记录层承担。
+                service
+                    .try_acquire_process_release_lock("hotterminal")
+                    .await
+                    .expect("next writer reclaims the retained marker")
+                    .finish()
+                    .await
+                    .expect("release next");
             }
         }
     }
@@ -484,4 +509,123 @@ async fn readiness_is_required_and_operation_is_rechecked_after_ready() {
         .expect("exclusive guard");
     guard.finish().await.expect("finish");
     server.abort();
+}
+
+/// 宿主机 Published：热部署受理探测拨容器发布到宿主机的 app-cli 管理口，不拨容器 IP
+/// （夹具里的实例 IP `10.0.0.5` 不可达，只有登记的宿主机端口上有应答）。
+#[cfg(feature = "deploy-host")]
+#[tokio::test]
+async fn deploy_host_hot_deploy_probes_the_published_admin_port() {
+    use axum::{Json, Router, routing::get};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const APP: &str = "hotpublished";
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let router = Router::new().route(
+        "/v1/deploy/status",
+        get(move || {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                // 协议版本不受支持：受理前置不满足，回退换 Pod（不进入部署执行）。
+                Json(serde_json::json!({"data": {"protocol_version": 0}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listen");
+    let admin_port = listener.local_addr().expect("address").port();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("serve");
+    });
+
+    let tmp = tempfile::tempdir().expect("directory");
+    let runtime = Arc::new(MockRuntime::default());
+    hot_admin_fixture(&runtime, APP);
+    shared_types::published::register_port(
+        &shared_types::app_runtime_container_name(APP),
+        shared_types::APP_CLI_ADMIN_PORT,
+        admin_port,
+    );
+    let svc = test_service(tmp.path(), runtime).await;
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        svc.try_deploy_via_container_api(
+            APP,
+            "http://x/p.zip",
+            "rel-1",
+            "",
+            &StartAppRequest {
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("the published admin port answers the capability probe")
+    .expect("an unsupported protocol falls back without an error");
+    assert!(
+        outcome.is_none(),
+        "unsupported protocol must fall back to the pod path"
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+/// 宿主机形态下 app-cli 管理口没有可拨地址（容器没发布这个端口）：与“未配部署令牌”
+/// 同样回退换 Pod，不带着拨不通的地址去探测。
+#[cfg(feature = "deploy-host")]
+#[tokio::test]
+async fn deploy_host_hot_deploy_falls_back_without_a_dialable_admin_address() {
+    const APP: &str = "hotunregistered";
+    let tmp = tempfile::tempdir().expect("directory");
+    let runtime = Arc::new(MockRuntime::default());
+    hot_admin_fixture(&runtime, APP);
+    let svc = test_service(tmp.path(), runtime).await;
+
+    let outcome = svc
+        .try_deploy_via_container_api(
+            APP,
+            "http://x/p.zip",
+            "rel-1",
+            "",
+            &StartAppRequest {
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("no dialable admin address is a fallback, not an error");
+    assert!(
+        outcome.is_none(),
+        "a container without a dialable admin address must fall back to the pod path"
+    );
+}
+
+/// 在跑的应用（实例 IP `10.0.0.5`）且配了部署令牌：热部署受理走到探测这一步。
+#[cfg(feature = "deploy-host")]
+fn hot_admin_fixture(runtime: &Arc<MockRuntime>, app_id: &str) {
+    runtime.deployments.insert(
+        app_id.into(),
+        container_runtime_api::DeploymentStatus {
+            app_id: app_id.into(),
+            replicas: 1,
+            ready_replicas: 1,
+            phase: "Running".into(),
+            pod_ip: Some("10.0.0.5".into()),
+            ..Default::default()
+        },
+    );
+    runtime.specs.insert(
+        app_id.into(),
+        container_runtime_api::ContainerSpecSnapshot {
+            env: Some(
+                [("APP_CLI_DEPLOY_TOKEN".to_string(), "token".to_string())]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Default::default()
+        },
+    );
 }

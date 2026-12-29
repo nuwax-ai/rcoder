@@ -8,4 +8,5 @@ pub mod runtime_status;
 pub mod server;
 // 根级私有模块（原 lib.rs `mod` 声明）：仅 crate 内可见。
 pub(crate) mod migration_journal;
+pub(crate) mod start_failure;
 pub(crate) mod startup_probe;

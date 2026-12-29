@@ -77,9 +77,39 @@ pub fn is_userapp_service_type_value(value: &str) -> bool {
     normalize_computer_service_type(value) == Some(ComputerServiceKind::Userapp)
 }
 
+/// 判断 `x-service-type` 值是否标记 computer 域（taskAgent / normalProject）。
+///
+/// 60000 分流代理（`file_server_proxy` 的 `ts_first` 策略）据此把 computer 域流量
+/// 导向 Rust 上游：per-agent RBD 下用户工作区只在 agent 容器里，TS 侧读不到——
+/// 这些请求必须进 rcoder 的转发层（RBD 用户转发进容器，shared 用户本地读共享卷）。
+/// userApp 由 [`is_userapp_service_type_value`] 单独判定；pageApp（web 域）不在本集合，
+/// 继续走 TS。
+///
+/// 两套词表都认：Java 下发的容器运行时类型（`computer-agent-runner` /
+/// `computer-normal-project`，[`crate::ServiceType`] 的 wire 值）与工作空间类型
+/// （`taskAgent` / `normalProject`）——同一物理容器的两种叫法。
+pub fn is_computer_domain_service_type_value(value: &str) -> bool {
+    matches!(
+        normalize_computer_service_type(value),
+        Some(ComputerServiceKind::TaskAgent | ComputerServiceKind::NormalProject)
+    ) || value
+        .trim()
+        .parse::<crate::ServiceType>()
+        .is_ok_and(crate::ServiceType::is_computer_family)
+}
+
 /// 开发容器定位 header：Java 调 rcoder 主服务的所有 userApp 请求统一携带，
 /// rcoder 零 body 解析定位 per-app 开发容器（multipart/SSE 全覆盖）。
 pub const APP_ID_HEADER: &str = "x-app-id";
+
+/// 用户维度定位 header（per-agent RBD 转发层）：computer 会话的文件/构建请求
+/// 由 Java（`WorkspaceServiceSupport.applyContainerRouteHeaders`，集成阶段补一行）
+/// 或测试脚本注入，rcoder 据此定位目标 agent 容器，零 body 解析（multipart/SSE
+/// 全覆盖）。三级 fallback 之一：header > GET query `userId` > static 路径段
+/// （`/api/computer/static/{user_id}/...`，分享链路浏览器直出场景天然无 header）。
+/// 值为平台 user_id（与共享卷子目录、per-agent PVC 名同键），白名单校验
+/// （`validate_identifier`）在转发层做——header 原样进容器标识，含 `/` 即越界。
+pub const USER_ID_HEADER: &str = "x-user-id";
 
 /// dev/prod 阶段分派 header（文件操作转发目标）：`dev`（缺省，开发容器 builder）
 /// / `prod`（生产运行容器，唤醒后转发其 :60000）。与 pod 接口族 `app_stage`
@@ -101,6 +131,79 @@ pub const APP_STAGE_DEV: &str = "dev";
 
 /// [`APP_STAGE_HEADER`] 的值：生产阶段（Userapp 运行容器）。
 pub const APP_STAGE_PROD: &str = "prod";
+
+/// 文件服务请求携带的容器规格 header：内存上限（字节，十进制数字，可带小数）。
+/// computer 域转发层在容器不存在时用它与 `/computer/pod/ensure` 请求体同一套合并语义
+/// 唤醒容器；不带或空串等同没带，回落 `kubernetes_config` 配置默认。
+pub const RESOURCE_MEMORY_HEADER: &str = "x-resource-memory";
+
+/// 文件服务请求携带的容器规格 header：CPU 核心数（可小数）。
+pub const RESOURCE_CPU_HEADER: &str = "x-resource-cpu";
+
+/// 文件服务请求携带的容器规格 header：磁盘空间（per-agent RBD 卷 / PVC 容量，
+/// `<数字><单位>` 格式；取值与 `/computer/pod/ensure` 请求体 `storage_size` 一致）。
+pub const RESOURCE_STORAGE_HEADER: &str = "x-resource-storage";
+
+/// 文件服务请求携带的容器规格 header：交换空间上限（字节，格式同 memory）。
+pub const RESOURCE_SWAP_HEADER: &str = "x-resource-swap";
+
+/// 从请求头解析文件服务携带的容器规格。
+///
+/// 返回 `Ok(None)` 表示四个规格头全部缺失或值为空白（走配置默认）；只做格式解析，
+/// 范围校验由调用方用与 `/pod/ensure` 同一套 `validate_resource_limits` 完成。
+/// 头名大小写不敏感（`HeaderMap` 查找本身归一）；数字字段要求有限且非负；
+/// `storage_size` 保留 trim 后的原始 quantity 字符串，交给范围校验判断格式。
+pub fn parse_resource_limit_headers(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<crate::ServiceResourceLimits>, String> {
+    fn header_text<'a>(
+        headers: &'a axum::http::HeaderMap,
+        name: &str,
+    ) -> Result<Option<&'a str>, String> {
+        let Some(value) = headers.get(name) else {
+            return Ok(None);
+        };
+        let text = value
+            .to_str()
+            .map_err(|_| format!("header {name} must be visible ASCII"))?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(trimmed))
+    }
+
+    fn header_number(headers: &axum::http::HeaderMap, name: &str) -> Result<Option<f64>, String> {
+        let Some(text) = header_text(headers, name)? else {
+            return Ok(None);
+        };
+        let number = text
+            .parse::<f64>()
+            .map_err(|_| format!("header {name} must be a finite non-negative number"))?;
+        if !number.is_finite() || number < 0.0 {
+            return Err(format!(
+                "header {name} must be a finite non-negative number"
+            ));
+        }
+        Ok(Some(number))
+    }
+
+    let memory = header_number(headers, RESOURCE_MEMORY_HEADER)?;
+    let cpu = header_number(headers, RESOURCE_CPU_HEADER)?;
+    let swap = header_number(headers, RESOURCE_SWAP_HEADER)?;
+    let storage_size = header_text(headers, RESOURCE_STORAGE_HEADER)?.map(str::to_string);
+
+    if memory.is_none() && cpu.is_none() && swap.is_none() && storage_size.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(crate::ServiceResourceLimits {
+        memory,
+        cpu,
+        swap,
+        storage_size,
+        ephemeral_storage_limit: None,
+    }))
+}
 
 #[cfg(test)]
 mod tests {
@@ -138,6 +241,31 @@ mod tests {
         assert!(!is_userapp_service_type_value("user-app"));
         assert!(!is_userapp_service_type_value("computer-agent-runner"));
         assert!(!is_userapp_service_type_value(""));
+    }
+
+    /// computer 域判定：Java 的容器运行时类型与工作空间类型两套词都命中；
+    /// userApp/pageApp/web 容器与空值不命中（60000 分流据此决定是否进转发层）。
+    #[test]
+    fn computer_domain_service_type_value_matches_both_vocabularies() {
+        for value in [
+            "computer-agent-runner",
+            "computer-normal-project",
+            "taskAgent",
+            "normalProject",
+            "  TASKAGENT  ",
+        ] {
+            assert!(is_computer_domain_service_type_value(value), "{value}");
+        }
+        for value in [
+            "userapp",
+            "pageApp",
+            "web-agent-runner",
+            "normalProjectX",
+            "general",
+            "",
+        ] {
+            assert!(!is_computer_domain_service_type_value(value), "{value}");
+        }
     }
 
     /// 四值词表归一化：驼峰与全小写变体均命中，未匹配（含 general 旧值）→ None
@@ -188,5 +316,98 @@ mod tests {
     #[test]
     fn workspace_path_header_matches_ts_contract() {
         assert_eq!(WORKSPACE_PATH_HEADER, "x-workspace-path");
+    }
+
+    fn resource_headers(pairs: &[(&str, &str)]) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn parses_all_resource_limit_headers_and_trims_values() {
+        let headers = resource_headers(&[
+            ("X-Resource-Memory", " 6442450944 "),
+            ("x-resource-cpu", "4.5"),
+            ("x-resource-swap", "12884901888"),
+            ("x-resource-storage", " 100Gi "),
+        ]);
+        let limits = parse_resource_limit_headers(&headers)
+            .expect("valid headers")
+            .expect("some limits");
+        assert_eq!(limits.memory, Some(6442450944.0));
+        assert_eq!(limits.cpu, Some(4.5));
+        assert_eq!(limits.swap, Some(12884901888.0));
+        assert_eq!(limits.storage_size.as_deref(), Some("100Gi"));
+        assert_eq!(limits.ephemeral_storage_limit, None);
+    }
+
+    #[test]
+    fn parses_partial_and_empty_resource_limit_headers() {
+        let partial = resource_headers(&[("x-resource-memory", "6442450944")]);
+        let limits = parse_resource_limit_headers(&partial)
+            .expect("partial headers")
+            .expect("some limits");
+        assert_eq!(limits.memory, Some(6442450944.0));
+        assert_eq!(limits.cpu, None);
+        assert_eq!(limits.swap, None);
+        assert_eq!(limits.storage_size, None);
+
+        for pairs in [
+            vec![],
+            vec![("x-resource-memory", "   ")],
+            vec![
+                ("x-resource-memory", ""),
+                ("x-resource-cpu", " "),
+                ("x-resource-swap", ""),
+                ("x-resource-storage", "\t"),
+            ],
+        ] {
+            assert!(
+                parse_resource_limit_headers(&resource_headers(&pairs))
+                    .expect("empty headers are valid")
+                    .is_none(),
+                "{pairs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_resource_limit_numbers() {
+        for (header, value) in [
+            (RESOURCE_MEMORY_HEADER, "abc"),
+            (RESOURCE_CPU_HEADER, "-1"),
+            (RESOURCE_SWAP_HEADER, "NaN"),
+            (RESOURCE_MEMORY_HEADER, "inf"),
+        ] {
+            let headers = resource_headers(&[(header, value)]);
+            let error = parse_resource_limit_headers(&headers)
+                .expect_err("malformed number must be rejected");
+            assert!(error.contains(header), "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_non_ascii_resource_limit_header_value() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            RESOURCE_CPU_HEADER,
+            axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert!(parse_resource_limit_headers(&headers).is_err());
+    }
+
+    #[test]
+    fn storage_quantity_format_is_left_to_range_validation() {
+        let headers = resource_headers(&[(RESOURCE_STORAGE_HEADER, "bad")]);
+        let limits = parse_resource_limit_headers(&headers)
+            .expect("parser only checks header syntax")
+            .expect("some limits");
+        assert_eq!(limits.storage_size.as_deref(), Some("bad"));
     }
 }

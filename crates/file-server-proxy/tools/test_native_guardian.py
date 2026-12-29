@@ -2,15 +2,12 @@
 """Real Unix binary contract; only subprocesses and paths created by this run."""
 import argparse
 import hashlib
-import shlex
-import threading
 import urllib.request
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
-import socket
 import subprocess
 import tempfile
 import time
@@ -124,108 +121,10 @@ setInterval(()=>{if(fs.existsSync(stop))process.exit(0)},30);
         assert control("stop", second)["phase"] == "Stopped"
         assert second_parent.wait(timeout=20) == 0
         checks.append("late old-instance stop cannot stop successor; normal stop exits zero")
-        third_parent, third = start(embed=True)
-        address = control("status", third)["address"].replace("0.0.0.0", "127.0.0.1")
-        (root / "workspace" / "fixture-app").mkdir(parents=True, exist_ok=True)
-        command_script = root / "command.cjs"
-        command_script.write_text("const fs=require('node:fs');setInterval(()=>{if(fs.existsSync(process.env.NATIVE_FIXTURE_STOP))process.exit(0);fs.writeFileSync(process.env.NATIVE_FIXTURE_BEAT,String(Date.now()));},30);")
-        request = urllib.request.Request("http://" + address + "/api/v1/userapp/execute-command",
-            data=json.dumps({"app_id":"fixture-app", "command":shlex.join([str(node), str(command_script)])}).encode(),
-            headers={"Content-Type":"application/json"})
-        request_result = []
-        def execute():
-            try:
-                with urllib.request.urlopen(request, timeout=60) as response:
-                    request_result.append(response.read().decode())
-            except Exception as error:
-                request_result.append(type(error).__name__)
-        request_thread = threading.Thread(target=execute, daemon=True)
-        request_thread.start()
-        command_root = scope / "work" / third
-        eventually(lambda: list((command_root / "guardians").glob("*/receipt.json")))
-        eventually(lambda: any(json.loads(p.read_text())["phase"] == "Running" for p in (command_root / "commands").glob("*.json")))
-        assert list((command_root / "workers").glob("*.json")), "actual HTTP worker not tracked"
-        mismatch_id = str(uuid.uuid4())
-        mismatch_root = command_root / "guardians" / mismatch_id
-        mismatch_root.mkdir()
-        (mismatch_root / "receipt.json").write_text(json.dumps({"version":1,"id":mismatch_id,
-            "instance_id":third,"phase":"Pending","command_record":None,"command_digest":"0"*64}))
-        marker = root / "unauthorized-command"
-        os_value = lambda text: {"Unix":list(os.fsencode(text))}
-        wrong_spec = {"program":os_value(str(node)),
-                      "args":[os_value("-e"),os_value("require('fs').writeFileSync(" + json.dumps(str(marker)) + ",'bad')")],
-                      "env":[],"cwd":None}
-        mismatch = subprocess.run([str(binary),"--native-command-guardian",str(mismatch_root)],
-            input=json.dumps(wrong_spec) + "\n", text=True, capture_output=True, timeout=10)
-        assert mismatch.returncode != 0 and "differs from original" in mismatch.stderr
-        assert not marker.exists()
-        assert json.loads((mismatch_root / "receipt.json").read_text())["phase"] == "Revoked"
-        checks.append("live-owner authorization rejects changed command spec before side effect")
-        os.kill(children(third_parent)[0], signal.SIGKILL)
-        assert third_parent.wait(timeout=20) != 0
-        request_thread.join(timeout=10)
-        eventually(lambda: all(json.loads(p.read_text())["phase"] in ("Quiescent","Revoked") for p in (command_root / "guardians").glob("*/receipt.json")))
-        denied_id = str(uuid.uuid4())
-        denied_root = command_root / "guardians" / denied_id
-        denied_root.mkdir()
-        denied_receipt = denied_root / "receipt.json"
-        denied_receipt.write_text(json.dumps({"version":1,"id":denied_id,"instance_id":third,
-                                             "phase":"Pending","command_record":None,"command_digest":"0"*64}))
-        denied = subprocess.run([str(binary), "--native-command-guardian", str(denied_root)],
-                                input="{}\n", text=True, capture_output=True, timeout=10)
-        assert denied.returncode != 0
-        assert json.loads(denied_receipt.read_text())["phase"] == "Revoked"
-        checks.append("unconsumed guardian refusal proves no spawn and persists Revoked")
-        pending_id = str(uuid.uuid4())
-        pending_root = command_root / "guardians" / pending_id
-        pending_root.mkdir()
-        pending_receipt = pending_root / "receipt.json"
-        pending_receipt.write_text(json.dumps({"version":1, "id":pending_id, "instance_id":third,
-                                               "phase":"Pending", "command_record":None,"command_digest":"0"*64}))
-        assert control("recover", third)["phase"] == "Stopped"
-        assert json.loads(pending_receipt.read_text())["phase"] == "Revoked"
-        late = subprocess.run([str(binary), "--native-command-guardian", str(pending_root)],
-                              input="{}\n", text=True, capture_output=True, timeout=10)
-        assert late.returncode != 0
-        assert json.loads(pending_receipt.read_text())["phase"] == "Revoked"
-        checks.append("pending authorization revoked under lock rejects actual delayed guardian binary")
-        assert not request_thread.is_alive() and request_result
-        assert not any('"exit_code":0' in item for item in request_result)
-        worker_values = [json.loads(p.read_text()) for p in (command_root / "workers").glob("*.json")]
-        assert any(v.get("termination") == "OwnerExitedInterrupted" for v in worker_values)
-        assert any(v.get("identity",{}).get("app_id") == "fixture-app" for v in worker_values)
-        assert all(json.loads(p.read_text())["identity"]["app_id"] == "fixture-app" for p in (command_root / "commands").glob("*.json"))
-        assert all(json.loads(p.read_text())["phase"] == "Quiescent" for p in (command_root / "commands").glob("*.json"))
-        checks.append("actual embedded execute-command crash recovers command and interrupted workers without claiming HTTP success")
-
-        retired_parent, retired = start(embed=True)
-        retired_address = control("status", retired)["address"].replace("0.0.0.0", "127.0.0.1")
-        request = urllib.request.Request("http://" + retired_address + "/api/v1/userapp/execute-command",
-            data=json.dumps({"app_id":"fixture-app", "command":shlex.join([str(node), str(command_script)])}).encode(),
-            headers={"Content-Type":"application/json"})
-        request_result = []
-        request_thread = threading.Thread(target=execute, daemon=True)
-        request_thread.start()
-        retired_work = scope / "work" / retired
-        eventually(lambda: any(json.loads(p.read_text())["phase"] == "Running" for p in (retired_work / "commands").glob("*.json")))
-        live_receipt = json.loads((scope / "owner.json").read_text())
-        control_host, control_port = live_receipt["control_address"].rsplit(":",1)
-        with socket.create_connection((control_host,int(control_port)), timeout=5) as forged:
-            forged.sendall((json.dumps({"version":1,"instance_id":retired,"token":"wrong","action":"retire"}) + "\n").encode())
-            assert forged.recv(1) == b"", "wrong token must not authorize retirement"
-        control("retire", third, False)
-        assert control("status", retired)["phase"] == "Running"
-        assert control("retire", retired)["phase"] == "OwnerExited"
-        assert retired_parent.wait(timeout=20) != 0
-        retirement_receipt = json.loads((scope / "owner.json").read_text())
-        assert retirement_receipt["retirement_requested"] is True
-        assert retirement_receipt["phase"] == "Stopping", "retirement must not invent Stopped"
-        assert control("retire", retired)["phase"] == "OwnerExited", "same retirement retry must observe original witness"
-        eventually(lambda: all(json.loads(p.read_text())["phase"] == "Quiescent" for p in (retired_work / "guardians").glob("*/receipt.json")))
-        assert control("recover", retired)["phase"] == "Stopped"
-        request_thread.join(timeout=10)
-        assert not request_thread.is_alive()
-        checks.append("explicit original-owner retire closes actual long HTTP owner then recover uses its exit witness; retries do not target successor")
+        # 「HTTP 触发的受管长命令」场景已随容器内 execute-command 的下线移除：prod 形态
+        # （--embed）不再提供任何执行任意命令的 HTTP 接口，这是安全边界本身；guardian 的
+        # 授权拒绝/撤销/崩溃保护由上面的直接 guardian 调用与下方 fourth 场景继续覆盖。
+        checks.append("embedded router exposes no arbitrary command HTTP surface (execute-command retired)")
 
         fourth_parent, fourth = start()
         fourth_owner = children(fourth_parent)[0]

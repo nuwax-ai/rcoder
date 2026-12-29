@@ -78,7 +78,11 @@ pub async fn init_path_resolver(runtime_type: RuntimeType) -> anyhow::Result<()>
 pub fn build_docker_manager_config(config: &AppConfig) -> docker_manager::DockerManagerConfig {
     if let Some(docker_config) = &config.docker_config {
         info!("using Docker config, merging config");
-        let mut default_config = docker_manager::DockerManagerConfig::default();
+        // 可回收的日志根与日志清理器同源：落在它下面的 bind 源必须是新建的目录
+        let mut default_config = docker_manager::DockerManagerConfig {
+            log_reclaim_root: std::path::PathBuf::from(&config.cleanup_config.log_cleanup.log_dir),
+            ..docker_manager::DockerManagerConfig::default()
+        };
 
         let app_multi_config = docker_config.get_multi_image_config();
         default_config.multi_image_config = app_multi_config;
@@ -153,6 +157,7 @@ pub fn build_docker_manager_config(config: &AppConfig) -> docker_manager::Docker
         }
         docker_manager::DockerManagerConfig {
             kubernetes_config: k8s_cfg,
+            log_reclaim_root: std::path::PathBuf::from(&config.cleanup_config.log_cleanup.log_dir),
             ..Default::default()
         }
     }
@@ -161,9 +166,9 @@ pub fn build_docker_manager_config(config: &AppConfig) -> docker_manager::Docker
 pub async fn init_docker_manager(config: &AppConfig) -> anyhow::Result<()> {
     info!("initialize Docker Manager (with config)...");
 
-    // deploy-host + K8s：启动 rehydrate——list 存量 agent Services 读回
+    // deploy-host + K8s：启动 rehydrate——list 存量 agent / 运行容器 Services 读回
     // nodePort 回填 published 注册表（进程重启后注册表为空，此前的拨号会
-    // 全部回退 loopback:容器端口而失败）
+    // 全部失败）
     #[cfg(all(feature = "kubernetes", feature = "deploy-host"))]
     if shared_types::is_deploy_host() && RuntimeType::from_env() == RuntimeType::Kubernetes {
         rehydrate_deploy_host_node_ports().await?;
@@ -285,9 +290,12 @@ fn show_docker_configuration_help(socket_path: &str) {
     error!("socket exists, rcoder container may not have access");
 }
 
-/// deploy-host K8s 启动回填：list 本 namespace 的 rcoder-runtime agent
-/// Services（selector: managed-by=rcoder-runtime + component=agent），按
-/// `rcoder.io/identifier` label 取 identifier，读回 nodePort 整表登记注册表。
+/// deploy-host K8s 启动回填：list 本 namespace 的 Services 读回 nodePort 整表登记注册表
+/// （进程重启后注册表为空，不回填则宿主机拨号全部失败）——
+/// - agent Services（`managed-by=rcoder-runtime` + `component=agent`）：按
+///   `rcoder.io/identifier` label 取 identifier；
+/// - 运行容器 Services（`managed-by=rcoder-app-manager`）：见
+///   [`register_app_service_node_ports`]。
 #[cfg(all(feature = "kubernetes", feature = "deploy-host"))]
 async fn rehydrate_deploy_host_node_ports() -> anyhow::Result<()> {
     use k8s_openapi::api::core::v1::Service;
@@ -318,30 +326,13 @@ async fn rehydrate_deploy_host_node_ports() -> anyhow::Result<()> {
         else {
             continue;
         };
-        let Some(spec) = svc
-            .spec
-            .as_ref()
-            .filter(|spec| spec.type_.as_deref() == Some("NodePort"))
-        else {
-            continue;
-        };
-        let Some(ports) = spec.ports.as_ref() else {
-            continue;
-        };
-        let map: std::collections::HashMap<u16, u16> = ports
-            .iter()
-            .filter_map(|p| {
-                let node_port = p.node_port? as u16;
-                Some((p.port as u16, node_port))
-            })
-            .collect();
-        if map.len() != ports.len() || map.is_empty() {
+        let Some(map) = node_port_map(svc.spec.as_ref()) else {
             tracing::warn!(
                 identifier,
-                "[deploy-host] incomplete NodePort Service; skipping route rehydrate"
+                "[deploy-host] agent Service has no complete NodePort assignment; skipping route rehydrate"
             );
             continue;
-        }
+        };
         // 双键对齐运行期注册（k8s_service.rs：identifier + 完整 STS 名）——
         // 重启后 get_container_info 的查询键是 pod_info.container_name
         // （STS 完整名），单键会让首次拨号回退容器端口
@@ -356,7 +347,72 @@ async fn rehydrate_deploy_host_node_ports() -> anyhow::Result<()> {
     tracing::info!(
         "[deploy-host] K8s NodePort rehydrate: {registered} agent service(s) registered"
     );
+    let apps = services
+        .list(&ListParams::default().labels("app.kubernetes.io/managed-by=rcoder-app-manager"))
+        .await
+        .map_err(|e| anyhow::anyhow!("deploy-host rehydrate list application services: {e}"))?;
+    let (registered, unreachable) = register_app_service_node_ports(apps.items, host);
+    tracing::info!(
+        "[deploy-host] K8s NodePort rehydrate: {registered} application service(s) registered, {unreachable} not reachable from the host"
+    );
     Ok(())
+}
+
+/// 运行容器 Service → 注册表：键 = 运行容器名（与创建链登记同键）。返回
+/// （登记数，宿主机不可达数——主 Service 不是 NodePort 或 nodePort 未分配齐）。
+/// 只认主 Service（`<运行容器名>-svc`）：同应用的其他同标签 Service 各管各的端口，
+/// 列在后面也不能整表覆盖主 Service 的映射；正在删除的对象跳过。
+#[cfg(all(feature = "kubernetes", feature = "deploy-host"))]
+fn register_app_service_node_ports(
+    services: Vec<k8s_openapi::api::core::v1::Service>,
+    host: std::net::IpAddr,
+) -> (usize, usize) {
+    let mut counts = (0usize, 0usize);
+    for svc in services {
+        if svc.metadata.deletion_timestamp.is_some() {
+            continue;
+        }
+        let Some(app_id) = svc
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get("rcoder.io/app-id"))
+        else {
+            continue;
+        };
+        if svc.metadata.name.as_deref() != Some(shared_types::app_service_name(app_id).as_str()) {
+            continue;
+        }
+        let Some(map) = node_port_map(svc.spec.as_ref()) else {
+            counts.1 += 1;
+            tracing::warn!(
+                app_id,
+                "[deploy-host] application Service is not reachable from the host \
+                 (not NodePort or nodePort incomplete); the application must be recreated"
+            );
+            continue;
+        };
+        shared_types::published::register_node_ports(
+            &shared_types::app_runtime_container_name(app_id),
+            host,
+            map,
+        );
+        counts.0 += 1;
+    }
+    counts
+}
+
+/// Service 的容器端口 → nodePort 整表；任一端口未分配 nodePort（或没有端口）即 None。
+#[cfg(all(feature = "kubernetes", feature = "deploy-host"))]
+fn node_port_map(
+    spec: Option<&k8s_openapi::api::core::v1::ServiceSpec>,
+) -> Option<std::collections::HashMap<u16, u16>> {
+    let ports = spec?.ports.as_ref()?;
+    let map: std::collections::HashMap<u16, u16> = ports
+        .iter()
+        .filter_map(|port| Some((port.port as u16, port.node_port? as u16)))
+        .collect();
+    (map.len() == ports.len() && !map.is_empty()).then_some(map)
 }
 
 /// deploy-host Docker 重启回填：list 存量 rcoder 容器按 Reach 模式重新登记
@@ -449,3 +505,7 @@ async fn rehydrate_deploy_host_docker_ports() {
 #[cfg(test)]
 #[path = "docker_init/preservation_tests.rs"]
 mod preservation_tests;
+
+#[cfg(all(test, feature = "kubernetes", feature = "deploy-host"))]
+#[path = "docker_init/rehydrate_tests.rs"]
+mod rehydrate_tests;

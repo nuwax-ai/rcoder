@@ -43,18 +43,22 @@ RUN printf '%s\n' "${APT_MIRROR_HOST}" | LC_ALL=C grep -Eq '^[A-Za-z0-9]([A-Za-z
 # 安装 Rust 构建所需的额外系统依赖
 # rust:trixie (= buildpack-deps:trixie 完整版) 已预装 build-essential / libssl-dev / git / curl 等,
 # 这里补镜像里没有的: cmake + protobuf (rcoder/agent_runner/file-server gRPC 依赖); pkg-config 保留兜底
+# libclang-dev: pg-schema-diff 依赖 pg_query（libpg_query），build.rs 经 bindgen 生成绑定
 RUN apt-get update && apt-get install -y \
     cmake \
     pkg-config \
     protobuf-compiler \
     libprotobuf-dev \
+    libclang-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Rust 工具链已由 rust:trixie 镜像提供 (cargo 在 /usr/local/cargo/bin, CARGO_HOME=/usr/local/cargo, 已在 PATH)。
-# builder 阶段 cargo 镜像 (rsproxy-sparse) 写到 /usr/local/cargo/config.toml 生效
+# builder 阶段 cargo 镜像写到 /usr/local/cargo/config.toml 生效
 # (仓库根 .cargo/config.toml 为空, 故用 printf 内联生成, 不污染宿主)
+# 2026-11-20: rsproxy-sparse 下载端持续故障（bulk 下载 "transfer too slow" 三次
+# 均在不同 crate 失败，单请求可达=限流），换 USTC sparse（实测 200/0.12s）。
 RUN mkdir -p /usr/local/cargo && \
-    printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' \
+    printf '[source.crates-io]\nreplace-with = "ustc"\n[source.ustc]\nregistry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"\n' \
     > /usr/local/cargo/config.toml
 
 # 复制整个项目源代码（通过 .dockerignore 排除不需要的文件）
@@ -93,12 +97,14 @@ WORKDIR /app
 # （observability taskdump 诊断副本复制）固化进镜像：dev-hot 热编译与
 # tools/taskdump/build-taskdump-linux.sh 不再每次运行时 apt 补装（见
 # docker/dev-hot-build.sh 前言与 docs/observability.md taskdump 节）。
+# libclang-dev 同样固化：dev-hot 热编译 pg-schema-diff（pg_query → bindgen）需要。
 RUN apt-get update && apt-get install -y \
     git \
     cmake \
     pkg-config \
     protobuf-compiler \
     libprotobuf-dev \
+    libclang-dev \
     rsync \
     && rm -rf /var/lib/apt/lists/*
 

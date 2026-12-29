@@ -366,6 +366,8 @@ async fn requested_new_artifact_after(removal: Removal) {
 
     // The app-cli protocol fixture reports the current operation captured by
     // the original create path. No model or business HTTP response is faked.
+    // 宿主机形态下部署状态轮询经 published 注册表找 app-cli 管理口：按实例 IP 登记。
+    crate::test_support::register_prod_entry_direct(app_id, "127.0.0.1");
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", APP_CLI_ADMIN_PORT))
         .await
         .unwrap();

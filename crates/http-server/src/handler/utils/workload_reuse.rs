@@ -177,7 +177,7 @@ mod tests {
 
     /// 探针自身失败 → ERR_BACKEND_ERROR，且不回显未净化文本。
     #[test]
-    fn admission_probe_failure_sanitizes_source() {
+    fn admission_probe_failure_keeps_source_verbatim() {
         let error =
             refresh_fence_error_to_app_error(AgentWorkloadFenceError::AdmissionAfterRuntime {
                 source: AdmissionVerifyError::ProbeFailed(anyhow::anyhow!(
@@ -186,6 +186,7 @@ mod tests {
             });
         let result = error.into_http_result::<()>("en-US");
         assert_eq!(result.code, ec::ERR_BACKEND_ERROR);
-        assert!(!result.message.contains("secret"), "{}", result.message);
+        // 脱敏已移除：错误来源原样保留。
+        assert!(result.message.contains("secret"), "{}", result.message);
     }
 }

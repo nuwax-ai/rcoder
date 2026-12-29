@@ -4,7 +4,7 @@ import tempfile
 import subprocess
 import unittest
 from unittest.mock import patch
-from build_context_contract import cleanup, run, artifact_stage
+from build_context_contract import cleanup, run, artifact_stage, artifact_sources
 
 
 class BuildContextOwnership(unittest.TestCase):
@@ -17,6 +17,18 @@ class BuildContextOwnership(unittest.TestCase):
         for base in ('debian:12', 'rust:bookworm', '${RUST_IMAGE}', '--platform=$BUILDPLATFORM rust:bookworm'):
             with self.subTest(base=base):
                 self.assertEqual(artifact_stage('FROM ' + base + ' AS builder\nRUN cargo build --release\n' + stage), stage)
+
+    def test_artifact_sources_follow_the_production_stage(self):
+        # 夹具按生产 Dockerfile 的 COPY 源路径放置合成产物：app-cli 并入 workspace 后
+        # 产物在根 target 目录，硬编码旧路径曾让 artifacts 构建稳定失败（"not found"）。
+        stage = artifact_stage((Path(__file__).resolve().parents[2] / 'docker/rcoder-agent-runner/Dockerfile.build').read_text())
+        self.assertEqual(artifact_sources(stage), ['build/target/release/agent_runner', 'build/target/release/app-cli'])
+        self.assertEqual(artifact_sources('FROM scratch AS artifacts\nCOPY --from=builder /a /a\nCOPY --from=builder /b /b\nCMD ["/a"]\n'), ['a', 'b'])
+        for line in ('COPY --chown=0:0 --from=builder /a /a', 'COPY --from=builder --chmod=755 /a /a', 'COPY --from=builder /a /b /dst/'):
+            with self.subTest(line=line):
+                self.assertEqual(artifact_sources('FROM scratch AS artifacts\n' + line + '\n'), ['a'] if '/b /dst' not in line else ['a', 'b'])
+        with self.assertRaisesRegex(ValueError, 'copies nothing'):
+            artifact_sources('FROM scratch AS artifacts\nCOPY . /\nCMD ["/a"]\n')
 
     def test_missing_or_different_builder_name_is_rejected(self):
         for declaration in ('FROM rust:bookworm', 'FROM rust:bookworm AS other', '# FROM rust:bookworm AS builder'):

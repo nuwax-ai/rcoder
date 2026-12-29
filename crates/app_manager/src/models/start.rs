@@ -16,6 +16,10 @@ use utoipa::ToSchema;
 /// start 无 `url` 且 app 不存在时**创建空容器**（基础设施形态：PG/ttyd/dbx
 /// 常驻 + app-cli idle 等部署，按 app_id 定位）；restart 无 `url` 对
 /// 不存在的 app 仍 404（重启语义不创建）。
+///
+/// 带 `dev_schema_sql_url` 即在部署链增加**库表结构对齐**：prod 容器内下载 dev 阶段的
+/// 库表结构快照 SQL（`pg_dump --schema-only` 产物）→ 导出 prod 当前快照 → diff →
+/// 在 prod PG 执行差异 DDL → 重新导出核对。缺省失败只报告不阻断部署。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema, garde::Validate)]
 pub struct StartAppRequest {
     /// Idempotency identity for the complete deployment and configuration intent.
@@ -63,6 +67,18 @@ pub struct StartAppRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
     pub deploy_mode: Option<DeployMode>,
+    /// dev 阶段 PG 库表结构完整快照 SQL 的下载 URL（`pg_dump --schema-only` 产物，可由
+    /// `POST /api/v1/userapp/dev/schema/export` 得到并托管到任意 http(s) 地址）。
+    /// 给出即触发库表结构对齐（见类型文档）；仅 http/https，由 prod 容器内 `curl` 下载，
+    /// rcoder 服务端不访问该 URL。只带此字段不带 `url` 时为"普通启动 + 对齐"。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub dev_schema_sql_url: Option<String>,
+    /// 库表结构对齐选项。缺省：失败只报告不阻断、执行破坏性 DDL、不用 CONCURRENTLY、
+    /// 库名取容器内 `$POSTGRES_DB`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub schema_sync: Option<SchemaSyncOptions>,
 }
 
 /// 部署模式枚举（非法值 serde 直接 400）。
@@ -80,6 +96,8 @@ pub enum DeployMode {
 /// （dev 链 file-server-userapp 与 prod 链共用同一形状），此处再导出保持
 /// `crate::models::StartPgCredential` 公共路径稳定。
 pub use shared_types::StartPgCredential;
+/// 库表结构对齐的选项/报告——契约同样下沉 `shared_types`（HTTP 接口与部署链共用）。
+pub use shared_types::{SchemaSyncOptions, SchemaSyncReport, SchemaSyncSkipped, SchemaSyncStage};
 
 /// start/restart 响应（传统启停语义 = runtime 字段；部署增强字段按请求出现）。
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -104,4 +122,8 @@ pub struct StartAppResult {
     /// executed=成功文件列表，failed=失败详情——失败不阻断部署）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sql_report: Option<super::db::DatabaseSqlReport>,
+    /// 库表结构对齐报告：None=未请求（没给 `dev_schema_sql_url`）。缺省失败只在这里
+    /// 体现（`stage`/`error_code`/`error`、`failure`），不影响部署结果。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_sync: Option<SchemaSyncReport>,
 }

@@ -26,6 +26,9 @@ make test-e2e-compose
 
 # 七服务模板完整构建部署。
 make test-e2e-compose-deploy
+
+# 沙箱镜像追平：隔离 rcoder 上把旧镜像标签的沙箱追平到新标签（需先构建回执）。
+make test-e2e-reconcile
 ```
 
 `E2E_SUITE`覆盖默认套件清单，支持逗号分隔；`E2E_FILTER`按名称子串筛选，不是正则。未命中、缺前置、skip、aborted、缺报告/必测步骤或清理失败均不能通过严格入口。

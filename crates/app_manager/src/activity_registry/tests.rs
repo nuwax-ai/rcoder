@@ -469,7 +469,16 @@ async fn starting_traffic_waits_for_running_and_repairs_cached_state() {
     reg.set_runtime(rt.clone());
     let _fixture = attach_coordinator(&reg, rt.clone(), "startingapp").await;
 
-    assert!(reg.remote_wake_pending("startingapp").await);
+    assert!(
+        !reg.remote_wake_pending("startingapp").await,
+        "starting is not an ordinary wake for tool/read traffic"
+    );
+    assert!(
+        reg.remote_serving_pending_result("startingapp")
+            .await
+            .expect("serving pending probe"),
+        "application traffic still waits on starting"
+    );
     assert!(!reg.is_stopped("startingapp"), "starting is not stopped");
     let outcome = reg.ensure_running("startingapp").await;
     assert!(matches!(outcome, WakeOutcome::Ready), "{outcome:?}");
@@ -486,7 +495,12 @@ async fn stale_starting_cache_is_cleared_by_already_running_observation() {
     reg.set_runtime(rt.clone());
     let _fixture = attach_coordinator(&reg, rt.clone(), "becameready").await;
 
-    assert!(reg.remote_wake_pending("becameready").await);
+    assert!(!reg.remote_wake_pending("becameready").await);
+    assert!(
+        reg.remote_serving_pending_result("becameready")
+            .await
+            .expect("serving pending probe")
+    );
     *rt.phase.lock().unwrap() = "Running".into();
     let outcome = reg.ensure_running("becameready").await;
     assert!(
@@ -497,6 +511,29 @@ async fn stale_starting_cache_is_cleared_by_already_running_observation() {
     let calls_after_wake = rt.status_calls.load(Ordering::SeqCst);
     assert!(!reg.remote_wake_pending("becameready").await);
     assert_eq!(rt.status_calls.load(Ordering::SeqCst), calls_after_wake);
+}
+
+#[tokio::test]
+async fn fresh_state_separates_starting_from_stopped() {
+    let rt = Arc::new(MockRuntime::new(false));
+    let reg = AppActivityRegistry::new(Duration::from_secs(5));
+    reg.set_runtime(rt.clone());
+    assert_eq!(
+        reg.remote_wake_state_fresh("fresh").await,
+        shared_types::RemoteWakeState::Starting
+    );
+    assert!(!reg.remote_wake_pending("fresh").await);
+    assert!(
+        reg.remote_serving_pending_result("fresh")
+            .await
+            .expect("serving pending probe")
+    );
+    *rt.phase.lock().unwrap() = "Stopped".into();
+    assert_eq!(
+        reg.remote_wake_state_fresh("fresh").await,
+        shared_types::RemoteWakeState::WakePending
+    );
+    assert!(reg.remote_wake_pending("fresh").await);
 }
 
 #[tokio::test]
@@ -521,7 +558,12 @@ async fn fresh_error_observation_discards_stale_starting_cache() {
     let rt = Arc::new(MockRuntime::new(false));
     let reg = AppActivityRegistry::new(Duration::from_secs(5));
     reg.set_runtime(rt.clone());
-    assert!(reg.remote_wake_pending("failedlater").await);
+    assert!(!reg.remote_wake_pending("failedlater").await);
+    assert!(
+        reg.remote_serving_pending_result("failedlater")
+            .await
+            .expect("serving pending probe")
+    );
     *rt.phase.lock().unwrap() = "Error".into();
     assert_eq!(
         reg.remote_wake_state_fresh("failedlater").await,
@@ -555,7 +597,15 @@ async fn mark_running_before_readiness_invalidates_remote_cache() {
     assert!(!reg.remote_wake_pending("justcreated").await);
     *rt.phase.lock().unwrap() = "Starting".into();
     reg.mark_running("justcreated");
-    assert!(reg.remote_wake_pending("justcreated").await);
+    assert!(
+        !reg.remote_wake_pending("justcreated").await,
+        "starting is not ordinary wake-pending"
+    );
+    assert!(
+        reg.remote_serving_pending_result("justcreated")
+            .await
+            .expect("serving pending probe")
+    );
     assert_eq!(rt.status_calls.load(Ordering::SeqCst), 2);
 }
 
@@ -631,6 +681,7 @@ async fn cached_running_state_requires_a_durable_application_identity() {
 #[tokio::test]
 async fn remote_wake_pending_err_not_cached_retries_next_call() {
     let rt = Arc::new(MockRuntime::new(true));
+    *rt.phase.lock().expect("phase") = "Stopped".into();
     rt.fail_status.store(true, Ordering::SeqCst);
     let reg = AppActivityRegistry::new_with(Duration::from_secs(5), Duration::from_millis(100));
     reg.set_runtime(rt.clone());
