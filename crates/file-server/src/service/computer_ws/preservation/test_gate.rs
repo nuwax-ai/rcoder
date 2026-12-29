@@ -140,3 +140,36 @@ pub(super) fn noreplace_unsupported(root: &Path) -> bool {
         .ok()
         .is_some_and(|root| NOREPLACE_UNSUPPORTED.lock().unwrap().contains(&root))
 }
+
+/// Workspaces where the strict atomic rename must behave as if the filesystem
+/// refused `RENAME_NOREPLACE` (simulates resuming an old receipt on storage
+/// that still rejects the flag).
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+static STRICT_RENAME_REFUSED: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+pub(super) struct StrictRenameRefused {
+    root: PathBuf,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+pub(super) fn refuse_strict_rename(root: &Path) -> StrictRenameRefused {
+    let root = std::fs::canonicalize(root).unwrap();
+    STRICT_RENAME_REFUSED.lock().unwrap().insert(root.clone());
+    StrictRenameRefused { root }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+impl Drop for StrictRenameRefused {
+    fn drop(&mut self) {
+        STRICT_RENAME_REFUSED.lock().unwrap().remove(&self.root);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+pub(super) fn strict_rename_refused(root: &Path) -> bool {
+    std::fs::canonicalize(root)
+        .ok()
+        .is_some_and(|root| STRICT_RENAME_REFUSED.lock().unwrap().contains(&root))
+}

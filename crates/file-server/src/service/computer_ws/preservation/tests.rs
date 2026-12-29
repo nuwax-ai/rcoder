@@ -448,3 +448,146 @@ async fn create_workspace_writes_agents_skills() {
     assert!(tmp.join(".agents").join(".sync_version").is_file());
     drop(fs::remove_dir_all(&tmp).await);
 }
+
+/// 原地清理必须以捕获的 `.agents/skills` 目录句柄为依据：扫描后即使路径被
+/// 换成指向工作区外的符号链接，清理也只作用于原目录，外部内容保持不变。
+#[cfg(unix)]
+#[tokio::test]
+async fn in_place_clear_stays_bound_to_the_captured_skills_directory() {
+    let parent = tempfile::tempdir().expect("parent");
+    let workspace = parent.path().join("ws");
+    let outside = parent.path().join("outside");
+    fs::create_dir_all(&outside).await.unwrap();
+    fs::write(outside.join("sentinel"), b"keep").await.unwrap();
+    fs::create_dir_all(outside.join("foreign-skill"))
+        .await
+        .unwrap();
+    fs::write(outside.join("foreign-skill/SKILL.md"), b"# foreign")
+        .await
+        .unwrap();
+    seed_locked_skill(&workspace, "locked-skill", "keep-me");
+    let stale = workspace.join(".agents/skills/stale-skill");
+    fs::create_dir_all(&stale).await.unwrap();
+    fs::write(stale.join("SKILL.md"), b"# stale").await.unwrap();
+    let _unsupported = test_gate::unsupported_noreplace(&workspace);
+
+    let preserved = preserve_locked_skills(&workspace.join(".agents/skills"), &workspace)
+        .await
+        .expect("in-place scan");
+    assert!(preserved.in_place());
+
+    // Swap the pathname after the directory handle was captured.
+    std::fs::rename(
+        workspace.join(".agents/skills"),
+        workspace.join(".agents/skills-orig"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, workspace.join(".agents/skills")).unwrap();
+
+    before_rebuild(&preserved, &workspace).expect("binding is still the captured directory");
+    clear_skills_except_locked(&preserved, &workspace)
+        .await
+        .expect("clear stays bound to the captured directory");
+
+    assert_eq!(fs::read(outside.join("sentinel")).await.unwrap(), b"keep");
+    assert_eq!(
+        fs::read(outside.join("foreign-skill/SKILL.md"))
+            .await
+            .unwrap(),
+        b"# foreign"
+    );
+    assert!(
+        !workspace.join(".agents/skills-orig/stale-skill").exists(),
+        "stale entry in the captured directory must be cleared"
+    );
+    assert!(
+        workspace
+            .join(".agents/skills-orig/locked-skill")
+            .join(DYNAMIC_ADD_LOCK)
+            .is_file(),
+        "locked skill in the captured directory must be kept"
+    );
+}
+
+/// `.agents/skills` 是符号链接时拒绝扫描/清理，不跟随到工作区外。
+#[cfg(unix)]
+#[tokio::test]
+async fn in_place_preservation_refuses_a_symlinked_skills_directory() {
+    let parent = tempfile::tempdir().expect("parent");
+    let workspace = parent.path().join("ws");
+    let outside = parent.path().join("outside");
+    fs::create_dir_all(&outside).await.unwrap();
+    fs::write(outside.join("sentinel"), b"keep").await.unwrap();
+    fs::create_dir_all(outside.join("foreign-skill"))
+        .await
+        .unwrap();
+    fs::create_dir_all(workspace.join(".agents")).await.unwrap();
+    std::os::unix::fs::symlink(&outside, workspace.join(".agents/skills")).unwrap();
+
+    let error = match create_workspace(&workspace, None, Vec::new(), None, None).await {
+        Err(error) => error,
+        Ok(_) => panic!("a symlinked skills directory must be refused"),
+    };
+    assert!(
+        error.to_string().contains("skills directory"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(fs::read(outside.join("sentinel")).await.unwrap(), b"keep");
+    assert!(outside.join("foreign-skill").is_dir());
+}
+
+/// 旧回执（唯一副本已在保留区）+ 环境仍拒绝 RENAME_NOREPLACE：
+/// 入口安全停住，保留副本与回执；解除拒绝后原入口自动收尾并恢复正常。
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+#[tokio::test]
+async fn legacy_receipt_with_preserved_copy_stops_safely_when_noreplace_refused() {
+    let parent = tempfile::tempdir().expect("parent");
+    let workspace = parent.path().join("ws");
+    seed_locked_skill(&workspace, "skill-a", "keep-me");
+
+    // Simulate an interrupted move-based preservation: the only copy sits in
+    // the preserve area behind a durable receipt.
+    let preserved = preserve_locked_skills(&workspace.join(".agents/skills"), &workspace)
+        .await
+        .expect("move-based preserve");
+    assert!(!preserved.in_place());
+    drop(preserved);
+    let preserved_copy = preserved_skill_path(&workspace, "skill-a");
+
+    let _unsupported = test_gate::unsupported_noreplace(&workspace);
+    let strict = test_gate::refuse_strict_rename(&workspace);
+    let error = match create_workspace(&workspace, None, Vec::new(), None, None).await {
+        Err(error) => error,
+        Ok(_) => panic!("resume must stop safely while the flag is refused"),
+    };
+    assert!(error.to_string().contains("os error 22"), "{error}");
+
+    // Evidence retained: receipt (advanced to the restore phase), preserved
+    // copy intact, and no live copy was created.
+    let receipt = fs::read_to_string(preserve_receipt_path(&workspace))
+        .await
+        .unwrap();
+    assert!(
+        receipt.contains("\"phase\":\"restoring\""),
+        "receipt must be retained in the restore phase: {receipt}"
+    );
+    assert_eq!(
+        fs::read(preserved_copy.join("SKILL.md")).await.unwrap(),
+        b"# keep-me"
+    );
+    assert!(!workspace.join(".agents/skills/skill-a").exists());
+
+    // Once the storage accepts the flag again, the original entry finishes.
+    drop(strict);
+    drop(_unsupported);
+    create_workspace(&workspace, None, Vec::new(), None, None)
+        .await
+        .expect("retry must finish the interrupted recovery");
+    let restored = workspace.join(".agents/skills/skill-a");
+    assert!(restored.join(DYNAMIC_ADD_LOCK).is_file());
+    assert_eq!(
+        fs::read_to_string(restored.join("SKILL.md")).await.unwrap(),
+        "# keep-me"
+    );
+    assert!(!preserve_receipt_path(&workspace).exists());
+}

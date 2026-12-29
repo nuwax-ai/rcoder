@@ -123,7 +123,15 @@ fn remove_children_with_hook(
         rename_private(&name, OsStr::new(&private))?;
         let moved = fs::statat(directory, &private, AtFlags::SYMLINK_NOFOLLOW)?;
         if moved.st_dev != device || moved.st_ino != inode {
-            let restored = rename_private(OsStr::new(&private), &name);
+            // Putting the entry back to its original name targets a name that a
+            // concurrent writer can occupy again, so keep strict atomic
+            // no-replace semantics here; failure reports the retained path.
+            let restored = rename_noreplace::renameat_strict(
+                directory,
+                OsStr::new(&private),
+                directory,
+                &name,
+            );
             return Err(std::io::Error::other(format!(
                 "restore cleanup child changed during capture; retained at {private}; restoring its name: {restored:?}"
             )));

@@ -151,7 +151,7 @@ async fn create_workspace_locked(
     guard.validate()?;
     before_rebuild(&preserved, workspace)?;
     if preserved.in_place() {
-        preservation::clear_skills_except_locked(&skills_dir).await?;
+        preservation::clear_skills_except_locked(&preserved, workspace).await?;
         remove_dir_all_if_exists(&agents_dir).await?;
         fs::create_dir_all(&agents_dir).await?;
     } else {

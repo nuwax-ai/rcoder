@@ -43,7 +43,7 @@ use rustix::io::Errno;
 use rustix::path::Arg;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-use rustix::fs::{Mode, OFlags, RenameFlags};
+use rustix::fs::{Mode, RenameFlags};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 use std::os::fd::BorrowedFd;
 
@@ -142,13 +142,13 @@ pub fn renameat_private_with<Fd1: AsFd, Fd2: AsFd, P: Arg + Copy, Q: Arg + Copy>
     Ok(RenameOutcome::Checked(refused))
 }
 
-/// Probe whether directory `dir` accepts `renameat2(RENAME_NOREPLACE)` for
-/// directory moves. Creates and removes two temporary directories inside `dir`.
+/// Probe whether directory handle `dir` accepts `renameat2(RENAME_NOREPLACE)`
+/// for directory moves. Creates and removes two temporary directories inside it.
 ///
 /// `Ok(false)` means the kernel or filesystem refused the flag; callers must
 /// then choose a strategy that needs no rename into a contended path.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-pub fn directory_noreplace_supported(dir: &Path) -> io::Result<bool> {
+pub fn directory_noreplace_supported<Fd: AsFd>(dir: Fd) -> io::Result<bool> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let nanos = SystemTime::now()
@@ -159,17 +159,12 @@ pub fn directory_noreplace_supported(dir: &Path) -> io::Result<bool> {
     let source = format!(".noreplace-probe-{pid}-{nanos}");
     let target = format!(".noreplace-probe-{pid}-{nanos}-done");
 
-    let dir_fd = fs::open(
-        dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(io::Error::from)?;
-    fs::mkdirat(&dir_fd, source.as_str(), Mode::from_raw_mode(0o700)).map_err(io::Error::from)?;
+    let dir = dir.as_fd();
+    fs::mkdirat(dir, source.as_str(), Mode::from_raw_mode(0o700)).map_err(io::Error::from)?;
     let outcome = fs::renameat_with(
-        &dir_fd,
+        dir,
         source.as_str(),
-        &dir_fd,
+        dir,
         target.as_str(),
         RenameFlags::NOREPLACE,
     );
@@ -177,12 +172,12 @@ pub fn directory_noreplace_supported(dir: &Path) -> io::Result<bool> {
         Ok(()) => true,
         Err(error) if refuses_flag(error) => false,
         Err(error) => {
-            let _ = fs::unlinkat(&dir_fd, source.as_str(), AtFlags::REMOVEDIR);
+            let _ = fs::unlinkat(dir, source.as_str(), AtFlags::REMOVEDIR);
             return Err(error.into());
         }
     };
     let leftover = if supported { target } else { source };
-    let _ = fs::unlinkat(&dir_fd, leftover.as_str(), AtFlags::REMOVEDIR);
+    let _ = fs::unlinkat(dir, leftover.as_str(), AtFlags::REMOVEDIR);
     Ok(supported)
 }
 
@@ -228,7 +223,7 @@ pub fn renameat_private_with<Fd1: AsFd, Fd2: AsFd, P: Arg + Copy, Q: Arg + Copy>
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
-pub fn directory_noreplace_supported(_dir: &Path) -> io::Result<bool> {
+pub fn directory_noreplace_supported<Fd: AsFd>(_dir: Fd) -> io::Result<bool> {
     Ok(false)
 }
 
@@ -514,8 +509,9 @@ mod tests {
     #[test]
     fn probe_reports_the_local_filesystem_and_leaves_no_entries() {
         let fixture = tempfile::tempdir().unwrap();
+        let dir = std::fs::File::open(fixture.path()).unwrap();
         assert!(
-            directory_noreplace_supported(fixture.path()).unwrap(),
+            directory_noreplace_supported(&dir).unwrap(),
             "temp directory filesystem must accept RENAME_NOREPLACE"
         );
         assert_eq!(

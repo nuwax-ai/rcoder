@@ -122,6 +122,14 @@ async fn move_exact_directory(
             // Both directions of this move touch live `.agents` paths (skills or
             // the operation area a later restore reads from), so keep strict
             // atomic no-replace semantics: no checked plain-rename fallback.
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+            if test_gate::strict_rename_refused(&root) {
+                return Err(AppError::system(format!(
+                    "move locked skill {} to {}: Invalid argument (os error 22); recovery evidence retained",
+                    source.display(),
+                    target.display()
+                )));
+            }
             from.rename_to_noreplace(&to).map_err(|error| {
                 AppError::system(format!(
                     "move locked skill {} to {}: {error}; recovery evidence retained",
@@ -527,8 +535,12 @@ pub(super) enum PreservedSkills {
     Moved { handle: Option<PreserveAreaHandle> },
     /// The filesystem refuses `renameat2(RENAME_NOREPLACE)` for directory
     /// moves. Locked skills stay in place; the rebuild only clears the other
-    /// entries and never renames into the live `.agents/skills` path.
+    /// entries through the same bound `.agents/skills` directory object.
     InPlace {
+        /// Bound `.agents/skills` handle, captured without following links.
+        #[cfg(unix)]
+        dir: std::fs::File,
+        dir_identity: DirectoryIdentity,
         skills: Vec<(String, DirectoryIdentity)>,
     },
 }
@@ -539,28 +551,93 @@ impl PreservedSkills {
     }
 }
 
-/// Probe whether the workspace filesystem accepts atomic `RENAME_NOREPLACE`
-/// for directory moves. When it does not, locked skills must not be moved
-/// through live paths at all; the caller keeps them in place instead.
-async fn directory_noreplace_supported(skills_dir: &Path, workspace: &Path) -> AppResult<bool> {
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "ios")))]
-    if test_gate::noreplace_unsupported(workspace) {
-        return Ok(false);
-    }
-    #[cfg(not(all(test, any(target_os = "linux", target_os = "macos", target_os = "ios"))))]
-    let _ = workspace;
-    let dir = skills_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || rename_noreplace::directory_noreplace_supported(&dir))
-        .await
-        .map_err(|error| AppError::system(format!("rename probe worker interrupted: {error}")))?
-        .map_err(|error| AppError::system(format!("probe renameat2(RENAME_NOREPLACE): {error}")))
+/// A locked skill found under `.agents/skills`.
+struct ScannedSkill {
+    name: String,
+    identity: DirectoryIdentity,
 }
 
-pub(super) async fn preserve_locked_skills(
-    skills_dir: &Path,
-    workspace: &Path,
-) -> AppResult<PreservedSkills> {
-    let mut names = Vec::new();
+/// Capture `.agents/skills` as a directory handle bound to `workspace`.
+/// Ancestor links resolve within the workspace; the final component is opened
+/// without following links. Scanning, probing and clearing all use this handle.
+#[cfg(unix)]
+fn capture_skills_dir(workspace: &Path) -> AppResult<(std::fs::File, DirectoryIdentity)> {
+    use crate::path_safety::ScopedParent;
+    let parent = ScopedParent::capture(workspace, Path::new(".agents/skills"), false)?
+        .ok_or_else(|| AppError::system("skills directory parent disappeared"))?;
+    let dir = parent
+        .open_directory()
+        .map_err(|error| AppError::system(format!("open skills directory: {error}")))?;
+    let dir_identity = lock::file_identity(&dir)?;
+    Ok((dir, dir_identity))
+}
+
+/// List `.agents/skills` entries through the bound directory handle and collect
+/// directories carrying `.dynamic_add.lock`.
+#[cfg(unix)]
+fn scan_locked_skills_at(dir: &std::fs::File) -> AppResult<Vec<ScannedSkill>> {
+    use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let readable = fs::openat(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| AppError::system(format!("read skills directory: {error}")))?;
+    let mut skills = Vec::new();
+    for entry in fs::Dir::read_from(&readable)
+        .map_err(|error| AppError::system(format!("list skills directory: {error}")))?
+    {
+        let entry =
+            entry.map_err(|error| AppError::system(format!("list skills entry: {error}")))?;
+        let bytes = entry.file_name().to_bytes();
+        if matches!(bytes, b"." | b"..") {
+            continue;
+        }
+        let os_name = OsStr::from_bytes(bytes);
+        let stat = fs::statat(dir, os_name, AtFlags::SYMLINK_NOFOLLOW).map_err(|error| {
+            AppError::system(format!(
+                "inspect skill entry {}: {error}",
+                os_name.to_string_lossy()
+            ))
+        })?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            continue;
+        }
+        let lock = Path::new(os_name).join(DYNAMIC_ADD_LOCK);
+        if fs::statat(dir, &lock, AtFlags::SYMLINK_NOFOLLOW).is_err() {
+            continue;
+        }
+        let name = os_name
+            .to_str()
+            .ok_or_else(|| {
+                AppError::system("locked skill name cannot be represented in its preserve receipt")
+            })?
+            .to_string();
+        receipt::validate_name(&name)?;
+        let child = std::fs::File::from(
+            fs::openat(
+                dir,
+                os_name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|error| AppError::system(format!("open locked skill {name}: {error}")))?,
+        );
+        skills.push(ScannedSkill {
+            name,
+            identity: lock::file_identity(&child)?,
+        });
+    }
+    Ok(skills)
+}
+
+/// Path-based scan used on non-Unix platforms (no fd-relative capability).
+#[cfg(not(unix))]
+async fn scan_locked_skills_path(skills_dir: &Path) -> AppResult<Vec<ScannedSkill>> {
     let mut skills = Vec::new();
     let mut entries = fs::read_dir(skills_dir).await?;
     while let Some(entry) = entries.next_entry().await? {
@@ -571,33 +648,155 @@ pub(super) async fn preserve_locked_skills(
                 AppError::system("locked skill name cannot be represented in its preserve receipt")
             })?;
             receipt::validate_name(&name)?;
-            names.push(name.clone());
-            skills.push(Skill {
+            skills.push(ScannedSkill {
                 name,
                 identity: identity(&entry.path(), true)?,
-                phase: SkillPhase::Planned,
-                source_layout: SourceLayout::Operation,
             });
         }
     }
-    if names.is_empty() {
+    Ok(skills)
+}
+
+/// Probe whether the bound `.agents/skills` directory accepts atomic
+/// `RENAME_NOREPLACE` for directory moves. When it does not, locked skills
+/// must not be moved through live paths at all; the caller keeps them in place.
+#[cfg(unix)]
+async fn directory_noreplace_supported(dir: &std::fs::File, workspace: &Path) -> AppResult<bool> {
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+    if test_gate::noreplace_unsupported(workspace) {
+        return Ok(false);
+    }
+    #[cfg(not(all(test, any(target_os = "linux", target_os = "macos", target_os = "ios"))))]
+    let _ = workspace;
+    let handle = dir
+        .try_clone()
+        .map_err(|error| AppError::system(format!("clone skills directory handle: {error}")))?;
+    tokio::task::spawn_blocking(move || rename_noreplace::directory_noreplace_supported(&handle))
+        .await
+        .map_err(|error| AppError::system(format!("rename probe worker interrupted: {error}")))?
+        .map_err(|error| AppError::system(format!("probe renameat2(RENAME_NOREPLACE): {error}")))
+}
+
+/// Verify the bound `.agents/skills` directory and every locked skill through
+/// the same directory handle, before anything is cleared or rebuilt.
+#[cfg(unix)]
+fn verify_inplace_skills(
+    dir: &std::fs::File,
+    dir_identity: &DirectoryIdentity,
+    skills: &[(String, DirectoryIdentity)],
+) -> AppResult<()> {
+    use rustix::fs::{self, AtFlags, Mode, OFlags};
+    if lock::file_identity(dir)? != *dir_identity {
+        return Err(AppError::system(
+            "skills directory binding changed before in-place rebuild; workspace not cleared",
+        ));
+    }
+    for (name, expected) in skills {
+        let child = fs::openat(
+            dir,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| {
+            AppError::system(format!(
+                "locked skill {name:?} changed before in-place rebuild: {error}; workspace not cleared"
+            ))
+        })?;
+        if lock::file_identity(&std::fs::File::from(child))? != *expected {
+            return Err(AppError::system(format!(
+                "locked skill {name:?} changed before in-place rebuild; workspace not cleared"
+            )));
+        }
+        let lock = Path::new(name.as_str()).join(DYNAMIC_ADD_LOCK);
+        if fs::statat(dir, &lock, AtFlags::SYMLINK_NOFOLLOW).is_err() {
+            return Err(AppError::system(format!(
+                "locked skill {name:?} lost its lock marker before in-place rebuild; workspace not cleared"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_inplace_skills(
+    skills_dir: &Path,
+    dir_identity: &DirectoryIdentity,
+    skills: &[(String, DirectoryIdentity)],
+) -> AppResult<()> {
+    if identity(skills_dir, true)? != *dir_identity {
+        return Err(AppError::system(
+            "skills directory binding changed before in-place rebuild; workspace not cleared",
+        ));
+    }
+    for (name, expected) in skills {
+        let path = skills_dir.join(name);
+        if optional_identity(&path)?.as_ref() != Some(expected)
+            || std::fs::symlink_metadata(path.join(DYNAMIC_ADD_LOCK)).is_err()
+        {
+            return Err(AppError::system(format!(
+                "locked skill {name:?} changed before in-place rebuild; workspace not cleared"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn preserve_locked_skills(
+    skills_dir: &Path,
+    workspace: &Path,
+) -> AppResult<PreservedSkills> {
+    #[cfg(unix)]
+    let _ = skills_dir;
+    #[cfg(unix)]
+    let (dir, dir_identity, mut scanned) = {
+        let ws = workspace.to_path_buf();
+        tokio::task::spawn_blocking(move || -> AppResult<_> {
+            let (dir, dir_identity) = capture_skills_dir(&ws)?;
+            let scanned = scan_locked_skills_at(&dir)?;
+            Ok((dir, dir_identity, scanned))
+        })
+        .await
+        .map_err(|error| AppError::system(format!("skills scan worker interrupted: {error}")))??
+    };
+    #[cfg(not(unix))]
+    let dir_identity = identity(skills_dir, true)?;
+    #[cfg(not(unix))]
+    let mut scanned = scan_locked_skills_path(skills_dir).await?;
+
+    if scanned.is_empty() {
         return Ok(PreservedSkills::Moved { handle: None });
     }
-    skills.sort_by(|left, right| left.name.cmp(&right.name));
-    names.sort();
+    scanned.sort_by(|left, right| left.name.cmp(&right.name));
     if receipt::read(workspace, &preserve_receipt_path(workspace))?.is_some() {
         return Err(AppError::system(
             "previous skill preservation is unfinished; retry its recovery",
         ));
     }
-    if !directory_noreplace_supported(skills_dir, workspace).await? {
+    #[cfg(unix)]
+    let supported = directory_noreplace_supported(&dir, workspace).await?;
+    #[cfg(not(unix))]
+    let supported = false;
+    if !supported {
         return Ok(PreservedSkills::InPlace {
-            skills: skills
+            #[cfg(unix)]
+            dir,
+            dir_identity,
+            skills: scanned
                 .into_iter()
                 .map(|skill| (skill.name, skill.identity))
                 .collect(),
         });
     }
+    let skills: Vec<Skill> = scanned
+        .into_iter()
+        .map(|skill| Skill {
+            name: skill.name,
+            identity: skill.identity,
+            phase: SkillPhase::Planned,
+            source_layout: SourceLayout::Operation,
+        })
+        .collect();
     let mut value = new_receipt(workspace, uuid::Uuid::now_v7().simple().to_string(), skills)?;
     receipt::write_json(workspace, &preserve_receipt_path(workspace), &value)?;
     for index in 0..value.skills.len() {
@@ -630,44 +829,159 @@ pub(super) async fn preserve_locked_skills(
     })
 }
 
-/// Remove every entry under `skills_dir` except locked skill directories
-/// (directories carrying `.dynamic_add.lock`). Used when the filesystem refuses
+/// Remove every entry under the bound `.agents/skills` directory except the
+/// verified locked skill directories. Used when the filesystem refuses
 /// `RENAME_NOREPLACE`: locked skills stay in place and never move through a
-/// live path.
-pub(super) async fn clear_skills_except_locked(skills_dir: &Path) -> AppResult<()> {
-    let mut entries = fs::read_dir(skills_dir).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        let file_type = entry.file_type().await?;
-        let locked = file_type.is_dir() && fs::try_exists(path.join(DYNAMIC_ADD_LOCK)).await?;
-        if locked {
+/// live path. The directory binding and locked skills are verified through the
+/// same handle before anything is removed; a changed binding stops cleanup.
+pub(super) async fn clear_skills_except_locked(
+    preserved: &PreservedSkills,
+    workspace: &Path,
+) -> AppResult<()> {
+    let PreservedSkills::InPlace {
+        #[cfg(unix)]
+        dir,
+        dir_identity,
+        skills,
+    } = preserved
+    else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    {
+        let _ = workspace;
+        let dir = dir
+            .try_clone()
+            .map_err(|error| AppError::system(format!("clone skills directory handle: {error}")))?;
+        let dir_identity = dir_identity.clone();
+        let skills = skills.clone();
+        tokio::task::spawn_blocking(move || -> AppResult<()> {
+            verify_inplace_skills(&dir, &dir_identity, &skills)?;
+            clear_skills_at(&dir, &skills)
+        })
+        .await
+        .map_err(|error| AppError::system(format!("skills cleanup worker interrupted: {error}")))?
+    }
+    #[cfg(not(unix))]
+    {
+        let skills_dir = workspace.join(".agents/skills");
+        verify_inplace_skills(&skills_dir, dir_identity, skills)?;
+        let locked: std::collections::HashSet<&str> =
+            skills.iter().map(|(name, _)| name.as_str()).collect();
+        let mut entries = fs::read_dir(&skills_dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if locked.contains(name.as_str()) {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type().await?.is_dir() {
+                fs::remove_dir_all(&path).await?;
+            } else {
+                fs::remove_file(&path).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Enumerate the bound skills directory and remove every entry that is not a
+/// verified locked skill. All operations are relative to `dir`; symlinks are
+/// unlinked, never followed.
+#[cfg(unix)]
+fn clear_skills_at(dir: &std::fs::File, skills: &[(String, DirectoryIdentity)]) -> AppResult<()> {
+    use rustix::fs::{self, Mode, OFlags};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let readable = fs::openat(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| AppError::system(format!("read skills directory: {error}")))?;
+    let mut names = Vec::new();
+    for entry in fs::Dir::read_from(&readable)
+        .map_err(|error| AppError::system(format!("list skills directory: {error}")))?
+    {
+        let entry =
+            entry.map_err(|error| AppError::system(format!("list skills entry: {error}")))?;
+        let bytes = entry.file_name().to_bytes();
+        if !matches!(bytes, b"." | b"..") {
+            names.push(OsStr::from_bytes(bytes).to_os_string());
+        }
+    }
+    for name in names {
+        let os_name = name.as_os_str();
+        if skills
+            .iter()
+            .any(|(locked, _)| os_name == OsStr::new(locked))
+        {
             continue;
         }
-        if file_type.is_dir() {
-            fs::remove_dir_all(&path).await?;
-        } else {
-            fs::remove_file(&path).await?;
-        }
+        remove_tree_at(dir, os_name).map_err(|error| {
+            AppError::system(format!("clear {}: {error}", os_name.to_string_lossy()))
+        })?;
     }
     Ok(())
 }
 
+/// Remove a directory entry through the captured parent handle. Symlinks are
+/// unlinked, never followed; directories are emptied recursively without
+/// leaving the captured parent.
+#[cfg(unix)]
+fn remove_tree_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let stat = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return fs::unlinkat(dir, name, AtFlags::empty()).map_err(Into::into);
+    }
+    let child = std::fs::File::from(fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let readable = fs::openat(
+        &child,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    for entry in fs::Dir::read_from(&readable)? {
+        let entry = entry?;
+        let bytes = entry.file_name().to_bytes();
+        if matches!(bytes, b"." | b"..") {
+            continue;
+        }
+        remove_tree_at(&child, OsStr::from_bytes(bytes))?;
+    }
+    fs::unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(Into::into)
+}
+
 pub(super) fn before_rebuild(preserved: &PreservedSkills, workspace: &Path) -> AppResult<()> {
     match preserved {
-        PreservedSkills::Moved { handle, .. } => before_rebuild_moved(handle, workspace),
-        PreservedSkills::InPlace { skills, .. } => {
-            let skills_dir = workspace.join(".agents/skills");
-            for (name, expected) in skills {
-                let path = skills_dir.join(name);
-                if optional_identity(&path)?.as_ref() != Some(expected)
-                    || !path.join(DYNAMIC_ADD_LOCK).is_file()
-                {
-                    return Err(AppError::system(format!(
-                        "locked skill {name:?} changed before in-place rebuild; workspace not cleared"
-                    )));
-                }
+        PreservedSkills::Moved { handle } => before_rebuild_moved(handle, workspace),
+        PreservedSkills::InPlace {
+            #[cfg(unix)]
+            dir,
+            dir_identity,
+            skills,
+        } => {
+            #[cfg(unix)]
+            {
+                let _ = workspace;
+                verify_inplace_skills(dir, dir_identity, skills)
             }
-            Ok(())
+            #[cfg(not(unix))]
+            {
+                let skills_dir = workspace.join(".agents/skills");
+                verify_inplace_skills(&skills_dir, dir_identity, skills)
+            }
         }
     }
 }
