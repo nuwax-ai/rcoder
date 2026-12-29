@@ -109,8 +109,8 @@ pub(crate) struct MigrationJobPlan {
     /// src 卷内该用户子目录（sync 的 source path 段）。
     pub src_subpath: String,
     pub bwlimit: Option<String>,
-    /// rclone 过滤规则：每条带 `+` / `-` 号，顺序即优先级（见
-    /// [`shared_types::WORKSPACE_MIGRATION_FILTERS`]）。
+    /// rclone 过滤规则：每条带 `+` / `-` 号，顺序即优先级（取自
+    /// [`shared_types::workspace_migration_filters`]；默认 [`shared_types::WORKSPACE_MIGRATION_FILTERS`]）。
     pub filters: Vec<String>,
     pub mode: WorkspaceSyncMode,
 }
@@ -819,7 +819,7 @@ impl KubernetesRuntime {
                 WorkspaceSyncMode::Full => Some("150M".to_string()),
                 WorkspaceSyncMode::Incremental => None,
             },
-            filters: shared_types::WORKSPACE_MIGRATION_FILTERS
+            filters: shared_types::workspace_migration_filters()
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
@@ -911,7 +911,7 @@ impl KubernetesRuntime {
             src_subpath: identifier.to_string(),
             src_dir: format!("/src/{identifier}"),
             dst_dir: "/dst".to_string(),
-            filters: shared_types::WORKSPACE_MIGRATION_FILTERS
+            filters: shared_types::workspace_migration_filters()
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),

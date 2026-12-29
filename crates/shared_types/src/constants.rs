@@ -23,6 +23,9 @@ pub struct FeatureFlags {
     pub embed_file_server: bool,
     /// 启动后台批量迁移 (共享 PVC 老数据 → per-agent, 一次性)
     pub batch_migrate_on_startup: bool,
+    /// 迁移与补迁排除 `.cache/`（[`WORKSPACE_MIGRATION_EXCLUDE_CACHE_ENV`]）。
+    /// 默认 false：`.cache/` 随工作区一起迁——它不只是缓存（见 [`WORKSPACE_MIGRATION_FILTERS`]）。
+    pub migration_exclude_cache: bool,
 }
 
 impl FeatureFlags {
@@ -33,6 +36,7 @@ impl FeatureFlags {
             userapp_per_app_pvc: env_flag("RCODER_USERAPP_PER_APP_PVC_ENABLED"),
             embed_file_server: env_flag("RCODER_EMBED_FILE_SERVER"),
             batch_migrate_on_startup: env_flag("RCODER_BATCH_MIGRATE_ON_STARTUP"),
+            migration_exclude_cache: env_flag(WORKSPACE_MIGRATION_EXCLUDE_CACHE_ENV),
         }
     }
 
@@ -49,12 +53,13 @@ impl FeatureFlags {
             );
         }
         eprintln!(
-            "🔧 [FEATURE_FLAGS] per_agent_pvc={} per_agent_rbd={} userapp_per_app_pvc={} embed_file_server={} batch_migrate_on_startup={}",
+            "🔧 [FEATURE_FLAGS] per_agent_pvc={} per_agent_rbd={} userapp_per_app_pvc={} embed_file_server={} batch_migrate_on_startup={} migration_exclude_cache={}",
             f.per_agent_pvc,
             f.per_agent_rbd,
             f.userapp_per_app_pvc,
             f.embed_file_server,
-            f.batch_migrate_on_startup
+            f.batch_migrate_on_startup,
+            f.migration_exclude_cache
         );
     }
 
@@ -167,17 +172,43 @@ impl WorkspaceSyncMode {
 }
 
 /// 迁移 Job 的 rclone 过滤规则（有序，rclone 先匹配先生效）——与 k8s/migration 脚本同词表。
+/// 这是默认规则；要恢复排除 `.cache/`，置 [`WORKSPACE_MIGRATION_EXCLUDE_CACHE_ENV`]，
+/// 生效的是 [`WORKSPACE_MIGRATION_FILTERS_EXCLUDING_CACHE`]（取法见 [`workspace_migration_filters`]）。
 ///
-/// 只排除纯缓存：`.cache/`（任何层级）与 npm 的 `_npx/`。其余一律迁，包括 node_modules 与
-/// dist：它们不是无引用的"可重建数据"——工具链自己就靠它们（pnpm 只凭
-/// `.tools/pnpm/<版本>/bin` 目录存在就当已安装，node_modules 没迁过来就报
-/// `spawnSync …/bin/pnpm ENOENT`），项目也要靠它们才能直接跑起来。
-pub const WORKSPACE_MIGRATION_FILTERS: &[&str] = &["- .cache/", "- .npm/_npx/"];
+/// 只排除 npm 的 `_npx/`。其余一律迁，包括 node_modules 与 dist：它们不是无引用的"可重建
+/// 数据"——工具链自己就靠它们（pnpm 只凭 `.tools/pnpm/<版本>/bin` 目录存在就当已安装，
+/// node_modules 没迁过来就报 `spawnSync …/bin/pnpm ENOENT`），项目也要靠它们才能直接跑起来。
+///
+/// `.cache/` 也迁。它名义上是缓存，实际放着丢了不会自己回来的东西：opencode 的安装目录
+/// （`.cache/opencode/bin`）、浏览器的用户数据目录（`.cache/chromium/Default`）、下载好的
+/// 浏览器（`.cache/ms-playwright`）和模型（`.cache/huggingface`），内网用户未必能重新下载。
+/// 代价是 pip、pnpm、uv 这类纯下载缓存会被原样带过去（生产统计约占待迁数据的 3%）。
+pub const WORKSPACE_MIGRATION_FILTERS: &[&str] = &["- .npm/_npx/"];
+
+/// 排除 `.cache/` 时的规则：`- .cache/` 排在最前，其余与 [`WORKSPACE_MIGRATION_FILTERS`] 相同。
+pub const WORKSPACE_MIGRATION_FILTERS_EXCLUDING_CACHE: &[&str] = &["- .cache/", "- .npm/_npx/"];
+
+/// 置 `true`/`1` 时迁移与补迁排除 `.cache/`；未设或其他值按默认规则迁（同其他开关的 fail-open）。
+pub const WORKSPACE_MIGRATION_EXCLUDE_CACHE_ENV: &str = "RCODER_MIGRATION_EXCLUDE_CACHE";
+
+/// 当前进程生效的迁移过滤规则：同步与补迁共用，所以重跑幂等。
+pub fn workspace_migration_filters() -> &'static [&'static str] {
+    workspace_migration_filters_for(FeatureFlags::get().migration_exclude_cache)
+}
+
+/// [`workspace_migration_filters`] 的纯函数形态：是否排除 `.cache/` → 规则。
+pub fn workspace_migration_filters_for(exclude_cache: bool) -> &'static [&'static str] {
+    if exclude_cache {
+        WORKSPACE_MIGRATION_FILTERS_EXCLUDING_CACHE
+    } else {
+        WORKSPACE_MIGRATION_FILTERS
+    }
+}
 
 /// 补迁请求：往**已迁移**用户的 per-agent 卷上，从共享卷只补目标上没有的文件
 /// （`rclone copy --ignore-existing`——不覆盖、不删除；与 k8s/migration 的 backfill 同语义）。
 ///
-/// 过滤规则与同步共用 [`WORKSPACE_MIGRATION_FILTERS`]，所以重跑幂等，也不会把缓存带回来。
+/// 过滤规则与同步共用（[`workspace_migration_filters`]），所以重跑幂等。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceBackfill {
     /// 范围：用户目录下的相对路径，或两种通配写法——[`WORKSPACE_BACKFILL_ALL`]（整棵树）、
@@ -740,6 +771,31 @@ mod feature_flag_tests {
         }
         assert!(parse_env_flag(Some("true")));
         assert!(parse_env_flag(Some("1")));
+    }
+
+    #[test]
+    fn migration_filters_exclude_cache_only_when_asked() {
+        // 默认：.cache/ 随工作区一起迁，规则里不出现它
+        assert_eq!(workspace_migration_filters_for(false), ["- .npm/_npx/"]);
+        assert!(
+            workspace_migration_filters_for(false)
+                .iter()
+                .all(|rule| !rule.contains(".cache"))
+        );
+        // 要求排除时：`- .cache/` 排在最前，其余与默认规则逐项相同（两份规则不会各自走样）
+        assert_eq!(
+            workspace_migration_filters_for(true),
+            ["- .cache/", "- .npm/_npx/"]
+        );
+        assert_eq!(
+            &WORKSPACE_MIGRATION_FILTERS_EXCLUDING_CACHE[1..],
+            WORKSPACE_MIGRATION_FILTERS
+        );
+        // 环境变量名写进了启动打印与部署文档，钉住，避免改名后部署侧无人察觉
+        assert_eq!(
+            WORKSPACE_MIGRATION_EXCLUDE_CACHE_ENV,
+            "RCODER_MIGRATION_EXCLUDE_CACHE"
+        );
     }
 }
 
