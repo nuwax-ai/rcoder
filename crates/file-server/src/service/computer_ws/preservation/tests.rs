@@ -922,3 +922,64 @@ async fn path_clear_verifies_identity_by_entry_type() {
     );
     assert!(stale.join("SKILL.md").is_file());
 }
+
+/// Linux：ZIP 安装同样经过绑定句柄的 procfs 路径（rename 到 /proc/self/fd/N/<name>）。
+/// 清理后把可见路径换绑到工作区外：zip 中的 skill 必须落到绑定的目录对象，外部目录不写，
+/// 入口不报告成功。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn in_place_zip_install_targets_the_bound_directory() {
+    use std::io::Write as _;
+
+    let parent = tempfile::tempdir().expect("parent");
+    let workspace = parent.path().join("ws");
+    let outside = parent.path().join("outside");
+    fs::create_dir_all(&outside).await.unwrap();
+    seed_locked_skill(&workspace, "locked-skill", "keep-me");
+    let _unsupported = test_gate::unsupported_noreplace(&workspace);
+    let gate = test_gate::register_after_clear(&workspace);
+
+    let mut buf = std::io::Cursor::new(Vec::new());
+    let mut archive = zip::ZipWriter::new(&mut buf);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    archive
+        .start_file("skills/zipped-skill/SKILL.md", options)
+        .unwrap();
+    archive.write_all(b"# zipped").unwrap();
+    archive.finish().unwrap();
+    let zip_path = parent.path().join("upload.zip");
+    std::fs::write(&zip_path, buf.into_inner()).unwrap();
+
+    let ws = workspace.clone();
+    let operation = tokio::spawn(async move {
+        create_workspace(&ws, Some(&zip_path), Vec::new(), None, None).await
+    });
+    gate.entered().await;
+    std::fs::rename(
+        workspace.join(".agents/skills"),
+        workspace.join(".agents/skills-orig"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, workspace.join(".agents/skills")).unwrap();
+    gate.release();
+    assert!(
+        operation.await.unwrap().is_err(),
+        "a rebound skills path must not be reported as success"
+    );
+
+    // The zip landed in the bound directory; the fan-out read it from there.
+    let bound = workspace.join(".agents/skills-orig");
+    assert_eq!(
+        std::fs::read_to_string(bound.join("zipped-skill/SKILL.md")).unwrap(),
+        "# zipped"
+    );
+    assert!(bound.join("locked-skill").join(DYNAMIC_ADD_LOCK).is_file());
+    assert!(
+        workspace
+            .join(".claude/skills/zipped-skill/SKILL.md")
+            .is_file(),
+        "sync must read the installed skill from the bound directory"
+    );
+    assert_eq!(sorted_names(&outside).await, Vec::<String>::new());
+}

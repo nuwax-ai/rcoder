@@ -636,12 +636,17 @@ fn scan_skills_at(dir: &std::fs::File) -> AppResult<Vec<ScannedEntry>> {
             continue;
         }
         let os_name = OsStr::from_bytes(bytes);
-        let stat = fs::statat(dir, os_name, AtFlags::SYMLINK_NOFOLLOW).map_err(|error| {
-            AppError::system(format!(
-                "inspect skill entry {}: {error}",
-                os_name.to_string_lossy()
-            ))
-        })?;
+        // An entry removed between listing and inspection needs no handling.
+        let stat = match fs::statat(dir, os_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(error) => {
+                return Err(AppError::system(format!(
+                    "inspect skill entry {}: {error}",
+                    os_name.to_string_lossy()
+                )));
+            }
+        };
         let locked = FileType::from_raw_mode(stat.st_mode) == FileType::Directory
             && lock_marker_at(dir, os_name)?;
         if locked {
@@ -717,16 +722,10 @@ fn verify_inplace_binding(
     dir_identity: &DirectoryIdentity,
 ) -> AppResult<()> {
     let visible = capture_skills_dir(workspace)
-        .map_err(|error| {
-            AppError::system(format!(
-                "skills directory binding changed: {error}; workspace not cleared"
-            ))
-        })?
+        .map_err(|error| AppError::system(format!("skills directory binding changed: {error}")))?
         .1;
     if visible != *dir_identity || lock::file_identity(dir)? != *dir_identity {
-        return Err(AppError::system(
-            "skills directory binding changed; workspace not cleared",
-        ));
+        return Err(AppError::system("skills directory binding changed"));
     }
     Ok(())
 }
@@ -741,7 +740,8 @@ fn verify_inplace_skills(
     entries: &[ScannedEntry],
 ) -> AppResult<()> {
     use rustix::fs::{self, AtFlags};
-    verify_inplace_binding(workspace, dir, dir_identity)?;
+    verify_inplace_binding(workspace, dir, dir_identity)
+        .map_err(|error| AppError::system(format!("{error}; workspace not cleared")))?;
     for entry in entries.iter().filter(|entry| entry.locked) {
         let stat = fs::statat(dir, &entry.name, AtFlags::SYMLINK_NOFOLLOW).map_err(|error| {
             AppError::system(format!(
@@ -773,9 +773,7 @@ fn verify_inplace_skills(
 #[cfg(not(target_os = "linux"))]
 fn verify_inplace_binding(workspace: &Path, dir_identity: &DirectoryIdentity) -> AppResult<()> {
     if identity(&workspace.join(".agents/skills"), true)? != *dir_identity {
-        return Err(AppError::system(
-            "skills directory binding changed; workspace not cleared",
-        ));
+        return Err(AppError::system("skills directory binding changed"));
     }
     Ok(())
 }
@@ -786,7 +784,8 @@ fn verify_inplace_skills(
     dir_identity: &DirectoryIdentity,
     entries: &[ScannedEntry],
 ) -> AppResult<()> {
-    verify_inplace_binding(workspace, dir_identity)?;
+    verify_inplace_binding(workspace, dir_identity)
+        .map_err(|error| AppError::system(format!("{error}; workspace not cleared")))?;
     let skills_dir = workspace.join(".agents/skills");
     for entry in entries.iter().filter(|entry| entry.locked) {
         let path = skills_dir.join(&entry.name);
@@ -817,13 +816,18 @@ pub(super) fn verify_inplace_after_rebuild(
     else {
         return Ok(());
     };
+    let after_rebuild = |error: AppError| {
+        AppError::system(format!(
+            "{error}; the rebuild ran against the bound directory, success is not reported"
+        ))
+    };
     #[cfg(target_os = "linux")]
     {
-        verify_inplace_binding(workspace, dir, dir_identity)
+        verify_inplace_binding(workspace, dir, dir_identity).map_err(after_rebuild)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        verify_inplace_binding(workspace, dir_identity)
+        verify_inplace_binding(workspace, dir_identity).map_err(after_rebuild)
     }
 }
 
@@ -998,9 +1002,14 @@ pub(super) async fn clear_skills_except_locked(
         tokio::task::spawn_blocking(move || -> AppResult<()> {
             verify_inplace_skills(&ws, &dir, &dir_identity, &entries)?;
             clear_skills_at(&dir, &entries)?;
-            // Later path-based stages (install, sync) must still see the same
-            // directory; a rebound path stops the rebuild here.
-            verify_inplace_binding(&ws, &dir, &dir_identity)
+            // Later path-based stages are pinned to the bound handle; a rebound
+            // pathname still stops the rebuild here instead of being reported
+            // as success.
+            verify_inplace_binding(&ws, &dir, &dir_identity).map_err(|error| {
+                AppError::system(format!(
+                    "{error}; the in-place clear already ran, rebuild stopped before install and sync"
+                ))
+            })
         })
         .await
         .map_err(|error| AppError::system(format!("skills cleanup worker interrupted: {error}")))?
@@ -1053,7 +1062,11 @@ pub(super) async fn clear_skills_except_locked(
                 )));
             }
         }
-        verify_inplace_binding(workspace, dir_identity)
+        verify_inplace_binding(workspace, dir_identity).map_err(|error| {
+            AppError::system(format!(
+                "{error}; the in-place clear already ran, rebuild stopped before install and sync"
+            ))
+        })
     }
 }
 
@@ -1092,12 +1105,17 @@ fn clear_skills_at(dir: &std::fs::File, scanned: &[ScannedEntry]) -> AppResult<(
                 name.to_string_lossy()
             )));
         };
-        let stat = fs::statat(dir, os_name, AtFlags::SYMLINK_NOFOLLOW).map_err(|error| {
-            AppError::system(format!(
-                "inspect skill entry {}: {error}; workspace not cleared",
-                name.to_string_lossy()
-            ))
-        })?;
+        // An entry removed between listing and inspection needs no clearing.
+        let stat = match fs::statat(dir, os_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(error) => {
+                return Err(AppError::system(format!(
+                    "inspect skill entry {}: {error}; workspace not cleared",
+                    name.to_string_lossy()
+                )));
+            }
+        };
         let current_identity = stat_identity(&stat)?;
         if Some(&current_identity) != scanned.identity.as_ref() {
             return Err(AppError::system(format!(
