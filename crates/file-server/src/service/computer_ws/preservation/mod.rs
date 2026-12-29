@@ -608,8 +608,15 @@ fn scan_locked_skills_at(dir: &std::fs::File) -> AppResult<Vec<ScannedSkill>> {
             continue;
         }
         let lock = Path::new(os_name).join(DYNAMIC_ADD_LOCK);
-        if fs::statat(dir, &lock, AtFlags::SYMLINK_NOFOLLOW).is_err() {
-            continue;
+        match fs::statat(dir, &lock, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(error) => {
+                return Err(AppError::system(format!(
+                    "inspect lock marker of skill {}: {error}",
+                    os_name.to_string_lossy()
+                )));
+            }
         }
         let name = os_name
             .to_str()
@@ -709,9 +716,9 @@ fn verify_inplace_skills(
             )));
         }
         let lock = Path::new(name.as_str()).join(DYNAMIC_ADD_LOCK);
-        if fs::statat(dir, &lock, AtFlags::SYMLINK_NOFOLLOW).is_err() {
+        if let Err(error) = fs::statat(dir, &lock, AtFlags::SYMLINK_NOFOLLOW) {
             return Err(AppError::system(format!(
-                "locked skill {name:?} lost its lock marker before in-place rebuild; workspace not cleared"
+                "locked skill {name:?} lost its lock marker before in-place rebuild: {error}; workspace not cleared"
             )));
         }
     }
