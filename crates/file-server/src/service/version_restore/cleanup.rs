@@ -96,7 +96,7 @@ fn remove_children_with_hook(
     let rename_private = |from: &OsStr, to: &OsStr| -> std::io::Result<()> {
         #[cfg(test)]
         if let Some(refused) = refusal {
-            return rename_noreplace::renameat_with(
+            return rename_noreplace::renameat_private_with(
                 directory,
                 from,
                 directory,
@@ -108,7 +108,7 @@ fn remove_children_with_hook(
         }
         #[cfg(not(test))]
         let _ = refusal;
-        rename_noreplace::renameat(directory, from, directory, to, || {
+        rename_noreplace::renameat_private(directory, from, directory, to, || {
             rename_noreplace::absent_at(directory, to)
         })
     };

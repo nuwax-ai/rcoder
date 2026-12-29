@@ -87,11 +87,24 @@ fn optional_identity(path: &Path) -> AppResult<Option<DirectoryIdentity>> {
     }
 }
 
+/// Which side of the move a locked skill is heading to. The target semantics
+/// decide how a filesystem that refuses `RENAME_NOREPLACE` is handled.
+#[derive(Clone, Copy)]
+enum MoveKind {
+    /// Into the operation-owned `.operation-<uuid>` directory: no other writer
+    /// can reach the target name, so a checked plain rename is safe.
+    IntoPrivate,
+    /// Back into the live `.agents/skills/<name>` path: published as a
+    /// directory with an atomic `mkdir` claim (never replaces a foreign entry).
+    IntoWorkspace,
+}
+
 async fn move_exact_directory(
     workspace: &Path,
     source: &Path,
     target: &Path,
     expected: &DirectoryIdentity,
+    kind: MoveKind,
 ) -> AppResult<()> {
     let root = workspace.to_path_buf();
     let source = source.to_path_buf();
@@ -120,15 +133,24 @@ async fn move_exact_directory(
                 ));
             }
             #[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "ios")))]
-            let moved = match test_gate::rename_flag_refusal(&root) {
-                Some(refused) => from.rename_to_noreplace_forcing(&to, refused),
-                None => from.rename_to_noreplace(&to),
+            let moved = match (test_gate::rename_flag_refusal(&root), kind) {
+                (Some(refused), MoveKind::IntoPrivate) => {
+                    from.rename_to_private_target_forcing(&to, refused)
+                }
+                (Some(refused), MoveKind::IntoWorkspace) => {
+                    from.rename_directory_to_workspace_forcing(&to, refused)
+                }
+                (None, MoveKind::IntoPrivate) => from.rename_to_private_target(&to),
+                (None, MoveKind::IntoWorkspace) => from.rename_directory_to_workspace(&to),
             };
             #[cfg(not(all(
                 test,
                 any(target_os = "linux", target_os = "macos", target_os = "ios")
             )))]
-            let moved = from.rename_to_noreplace(&to);
+            let moved = match kind {
+                MoveKind::IntoPrivate => from.rename_to_private_target(&to),
+                MoveKind::IntoWorkspace => from.rename_directory_to_workspace(&to),
+            };
             moved.map_err(|error| {
                 AppError::system(format!(
                     "move locked skill {} to {}: {error}; recovery evidence retained",
@@ -370,7 +392,14 @@ async fn restore_entries(workspace: &Path, value: &mut Receipt) -> AppResult<()>
                 value.skills[index].phase = SkillPhase::RestoreAccepted;
                 save_owned(workspace, value)?;
                 let expected = value.skills[index].identity.clone();
-                move_exact_directory(workspace, &source, &target, &expected).await?;
+                move_exact_directory(
+                    workspace,
+                    &source,
+                    &target,
+                    &expected,
+                    MoveKind::IntoWorkspace,
+                )
+                .await?;
                 if identity(&target, true)? != value.skills[index].identity {
                     return Err(AppError::system(format!(
                         "restored locked skill {:?} changed identity; receipt retained",
@@ -574,7 +603,14 @@ pub(super) async fn preserve_locked_skills(
             ));
         }
         let expected = value.skills[index].identity.clone();
-        move_exact_directory(workspace, &source, &target, &expected).await?;
+        move_exact_directory(
+            workspace,
+            &source,
+            &target,
+            &expected,
+            MoveKind::IntoPrivate,
+        )
+        .await?;
         if identity(&target, true)? != value.skills[index].identity {
             return Err(AppError::system(
                 "preserved skill identity changed; both locations retained for inspection",

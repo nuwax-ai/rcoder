@@ -34,8 +34,11 @@ CONTAINER_RUNTIME=kubernetes cargo run -p rcoder --bin rcoder --features kuberne
 
 - config 首启自动生成 `~/.rcoder/config.yml`（缺省即建，含随机 api key）。
 - 工作区目录推荐放在本地 ext4/xfs。NFS、FUSE 类共享（virtiofs/gRPC-FUSE、s3fs 等）、exFAT/NTFS 可能不支持
-  `renameat2(RENAME_NOREPLACE)`；file-server 与 app-cli 会自动降级为"确认目标不存在后普通 rename"，
-  并在日志中输出一次 `workspace filesystem refused renameat2(RENAME_NOREPLACE)` 警告，功能可用但不推荐。
+  `renameat2(RENAME_NOREPLACE)`；file-server 与 app-cli 会自动降级并在日志中输出一次
+  `filesystem refused renameat2(RENAME_NOREPLACE)` 警告，功能可用但不推荐：
+  技能保留与清理（操作私有目标）降级为"确认目标不存在后普通 rename"；技能还原与 app-cli 工作区恢复
+  （目录发布到正式路径）降级为"mkdir 原子占位 + rename 覆盖自己的空占位"，不会覆盖他人条目；
+  版本恢复发布正式文件保持原子不覆盖语义，在这类存储上会失败并保留恢复证据。
 - 本地 `cargo run` 开发想复用仓库目录：`RCODER_CONFIG_FILE=config.yml` + `RCODER_DEPLOY_HOST_PATH_MAP`（见下）把各根覆盖为仓库相对路径（`make/dev-host.mk` 注释里有完整组合示例）。
 
 ## 环境变量清单

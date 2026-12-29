@@ -216,10 +216,26 @@ impl ScopedParent {
     }
 
     /// Move a leaf between captured parents without replacing a raced target.
-    /// Filesystems that refuse `RENAME_NOREPLACE` complete the move through a
-    /// checked plain rename (see the `rename_noreplace` crate).
+    ///
+    /// Strict atomic `renameat2(RENAME_NOREPLACE)` with no fallback: for live
+    /// workspace paths that concurrent writers can reach (version restore
+    /// publishing entries back into the project). A filesystem that refuses the
+    /// flag fails the move and the caller keeps its evidence.
     pub fn rename_to_noreplace(&self, target: &Self) -> std::io::Result<()> {
-        rename_noreplace::renameat(
+        rename_noreplace::renameat_strict(
+            &self.directory,
+            &self.leaf,
+            &target.directory,
+            &target.leaf,
+        )
+    }
+
+    /// Move a leaf into an operation-owned private target (a fresh random name
+    /// in an operation-owned directory). Filesystems that refuse
+    /// `RENAME_NOREPLACE` complete the move through a checked plain rename;
+    /// an existing target still fails with `EEXIST`.
+    pub fn rename_to_private_target(&self, target: &Self) -> std::io::Result<()> {
+        rename_noreplace::renameat_private(
             &self.directory,
             &self.leaf,
             &target.directory,
@@ -228,20 +244,51 @@ impl ScopedParent {
         )
     }
 
-    /// Test-only variant behaving as if the kernel refused the native rename;
-    /// the probe, the plain rename and the identity of the moved leaf stay real.
+    /// Publish a directory into a live workspace path without replacing an
+    /// existing target. Filesystems that refuse `RENAME_NOREPLACE` claim the
+    /// target name with `mkdirat` and rename over our own empty placeholder, so
+    /// a foreign entry is never replaced.
+    pub fn rename_directory_to_workspace(&self, target: &Self) -> std::io::Result<()> {
+        rename_noreplace::renameat_directory(
+            &self.directory,
+            &self.leaf,
+            &target.directory,
+            &target.leaf,
+        )
+    }
+
+    /// Test-only variant behaving as if the kernel refused the native rename
+    /// for a private target; probe, plain rename and identity stay real.
     #[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "ios")))]
-    pub(crate) fn rename_to_noreplace_forcing(
+    pub(crate) fn rename_to_private_target_forcing(
         &self,
         target: &Self,
         refused: rustix::io::Errno,
     ) -> std::io::Result<()> {
-        rename_noreplace::renameat_with(
+        rename_noreplace::renameat_private_with(
             &self.directory,
             &self.leaf,
             &target.directory,
             &target.leaf,
             || rename_noreplace::absent_at(&target.directory, &target.leaf),
+            || Err(refused),
+        )
+        .map(drop)
+    }
+
+    /// Test-only variant behaving as if the kernel refused the native rename
+    /// for a directory publish; the claim, rename and identity stay real.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+    pub(crate) fn rename_directory_to_workspace_forcing(
+        &self,
+        target: &Self,
+        refused: rustix::io::Errno,
+    ) -> std::io::Result<()> {
+        rename_noreplace::renameat_directory_with(
+            &self.directory,
+            &self.leaf,
+            &target.directory,
+            &target.leaf,
             || Err(refused),
         )
         .map(drop)
