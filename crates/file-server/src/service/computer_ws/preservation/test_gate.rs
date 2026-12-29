@@ -12,6 +12,7 @@ enum Point {
     Preserve,
     RenameCapture,
     ReceiptCheck,
+    AfterSync,
 }
 
 type GateRegistry = HashMap<(PathBuf, Point), Weak<Gate>>;
@@ -57,6 +58,12 @@ pub(super) fn register_receipt_check(root: &Path) -> Probe {
     register_at(root, Point::ReceiptCheck)
 }
 
+/// Gate right after `sync_agents`, before the in-place rebuild re-verifies the
+/// visible skills path and reports success.
+pub(super) fn register_after_sync(root: &Path) -> Probe {
+    register_at(root, Point::AfterSync)
+}
+
 fn register_at(root: &Path, point: Point) -> Probe {
     let root = std::fs::canonicalize(root).unwrap();
     let gate = Arc::new(Gate {
@@ -81,6 +88,10 @@ pub(super) fn after_rename_capture(root: &Path) -> AppResult<()> {
 
 pub(super) fn after_receipt_check(root: &Path) -> AppResult<()> {
     wait_at(root, Point::ReceiptCheck)
+}
+
+pub(in crate::service::computer_ws) fn after_sync(root: &Path) -> AppResult<()> {
+    wait_at(root, Point::AfterSync)
 }
 
 fn wait_at(root: &Path, point: Point) -> AppResult<()> {

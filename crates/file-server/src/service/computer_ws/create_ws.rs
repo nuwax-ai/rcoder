@@ -149,7 +149,7 @@ async fn create_workspace_locked(
     // rm + 重建 skills/agents；文件系统拒绝 RENAME_NOREPLACE 时（InPlace）带锁技能
     // 原地保留，只清非锁条目，避免向正式路径做非原子 rename。
     guard.validate()?;
-    before_rebuild(&preserved, workspace)?;
+    before_rebuild(&preserved, workspace).await?;
     if preserved.in_place() {
         preservation::clear_skills_except_locked(&preserved, workspace).await?;
         remove_dir_all_if_exists(&agents_dir).await?;
@@ -184,6 +184,10 @@ async fn create_workspace_locked(
     if !had_file && !has_urls {
         // 已持 workspace_lock (create_workspace 顶层 acquire)，走持锁执行体
         crate::service::skills::sync_agents_locked(workspace).await?;
+        #[cfg(test)]
+        preservation::test_gate::after_sync(workspace)?;
+        // 原地保留下，安装与同步仍按路径进行；返回成功前确认可见路径仍是绑定的目录。
+        preservation::verify_inplace_after_rebuild(&preserved, workspace)?;
         tracing::info!(
             op = "create_workspace",
             elapsed_ms = start.elapsed().as_millis(),
@@ -301,6 +305,10 @@ async fn create_workspace_locked(
     // syncAgents: .agents → SYNC_TARGET_DIRS 各家 ACP 目录 (grok/pi 临时屏蔽)
     // 已持 workspace_lock (create_workspace 顶层 acquire)，走持锁执行体
     crate::service::skills::sync_agents_locked(workspace).await?;
+    #[cfg(test)]
+    preservation::test_gate::after_sync(workspace)?;
+    // 原地保留下，安装与同步仍按路径进行；返回成功前确认可见路径仍是绑定的目录。
+    preservation::verify_inplace_after_rebuild(&preserved, workspace)?;
 
     let mut message = if updated_dirs.is_empty() {
         "Workspace created successfully (skills and agents directories not found)".to_string()
