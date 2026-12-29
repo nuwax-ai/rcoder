@@ -7,7 +7,6 @@
 //!
 //! 本模块不含 unsafe：文件锁走 std，进程树由 process_utils 统一管理。
 
-pub(crate) mod conditional_rename;
 pub mod owner_guard;
 pub mod process_tree;
 pub mod win_cmd;

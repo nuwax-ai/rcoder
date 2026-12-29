@@ -63,7 +63,6 @@ fn remove_children_with_hook(
     refusal: Option<rustix::io::Errno>,
 ) -> std::io::Result<()> {
     use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
-    use rustix::io::Errno;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     // ScopedParent intentionally captures O_PATH handles on Linux so identity
@@ -95,21 +94,23 @@ fn remove_children_with_hook(
     // Each child first moves to a fresh private name that nobody else races
     // for, so the checked plain rename is a faithful NOREPLACE fallback here.
     let rename_private = |from: &OsStr, to: &OsStr| -> std::io::Result<()> {
-        let absent = || match fs::statat(directory, to, AtFlags::SYMLINK_NOFOLLOW) {
-            Err(Errno::NOENT) => Ok(true),
-            Ok(_) => Ok(false),
-            Err(error) => Err(error.into()),
-        };
         #[cfg(test)]
         if let Some(refused) = refusal {
-            return crate::path_safety::renameat_noreplace_forcing(
-                directory, from, directory, to, absent, refused,
+            return rename_noreplace::renameat_with(
+                directory,
+                from,
+                directory,
+                to,
+                || rename_noreplace::absent_at(directory, to),
+                || Err(refused),
             )
             .map(drop);
         }
         #[cfg(not(test))]
         let _ = refusal;
-        crate::path_safety::renameat_noreplace(directory, from, directory, to, absent)
+        rename_noreplace::renameat(directory, from, directory, to, || {
+            rename_noreplace::absent_at(directory, to)
+        })
     };
     for (name, device, inode, kind) in children {
         let current = fs::statat(directory, &name, AtFlags::SYMLINK_NOFOLLOW)?;

@@ -372,6 +372,7 @@ async fn concurrent_reentry_keeps_single_copy_and_completes() {
 /// 现场反例: 工作区所在文件系统 (NFS、FUSE 等) 拒绝 renameat2(RENAME_NOREPLACE)
 /// 时, 每次重建都以 "Invalid argument (os error 22)" 失败。降级为"探测目标不存在
 /// + 普通 rename"后, 带锁技能必须跨重建存活, 回执与保留区照常清理。
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 #[tokio::test]
 async fn refused_noreplace_flag_keeps_locked_skills_across_rebuild() {
     let parent = tempfile::tempdir().expect("parent");

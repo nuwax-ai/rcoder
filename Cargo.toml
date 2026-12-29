@@ -233,6 +233,9 @@ userapp-log-reader = { path = "crates/userapp-log-reader" }
 # 解析契约）：本次收编为 workspace 声明；process_utils/runtime-supervisor 早已
 # 在下方"项目依赖"区声明，勿重复添加。
 runtime-state-layout = { path = "crates/runtime-state-layout" }
+# rename_noreplace（file-server/app-cli 共用的"不覆盖已存在目标的 rename"原语：
+# renameat2(RENAME_NOREPLACE) 被文件系统拒绝时降级为检查后普通 rename）。
+rename_noreplace = { path = "crates/rename_noreplace" }
 shlex = "2.0"
 
 toml = "1.2"

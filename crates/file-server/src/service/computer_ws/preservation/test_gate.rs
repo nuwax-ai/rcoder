@@ -1,14 +1,9 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Condvar, LazyLock, Mutex, Weak,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Condvar, LazyLock, Mutex, Weak},
     time::Duration,
 };
-
-use rustix::io::Errno;
 
 use crate::error::{AppError, AppResult};
 
@@ -113,16 +108,20 @@ fn wait_at(root: &Path, point: Point) -> AppResult<()> {
 
 /// Workspaces whose conditional renames must behave as if the kernel refused
 /// `RENAME_NOREPLACE`, modelling NFS, FUSE-backed or seccomp-restricted storage.
-static RENAME_REFUSALS: LazyLock<Mutex<HashMap<PathBuf, Errno>>> =
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+static RENAME_REFUSALS: LazyLock<Mutex<HashMap<PathBuf, rustix::io::Errno>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static REFUSED_RENAMES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+static REFUSED_RENAMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 pub(super) struct RenameRefusal {
     root: PathBuf,
 }
 
 /// Refuse every conditional rename under `root` while the guard is alive.
-pub(super) fn refuse_rename_noreplace(root: &Path, refused: Errno) -> RenameRefusal {
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+pub(super) fn refuse_rename_noreplace(root: &Path, refused: rustix::io::Errno) -> RenameRefusal {
     let root = std::fs::canonicalize(root).unwrap();
     RENAME_REFUSALS
         .lock()
@@ -131,24 +130,27 @@ pub(super) fn refuse_rename_noreplace(root: &Path, refused: Errno) -> RenameRefu
     RenameRefusal { root }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 impl RenameRefusal {
     /// How many renames under this workspace took the fallback so far.
     pub(super) fn observed(&self) -> usize {
-        REFUSED_RENAMES.load(Ordering::SeqCst)
+        REFUSED_RENAMES.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 impl Drop for RenameRefusal {
     fn drop(&mut self) {
         RENAME_REFUSALS.lock().unwrap().remove(&self.root);
     }
 }
 
-pub(super) fn rename_flag_refusal(root: &Path) -> Option<Errno> {
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+pub(super) fn rename_flag_refusal(root: &Path) -> Option<rustix::io::Errno> {
     let root = std::fs::canonicalize(root).ok()?;
     let refused = RENAME_REFUSALS.lock().unwrap().get(&root).copied();
     if refused.is_some() {
-        REFUSED_RENAMES.fetch_add(1, Ordering::SeqCst);
+        REFUSED_RENAMES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     refused
 }

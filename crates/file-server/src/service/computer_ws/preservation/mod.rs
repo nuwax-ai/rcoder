@@ -119,17 +119,16 @@ async fn move_exact_directory(
                     "preserved skill or its target changed before rename",
                 ));
             }
-            #[cfg(test)]
-            let refusal = test_gate::rename_flag_refusal(&root);
-            #[cfg(not(test))]
-            let refusal: Option<rustix::io::Errno> = None;
-            let moved = match refusal {
-                #[cfg(test)]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+            let moved = match test_gate::rename_flag_refusal(&root) {
                 Some(refused) => from.rename_to_noreplace_forcing(&to, refused),
                 None => from.rename_to_noreplace(&to),
-                #[cfg(not(test))]
-                _ => from.rename_to_noreplace(&to),
             };
+            #[cfg(not(all(
+                test,
+                any(target_os = "linux", target_os = "macos", target_os = "ios")
+            )))]
+            let moved = from.rename_to_noreplace(&to);
             moved.map_err(|error| {
                 AppError::system(format!(
                     "move locked skill {} to {}: {error}; recovery evidence retained",

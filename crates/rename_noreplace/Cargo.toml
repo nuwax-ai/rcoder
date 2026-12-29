@@ -1,0 +1,19 @@
+[package]
+name = "rename_noreplace"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "不覆盖已存在目标的 rename：renameat2(RENAME_NOREPLACE) 被文件系统拒绝时降级为检查后普通 rename"
+repository = "https://github.com/nuwax-ai/rcoder"
+publish = false
+
+[lints]
+workspace = true
+
+# 整个 crate 以 `#![cfg(unix)]` 门控；Windows 上为空 crate，不引入依赖。
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = { workspace = true }

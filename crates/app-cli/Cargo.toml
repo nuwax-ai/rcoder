@@ -28,6 +28,7 @@ workspace-manifest = { workspace = true }
 # app-cli 通过此共享层调用，不另行声明 process-wrap。
 process_utils = { path = "../process_utils" }
 runtime-supervisor = { path = "../runtime-supervisor" }
+rename_noreplace = { workspace = true }
 async-trait = { workspace = true }
 # 跨进程 wire 契约（日志域 DTO 单一事实源；rcoder 文档 schema 同源派生）
 shared_types = { workspace = true }

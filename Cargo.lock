@@ -574,6 +574,7 @@ dependencies = [
  "pingap-config",
  "process_utils",
  "regex",
+ "rename_noreplace",
  "reqwest",
  "roxmltree 0.21.2",
  "runtime-state-layout",
@@ -3686,6 +3687,7 @@ dependencies = [
  "percent-encoding",
  "process_utils",
  "regex",
+ "rename_noreplace",
  "reqwest",
  "runtime-state-layout",
  "runtime-supervisor",
@@ -12033,6 +12035,15 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "rename_noreplace"
+version = "0.1.0"
+dependencies = [
+ "rustix 1.1.6",
+ "tempfile",
+ "tracing",
+]
 
 [[package]]
 name = "renderdoc-sys"
