@@ -744,7 +744,9 @@ async fn legacy_receipt_with_preserved_copy_stops_safely_when_noreplace_refused(
 
 /// 非 Linux Unix 没有 procfs，无法把后续安装/同步固定到绑定的目录句柄：
 /// 存储拒绝 RENAME_NOREPLACE 时原地保留必须明确拒绝，而不是跑更弱的保证。
-#[cfg(all(unix, not(target_os = "linux")))]
+/// 注入钩子只在支持原子调用的平台定义（macOS/iOS 本地文件系统本身支持该
+/// flag，用钩子模拟存储拒绝）；FreeBSD 的探测天然返回 false，无需注入。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[tokio::test]
 async fn in_place_rebuild_is_refused_outside_linux() {
     let parent = tempfile::tempdir().expect("parent");
@@ -830,7 +832,10 @@ fn remove_tree_at_refuses_replaced_or_newly_locked_objects() {
     let other = parent.path().join("other");
     std::fs::create_dir_all(&other).unwrap();
     let wrong = identity(&other, true).unwrap();
-    assert!(remove_tree_at(&dir, OsStr::new("skill"), wrong, true).is_err());
+    assert!(
+        remove_tree_at(&dir, OsStr::new("skill"), wrong.clone(), true).is_err(),
+        "a directory that is not the expected object must be kept"
+    );
     assert!(skill.join("inner/f").is_file());
     std::fs::remove_dir(&other).unwrap();
 
@@ -845,10 +850,55 @@ fn remove_tree_at_refuses_replaced_or_newly_locked_objects() {
     // Unchanged and unlocked: emptied and removed.
     remove_tree_at(&dir, OsStr::new("skill"), skill_identity, true).unwrap();
     assert!(!skill.exists());
+
+    // Regular files and links are unlinked only when the object under the name
+    // is still `expected`; a type change shows up as a different identity.
+    let own_identity = |path: &Path| {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        DirectoryIdentity::Unix {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    };
+    let note = parent.path().join("note.txt");
+    std::fs::write(&note, b"notes").unwrap();
+    assert!(
+        remove_tree_at(&dir, OsStr::new("note.txt"), wrong.clone(), false).is_err(),
+        "a file that is not the expected object must be kept"
+    );
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "notes");
+    remove_tree_at(&dir, OsStr::new("note.txt"), own_identity(&note), false).unwrap();
+    assert!(!note.exists());
+
+    // A directory scanned earlier that became a regular file is kept.
+    let swapped = parent.path().join("swapped");
+    std::fs::create_dir_all(&swapped).unwrap();
+    let swapped_dir_identity = own_identity(&swapped);
+    let swapped_dir = parent.path().join("swapped-dir");
+    std::fs::rename(&swapped, &swapped_dir).unwrap();
+    std::fs::write(&swapped, b"now a file").unwrap();
+    std::fs::remove_dir(&swapped_dir).unwrap();
+    assert!(remove_tree_at(&dir, OsStr::new("swapped"), swapped_dir_identity, true).is_err());
+    assert_eq!(std::fs::read_to_string(&swapped).unwrap(), "now a file");
+
+    // A link is unlinked by its own identity; the target is never followed.
+    std::fs::create_dir_all(skill.join("inner")).unwrap();
+    std::fs::write(skill.join("inner/f"), b"x").unwrap();
+    let alias = parent.path().join("alias");
+    std::os::unix::fs::symlink("skill", &alias).unwrap();
+    assert!(
+        remove_tree_at(&dir, OsStr::new("alias"), own_identity(&skill), false).is_err(),
+        "the link's target identity must not be accepted for the link"
+    );
+    assert!(alias.symlink_metadata().unwrap().file_type().is_symlink());
+    remove_tree_at(&dir, OsStr::new("alias"), own_identity(&alias), false).unwrap();
+    assert!(!alias.exists());
+    assert!(skill.join("inner/f").is_file());
 }
 
 /// 非 Linux 平台的路径分支：身份按条目实际类型核验。普通文件不会因目录身份
-/// 校验而失败；无法核验的类型（链接）保留并明确报错。
+/// 校验而失败；扫描后加锁的条目停止清理。
 #[cfg(not(target_os = "linux"))]
 #[tokio::test]
 async fn path_clear_verifies_identity_by_entry_type() {
@@ -873,29 +923,6 @@ async fn path_clear_verifies_identity_by_entry_type() {
             .join(".agents/skills/locked-skill")
             .join(DYNAMIC_ADD_LOCK)
             .is_file()
-    );
-
-    // A link whose identity cannot be read is retained with an explicit error.
-    let workspace = parent.path().join("ws-link");
-    seed_locked_skill(&workspace, "locked-skill", "keep-me");
-    std::os::unix::fs::symlink("locked-skill", workspace.join(".agents/skills/alias")).unwrap();
-    let scanned = scan_skills_path(&workspace.join(".agents/skills"))
-        .await
-        .unwrap();
-    let preserved = PreservedSkills::InPlace {
-        dir_identity: identity(&workspace.join(".agents/skills"), true).unwrap(),
-        entries: scanned,
-    };
-    let error = match clear_skills_except_locked(&preserved, &workspace).await {
-        Ok(()) => panic!("an unverifiable entry must stop the clear"),
-        Err(error) => error,
-    };
-    assert!(error.to_string().contains("cannot be verified"), "{error}");
-    assert!(
-        std::fs::symlink_metadata(workspace.join(".agents/skills/alias"))
-            .unwrap()
-            .file_type()
-            .is_symlink()
     );
 
     // A skill that gained a lock marker after the scan stops the clear.
@@ -982,4 +1009,39 @@ async fn in_place_zip_install_targets_the_bound_directory() {
         "sync must read the installed skill from the bound directory"
     );
     assert_eq!(sorted_names(&outside).await, Vec::<String>::new());
+}
+
+/// 非 Linux Unix 的路径分支：无法读取身份的链接条目保留并明确报错，不跟随、不删除。
+#[cfg(all(unix, not(target_os = "linux")))]
+#[tokio::test]
+async fn path_clear_retains_an_unverifiable_link() {
+    let parent = tempfile::tempdir().expect("parent");
+    let workspace = parent.path().join("ws-link");
+    seed_locked_skill(&workspace, "locked-skill", "keep-me");
+    let alias = workspace.join(".agents/skills/alias");
+    std::os::unix::fs::symlink("locked-skill", &alias).unwrap();
+    let scanned = scan_skills_path(&workspace.join(".agents/skills"))
+        .await
+        .unwrap();
+    let preserved = PreservedSkills::InPlace {
+        dir_identity: identity(&workspace.join(".agents/skills"), true).unwrap(),
+        entries: scanned,
+    };
+    let error = match clear_skills_except_locked(&preserved, &workspace).await {
+        Ok(()) => panic!("an unverifiable entry must stop the clear"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("cannot be verified"), "{error}");
+    assert!(
+        std::fs::symlink_metadata(&alias)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        workspace
+            .join(".agents/skills/locked-skill")
+            .join(DYNAMIC_ADD_LOCK)
+            .is_file()
+    );
 }

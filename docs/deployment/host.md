@@ -35,7 +35,11 @@ CONTAINER_RUNTIME=kubernetes cargo run -p rcoder --bin rcoder --features kuberne
 - config 首启自动生成 `~/.rcoder/config.yml`（缺省即建，含随机 api key）。
 - 工作区目录推荐放在本地 ext4/xfs。NFS、FUSE 类共享（virtiofs/gRPC-FUSE、s3fs 等）、exFAT/NTFS 可能不支持
   `renameat2(RENAME_NOREPLACE)`；功能可用但不推荐：
-  技能重建时若存储拒绝该 flag，带锁技能改为原地保留（只清理非锁条目，不做非原子 rename）；
+  技能重建时若存储拒绝该 flag，带锁技能改为原地保留（只清理非锁条目，不做非原子 rename）。平台差异：
+  Linux 要求进程内可访问 procfs（`/proc/self/fd`），安装与同步固定到绑定的目录句柄，可见路径在操作期间被换绑
+  也不受影响，procfs 不可用在任何清理之前报错；macOS/FreeBSD 等其他 Unix 在存储拒绝该 flag 时直接报错
+  （无法固定后续安装与同步，不跑弱保证）；Windows（`file-server-proxy` 内嵌 file-server 模式）走路径分支：
+  按条目实际类型核验身份，并在清理后、返回成功前对账可见路径，不提供 fd 级绑定，无法核验的条目（链接）保留并报错；
   版本恢复、app-cli 上一代恢复保持原子不覆盖语义，在这类存储上会失败并保留恢复证据；
   清理临时名（`.cleanup-<uuid>` 私有目标）降级为"确认目标不存在后普通 rename"，并在日志中输出一次
   `filesystem refused renameat2(RENAME_NOREPLACE)` 警告。

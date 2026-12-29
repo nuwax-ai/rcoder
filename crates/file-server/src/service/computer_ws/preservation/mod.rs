@@ -1142,11 +1142,25 @@ fn clear_skills_at(dir: &std::fs::File, scanned: &[ScannedEntry]) -> AppResult<(
     Ok(())
 }
 
-/// Remove a directory entry through the captured parent handle. A directory
-/// must still be `expected` when opened (verified again on the opened handle),
-/// and a top-level skill must still be unlocked when opened; symlinks are
-/// unlinked, never followed; directories are emptied recursively without
-/// leaving the captured parent.
+/// Identity from a `stat` result, for the `io::Result` deletion helper.
+#[cfg(target_os = "linux")]
+fn stat_identity_io(stat: &rustix::fs::Stat) -> std::io::Result<DirectoryIdentity> {
+    stat_identity(stat).map_err(|error| std::io::Error::other(error.to_string()))
+}
+
+/// Remove a directory entry through the captured parent handle. Every object
+/// (directory, regular file or link) must still be `expected` right before it
+/// is touched: checked on the fresh `statat`, then again on a handle opened
+/// without following links. A top-level skill must still be unlocked when
+/// opened; symlinks are unlinked, never followed; directories are emptied
+/// recursively without leaving the captured parent.
+///
+/// Concurrency boundary: the identity check and the by-name unlink are separate
+/// syscalls, so a writer that does not take the workspace lock can still swap
+/// an entry between them, and a lock marker written into a directory while its
+/// own contents are being removed is not detected. The workspace lock
+/// serialises every managed writer; these checks narrow the window for
+/// unmanaged ones and never widen what may be deleted.
 #[cfg(target_os = "linux")]
 fn remove_tree_at(
     dir: &std::fs::File,
@@ -1160,6 +1174,26 @@ fn remove_tree_at(
 
     let stat = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        // Regular files and links are unlinked by name; the object under the
+        // name must still be `expected` (a type change shows up as a different
+        // identity). `O_PATH | O_NOFOLLOW` opens the link itself, never its
+        // target, and needs no read permission on the file.
+        if stat_identity_io(&stat)? != expected {
+            return Err(std::io::Error::other(
+                "entry was replaced before it was removed",
+            ));
+        }
+        let opened = fs::openat(
+            dir,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        if stat_identity_io(&fs::fstat(&opened)?)? != expected {
+            return Err(std::io::Error::other(
+                "entry was replaced before it was removed",
+            ));
+        }
         return fs::unlinkat(dir, name, AtFlags::empty()).map_err(Into::into);
     }
     let child = std::fs::File::from(fs::openat(
@@ -1171,8 +1205,7 @@ fn remove_tree_at(
     // Only the object just verified may be emptied: a replacement that slipped
     // in between the check and the open is detected on the opened handle.
     let opened = fs::fstat(&child)?;
-    if stat_identity(&opened).map_err(|error| std::io::Error::other(error.to_string()))? != expected
-    {
+    if stat_identity_io(&opened)? != expected {
         return Err(std::io::Error::other(
             "skill entry was replaced before its contents were removed",
         ));
@@ -1203,16 +1236,13 @@ fn remove_tree_at(
         }
         let child_name = OsStr::from_bytes(bytes);
         let child_stat = fs::statat(&child, child_name, AtFlags::SYMLINK_NOFOLLOW)?;
-        let child_identity =
-            stat_identity(&child_stat).map_err(|error| std::io::Error::other(error.to_string()))?;
+        let child_identity = stat_identity_io(&child_stat)?;
         remove_tree_at(&child, child_name, child_identity, false)?;
     }
     // The name must still denote the directory that was just emptied before it
     // is unlinked; `REMOVEDIR` additionally refuses anything but an empty one.
     let remaining = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if stat_identity(&remaining).map_err(|error| std::io::Error::other(error.to_string()))?
-        != expected
-    {
+    if stat_identity_io(&remaining)? != expected {
         return Err(std::io::Error::other(
             "skill entry was replaced before it was removed",
         ));

@@ -146,6 +146,12 @@ async fn create_workspace_locked(
     #[cfg(test)]
     preservation::test_gate::after_preserve(workspace)?;
 
+    // 原地保留下，安装与同步必须作用于绑定的目录对象（Linux 经 procfs 固定句柄），
+    // 而不是可被换绑的 `.agents/skills` 路径。在任何破坏性清理之前解析并验证：
+    // procfs 不可用时工作区保持原样，不留半清理状态。
+    let install_skills_dir =
+        preservation::pinned_skills_dir(&preserved)?.unwrap_or_else(|| skills_dir.clone());
+
     // rm + 重建 skills/agents；文件系统拒绝 RENAME_NOREPLACE 时（InPlace）带锁技能
     // 原地保留，只清非锁条目，避免向正式路径做非原子 rename。
     guard.validate()?;
@@ -166,10 +172,6 @@ async fn create_workspace_locked(
         restore_locked_skills(&preserved, workspace).await?;
     }
     guard.validate()?;
-    // 原地保留下，安装与同步必须作用于绑定的目录对象（Linux 经 procfs 固定句柄），
-    // 而不是可被换绑的 `.agents/skills` 路径。
-    let install_skills_dir =
-        preservation::pinned_skills_dir(&preserved)?.unwrap_or_else(|| skills_dir.clone());
 
     // workspace 创建保持 nuwax 的 best-effort 语义，但明确记录 Hook 配置错误。
     if let Err(error) = crate::service::agent_hooks::write_agent_hook_configs(
