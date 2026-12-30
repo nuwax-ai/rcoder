@@ -125,8 +125,9 @@ impl KubernetesRuntime {
         }
         self.claim_app_storage_with_context(&target.context.app_id, Some(&target.context))
             .await?;
-        let patch = app_restart_patch(&target.context.operation_id, image);
-        if image.is_some() {
+        let resources = self.compute_start_resources(target).await?;
+        let patch = app_restart_patch(&target.context.operation_id, image, resources.as_ref());
+        if image.is_some() || resources.is_some() {
             // containers merge-by-name requires the strategic patch type; an
             // RFC 7386 merge patch would replace the array atomically.
             self.patch_captured_app_strategic(&target.resource, patch)
@@ -198,13 +199,17 @@ impl KubernetesRuntime {
         let receipt = serde_json::to_string(&target.context).map_err(|error| {
             ContainerRuntimeError::ConfigurationError(format!("Encode start receipt: {error}"))
         })?;
-        let resources = self.compute_start_resources(target).await?;
+        let resources = if enable_traffic_wake {
+            self.compute_start_resources(target).await?
+        } else {
+            None
+        };
         let patch = if enable_traffic_wake {
             app_compute_start_patch(&receipt, image, resources.as_ref())
         } else {
             serde_json::json!({"metadata":{"annotations":{"rcoder.io/compute-start-receipt":receipt}},"spec":{"replicas":1}})
         };
-        if image.is_some() || resources.is_some() {
+        if enable_traffic_wake && (image.is_some() || resources.is_some()) {
             self.patch_captured_app_strategic(&target.resource, patch)
                 .await
         } else {
@@ -212,13 +217,6 @@ impl KubernetesRuntime {
         }
     }
 
-    /// Whether the deployment's current pod template image belongs to the
-    /// platform's image repository. Read-only precheck for the start-path
-    /// alignment guard; the caller's conditional patch still fences concurrent
-    /// mutations, and a UID change between this read and the patch surfaces as
-    /// a capture conflict on retry. The app container is matched by name (the
-    /// pod may carry sidecars); a template without the named container is
-    /// treated as not platform-managed and keeps its image.
     /// Cold-started legacy deployments may have empty container resources.
     /// Return a resources object that fills only missing Userapp defaults
     /// (cpu/memory/ephemeral-storage); existing limits and requests are kept.
@@ -246,6 +244,13 @@ impl KubernetesRuntime {
         Ok(compute_start_container_resources(spec))
     }
 
+    /// Whether the deployment's current pod template image belongs to the
+    /// platform's image repository. Read-only precheck for the start-path
+    /// alignment guard; the caller's conditional patch still fences concurrent
+    /// mutations, and a UID change between this read and the patch surfaces as
+    /// a capture conflict on retry. The app container is matched by name (the
+    /// pod may carry sidecars); a template without the named container is
+    /// treated as not platform-managed and keeps its image.
     async fn template_runs_platform_image(
         &self,
         target: &shared_types::UserAppMutationTarget,
@@ -563,12 +568,9 @@ impl KubernetesRuntime {
         })?;
         // The caller already drained prior writers and owns the operation lease.
         // No PVC mutation, create, or second runtime write follows this patch.
-        let patch = app_compute_start_patch(
-            &receipt,
-            captured.restart_image.as_deref(),
-            captured.resources.as_ref(),
-        );
-        if captured.restart_image.is_some() || captured.resources.is_some() {
+        let resources = captured.resources.as_ref().or(fresh.resources.as_ref());
+        let patch = app_compute_start_patch(&receipt, captured.restart_image.as_deref(), resources);
+        if captured.restart_image.is_some() || resources.is_some() {
             self.patch_captured_app_strategic(&captured.target.resource, patch)
                 .await
         } else {
@@ -953,7 +955,8 @@ impl KubernetesRuntime {
 }
 
 /// Build the container resources object for a compute-start patch. Only missing
-/// Userapp defaults are added; existing limits/requests stay byte-identical.
+/// Userapp defaults are added; existing limits/requests (including unrelated
+/// keys such as hugepages) stay byte-identical.
 #[cfg(feature = "kubernetes")]
 fn compute_start_container_resources(
     spec: &k8s_openapi::api::apps::v1::DeploymentSpec,
@@ -966,10 +969,24 @@ fn compute_start_container_resources(
         .iter()
         .find(|container| container.name == APP_CONTAINER_NAME)?;
     let resources = container.resources.as_ref();
-    let limits = resources.and_then(|resources| resources.limits.as_ref());
-    let requests = resources.and_then(|resources| resources.requests.as_ref());
-    let mut desired_limits = serde_json::Map::new();
-    let mut desired_requests = serde_json::Map::new();
+    let mut limits: serde_json::Map<String, serde_json::Value> = resources
+        .and_then(|resources| resources.limits.as_ref())
+        .map(|limits| {
+            limits
+                .iter()
+                .map(|(key, value)| (key.clone(), serde_json::Value::String(value.0.clone())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut requests: serde_json::Map<String, serde_json::Value> = resources
+        .and_then(|resources| resources.requests.as_ref())
+        .map(|requests| {
+            requests
+                .iter()
+                .map(|(key, value)| (key.clone(), serde_json::Value::String(value.0.clone())))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut changed = false;
     for (key, default_limit, default_request) in [
         ("cpu", shared_types::DEFAULT_USERAPP_CPU_LIMIT, "50m"),
@@ -980,36 +997,51 @@ fn compute_start_container_resources(
             "512Mi",
         ),
     ] {
-        let limit = limits
-            .and_then(|limits| limits.get(key))
-            .map(|q| q.0.clone());
-        let request = requests
-            .and_then(|requests| requests.get(key))
-            .map(|q| q.0.clone());
-        match limit {
-            Some(limit) => {
-                desired_limits.insert(key.into(), limit.into());
-                if let Some(request) = request {
-                    desired_requests.insert(key.into(), request.into());
-                }
-            }
-            None => {
-                desired_limits.insert(key.into(), default_limit.into());
-                desired_requests.insert(
-                    key.into(),
-                    request.unwrap_or_else(|| default_request.to_owned()).into(),
-                );
-                changed = true;
-            }
+        if limits.contains_key(key) {
+            continue;
         }
+        // If a legacy template already declares a request above the default
+        // limit, keep the limit above that request (K8s rejects request > limit).
+        let limit = requests
+            .get(key)
+            .and_then(|value| value.as_str())
+            .filter(|request| quantity_exceeds(request, default_limit, key))
+            .map(str::to_owned)
+            .unwrap_or_else(|| default_limit.to_owned());
+        limits.insert(key.into(), limit.into());
+        if !requests.contains_key(key) {
+            requests.insert(key.into(), default_request.into());
+        }
+        changed = true;
     }
     if !changed {
         return None;
     }
     Some(serde_json::json!({
-        "limits": desired_limits,
-        "requests": desired_requests
+        "limits": limits,
+        "requests": requests
     }))
+}
+
+#[cfg(feature = "kubernetes")]
+fn quantity_exceeds(request: &str, default_limit: &str, key: &str) -> bool {
+    if key == "cpu" {
+        matches!(
+            (
+                shared_types::parse_cpu_quantity(request),
+                shared_types::parse_cpu_quantity(default_limit),
+            ),
+            (Some(request), Some(limit)) if request > limit
+        )
+    } else {
+        matches!(
+            (
+                shared_types::parse_memory_quantity(request),
+                shared_types::parse_memory_quantity(default_limit),
+            ),
+            (Some(request), Some(limit)) if request > limit
+        )
+    }
 }
 
 #[cfg(all(test, feature = "kubernetes"))]
@@ -1048,6 +1080,35 @@ mod compute_start_resources_tests {
             "requests": {"cpu": "100m", "memory": "2Gi", "ephemeral-storage": "1Gi"}
         });
         assert!(compute_start_container_resources(&spec(complete)).is_none());
+    }
+
+    #[test]
+    fn unrelated_resource_keys_are_preserved() {
+        let partial = serde_json::json!({
+            "limits": {"cpu": "4", "hugepages-2Mi": "1Gi"},
+            "requests": {"cpu": "100m", "hugepages-2Mi": "1Gi"}
+        });
+        let resources = compute_start_container_resources(&spec(partial))
+            .expect("missing defaults must be filled");
+        assert_eq!(resources["limits"]["cpu"], "4");
+        assert_eq!(resources["limits"]["hugepages-2Mi"], "1Gi");
+        assert_eq!(resources["requests"]["cpu"], "100m");
+        assert_eq!(resources["requests"]["hugepages-2Mi"], "1Gi");
+        assert_eq!(resources["limits"]["memory"], "6Gi");
+        assert_eq!(resources["limits"]["ephemeral-storage"], "50Gi");
+    }
+
+    #[test]
+    fn limit_default_stays_above_existing_higher_request() {
+        let partial = serde_json::json!({
+            "requests": {"cpu": "8", "memory": "12Gi", "ephemeral-storage": "60Gi"}
+        });
+        let resources = compute_start_container_resources(&spec(partial))
+            .expect("missing defaults must be filled");
+        assert_eq!(resources["limits"]["cpu"], "8");
+        assert_eq!(resources["limits"]["memory"], "12Gi");
+        assert_eq!(resources["limits"]["ephemeral-storage"], "60Gi");
+        assert_eq!(resources["requests"]["cpu"], "8");
     }
 
     #[test]

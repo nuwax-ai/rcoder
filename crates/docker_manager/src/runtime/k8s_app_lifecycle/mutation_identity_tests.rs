@@ -5,7 +5,7 @@ use super::*;
 /// 误用 Merge patch 会整组替换 containers——此处固化形状防回退）。
 #[test]
 fn restart_patch_carries_image_annotation_and_replicas_in_one_write() {
-    let patch = app_restart_patch("op-restart", Some("registry.test/app-runtime:0.2.0"));
+    let patch = app_restart_patch("op-restart", Some("registry.test/app-runtime:0.2.0"), None);
     assert_eq!(
         patch["metadata"]["annotations"][WAKE_ON_TRAFFIC_ANNOTATION],
         "true"
@@ -32,7 +32,7 @@ fn restart_patch_carries_image_annotation_and_replicas_in_one_write() {
 /// 键（走 Merge patch 的判定依据）。
 #[test]
 fn restart_patch_without_image_keeps_plain_shape() {
-    let patch = app_restart_patch("op-restart", None);
+    let patch = app_restart_patch("op-restart", None, None);
     assert_eq!(patch["spec"]["replicas"], 1);
     assert_eq!(
         patch["spec"]["template"]["metadata"]["annotations"]["rcoder.io/restart-operation"],
@@ -75,6 +75,22 @@ fn compute_start_patch_carries_image_only_when_present() {
         .as_array()
         .expect("containers array");
     assert_eq!(containers[0]["name"], APP_CONTAINER_NAME);
+    assert_eq!(containers[0]["resources"], resources);
+}
+
+#[test]
+fn restart_patch_merges_resources_without_changing_image() {
+    let resources = serde_json::json!({
+        "limits": {"cpu": "2", "memory": "6Gi", "ephemeral-storage": "50Gi"},
+        "requests": {"cpu": "50m", "memory": "1Gi", "ephemeral-storage": "512Mi"}
+    });
+    let patch = app_restart_patch("op-restart", None, Some(&resources));
+    assert_eq!(patch["spec"]["replicas"], 1);
+    let containers = patch["spec"]["template"]["spec"]["containers"]
+        .as_array()
+        .expect("containers array");
+    assert_eq!(containers[0]["name"], APP_CONTAINER_NAME);
+    assert!(containers[0].get("image").is_none());
     assert_eq!(containers[0]["resources"], resources);
 }
 

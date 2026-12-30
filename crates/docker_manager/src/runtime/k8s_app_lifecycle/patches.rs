@@ -43,15 +43,28 @@ pub(super) fn app_mutation_identity(
 /// image the pod-template container image joins the same write — the caller
 /// must dispatch via strategic merge (containers merge by name; an RFC 7386
 /// merge patch would replace the array atomically).
-pub(super) fn app_restart_patch(operation_id: &str, image: Option<&str>) -> serde_json::Value {
-    let template = match image {
-        Some(image) => serde_json::json!({
-            "metadata":{"annotations":{"rcoder.io/restart-operation":operation_id}},
-            "spec":{"containers":[{"name":APP_CONTAINER_NAME,"image":image}]}
-        }),
-        None => serde_json::json!({
+pub(super) fn app_restart_patch(
+    operation_id: &str,
+    image: Option<&str>,
+    resources: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut container = serde_json::Map::new();
+    container.insert("name".into(), APP_CONTAINER_NAME.into());
+    if let Some(image) = image {
+        container.insert("image".into(), image.into());
+    }
+    if let Some(resources) = resources {
+        container.insert("resources".into(), resources.clone());
+    }
+    let template = if image.is_none() && resources.is_none() {
+        serde_json::json!({
             "metadata":{"annotations":{"rcoder.io/restart-operation":operation_id}}
-        }),
+        })
+    } else {
+        serde_json::json!({
+            "metadata":{"annotations":{"rcoder.io/restart-operation":operation_id}},
+            "spec":{"containers":[container]}
+        })
     };
     serde_json::json!({
         "metadata":{"annotations":{(WAKE_ON_TRAFFIC_ANNOTATION):"true"}},
