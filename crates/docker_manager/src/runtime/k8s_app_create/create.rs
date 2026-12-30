@@ -673,7 +673,19 @@ impl KubernetesRuntime {
         }
         let ensured_pvc = self.workspace_pvc_name(app_id, &ServiceType::Userapp)?;
         let ensure_result = if params.retained_storage.is_some() {
-            Ok(())
+            // recover_retained_storage 已核验归属；若恢复请求带显式容量目标，
+            // 仍需对既有保留卷执行条件扩容（缩容按契约忽略）。
+            match (&params.execution_context, params.storage_size.as_deref()) {
+                (Some(context), Some(storage_size)) => {
+                    self.ensure_owned_workspace_pvc(
+                        context,
+                        &ServiceType::Userapp,
+                        Some(storage_size),
+                    )
+                    .await
+                }
+                _ => Ok(()),
+            }
         } else if let Some(context) = &params.execution_context {
             self.ensure_owned_workspace_pvc(
                 context,

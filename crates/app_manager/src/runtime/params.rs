@@ -299,6 +299,43 @@ impl AppService {
     }
 }
 
+/// 将 `x-resource-*` header 派生的资源覆盖应用到已构建的 retained 参数上。
+///
+/// 用于保留卷恢复路径：`params.app_resources` 可能来自历史保存配置，header
+/// 只覆盖显式携带字段，缺失字段保留历史值；历史值也缺失时回退 Userapp 默认
+/// 规格（2 核 / 6Gi / 临时盘 50Gi）。header 的 `storage` 作为扩容目标写入
+/// `storage_size`，并标记为“只扩不缩”。
+pub(crate) fn apply_header_resource_overrides(
+    params: &mut ContainerCreateParams,
+    header: &ResourceLimits,
+) {
+    let mut resources = params.app_resources.take().unwrap_or_default();
+    if header.cpu.is_some() {
+        resources.cpu = header.cpu.clone();
+    }
+    if header.memory.is_some() {
+        resources.memory = header.memory.clone();
+    }
+    if header.ephemeral_storage.is_some() {
+        resources.ephemeral_storage = header.ephemeral_storage.clone();
+    }
+    if resources.cpu.is_none() {
+        resources.cpu = Some(DEFAULT_USERAPP_CPU_LIMIT.to_string());
+    }
+    if resources.memory.is_none() {
+        resources.memory = Some(DEFAULT_USERAPP_MEMORY_LIMIT.to_string());
+    }
+    if resources.ephemeral_storage.is_none() {
+        resources.ephemeral_storage = Some(DEFAULT_USERAPP_EPHEMERAL_STORAGE_LIMIT.to_string());
+    }
+    if let Some(storage) = header.storage.clone() {
+        resources.storage = Some(storage.clone());
+        params.storage_size = Some(storage);
+        params.storage_expand_only = true;
+    }
+    params.app_resources = Some(resources);
+}
+
 /// 运行时端口快照 → models::PortConfig（update ports 回退；与 `map_expose_type` 互逆）。
 fn port_config_from_snapshot(p: &AppPortSpec) -> PortConfig {
     PortConfig {

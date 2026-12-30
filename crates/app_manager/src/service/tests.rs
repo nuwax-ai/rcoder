@@ -2289,6 +2289,43 @@ async fn start_and_restart_with_resource_header_preserve_live_platform_env() {
     }
 }
 
+/// 保留卷恢复（restart 时部署缺失）也应应用 x-resource-* header：
+/// 资源覆盖到 retained 参数，storage 作为扩容目标写入 storage_size。
+#[tokio::test]
+async fn restart_with_resource_header_applies_to_retained_recovery() {
+    restart_image_env();
+    let root = tempfile::tempdir().expect("tempdir");
+    let (mut service, runtime) = created_app_service(root.path(), "appretainedhdr").await;
+    service.config.access_mode = AppAccessMode::Kubernetes;
+    service.config.default_recovery_enabled = true;
+    runtime.deployments.remove("appretainedhdr");
+    let request = StartAppRequest {
+        header_resources: Some(Box::new(ResourceLimits {
+            cpu: Some("4".into()),
+            memory: None,
+            storage: Some("80Gi".into()),
+            ephemeral_storage: None,
+        })),
+        ..Default::default()
+    };
+    service
+        .restart_app_enhanced("appretainedhdr", request)
+        .await
+        .expect("retained restart with resource header");
+    let params = runtime
+        .create_params_history
+        .get("appretainedhdr")
+        .and_then(|history| history.last().cloned())
+        .expect("recovered params");
+    let resources = params.app_resources.expect("resources");
+    assert_eq!(resources.cpu.as_deref(), Some("4"));
+    assert_eq!(resources.memory.as_deref(), Some("6Gi"));
+    assert_eq!(resources.ephemeral_storage.as_deref(), Some("50Gi"));
+    assert_eq!(resources.storage.as_deref(), Some("80Gi"));
+    assert_eq!(params.storage_size.as_deref(), Some("80Gi"));
+    assert!(params.storage_expand_only);
+}
+
 /// header 派生的 storage 只扩不缩：小于当前 PVC 时忽略（不阻塞 update），
 /// 其他 header 资源字段仍生效；大于当前时照常扩容。
 #[tokio::test]

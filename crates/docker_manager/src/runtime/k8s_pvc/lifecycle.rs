@@ -583,20 +583,25 @@ fn validate_owned_pvc_configuration(
             "Application PVC storage configuration differs from the requested configuration".into(),
         ));
     }
+    let current = spec
+        .resources
+        .as_ref()
+        .and_then(|resources| resources.requests.as_ref())
+        .and_then(|requests| requests.get("storage"))
+        .and_then(|size| shared_types::parse_memory_quantity(&size.0));
+    // 既有/新建卷的容量字段必须可解析；容量下限仅在创建/竞争胜出时比较，
+    // 既有卷的复用与显式扩容由 active 分支按实际容量条件 patch 处理。
+    if current.is_none() {
+        return Err(ContainerRuntimeError::Conflict(
+            "Application PVC capacity is invalid".into(),
+        ));
+    }
     if let Some(requested_size) = requested_size {
-        let current = spec
-            .resources
-            .as_ref()
-            .and_then(|resources| resources.requests.as_ref())
-            .and_then(|requests| requests.get("storage"))
-            .and_then(|size| shared_types::parse_memory_quantity(&size.0));
         let requested = shared_types::parse_memory_quantity(requested_size);
-        // 创建/竞争胜出校验：新卷或同生命周期卷至少具备请求容量；既有卷的
-        // 复用与显式扩容由 active 分支按实际容量条件 patch 处理。
         if !matches!((current, requested), (Some(current), Some(requested)) if current >= requested)
         {
             return Err(ContainerRuntimeError::Conflict(
-                "Application PVC capacity is invalid or below the requested size".into(),
+                "Application PVC capacity is below the requested size".into(),
             ));
         }
     }

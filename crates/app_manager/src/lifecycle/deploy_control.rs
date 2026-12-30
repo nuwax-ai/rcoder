@@ -752,6 +752,9 @@ impl AppService {
                         ));
                     }
                 };
+                if let Some(header) = request.header_resources.as_deref() {
+                    crate::runtime::params::apply_header_resource_overrides(&mut params, header);
+                }
                 params.recycle_enabled = request
                     .idle_timeout_seconds
                     .map(|value| value > 0)
