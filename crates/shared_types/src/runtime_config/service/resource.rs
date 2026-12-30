@@ -16,6 +16,13 @@ pub const DEFAULT_AGENT_MEMORY_LIMIT_BYTES: f64 = 6442450944.0;
 /// 低于 2 核实证会令全家桶 throttle 到响应停摆（症状与内存冻结一致）。
 pub const DEFAULT_AGENT_CPU_LIMIT_CORES: f64 = 2.0;
 
+/// Userapp 业务容器默认 CPU 上限（核数）：与开发容器默认规格一致。
+pub const DEFAULT_USERAPP_CPU_LIMIT: &str = "2";
+/// Userapp 业务容器默认内存上限。
+pub const DEFAULT_USERAPP_MEMORY_LIMIT: &str = "6Gi";
+/// Userapp 业务容器默认临时盘上限（overlay 可写层，与 PVC storage 解耦）。
+pub const DEFAULT_USERAPP_EPHEMERAL_STORAGE_LIMIT: &str = "50Gi";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ServiceResourceLimits {
     /// 内存限制（字节，支持浮点数输入）

@@ -1732,6 +1732,7 @@ pub trait UserAppDeploymentRuntime: Send + Sync {
             compute_start_single_write: false,
             volumes: Vec::new(),
             restart_image: None,
+            resources: None,
         })
     }
 

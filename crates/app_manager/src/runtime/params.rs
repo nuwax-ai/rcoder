@@ -18,12 +18,10 @@ use crate::release_flow::identity::{ensure_no_reserved_env, strip_release_identi
 use crate::service::AppService;
 use crate::utils::*;
 
-/// Userapp 业务容器默认 CPU/内存/临时盘上限：与开发容器默认规格一致（2 核 / 6Gi），
-/// 临时盘（overlay 可写层）默认 50Gi 并与 PVC 容量解耦（与 agent 侧对齐）。
-/// 仅在请求和 live 快照都未提供对应字段时兜底；storage 缺省仍走 per-app PVC 默认 100Gi。
-const DEFAULT_USERAPP_CPU_LIMIT: &str = "2";
-const DEFAULT_USERAPP_MEMORY_LIMIT: &str = "6Gi";
-const DEFAULT_USERAPP_EPHEMERAL_STORAGE_LIMIT: &str = "50Gi";
+use shared_types::{
+    DEFAULT_USERAPP_CPU_LIMIT, DEFAULT_USERAPP_EPHEMERAL_STORAGE_LIMIT,
+    DEFAULT_USERAPP_MEMORY_LIMIT,
+};
 
 /// build_params_inner 的入参聚合（消除 too_many_arguments，create/update 两路统一填充）。
 ///

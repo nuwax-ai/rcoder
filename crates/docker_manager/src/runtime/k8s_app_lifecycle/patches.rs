@@ -62,24 +62,35 @@ pub(super) fn app_restart_patch(operation_id: &str, image: Option<&str>) -> serd
 /// Compute-start patch body: wake + start receipt annotations + replicas=1,
 /// optionally rolling the pod-template container image in the same single
 /// write (strategic merge required, same as [`app_restart_patch`]).
-pub(super) fn app_compute_start_patch(receipt: &str, image: Option<&str>) -> serde_json::Value {
-    match image {
-        Some(image) => serde_json::json!({
-            "metadata":{"annotations":{
-                (WAKE_ON_TRAFFIC_ANNOTATION):"true",
-                "rcoder.io/compute-start-receipt":receipt
-            }},
-            "spec":{"replicas":1,"template":{"spec":{"containers":[
-                {"name":APP_CONTAINER_NAME,"image":image}
-            ]}}}
-        }),
-        None => serde_json::json!({
+pub(super) fn app_compute_start_patch(
+    receipt: &str,
+    image: Option<&str>,
+    resources: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut container = serde_json::Map::new();
+    container.insert("name".into(), APP_CONTAINER_NAME.into());
+    if let Some(image) = image {
+        container.insert("image".into(), image.into());
+    }
+    if let Some(resources) = resources {
+        container.insert("resources".into(), resources.clone());
+    }
+    if container.len() == 1 {
+        serde_json::json!({
             "metadata":{"annotations":{
                 (WAKE_ON_TRAFFIC_ANNOTATION):"true",
                 "rcoder.io/compute-start-receipt":receipt
             }},
             "spec":{"replicas":1}
-        }),
+        })
+    } else {
+        serde_json::json!({
+            "metadata":{"annotations":{
+                (WAKE_ON_TRAFFIC_ANNOTATION):"true",
+                "rcoder.io/compute-start-receipt":receipt
+            }},
+            "spec":{"replicas":1,"template":{"spec":{"containers":[container]}}}
+        })
     }
 }
 

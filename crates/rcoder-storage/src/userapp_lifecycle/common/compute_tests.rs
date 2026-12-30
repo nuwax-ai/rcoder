@@ -1335,6 +1335,7 @@ async fn stopped_restart_replacement_uid_requires_witness_and_single_cas_winner(
                 compute_start_single_write: kind == AppResourceKind::Deployment,
                 volumes: vec![volume.clone()],
                 restart_image: Some("imagev2".into()),
+                resources: None,
             })
             .unwrap();
             if kind == AppResourceKind::Deployment {

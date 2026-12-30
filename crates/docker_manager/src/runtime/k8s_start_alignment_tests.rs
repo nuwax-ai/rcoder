@@ -214,6 +214,12 @@ async fn start_rolls_platform_managed_template_onto_current_platform_image() {
             .expect("aligned start carries containers");
         assert_eq!(containers[0]["name"], "app");
         assert_eq!(containers[0]["image"], "registry.test/app-runtime:0.1.450");
+        assert_eq!(containers[0]["resources"]["limits"]["cpu"], "2");
+        assert_eq!(containers[0]["resources"]["limits"]["memory"], "6Gi");
+        assert_eq!(
+            containers[0]["resources"]["limits"]["ephemeral-storage"],
+            "50Gi"
+        );
         assert_eq!(patches[0]["spec"]["replicas"], 1);
     })
     .await
@@ -221,17 +227,21 @@ async fn start_rolls_platform_managed_template_onto_current_platform_image() {
 }
 
 #[tokio::test]
-async fn start_keeps_foreign_and_pinned_images_without_rolling() {
+async fn start_keeps_foreign_images_while_filling_default_resources() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         for template in ["docker.io/someone/custom:1", "sha256:0123abcd"] {
             let patches =
                 aligned_start_patches(template, Some("registry.test/app-runtime:0.1.450")).await;
             assert_eq!(patches.len(), 1, "one deployment write for {template}");
+            let containers = patches[0]["spec"]["template"]["spec"]["containers"]
+                .as_array()
+                .expect("cold start fills default resources");
             assert!(
-                patches[0]["spec"].get("template").is_none()
-                    || patches[0]["spec"]["template"].get("spec").is_none(),
+                containers[0].get("image").is_none(),
                 "foreign template {template} must not be rolled"
             );
+            assert_eq!(containers[0]["resources"]["limits"]["cpu"], "2");
+            assert_eq!(containers[0]["resources"]["limits"]["memory"], "6Gi");
             assert_eq!(patches[0]["spec"]["replicas"], 1);
         }
     })
@@ -240,11 +250,15 @@ async fn start_keeps_foreign_and_pinned_images_without_rolling() {
 }
 
 #[tokio::test]
-async fn start_without_desired_image_never_touches_containers() {
+async fn start_without_desired_image_keeps_image_but_fills_resources() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let patches = aligned_start_patches("registry.test/app-runtime:0.1.293", None).await;
         assert_eq!(patches.len(), 1);
-        assert!(patches[0]["spec"].get("template").is_none());
+        let containers = patches[0]["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .expect("cold start fills default resources");
+        assert!(containers[0].get("image").is_none());
+        assert_eq!(containers[0]["resources"]["limits"]["memory"], "6Gi");
     })
     .await
     .unwrap();

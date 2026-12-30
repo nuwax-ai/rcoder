@@ -8,7 +8,8 @@ mod resource;
 pub use defaults::{default_agent_runner_service_config, default_rcoder_service_config};
 pub use image::{ConfigValidationResult, ServiceImageConfig, ServiceMountConfig};
 pub use resource::{
-    DEFAULT_AGENT_CPU_LIMIT_CORES, DEFAULT_AGENT_MEMORY_LIMIT_BYTES, ServiceResourceLimits,
+    DEFAULT_AGENT_CPU_LIMIT_CORES, DEFAULT_AGENT_MEMORY_LIMIT_BYTES, DEFAULT_USERAPP_CPU_LIMIT,
+    DEFAULT_USERAPP_EPHEMERAL_STORAGE_LIMIT, DEFAULT_USERAPP_MEMORY_LIMIT, ServiceResourceLimits,
     ServiceSecurityConfig, validate_resource_limits,
 };
 

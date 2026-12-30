@@ -3084,6 +3084,7 @@ mod restart_resolution_tests {
             compute_start_single_write: true,
             volumes: vec![],
             restart_image: None,
+            resources: None,
         };
         let template = AppRestartTemplate {
             source: target.clone(),

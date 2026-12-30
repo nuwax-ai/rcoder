@@ -86,6 +86,11 @@ pub struct UserAppComputeStartTarget {
     /// (plain restart / wake — wake never waits on image pulls).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_image: Option<String>,
+    /// Compute-start container resources (K8s `resources` object) applied in the
+    /// same single write as the start patch. Used to give cold-started legacy
+    /// deployments the Userapp default limits without a separate update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<serde_json::Value>,
 }
 
 impl UserAppComputeStartTarget {
@@ -527,6 +532,7 @@ mod compute_start_target_tests {
             compute_start_single_write: true,
             volumes: Vec::new(),
             restart_image: Some("registry.test/app-runtime:0.2.0".into()),
+            resources: None,
         }
     }
 

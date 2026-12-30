@@ -50,6 +50,7 @@ impl DockerRuntime {
             compute_start_single_write: false,
             volumes: super::docker_builder_restart::bind_witness(&inspect)?,
             restart_image: None,
+            resources: None,
         })
     }
 

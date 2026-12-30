@@ -46,7 +46,7 @@ fn restart_patch_without_image_keeps_plain_shape() {
 
 #[test]
 fn compute_start_patch_carries_image_only_when_present() {
-    let plain = app_compute_start_patch("{\"op\":\"a\"}", None);
+    let plain = app_compute_start_patch("{\"op\":\"a\"}", None, None);
     assert_eq!(plain["spec"]["replicas"], 1);
     assert_eq!(
         plain["metadata"]["annotations"]["rcoder.io/compute-start-receipt"],
@@ -54,7 +54,8 @@ fn compute_start_patch_carries_image_only_when_present() {
     );
     assert!(plain["spec"].get("template").is_none());
 
-    let rolled = app_compute_start_patch("{\"op\":\"b\"}", Some("registry.test/app-runtime:9"));
+    let rolled =
+        app_compute_start_patch("{\"op\":\"b\"}", Some("registry.test/app-runtime:9"), None);
     let containers = rolled["spec"]["template"]["spec"]["containers"]
         .as_array()
         .expect("containers array");
@@ -64,6 +65,17 @@ fn compute_start_patch_carries_image_only_when_present() {
         rolled["metadata"]["annotations"][WAKE_ON_TRAFFIC_ANNOTATION],
         "true"
     );
+
+    let resources = serde_json::json!({
+        "limits": {"cpu": "2", "memory": "6Gi", "ephemeral-storage": "50Gi"},
+        "requests": {"cpu": "50m", "memory": "1Gi", "ephemeral-storage": "512Mi"}
+    });
+    let limited = app_compute_start_patch("{\"op\":\"c\"}", None, Some(&resources));
+    let containers = limited["spec"]["template"]["spec"]["containers"]
+        .as_array()
+        .expect("containers array");
+    assert_eq!(containers[0]["name"], APP_CONTAINER_NAME);
+    assert_eq!(containers[0]["resources"], resources);
 }
 
 #[test]

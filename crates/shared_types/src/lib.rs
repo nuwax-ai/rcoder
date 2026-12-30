@@ -353,7 +353,8 @@ pub use runtime_config::quantity::{
     parse_cpu_quantity, parse_memory_quantity, validate_k8s_storage_size,
 };
 pub use runtime_config::service::{
-    DEFAULT_AGENT_CPU_LIMIT_CORES, DEFAULT_AGENT_MEMORY_LIMIT_BYTES, ServiceImageConfig,
+    DEFAULT_AGENT_CPU_LIMIT_CORES, DEFAULT_AGENT_MEMORY_LIMIT_BYTES, DEFAULT_USERAPP_CPU_LIMIT,
+    DEFAULT_USERAPP_EPHEMERAL_STORAGE_LIMIT, DEFAULT_USERAPP_MEMORY_LIMIT, ServiceImageConfig,
     ServiceMountConfig, ServiceResourceLimits, ServiceSecurityConfig,
     default_agent_runner_service_config, default_rcoder_service_config, validate_resource_limits,
 };

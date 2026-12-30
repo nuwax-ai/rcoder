@@ -198,12 +198,13 @@ impl KubernetesRuntime {
         let receipt = serde_json::to_string(&target.context).map_err(|error| {
             ContainerRuntimeError::ConfigurationError(format!("Encode start receipt: {error}"))
         })?;
+        let resources = self.compute_start_resources(target).await?;
         let patch = if enable_traffic_wake {
-            app_compute_start_patch(&receipt, image)
+            app_compute_start_patch(&receipt, image, resources.as_ref())
         } else {
             serde_json::json!({"metadata":{"annotations":{"rcoder.io/compute-start-receipt":receipt}},"spec":{"replicas":1}})
         };
-        if image.is_some() {
+        if image.is_some() || resources.is_some() {
             self.patch_captured_app_strategic(&target.resource, patch)
                 .await
         } else {
@@ -218,6 +219,33 @@ impl KubernetesRuntime {
     /// a capture conflict on retry. The app container is matched by name (the
     /// pod may carry sidecars); a template without the named container is
     /// treated as not platform-managed and keeps its image.
+    /// Cold-started legacy deployments may have empty container resources.
+    /// Return a resources object that fills only missing Userapp defaults
+    /// (cpu/memory/ephemeral-storage); existing limits and requests are kept.
+    async fn compute_start_resources(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+    ) -> ContainerRuntimeResult<Option<serde_json::Value>> {
+        let deployment = self
+            .deployments_api()
+            .get(&target.resource.name)
+            .await
+            .map_err(|error| {
+                ContainerRuntimeError::K8sError(format!(
+                    "Read application start resources: {error}"
+                ))
+            })?;
+        if deployment.metadata.uid.as_deref() != Some(target.resource.uid.as_str()) {
+            return Err(ContainerRuntimeError::Conflict(
+                "Application start target identity changed".into(),
+            ));
+        }
+        let spec = deployment.spec.as_ref().ok_or_else(|| {
+            ContainerRuntimeError::ConfigurationError("Application start spec missing".into())
+        })?;
+        Ok(compute_start_container_resources(spec))
+    }
+
     async fn template_runs_platform_image(
         &self,
         target: &shared_types::UserAppMutationTarget,
@@ -351,6 +379,7 @@ impl KubernetesRuntime {
             compute_start_single_write: true,
             volumes,
             restart_image: None,
+            resources: compute_start_container_resources(spec),
         })
     }
 
@@ -534,8 +563,12 @@ impl KubernetesRuntime {
         })?;
         // The caller already drained prior writers and owns the operation lease.
         // No PVC mutation, create, or second runtime write follows this patch.
-        let patch = app_compute_start_patch(&receipt, captured.restart_image.as_deref());
-        if captured.restart_image.is_some() {
+        let patch = app_compute_start_patch(
+            &receipt,
+            captured.restart_image.as_deref(),
+            captured.resources.as_ref(),
+        );
+        if captured.restart_image.is_some() || captured.resources.is_some() {
             self.patch_captured_app_strategic(&captured.target.resource, patch)
                 .await
         } else {
@@ -916,5 +949,123 @@ impl KubernetesRuntime {
         };
         exact_uid(&after)?;
         Ok(desired_and_executing(&after))
+    }
+}
+
+/// Build the container resources object for a compute-start patch. Only missing
+/// Userapp defaults are added; existing limits/requests stay byte-identical.
+#[cfg(feature = "kubernetes")]
+fn compute_start_container_resources(
+    spec: &k8s_openapi::api::apps::v1::DeploymentSpec,
+) -> Option<serde_json::Value> {
+    let container = spec
+        .template
+        .spec
+        .as_ref()?
+        .containers
+        .iter()
+        .find(|container| container.name == APP_CONTAINER_NAME)?;
+    let resources = container.resources.as_ref();
+    let limits = resources.and_then(|resources| resources.limits.as_ref());
+    let requests = resources.and_then(|resources| resources.requests.as_ref());
+    let mut desired_limits = serde_json::Map::new();
+    let mut desired_requests = serde_json::Map::new();
+    let mut changed = false;
+    for (key, default_limit, default_request) in [
+        ("cpu", shared_types::DEFAULT_USERAPP_CPU_LIMIT, "50m"),
+        ("memory", shared_types::DEFAULT_USERAPP_MEMORY_LIMIT, "1Gi"),
+        (
+            "ephemeral-storage",
+            shared_types::DEFAULT_USERAPP_EPHEMERAL_STORAGE_LIMIT,
+            "512Mi",
+        ),
+    ] {
+        let limit = limits
+            .and_then(|limits| limits.get(key))
+            .map(|q| q.0.clone());
+        let request = requests
+            .and_then(|requests| requests.get(key))
+            .map(|q| q.0.clone());
+        match limit {
+            Some(limit) => {
+                desired_limits.insert(key.into(), limit.into());
+                if let Some(request) = request {
+                    desired_requests.insert(key.into(), request.into());
+                }
+            }
+            None => {
+                desired_limits.insert(key.into(), default_limit.into());
+                desired_requests.insert(
+                    key.into(),
+                    request.unwrap_or_else(|| default_request.to_owned()).into(),
+                );
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return None;
+    }
+    Some(serde_json::json!({
+        "limits": desired_limits,
+        "requests": desired_requests
+    }))
+}
+
+#[cfg(all(test, feature = "kubernetes"))]
+mod compute_start_resources_tests {
+    use super::compute_start_container_resources;
+    use k8s_openapi::api::apps::v1::DeploymentSpec;
+
+    fn spec(resources: serde_json::Value) -> DeploymentSpec {
+        serde_json::from_value(serde_json::json!({
+            "replicas": 0,
+            "selector": {"matchLabels": {"app": "test"}},
+            "template": {
+                "metadata": {"labels": {"app": "test"}},
+                "spec": {"containers": [{"name": "app", "image": "img", "resources": resources}]}
+            }
+        }))
+        .expect("deployment spec")
+    }
+
+    #[test]
+    fn empty_resources_get_all_userapp_defaults() {
+        let resources = compute_start_container_resources(&spec(serde_json::json!({})))
+            .expect("defaults must be filled");
+        assert_eq!(resources["limits"]["cpu"], "2");
+        assert_eq!(resources["limits"]["memory"], "6Gi");
+        assert_eq!(resources["limits"]["ephemeral-storage"], "50Gi");
+        assert_eq!(resources["requests"]["cpu"], "50m");
+        assert_eq!(resources["requests"]["memory"], "1Gi");
+        assert_eq!(resources["requests"]["ephemeral-storage"], "512Mi");
+    }
+
+    #[test]
+    fn complete_resources_are_left_untouched() {
+        let complete = serde_json::json!({
+            "limits": {"cpu": "4", "memory": "8Gi", "ephemeral-storage": "20Gi"},
+            "requests": {"cpu": "100m", "memory": "2Gi", "ephemeral-storage": "1Gi"}
+        });
+        assert!(compute_start_container_resources(&spec(complete)).is_none());
+    }
+
+    #[test]
+    fn missing_fields_are_filled_and_existing_values_preserved() {
+        let partial = serde_json::json!({
+            "limits": {"cpu": "4", "memory": "8Gi"},
+            "requests": {"cpu": "100m"}
+        });
+        let resources = compute_start_container_resources(&spec(partial))
+            .expect("ephemeral default must be filled");
+        assert_eq!(resources["limits"]["cpu"], "4");
+        assert_eq!(resources["limits"]["memory"], "8Gi");
+        assert_eq!(resources["limits"]["ephemeral-storage"], "50Gi");
+        assert_eq!(resources["requests"]["cpu"], "100m");
+        assert_eq!(resources["requests"]["ephemeral-storage"], "512Mi");
+        assert!(
+            resources["requests"].get("memory").is_none(),
+            "existing missing memory request stays absent"
+        );
     }
 }
