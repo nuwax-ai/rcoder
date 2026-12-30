@@ -17,6 +17,11 @@ use crate::release_flow::identity::{ensure_no_reserved_env, strip_release_identi
 use crate::service::AppService;
 use crate::utils::*;
 
+/// Userapp 业务容器默认 CPU/内存上限：与开发容器默认规格一致（2 核 / 6Gi）。
+/// 仅在请求和 live 快照都未提供对应字段时兜底；storage 缺省仍走 per-app PVC 默认 100Gi。
+const DEFAULT_USERAPP_CPU_LIMIT: &str = "2";
+const DEFAULT_USERAPP_MEMORY_LIMIT: &str = "6Gi";
+
 /// build_params_inner 的入参聚合（消除 too_many_arguments，create/update 两路统一填充）。
 ///
 /// 各字段语义对齐 `CreateAppRequest` / `UpdateAppRequest` 的可选字段；owned（调用方填充，
@@ -213,13 +218,21 @@ impl AppService {
             period_seconds: None,
         });
 
-        // 资源：models::ResourceLimits → AppResourceRequirements
-        let app_resources = resources.as_ref().map(|r| AppResourceRequirements {
-            cpu: r.cpu.clone(),
-            memory: r.memory.clone(),
-            storage: r.storage.clone(),
-            ephemeral_storage: r.ephemeral_storage.clone(),
-        });
+        // 资源：models::ResourceLimits → AppResourceRequirements。
+        // cpu/memory 未显式指定时回退业务容器默认规格（2 核 / 6Gi，与开发容器一致）；
+        // storage 保持 None 走 per-app PVC 默认 100Gi，避免把 ephemeral_storage 也隐式设成 100Gi。
+        let app_resources = AppResourceRequirements {
+            cpu: resources
+                .as_ref()
+                .and_then(|r| r.cpu.clone())
+                .or_else(|| Some(DEFAULT_USERAPP_CPU_LIMIT.to_string())),
+            memory: resources
+                .as_ref()
+                .and_then(|r| r.memory.clone())
+                .or_else(|| Some(DEFAULT_USERAPP_MEMORY_LIMIT.to_string())),
+            storage: resources.as_ref().and_then(|r| r.storage.clone()),
+            ephemeral_storage: resources.as_ref().and_then(|r| r.ephemeral_storage.clone()),
+        };
 
         // 挂载：K8s per-app PVC 由 runtime ensure；Docker 亦由 runtime 统一走
         // userapp-workspace 锚点组装 prod 四目录 bind（host_workspace_path 参数已退役）。
@@ -241,14 +254,12 @@ impl AppService {
         if let Some(hc) = app_health_check {
             builder = builder.health_check(hc);
         }
-        if let Some(ar) = app_resources {
-            // 阶段2: storage 落 per-app PVC requests.storage (CSI 服务端 subvolume 配额);
-            // ephemeral_storage 仍限 overlay 可写层。
-            if let Some(ss) = ar.storage.clone() {
-                builder = builder.storage_size(ss);
-            }
-            builder = builder.app_resources(ar);
+        // 阶段2: storage 落 per-app PVC requests.storage (CSI 服务端 subvolume 配额);
+        // ephemeral_storage 仍限 overlay 可写层。
+        if let Some(ss) = app_resources.storage.clone() {
+            builder = builder.storage_size(ss);
         }
+        builder = builder.app_resources(app_resources);
         // tenant/space：进 ContainerCreateParams → build_app_labels 打 rcoder.io/tenant、
         // rcoder.io/space label（供对账/过滤）。
         if let Some(t) = tenant_id {
@@ -653,6 +664,87 @@ mod tests {
         assert!(error.to_string().contains("reserved"), "{error}");
     }
 
+    /// 创建业务容器未显式传 resources：默认 2 核 / 6Gi；storage 留给 per-app PVC 默认 100Gi。
+    #[tokio::test]
+    async fn create_without_resources_gets_default_userapp_limits() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let service = service_with_release_lock(root.path(), "appdef").await;
+        let request = CreateAppRequest {
+            app_id: Some("appdef".into()),
+            lifecycle_id: None,
+            request_id: None,
+            name: "appdef".into(),
+            image: Some("img:v1".into()),
+            command: None,
+            env: None,
+            secrets: None,
+            resources: None,
+            ports: None,
+            health_check: None,
+            tenant_id: None,
+            space_id: None,
+            recycle_enabled: None,
+            idle_timeout_seconds: None,
+        };
+        let params = service
+            .build_container_params("appdef", &request)
+            .await
+            .expect("params");
+        let resources = params.app_resources.expect("default resources");
+        assert_eq!(resources.cpu.as_deref(), Some(DEFAULT_USERAPP_CPU_LIMIT));
+        assert_eq!(
+            resources.memory.as_deref(),
+            Some(DEFAULT_USERAPP_MEMORY_LIMIT)
+        );
+        assert_eq!(resources.storage, None);
+        assert_eq!(resources.ephemeral_storage, None);
+        assert!(
+            params.storage_size.is_none(),
+            "PVC default 100Gi stays in runtime"
+        );
+    }
+
+    /// 显式 resources 覆盖默认值（字段级：只给 cpu 时 memory 回退默认）。
+    #[tokio::test]
+    async fn explicit_resources_override_default_userapp_limits() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let service = service_with_release_lock(root.path(), "appex").await;
+        let request = CreateAppRequest {
+            app_id: Some("appex".into()),
+            lifecycle_id: None,
+            request_id: None,
+            name: "appex".into(),
+            image: Some("img:v1".into()),
+            command: None,
+            env: None,
+            secrets: None,
+            resources: Some(ResourceLimits {
+                cpu: Some("4".into()),
+                memory: None,
+                storage: Some("50Gi".into()),
+                ephemeral_storage: None,
+            }),
+            ports: None,
+            health_check: None,
+            tenant_id: None,
+            space_id: None,
+            recycle_enabled: None,
+            idle_timeout_seconds: None,
+        };
+        let params = service
+            .build_container_params("appex", &request)
+            .await
+            .expect("params");
+        let resources = params.app_resources.expect("resources");
+        assert_eq!(resources.cpu.as_deref(), Some("4"));
+        assert_eq!(
+            resources.memory.as_deref(),
+            Some(DEFAULT_USERAPP_MEMORY_LIMIT)
+        );
+        assert_eq!(resources.storage.as_deref(), Some("50Gi"));
+        assert_eq!(params.storage_size.as_deref(), Some("50Gi"));
+    }
+
     /// live 快照缺字段（如 Docker 的 secrets/health_check 恒 None）→ 维持旧行为（空）。
     #[tokio::test]
     async fn update_fallback_absent_snapshot_field_stays_empty() {
@@ -672,7 +764,17 @@ mod tests {
             params.secrets.as_ref().is_none_or(|m| m.is_empty()),
             "no snapshot → secrets empty (old behavior)"
         );
-        assert!(params.app_resources.is_none());
+        let resources = params.app_resources.expect("default userapp resources");
+        assert_eq!(resources.cpu.as_deref(), Some(DEFAULT_USERAPP_CPU_LIMIT));
+        assert_eq!(
+            resources.memory.as_deref(),
+            Some(DEFAULT_USERAPP_MEMORY_LIMIT)
+        );
+        assert_eq!(
+            resources.storage, None,
+            "storage keeps per-app PVC default 100Gi"
+        );
+        assert_eq!(resources.ephemeral_storage, None);
         assert!(params.health_check.is_none());
     }
 
