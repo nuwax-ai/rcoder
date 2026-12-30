@@ -29,7 +29,7 @@ use axum::response::IntoResponse;
     tag = "pod",
     operation_id = "pod_ensure",
     summary = "启动/确保容器存在（幂等）",
-    description = "根据 user_id 和 project_id 启动或获取已存在的容器，仅启动容器不启动 Agent 服务。UserApp 已有控制器但计算资源停止时走高优先级物理控制操作，Kubernetes 启动时将 Pod 模板更新为当前平台镜像并保留 PVC；HTTP 202 返回 operation_id，业务 Ready 单独查询。已运行的容器直接返回，不因 ensure 升级镜像。UserApp prod 创建空容器或从停止恢复时应用合并后的 resource_limits（请求体字段优先于 x-resource-* header，header 派生 storage 仅扩不缩）；dev 开发容器暂不使用该资源覆盖。Stop/Restart 正在执行时快失败，不内部排队。"
+    description = "根据 user_id 和 project_id 启动或获取已存在的容器，仅启动容器不启动 Agent 服务。UserApp 已有控制器但计算资源停止时走高优先级物理控制操作，Kubernetes 启动时将 Pod 模板更新为当前平台镜像并保留 PVC；HTTP 202 返回 operation_id，业务 Ready 单独查询。已运行的容器直接返回，不因 ensure 升级镜像。UserApp prod 仅在创建空容器或保留卷恢复（计算工作负载缺失）时应用合并后的 resource_limits（请求体字段优先于 x-resource-* header；既有 PVC 上 storage 目标仅扩不缩，显式缩容不会生效也不会阻断创建/恢复）；已运行或已停止的既有计算资源保持原配置，仅复用或物理启动，不因 ensure 修改资源。dev 开发容器暂不使用该资源覆盖。Stop/Restart 正在执行时快失败，不内部排队。"
 )]
 #[instrument(skip(state), fields(user_id = %request.user_id, project_id = %request.project_id))]
 pub async fn pod_ensure(
@@ -407,34 +407,9 @@ async fn ensure_userapp_prod(
         })
         .into_response());
     }
-    if let Some(resources) = resource_limits
-        .as_ref()
-        .map(app_manager::models::ResourceLimits::from_service_limits)
-        .filter(|resources| !resources.is_empty())
-    {
-        state
-            .app_service
-            .update_app(
-                &app_id,
-                app_manager::models::UpdateAppRequest {
-                    request_id: None,
-                    lifecycle_id: None,
-                    name: None,
-                    image: None,
-                    env: None,
-                    secrets: None,
-                    resources: None,
-                    header_resources: Some(Box::new(resources)),
-                    tenant_id: None,
-                    space_id: None,
-                    recycle_enabled: None,
-                    idle_timeout_seconds: None,
-                    expected_resource_version: None,
-                },
-            )
-            .await
-            .map_err(AppError::from)?;
-    }
+    // 既有已停止计算只走同一物理启动操作（保留既有 Pod 模板/资源配置）；
+    // 资源头仅在创建空容器或保留卷恢复（ensure_userapp_prod_created）时应用，
+    // 避免在物理启动受理前通过独立 update 提前拉起业务容器。
     let operation = crate::userapp_builder::compute_control::submit_physical_start(
         state,
         app_id.clone(),
@@ -618,6 +593,8 @@ async fn ensure_userapp_prod_created(
     app_id: String,
     resource_limits: Option<ServiceResourceLimits>,
 ) -> Result<HttpResult<EnsurePodResponse>, AppError> {
+    // 请求体 resource_limits 字段已在 pod_ensure 合并时优先于 x-resource-* header；
+    // 此处仅在创建空容器/保留卷恢复时应用，既有 PVC 上 storage 目标按契约只扩不缩。
     let resources = resource_limits
         .as_ref()
         .map(app_manager::models::ResourceLimits::from_service_limits)

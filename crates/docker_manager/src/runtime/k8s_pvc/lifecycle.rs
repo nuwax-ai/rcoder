@@ -33,7 +33,8 @@ impl KubernetesRuntime {
         service_type_label: &str,
         access_mode: String,
         storage_class_name: Option<String>,
-        storage_size: &str,
+        requested_storage_size: Option<&str>,
+        default_storage_size: &str,
         context: Option<&shared_types::UserAppExecutionContext>,
         extra_labels: &[(String, String)],
         auto_expand_storage: bool,
@@ -48,7 +49,7 @@ impl KubernetesRuntime {
                         pvc_name,
                         &access_mode,
                         storage_class_name.as_deref(),
-                        storage_size,
+                        None,
                     )?;
                 }
                 let sc = pvc
@@ -102,9 +103,37 @@ impl KubernetesRuntime {
                 // 漂移可见：既有 PVC 的 accessModes/storageClassName 与本 service_type
                 // 期望不一致（env 切换前创建/运维预建）时 warn——静默复用会让 RWO
                 // 单容器独占的调度假设与实际存储能力脱节。
-                if auto_expand_storage && let Some(pvc) = existing_pvc.as_ref() {
-                    self.reconcile_agent_pvc_capacity(pvc_name, pvc, storage_size)
-                        .await?;
+                if context.is_some() {
+                    // 生命周期归属卷：None 表示复用现有容量（不拿新建默认值比较）；
+                    // 显式目标只在扩容量时 patch，缩容忽略继续复用（显式缩容的 400
+                    // 语义由 update 编排层在进入本层前裁决）。
+                    if let Some(requested) = requested_storage_size
+                        && let Some(pvc) = existing_pvc.as_ref()
+                    {
+                        self.reconcile_pvc_capacity(pvc_name, pvc, requested)
+                            .await?;
+                    }
+                } else if auto_expand_storage {
+                    // 自动扩容仅适用于与期望同存储后端/访问模式的存量 RBD 卷；
+                    // 旧 CephFS 等同名卷不能被改容量（可能不支持扩容或语义错位）。
+                    let backend_matches = existing_pvc.as_ref().is_some_and(|pvc| {
+                        let spec = pvc.spec.as_ref();
+                        let access_ok = spec
+                            .and_then(|spec| spec.access_modes.as_ref())
+                            .is_some_and(|modes| modes.len() == 1 && modes[0] == access_mode);
+                        let storage_class_ok =
+                            existing_sc.as_deref() == storage_class_name.as_deref();
+                        access_ok && storage_class_ok
+                    });
+                    if backend_matches && let Some(pvc) = existing_pvc.as_ref() {
+                        let target = requested_storage_size.unwrap_or(default_storage_size);
+                        self.reconcile_pvc_capacity(pvc_name, pvc, target).await?;
+                    } else if existing_pvc.is_some() {
+                        warn!(
+                            "[K8S] PVC {} existing storage backend/access mode differs from expected RBD configuration; skipping automatic expansion",
+                            pvc_name
+                        );
+                    }
                 }
                 info!(
                     "[K8S] PVC {} already exists, skipping Bound check (WaitForFirstConsumer)",
@@ -195,6 +224,7 @@ impl KubernetesRuntime {
             }
         }
         // If not found or terminated, create it (falls through to creation logic below)
+        let create_storage_size = requested_storage_size.unwrap_or(default_storage_size);
 
         let pvc = PersistentVolumeClaim {
             metadata: ObjectMeta {
@@ -232,7 +262,10 @@ impl KubernetesRuntime {
                 resources: Some(VolumeResourceRequirements {
                     requests: Some({
                         let mut r = BTreeMap::new();
-                        r.insert("storage".to_string(), Quantity(storage_size.to_string()));
+                        r.insert(
+                            "storage".to_string(),
+                            Quantity(create_storage_size.to_string()),
+                        );
                         r
                     }),
                     ..Default::default()
@@ -258,7 +291,7 @@ impl KubernetesRuntime {
                             pvc_name,
                             &access_mode,
                             storage_class_name.as_deref(),
-                            storage_size,
+                            Some(create_storage_size),
                         )?;
                     }
                     info!(
@@ -281,7 +314,7 @@ impl KubernetesRuntime {
                             pvc_name,
                             &access_mode,
                             storage_class_name.as_deref(),
-                            storage_size,
+                            Some(create_storage_size),
                         )?;
                         return Ok(());
                     }
@@ -308,12 +341,12 @@ impl KubernetesRuntime {
         }
     }
 
-    /// per-agent RBD 卷自动扩容（调大自动 patch、调小仅告警不阻塞启动）。
+    /// 既有 PVC 容量收敛（调大自动 patch、调小仅告警不阻塞启动/复用）。
     ///
-    /// 与 Userapp 生命周期卷不同，agent PVC 不经过显式 resize API：每次 ensure
-    /// 以当前期望 `storage_size` 为准收敛。K8s PVC 不支持缩容，因此请求值更小
-    /// 时保留现有容量并记录告警，不阻塞容器启动/重建；扩容 patch 失败原样上抛。
-    async fn reconcile_agent_pvc_capacity(
+    /// 适用于 per-agent RBD 卷与生命周期归属 Userapp 卷的 ensure 路径：
+    /// 请求值更大时带 uid/resourceVersion 前置 patch 扩容；更小或等量时保留
+    /// 现有容量并继续，不阻塞容器启动/复用；扩容 patch 失败原样上抛。
+    async fn reconcile_pvc_capacity(
         &self,
         pvc_name: &str,
         pvc: &PersistentVolumeClaim,
@@ -533,7 +566,7 @@ fn validate_owned_pvc_configuration(
     name: &str,
     access_mode: &str,
     storage_class: Option<&str>,
-    requested_size: &str,
+    requested_size: Option<&str>,
 ) -> ContainerRuntimeResult<()> {
     let spec = pvc.spec.as_ref().ok_or_else(|| {
         ContainerRuntimeError::Conflict("Application PVC configuration is missing".into())
@@ -550,19 +583,22 @@ fn validate_owned_pvc_configuration(
             "Application PVC storage configuration differs from the requested configuration".into(),
         ));
     }
-    let current = spec
-        .resources
-        .as_ref()
-        .and_then(|resources| resources.requests.as_ref())
-        .and_then(|requests| requests.get("storage"))
-        .and_then(|size| shared_types::parse_memory_quantity(&size.0));
-    let requested = shared_types::parse_memory_quantity(requested_size);
-    // Capacity may have been expanded in this lifecycle. Reuse never shrinks it;
-    // insufficient capacity must use the explicit conditional expansion path.
-    if !matches!((current, requested), (Some(current), Some(requested)) if current >= requested) {
-        return Err(ContainerRuntimeError::Conflict(
-            "Application PVC capacity is invalid or below the requested size".into(),
-        ));
+    if let Some(requested_size) = requested_size {
+        let current = spec
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.requests.as_ref())
+            .and_then(|requests| requests.get("storage"))
+            .and_then(|size| shared_types::parse_memory_quantity(&size.0));
+        let requested = shared_types::parse_memory_quantity(requested_size);
+        // 创建/竞争胜出校验：新卷或同生命周期卷至少具备请求容量；既有卷的
+        // 复用与显式扩容由 active 分支按实际容量条件 patch 处理。
+        if !matches!((current, requested), (Some(current), Some(requested)) if current >= requested)
+        {
+            return Err(ContainerRuntimeError::Conflict(
+                "Application PVC capacity is invalid or below the requested size".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -770,7 +806,8 @@ mod agent_pvc_capacity_tests {
                 &ServiceType::ComputerAgentRunner.to_string(),
                 "ReadWriteOnce".into(),
                 Some("ceph-rbd".into()),
-                size,
+                Some(size),
+                "100Gi",
                 None,
                 &[],
                 true,
@@ -862,6 +899,43 @@ mod agent_pvc_capacity_tests {
     }
 
     #[tokio::test]
+    async fn legacy_non_rbd_storage_class_is_not_auto_expanded() {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let address = listener.local_addr().expect("address");
+            drop(rustls::crypto::ring::default_provider().install_default());
+            let config = kube::Config::new(format!("http://{address}").parse().expect("URI"));
+            let runtime = runtime(kube::Client::try_from(config).expect("client"));
+            let name = runtime
+                .workspace_pvc_name("agent-legacy", &ServiceType::ComputerAgentRunner)
+                .expect("PVC name");
+            let server_name = name.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("GET");
+                drop(read_request(&mut stream).await);
+                let mut legacy = existing_pvc(&server_name, "40Gi");
+                legacy["spec"]["storageClassName"] = "cephfs".into();
+                legacy["spec"]["accessModes"] = serde_json::json!(["ReadWriteMany"]);
+                write_reply(&mut stream, 200, &legacy).await;
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(250), listener.accept())
+                        .await
+                        .is_err(),
+                    "legacy CephFS PVC must not be patched by RBD auto-expansion"
+                );
+            });
+            ensure_agent_pvc(&runtime, "agent-legacy", "100Gi")
+                .await
+                .expect("legacy volume reused without expansion");
+            server.await.expect("wire assertions");
+        })
+        .await
+        .expect("bounded legacy scenario");
+    }
+
+    #[tokio::test]
     async fn expansion_patch_failure_is_propagated() {
         tokio::time::timeout(std::time::Duration::from_secs(8), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -906,5 +980,243 @@ mod agent_pvc_capacity_tests {
         })
         .await
         .expect("bounded failure scenario");
+    }
+}
+
+#[cfg(all(test, feature = "kubernetes"))]
+mod owned_pvc_capacity_tests {
+    use super::*;
+    use crate::runtime::k8s_pvc::K8sPvcOps;
+    use shared_types::ServiceType;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn runtime(client: kube::Client) -> KubernetesRuntime {
+        use crate::runtime::kubernetes_runtime::KubernetesRuntimeConfig;
+        KubernetesRuntime {
+            client,
+            namespace: "review-test".into(),
+            config: KubernetesRuntimeConfig {
+                namespace: "review-test".into(),
+                cluster_domain: "cluster.local".into(),
+                pod_ttl_seconds: None,
+                image_pull_secret: None,
+                service_account_name: "test".into(),
+                nfs_server: "unused".into(),
+                nfs_path: "/unused".into(),
+                storage_class: "unused".into(),
+                access_mode: "ReadWriteOnce".into(),
+                docker_manager_config: Default::default(),
+                kubernetes_config: Default::default(),
+                execution_authority: "k8s:test".into(),
+            },
+            pod_cache: Default::default(),
+            subvolume_path_cache: Default::default(),
+            workspace_exists_cache: Default::default(),
+            workspace_provisioned: Default::default(),
+            event_publisher: Default::default(),
+            event_counters: Arc::new(
+                crate::runtime::k8s_event_publisher::PublisherCounters::default(),
+            ),
+        }
+    }
+
+    fn context() -> shared_types::UserAppExecutionContext {
+        shared_types::UserAppExecutionContext {
+            app_id: "app-owned".into(),
+            lifecycle_id: "life-one".into(),
+            operation_id: "update-one".into(),
+            executor_id: "executor-one".into(),
+            request_fingerprint: "a".repeat(64),
+        }
+    }
+
+    fn owned_pvc(
+        name: &str,
+        size: &str,
+        context: &shared_types::UserAppExecutionContext,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {
+                "name": name,
+                "namespace": "review-test",
+                "uid": "owned-pvc-uid",
+                "resourceVersion": "47",
+                "labels": {"service_type": ServiceType::Userapp.to_string()},
+                "annotations": context.resource_metadata()
+            },
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": size}}
+            }
+        })
+    }
+
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let (head, offset, length) = loop {
+            let count = stream.read(&mut chunk).await.expect("read");
+            assert!(count > 0);
+            bytes.extend_from_slice(&chunk[..count]);
+            if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&bytes[..end]).into_owned();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().expect("length"))
+                    })
+                    .unwrap_or(0);
+                break (head, end + 4, length);
+            }
+        };
+        while bytes.len() < offset + length {
+            let count = stream.read(&mut chunk).await.expect("body");
+            assert!(count > 0);
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        (head, bytes[offset..offset + length].to_vec())
+    }
+
+    async fn write_reply(
+        stream: &mut tokio::net::TcpStream,
+        status: u16,
+        body: &serde_json::Value,
+    ) {
+        let body = serde_json::to_vec(body).expect("reply body");
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status} Result\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("reply head");
+        stream.write_all(&body).await.expect("reply body");
+    }
+
+    #[tokio::test]
+    async fn existing_smaller_owned_pvc_reused_when_no_explicit_target() {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let address = listener.local_addr().expect("address");
+            drop(rustls::crypto::ring::default_provider().install_default());
+            let config = kube::Config::new(format!("http://{address}").parse().expect("URI"));
+            let runtime = runtime(kube::Client::try_from(config).expect("client"));
+            let context = context();
+            let name = runtime
+                .workspace_pvc_name(&context.app_id, &ServiceType::Userapp)
+                .expect("PVC name");
+            let server_name = name.clone();
+            let pvc = owned_pvc(&server_name, "40Gi", &context);
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("GET");
+                let (head, _) = read_request(&mut stream).await;
+                assert!(
+                    head.starts_with("GET ") && head.contains(&server_name),
+                    "{head}"
+                );
+                write_reply(&mut stream, 200, &pvc).await;
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(250), listener.accept())
+                        .await
+                        .is_err(),
+                    "reuse without explicit target must not patch capacity"
+                );
+            });
+            runtime
+                .ensure_owned_workspace_pvc(&context, &ServiceType::Userapp, None)
+                .await
+                .expect("40Gi PVC reused without default 100Gi comparison");
+            server.await.expect("wire assertions");
+        })
+        .await
+        .expect("bounded reuse scenario");
+    }
+
+    #[tokio::test]
+    async fn smaller_explicit_owned_target_is_ignored_without_blocking() {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let address = listener.local_addr().expect("address");
+            drop(rustls::crypto::ring::default_provider().install_default());
+            let config = kube::Config::new(format!("http://{address}").parse().expect("URI"));
+            let runtime = runtime(kube::Client::try_from(config).expect("client"));
+            let context = context();
+            let name = runtime
+                .workspace_pvc_name(&context.app_id, &ServiceType::Userapp)
+                .expect("PVC name");
+            let server_name = name.clone();
+            let pvc = owned_pvc(&server_name, "40Gi", &context);
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("GET");
+                drop(read_request(&mut stream).await);
+                write_reply(&mut stream, 200, &pvc).await;
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(250), listener.accept())
+                        .await
+                        .is_err(),
+                    "shrink target must not patch the PVC"
+                );
+            });
+            runtime
+                .ensure_owned_workspace_pvc(&context, &ServiceType::Userapp, Some("20Gi"))
+                .await
+                .expect("smaller explicit target ignored");
+            server.await.expect("wire assertions");
+        })
+        .await
+        .expect("bounded shrink scenario");
+    }
+
+    #[tokio::test]
+    async fn larger_explicit_owned_target_expands_existing_pvc() {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let address = listener.local_addr().expect("address");
+            drop(rustls::crypto::ring::default_provider().install_default());
+            let config = kube::Config::new(format!("http://{address}").parse().expect("URI"));
+            let runtime = runtime(kube::Client::try_from(config).expect("client"));
+            let context = context();
+            let name = runtime
+                .workspace_pvc_name(&context.app_id, &ServiceType::Userapp)
+                .expect("PVC name");
+            let server_name = name.clone();
+            let pvc = owned_pvc(&server_name, "40Gi", &context);
+            let grown_pvc = owned_pvc(&server_name, "80Gi", &context);
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("GET");
+                drop(read_request(&mut stream).await);
+                write_reply(&mut stream, 200, &pvc).await;
+
+                let (mut stream, _) = listener.accept().await.expect("PATCH");
+                let (head, body) = read_request(&mut stream).await;
+                assert!(head.starts_with("PATCH "), "{head}");
+                let patch: serde_json::Value = serde_json::from_slice(&body).expect("patch");
+                assert_eq!(patch["metadata"]["uid"], "owned-pvc-uid");
+                assert_eq!(patch["metadata"]["resourceVersion"], "47");
+                assert_eq!(patch["spec"]["resources"]["requests"]["storage"], "80Gi");
+                write_reply(&mut stream, 200, &grown_pvc).await;
+            });
+            runtime
+                .ensure_owned_workspace_pvc(&context, &ServiceType::Userapp, Some("80Gi"))
+                .await
+                .expect("explicit grow expands existing PVC");
+            server.await.expect("wire assertions");
+        })
+        .await
+        .expect("bounded grow scenario");
     }
 }

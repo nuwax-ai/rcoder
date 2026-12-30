@@ -2227,6 +2227,68 @@ pub(crate) async fn update_app_storage_resize_failure_blocks_update() {
     );
 }
 
+/// 已发布应用纯 start/restart 携带资源头：live 环境含 APP_DEPLOY_URL 等平台保留变量，
+/// 不应被当成用户输入触发 ensure_business_env 拒绝；资源变更仍生效且平台变量保留。
+#[tokio::test]
+async fn start_and_restart_with_resource_header_preserve_live_platform_env() {
+    restart_image_env();
+    for restart in [false, true] {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (service, runtime) = created_app_service(root.path(), "appheaderenv").await;
+        runtime.specs.insert(
+            "appheaderenv".into(),
+            container_runtime_api::ContainerSpecSnapshot {
+                env: Some(std::collections::HashMap::from([
+                    ("BUSINESS".into(), "1".into()),
+                    ("APP_DEPLOY_URL".into(), "http://files/app.zip".into()),
+                    ("APP_RELEASE_ID".into(), "rel-1".into()),
+                    ("APP_DEPLOY_GENERATION_ID".into(), "gen-1".into()),
+                    ("APP_ID".into(), "appheaderenv".into()),
+                    ("PGDATA".into(), "/home/user/pg".into()),
+                ])),
+                resources: Some(container_runtime_api::AppResourceRequirements {
+                    cpu: Some("2".into()),
+                    memory: Some("6Gi".into()),
+                    storage: None,
+                    ephemeral_storage: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let request = StartAppRequest {
+            header_resources: Some(Box::new(ResourceLimits {
+                cpu: Some("4".into()),
+                memory: None,
+                storage: None,
+                ephemeral_storage: None,
+            })),
+            ..Default::default()
+        };
+        let result = if restart {
+            service.restart_app_enhanced("appheaderenv", request).await
+        } else {
+            service.start_app_enhanced("appheaderenv", request).await
+        };
+        assert!(result.is_ok(), "restart={restart}: {result:?}");
+        let params = runtime
+            .create_params_history
+            .get("appheaderenv")
+            .and_then(|history| history.last().cloned())
+            .expect("updated params");
+        let env = params.env.expect("env");
+        assert_eq!(env.get("BUSINESS").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("APP_DEPLOY_URL").map(String::as_str),
+            Some("http://files/app.zip"),
+            "platform env preserved"
+        );
+        assert_eq!(env.get("APP_ID").map(String::as_str), Some("appheaderenv"));
+        let resources = params.app_resources.expect("resources");
+        assert_eq!(resources.cpu.as_deref(), Some("4"));
+        assert_eq!(resources.memory.as_deref(), Some("6Gi"));
+    }
+}
+
 /// header 派生的 storage 只扩不缩：小于当前 PVC 时忽略（不阻塞 update），
 /// 其他 header 资源字段仍生效；大于当前时照常扩容。
 #[tokio::test]

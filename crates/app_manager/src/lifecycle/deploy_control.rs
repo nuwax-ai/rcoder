@@ -107,6 +107,80 @@ fn kind_from_restart(restart: bool) -> UserAppOperationKind {
     }
 }
 
+/// 热部署不重建 Pod/容器，无法应用 CPU/内存/临时盘变化或 PVC 扩容；
+/// 仅允许与 live 等量的资源头（以及不超过当前容量的 storage 目标，按只扩不缩视为 no-op）。
+/// 对无法执行的变化在写入制品前返回明确错误，避免响应成功但资源未生效。
+fn validate_hot_resource_changes(
+    header: Option<&ResourceLimits>,
+    live: Option<&container_runtime_api::AppResourceRequirements>,
+    storage_current: Option<&str>,
+) -> AppResult<()> {
+    let Some(header) = header else {
+        return Ok(());
+    };
+    let mut changed = Vec::new();
+    if let Some(requested) = header.cpu.as_deref() {
+        let same = matches!(
+            (
+                shared_types::parse_cpu_quantity(requested),
+                live.and_then(|value| value.cpu.as_deref())
+                    .and_then(shared_types::parse_cpu_quantity),
+            ),
+            (Some(requested), Some(current)) if (requested - current).abs() < 1e-9
+        );
+        if !same {
+            changed.push("cpu");
+        }
+    }
+    if let Some(requested) = header.memory.as_deref() {
+        let same = matches!(
+            (
+                shared_types::parse_memory_quantity(requested),
+                live.and_then(|value| value.memory.as_deref())
+                    .and_then(shared_types::parse_memory_quantity),
+            ),
+            (Some(requested), Some(current)) if requested == current
+        );
+        if !same {
+            changed.push("memory");
+        }
+    }
+    if let Some(requested) = header.ephemeral_storage.as_deref() {
+        let same = matches!(
+            (
+                shared_types::parse_memory_quantity(requested),
+                live.and_then(|value| value.ephemeral_storage.as_deref())
+                    .and_then(shared_types::parse_memory_quantity),
+            ),
+            (Some(requested), Some(current)) if requested == current
+        );
+        if !same {
+            changed.push("ephemeral-storage");
+        }
+    }
+    if let Some(requested) = header.storage.as_deref()
+        && let Some(current) = storage_current
+    {
+        let within_current = matches!(
+            (
+                shared_types::parse_memory_quantity(requested),
+                shared_types::parse_memory_quantity(current),
+            ),
+            (Some(requested), Some(current)) if requested <= current
+        );
+        if !within_current {
+            changed.push("storage");
+        }
+    }
+    if !changed.is_empty() {
+        return Err(AppOperationError::Validation(format!(
+            "hot deployment cannot change container resources ({}) before writing the artifact; use deploy_mode=pod",
+            changed.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 fn control_request(request: &StartAppRequest) -> shared_types::UserAppControlRequest {
     shared_types::UserAppControlRequest {
         lifecycle_id: request.lifecycle_id.clone(),
@@ -722,22 +796,32 @@ impl AppService {
             || request.header_resources.is_some()
             || previous.is_none()
         {
-            let mut env = if let Some(env) = &request.env {
-                env.clone()
+            // 仅纯启停/资源头更新（无 url、无显式 env）且已有部署时，不把 live
+            // 环境当作“用户输入”重建：交给 build_container_params_from_update
+            // 自己读回 live env 并剥离/保留平台保留变量，避免 ensure_business_env
+            // 误拒 APP_DEPLOY_URL 等平台变量。
+            let env = if let Some(env) = &request.env {
+                Some(env.clone())
+            } else if previous.is_some() && !has_url {
+                None
             } else if previous.is_some() {
-                self.runtime
-                    .get_app_container_spec(app_id)
-                    .await
-                    .map_err(|error| map_runtime_error("Read deployment environment", error))?
-                    .env
-                    .unwrap_or_default()
+                Some(
+                    self.runtime
+                        .get_app_container_spec(app_id)
+                        .await
+                        .map_err(|error| map_runtime_error("Read deployment environment", error))?
+                        .env
+                        .unwrap_or_default(),
+                )
             } else {
-                Default::default()
+                Some(Default::default())
             };
+            let mut env = env;
             if has_url {
+                let env = env.get_or_insert_with(Default::default);
                 env.remove("APP_CLI_RECOVER_RETAINED");
-                crate::release_flow::identity::strip_release_identity(&mut env);
-                crate::release_flow::identity::ensure_no_reserved_env(&env)?;
+                crate::release_flow::identity::strip_release_identity(env);
+                crate::release_flow::identity::ensure_no_reserved_env(env)?;
                 env.insert(
                     "APP_DEPLOY_URL".into(),
                     request.url.clone().ok_or_else(|| {
@@ -762,8 +846,8 @@ impl AppService {
                     shared_types::APP_DEPLOY_GENERATION_ID.into(),
                     operation_id.into(),
                 );
-            } else {
-                crate::release_flow::identity::ensure_business_env(&env)?;
+            } else if let Some(env) = env.as_mut() {
+                crate::release_flow::identity::ensure_business_env(env)?;
             }
             Some(if let Some(current) = &previous {
                 self.build_container_params_from_update(
@@ -773,7 +857,7 @@ impl AppService {
                         lifecycle_id: request.lifecycle_id.clone(),
                         name: None,
                         image: None,
-                        env: Some(env),
+                        env,
                         secrets: None,
                         resources: None,
                         header_resources: request.header_resources.clone(),
@@ -790,7 +874,7 @@ impl AppService {
                 let mut create = self.empty_runtime_request(
                     app_id,
                     app_id,
-                    Some(env),
+                    env,
                     request.lifecycle_id.as_deref(),
                 )?;
                 create.resources = request.header_resources.as_deref().cloned();
@@ -879,6 +963,42 @@ impl AppService {
                 )
                 .await?;
             if let Some(task) = prepared_hot {
+                if request.header_resources.is_some() {
+                    let live_spec =
+                        self.runtime
+                            .get_app_container_spec(app_id)
+                            .await
+                            .map_err(|error| {
+                                map_runtime_error(
+                                    "Read live resources before hot deployment",
+                                    error,
+                                )
+                            })?;
+                    let storage_current = if request
+                        .header_resources
+                        .as_deref()
+                        .and_then(|header| header.storage.as_deref())
+                        .is_some()
+                    {
+                        self.runtime
+                            .capture_app_storage_resize(&context)
+                            .await
+                            .map_err(|error| {
+                                map_runtime_error(
+                                    "Capture application storage before hot deployment",
+                                    error,
+                                )
+                            })?
+                            .map(|target| target.current_size)
+                    } else {
+                        None
+                    };
+                    validate_hot_resource_changes(
+                        request.header_resources.as_deref(),
+                        live_spec.resources.as_ref(),
+                        storage_current.as_deref(),
+                    )?;
+                }
                 if let Some(pg) = &request.pg {
                     self.apply_explicit_deployment_credentials(operation, &guard, pg)
                         .await?;
@@ -1463,5 +1583,52 @@ mod write_fence_tests {
                 .expect("the next deployment is admitted"),
             UserAppAdmissionOutcome::Accepted(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod hot_resource_validation_tests {
+    use super::validate_hot_resource_changes;
+    use crate::models::ResourceLimits;
+    use container_runtime_api::AppResourceRequirements;
+
+    fn live() -> AppResourceRequirements {
+        AppResourceRequirements {
+            cpu: Some("2".into()),
+            memory: Some("6Gi".into()),
+            storage: None,
+            ephemeral_storage: Some("50Gi".into()),
+        }
+    }
+
+    #[test]
+    fn equal_header_is_allowed_and_changed_fields_are_rejected() {
+        let same = ResourceLimits {
+            cpu: Some("2000m".into()),
+            memory: Some("6442450944".into()),
+            storage: Some("50Gi".into()),
+            ephemeral_storage: Some("51200Mi".into()),
+        };
+        validate_hot_resource_changes(Some(&same), Some(&live()), Some("100Gi"))
+            .expect("equal values and storage shrink/no-op are allowed");
+
+        let changed = ResourceLimits {
+            cpu: Some("4".into()),
+            memory: Some("8Gi".into()),
+            storage: Some("200Gi".into()),
+            ephemeral_storage: Some("60Gi".into()),
+        };
+        let error = validate_hot_resource_changes(Some(&changed), Some(&live()), Some("100Gi"))
+            .expect_err("changed resources must be rejected");
+        let message = error.to_string();
+        for field in ["cpu", "memory", "ephemeral-storage", "storage"] {
+            assert!(message.contains(field), "{message}");
+        }
+        assert!(message.contains("deploy_mode=pod"), "{message}");
+    }
+
+    #[test]
+    fn absent_header_is_allowed() {
+        validate_hot_resource_changes(None, None, None).expect("no resource intent");
     }
 }
