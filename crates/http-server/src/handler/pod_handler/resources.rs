@@ -270,7 +270,13 @@ fn first_detail_absent(container_id: &str) -> bool {
 #[utoipa::path(
     get,
     path = "/computer/pod/resources",
-    params(ComputerPodResourcesQuery),
+    params(
+        ComputerPodResourcesQuery,
+        ("x-resource-memory" = Option<String>, Header, description = "可选：容器内存上限（字节）；容器不存在被本接口唤醒时使用，优先于配置默认值"),
+        ("x-resource-cpu" = Option<String>, Header, description = "可选：CPU 核心数；容器不存在被本接口唤醒时使用，优先于配置默认值"),
+        ("x-resource-storage" = Option<String>, Header, description = "可选：PVC 容量（如 100Gi）；容器不存在被本接口唤醒时使用，优先于配置默认值"),
+        ("x-resource-swap" = Option<String>, Header, description = "可选：Swap 上限（字节）；容器不存在被本接口唤醒时使用，优先于配置默认值")
+    ),
     responses(
         (
             status = 200,
@@ -329,9 +335,24 @@ fn first_detail_absent(container_id: &str) -> bool {
 #[instrument(skip(state))]
 pub async fn computer_pod_resources(
     State(state): State<Arc<AppState>>,
+    resource_limits: crate::service::resource_limits::ResourceLimitHeaders,
     I18nQuery(params): I18nQuery<ComputerPodResourcesQuery>,
 ) -> Result<HttpResult<ComputerPodResourcesResponse>, AppError> {
     let locale = shared_types::current_request_locale();
+
+    // 0. 解析请求级容器规格 header（x-resource-*）：容器缺席被本接口唤醒时按此规格创建，
+    //    与 /computer/pod/ensure 同口径；格式/范围非法按资源限额错误拒绝。
+    let api_limits = match resource_limits.merged_with(None) {
+        Ok(limits) => limits,
+        Err(e) => {
+            error!("[POD_RESOURCES] resource limits header invalid: {e}");
+            return Ok(HttpResult::error_with_message(
+                shared_types::error_codes::ERR_INVALID_RESOURCE_LIMITS,
+                locale,
+                &e,
+            ));
+        }
+    };
 
     // 1. 解析目标:业务场景 + 标识符。缺省 computer-agent-runner(老调用方不变)
     let target = match resolve_resource_target(&params) {
@@ -364,6 +385,7 @@ pub async fn computer_pod_resources(
         &state,
         &target,
         params.user_id.as_deref(),
+        api_limits,
     )
     .await?;
 
@@ -616,7 +638,13 @@ use std::convert::Infallible;
 #[utoipa::path(
     get,
     path = "/computer/pod/resources/stream",
-    params(ComputerPodResourcesQuery),
+    params(
+        ComputerPodResourcesQuery,
+        ("x-resource-memory" = Option<String>, Header, description = "可选：容器内存上限（字节）；容器不存在被本接口唤醒时使用，优先于配置默认值"),
+        ("x-resource-cpu" = Option<String>, Header, description = "可选：CPU 核心数；容器不存在被本接口唤醒时使用，优先于配置默认值"),
+        ("x-resource-storage" = Option<String>, Header, description = "可选：PVC 容量（如 100Gi）；容器不存在被本接口唤醒时使用，优先于配置默认值"),
+        ("x-resource-swap" = Option<String>, Header, description = "可选：Swap 上限（字节）；容器不存在被本接口唤醒时使用，优先于配置默认值")
+    ),
     responses(
         (
             status = 200,
@@ -667,8 +695,15 @@ use std::convert::Infallible;
 #[instrument(skip(state))]
 pub async fn computer_pod_resources_stream(
     State(state): State<Arc<AppState>>,
+    resource_limits: crate::service::resource_limits::ResourceLimitHeaders,
     I18nQuery(params): I18nQuery<ComputerPodResourcesQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>> + use<>>, AppError> {
+    // 0. 请求级容器规格 header（与单次查询同一规则）：容器缺席被本接口唤醒时按此规格创建。
+    let api_limits = resource_limits.merged_with(None).map_err(|e| {
+        error!("[POD_RESOURCES_STREAM] resource limits header invalid: {e}");
+        AppError::with_message(shared_types::error_codes::ERR_INVALID_RESOURCE_LIMITS, e)
+    })?;
+
     // 1. 解析与定位(连接建立前完成;流建立后容器消失以缺省事件体现)
     let target = resolve_resource_target(&params).map_err(|reject| {
         warn!(
@@ -689,6 +724,7 @@ pub async fn computer_pod_resources_stream(
         &state,
         &target,
         params.user_id.as_deref(),
+        api_limits,
     )
     .await?;
 

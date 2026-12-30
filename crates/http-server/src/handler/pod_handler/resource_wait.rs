@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use container_runtime_api::AgentWorkloadObservation;
 use futures_util::future::BoxFuture;
-use shared_types::{ContainerBasicInfo, ErrorDetail, ServiceType, error_codes};
+use shared_types::{
+    ContainerBasicInfo, ErrorDetail, ServiceResourceLimits, ServiceType, error_codes,
+};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -67,13 +69,20 @@ enum AbsentAction<'a> {
 /// 用户标识的引用拷贝，返回的 future 不借用钩子本身。
 type WakeHook<'a> = Box<dyn FnMut(Duration) -> BoxFuture<'a, Result<(), AppError>> + Send + 'a>;
 
-fn wake_hook<'a>(state: &'a Arc<AppState>, user_id: &'a str) -> WakeHook<'a> {
+fn wake_hook<'a>(
+    state: &'a Arc<AppState>,
+    user_id: &'a str,
+    api_limits: Option<ServiceResourceLimits>,
+) -> WakeHook<'a> {
     Box::new(
         move |budget: Duration| -> BoxFuture<'a, Result<(), AppError>> {
+            let api_limits = api_limits.clone();
             Box::pin(async move {
-                crate::service::computer_wake::wake_computer_agent(state, user_id, budget)
-                    .await
-                    .map(|_| ())
+                crate::service::computer_wake::wake_computer_agent(
+                    state, user_id, budget, api_limits,
+                )
+                .await
+                .map(|_| ())
             })
         },
     )
@@ -404,13 +413,14 @@ pub(super) async fn locate_container_with_startup_wait(
     state: &Arc<AppState>,
     target: &ResourceTarget,
     user_id: Option<&str>,
+    api_limits: Option<ServiceResourceLimits>,
 ) -> Result<Option<ContainerBasicInfo>, AppError> {
     let Some(user_id) = user_id.filter(|_| target.service_type.is_computer_family()) else {
         return locate_container(state, target, user_id).await;
     };
     let started = Instant::now();
     let deadline = started + TOTAL_BUDGET;
-    let initial = observe_container(state, target, user_id, started).await?;
+    let initial = observe_container(state, target, user_id, started, api_limits).await?;
     settle_observation(
         initial,
         deadline,
@@ -454,9 +464,10 @@ async fn observe_container(
     target: &ResourceTarget,
     user_id: &str,
     started: Instant,
+    api_limits: Option<ServiceResourceLimits>,
 ) -> Result<ObservedOutcome, AppError> {
     let absent_action = match wake_policy(target.service_type) {
-        WakePolicy::Wake => AbsentAction::Wake(wake_hook(state, user_id)),
+        WakePolicy::Wake => AbsentAction::Wake(wake_hook(state, user_id, api_limits)),
         WakePolicy::LeaveAbsent => AbsentAction::LeaveAbsent,
     };
     wait_for_container_state(

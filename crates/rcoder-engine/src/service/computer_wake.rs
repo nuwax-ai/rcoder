@@ -4,7 +4,8 @@
 //! 三步与 [`crate::computer_forward::intercept`] 的 wake 一致：
 //!
 //! 1. 限额经 [`resource_limits::resolve_resource_limits_from_config`]（K8s 下该服务
-//!    未配置即拒绝，不按内置默认常量创建）；
+//!    未配置即拒绝，不按内置默认常量创建）；请求入口带来的 `x-resource-*` 限额经
+//!    `api_limits` 字段级覆盖配置默认值（与 `/pod/ensure` 同口径）；
 //! 2. 创建经 [`ComputerContainerManager::ensure_container_for_user_with_type`]（幂等，
 //!    同一工作负载在本进程内串行，已存在即复用；一次唤醒至多创建一次）；
 //! 3. 成功后写内部唤醒登记（[`AppState::register_woken_computer_agent`]）。闲置回收
@@ -212,28 +213,39 @@ fn join_or_start_wake(
     receiver
 }
 
+/// 解析唤醒所用限额：k8s_config 默认值 + 请求入口带来的 `x-resource-*`（api_limits 字段级优先）。
+fn resolve_wake_limits(
+    state: &AppState,
+    api_limits: Option<ServiceResourceLimits>,
+) -> Result<Option<ServiceResourceLimits>, AppError> {
+    resolve_resource_limits_from_config(state, &ServiceType::ComputerAgentRunner, api_limits)
+}
+
 /// 唤醒用户的 Computer 容器，并在 `budget` 内等待它就绪并完成登记。
 ///
 /// - `Ok(info)`：容器 Running 且已写入内部唤醒登记；
 /// - `Err`：限额未配置（原样返回，创建之前拒绝）、ensure 的错误原样返回、
 ///   预算用尽为可重试的 `ERR_CONTAINER_ADDRESS_NOT_READY`——此时后台任务继续，
 ///   容器就绪后仍会登记，调用方按 retry 重试即可读到它。
+///
+/// `api_limits` 来自请求入口的 `x-resource-*` header（如资源查询的自动唤醒），字段级优先于
+/// k8s_config 默认值。
 pub async fn wake_computer_agent(
     state: &Arc<AppState>,
     user_id: &str,
     budget: Duration,
+    api_limits: Option<ServiceResourceLimits>,
 ) -> Result<ContainerBasicInfo, AppError> {
     // 限额在发起之前解析：与 pod_handler 同口径 fail-fast，不配置就不创建。
-    let resource_limits =
-        resolve_resource_limits_from_config(state, &ServiceType::ComputerAgentRunner, None)
-            .map_err(|error| {
-                error!(
-                    user_id,
-                    %error,
-                    "[COMPUTER_WAKE] computer-agent-runner 的 resource_limits 未配置, 拒绝唤醒"
-                );
-                error
-            })?;
+    // 请求头带来的限额（api_limits）字段级优先于 k8s_config 默认值。
+    let resource_limits = resolve_wake_limits(state, api_limits).map_err(|error| {
+        error!(
+            user_id,
+            %error,
+            "[COMPUTER_WAKE] computer-agent-runner 的 resource_limits 未配置, 拒绝唤醒"
+        );
+        error
+    })?;
     let started = Instant::now();
     let mut receiver = join_or_start_wake(state, user_id, resource_limits);
     let outcome = tokio::time::timeout(budget, receiver.wait_for(|done| done.is_some())).await;
@@ -561,7 +573,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let info = wake_computer_agent(&harness.state, "wake-u1", Duration::from_secs(5))
+        let info = wake_computer_agent(&harness.state, "wake-u1", Duration::from_secs(5), None)
             .await
             .expect("wake should succeed");
 
@@ -593,6 +605,30 @@ mod tests {
         );
     }
 
+    /// 请求入口带来的限额（如资源查询请求的 x-resource-* header）字段级覆盖 k8s_config 默认值。
+    #[tokio::test]
+    async fn api_limits_override_k8s_config_default_for_wake() {
+        let harness = harness_of(&Scenario {
+            migrated: true,
+            ..Default::default()
+        })
+        .await;
+        let default_limits = resolve_wake_limits(&harness.state, None)
+            .expect("default config limits")
+            .expect("harness config has resource limits");
+        assert_ne!(default_limits.memory, Some(8_589_934_592.0));
+        let api_limits = ServiceResourceLimits {
+            memory: Some(8_589_934_592.0),
+            cpu: Some(2.0),
+            ..Default::default()
+        };
+        let resolved = resolve_wake_limits(&harness.state, Some(api_limits))
+            .expect("merged limits")
+            .expect("some limits");
+        assert_eq!(resolved.memory, Some(8_589_934_592.0));
+        assert_eq!(resolved.cpu, Some(2.0));
+    }
+
     /// 并发唤醒同一用户合流为一次后台执行（反例：各自 ensure 会排队重复准入）。
     #[tokio::test]
     async fn concurrent_callers_share_one_wake() {
@@ -601,11 +637,10 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let outcomes =
-            futures::future::join_all((0..5).map(|_| {
-                wake_computer_agent(&harness.state, "wake-shared", Duration::from_secs(5))
-            }))
-            .await;
+        let outcomes = futures::future::join_all((0..5).map(|_| {
+            wake_computer_agent(&harness.state, "wake-shared", Duration::from_secs(5), None)
+        }))
+        .await;
         for outcome in outcomes {
             assert_eq!(outcome.expect("joined wake").container_id, "stub");
         }
@@ -634,9 +669,10 @@ mod tests {
         let held = ComputerContainerManager::acquire_migration_lock("wake-late")
             .await
             .expect("hold the workload admission");
-        let error = wake_computer_agent(&harness.state, "wake-late", Duration::from_millis(50))
-            .await
-            .expect_err("a budget shorter than the blocked ensure must expire");
+        let error =
+            wake_computer_agent(&harness.state, "wake-late", Duration::from_millis(50), None)
+                .await
+                .expect_err("a budget shorter than the blocked ensure must expire");
         assert!(
             retryable(&error),
             "an expired budget is something to retry: {error}"
