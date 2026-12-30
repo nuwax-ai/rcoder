@@ -275,6 +275,18 @@ impl AppService {
                 Ok(StorageResizeOutcome::ShrinkRejected {
                     current: cur,
                     requested,
+                }) if params.storage_expand_only => {
+                    info!(
+                        "[APP] header storage shrink ignored app_id={app_id}: requested {requested} < current {cur}; keeping current PVC capacity"
+                    );
+                    params.storage_size = None;
+                    if let Some(resources) = params.app_resources.as_mut() {
+                        resources.storage = None;
+                    }
+                }
+                Ok(StorageResizeOutcome::ShrinkRejected {
+                    current: cur,
+                    requested,
                 }) => {
                     _update_lock.mark_completed();
                     return Err(AppOperationError::Validation(format!(

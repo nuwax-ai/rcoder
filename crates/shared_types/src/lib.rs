@@ -355,7 +355,7 @@ pub use runtime_config::quantity::{
 pub use runtime_config::service::{
     DEFAULT_AGENT_CPU_LIMIT_CORES, DEFAULT_AGENT_MEMORY_LIMIT_BYTES, ServiceImageConfig,
     ServiceMountConfig, ServiceResourceLimits, ServiceSecurityConfig,
-    default_agent_runner_service_config, default_rcoder_service_config,
+    default_agent_runner_service_config, default_rcoder_service_config, validate_resource_limits,
 };
 
 // 导出ChatPrompt的Builder

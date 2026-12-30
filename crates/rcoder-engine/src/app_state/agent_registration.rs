@@ -433,6 +433,7 @@ impl AppState {
             tenant_id: registered.tenant_id().map(str::to_owned),
             space_id: registered.space_id().map(str::to_owned),
             storage_size: None,
+            storage_expand_only: false,
             image_override: None,
             command: None,
             args: None,

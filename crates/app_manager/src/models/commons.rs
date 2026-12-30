@@ -20,6 +20,66 @@ pub struct ResourceLimits {
     pub ephemeral_storage: Option<String>,
 }
 
+impl ResourceLimits {
+    /// 将请求级 `ServiceResourceLimits`（`x-resource-*` header / `/computer/pod/ensure`
+    /// 的 `resource_limits`）转换为 Userapp 业务容器资源模型。
+    ///
+    /// 字段映射：`cpu`（核数 → 十进制字符串）、`memory`（字节 → 整数字节 quantity）、
+    /// `storage_size` → `storage`、`ephemeral_storage_limit` → `ephemeral_storage`。
+    /// Userapp 资源模型没有 swap 字段，swap 不参与业务容器资源写入。
+    pub fn from_service_limits(limits: &shared_types::ServiceResourceLimits) -> Self {
+        Self {
+            cpu: limits.cpu.map(|cpu| format!("{cpu}")),
+            memory: limits.memory.map(|bytes| format!("{bytes:.0}")),
+            storage: limits.storage_size.clone(),
+            ephemeral_storage: limits.ephemeral_storage_limit.clone(),
+        }
+    }
+
+    /// 是否没有任何可应用字段（例如只携带 swap 的 header）。
+    pub fn is_empty(&self) -> bool {
+        self.cpu.is_none()
+            && self.memory.is_none()
+            && self.storage.is_none()
+            && self.ephemeral_storage.is_none()
+    }
+}
+
+/// 合并请求体显式 `resources` 与 `x-resource-*` header 派生的资源限制：
+/// 请求体显式字段优先，header 仅填充请求体缺失字段。
+pub fn merge_header_resource_limits(
+    body: Option<ResourceLimits>,
+    header: Option<ResourceLimits>,
+) -> Option<ResourceLimits> {
+    match (body, header) {
+        (None, None) => None,
+        (Some(body), None) => Some(body),
+        (None, Some(header)) => Some(header),
+        (Some(body), Some(header)) => Some(ResourceLimits {
+            cpu: body.cpu.or(header.cpu),
+            memory: body.memory.or(header.memory),
+            storage: body.storage.or(header.storage),
+            ephemeral_storage: body.ephemeral_storage.or(header.ephemeral_storage),
+        }),
+    }
+}
+
+/// 合并请求体与 header 资源限制，并返回 `storage` 是否仅来自 header。
+///
+/// header 派生的 `storage` 是“只扩不缩”的目标：缩小时视为 no-op，不因权限
+/// 收敛阻塞应用启动/更新；请求体显式 `resources.storage` 仍保持既有缩容 400 语义。
+pub fn merge_request_resource_limits(
+    body: Option<&ResourceLimits>,
+    header: Option<&ResourceLimits>,
+) -> (Option<ResourceLimits>, bool) {
+    let storage_from_header = body.and_then(|value| value.storage.as_ref()).is_none()
+        && header.and_then(|value| value.storage.as_ref()).is_some();
+    (
+        merge_header_resource_limits(body.cloned(), header.cloned()),
+        storage_from_header,
+    )
+}
+
 /// 端口配置
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PortConfig {

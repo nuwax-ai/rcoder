@@ -407,6 +407,80 @@ mod tests {
         assert!(result.operation_id.is_some());
     }
 
+    /// start 携带 resources（如 x-resource-* header 合并结果）：
+    /// 新建应用时写入创建参数；已有应用时通过 update 路径更新资源限额并触发 storage 扩容。
+    #[tokio::test]
+    async fn start_with_resources_creates_and_updates_existing_app() {
+        with_runtime_image_env();
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(MockRuntime::default());
+        let svc = test_service(tmp.path(), runtime.clone()).await;
+        let resources = crate::models::ResourceLimits {
+            cpu: Some("4".into()),
+            memory: Some("8Gi".into()),
+            storage: Some("200Gi".into()),
+            ephemeral_storage: None,
+        };
+        let result = svc
+            .start_app_enhanced(
+                "appwithres",
+                StartAppRequest {
+                    header_resources: Some(Box::new(resources.clone())),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+        let created = runtime
+            .create_params_history
+            .get("appwithres")
+            .and_then(|history| history.first().cloned())
+            .expect("create params");
+        let created_resources = created.app_resources.expect("created resources");
+        assert_eq!(created_resources.cpu.as_deref(), Some("4"));
+        assert_eq!(created_resources.memory.as_deref(), Some("8Gi"));
+        assert_eq!(created_resources.storage.as_deref(), Some("200Gi"));
+
+        let create_calls_before = runtime.create_calls.load(Ordering::SeqCst);
+        let result = svc
+            .start_app_enhanced(
+                "appwithres",
+                StartAppRequest {
+                    header_resources: Some(Box::new(crate::models::ResourceLimits {
+                        cpu: Some("6".into()),
+                        memory: None,
+                        storage: Some("300Gi".into()),
+                        ephemeral_storage: None,
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            runtime.create_calls.load(Ordering::SeqCst),
+            create_calls_before + 1,
+            "existing app resource update applies via update path"
+        );
+        let updated = runtime
+            .create_params_history
+            .get("appwithres")
+            .and_then(|history| history.last().cloned())
+            .expect("updated params");
+        let updated_resources = updated.app_resources.expect("updated resources");
+        assert_eq!(updated_resources.cpu.as_deref(), Some("6"));
+        assert_eq!(
+            updated_resources.storage.as_deref(),
+            Some("300Gi"),
+            "explicit storage wins and drives resize"
+        );
+        assert_eq!(
+            runtime.resize_calls.get("appwithres").map(|c| c.clone()),
+            Some(vec!["300Gi".to_string()]),
+            "storage resize triggered for existing app start"
+        );
+    }
+
     /// 已存在 app 的 start 无 url → 传统启动（scale1），不重复创建。
     #[tokio::test]
     async fn start_no_url_existing_app_scales_without_create() {

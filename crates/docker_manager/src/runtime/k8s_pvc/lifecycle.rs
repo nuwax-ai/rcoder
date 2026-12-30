@@ -36,9 +36,10 @@ impl KubernetesRuntime {
         storage_size: &str,
         context: Option<&shared_types::UserAppExecutionContext>,
         extra_labels: &[(String, String)],
+        auto_expand_storage: bool,
     ) -> ContainerRuntimeResult<()> {
         // Check if PVC already exists and its state
-        let (pvc_status, existing_sc) = match self.pvcs().get(pvc_name).await {
+        let (pvc_status, existing_sc, existing_pvc) = match self.pvcs().get(pvc_name).await {
             Ok(pvc) => {
                 if let Some(context) = context {
                     validate_owned_pvc(&pvc.metadata, service_type_label, context)?;
@@ -67,13 +68,13 @@ impl KubernetesRuntime {
                         "[K8S] PVC {} is in Terminating state, waiting for deletion to complete...",
                         pvc_name
                     );
-                    ("terminating", sc)
+                    ("terminating", sc, Some(pvc))
                 } else {
                     info!("[K8S] PVC {} already exists and is active", pvc_name);
-                    ("active", sc)
+                    ("active", sc, Some(pvc))
                 }
             }
-            Err(kube::Error::Api(ae)) if ae.code == 404 => ("not_found", None),
+            Err(kube::Error::Api(ae)) if ae.code == 404 => ("not_found", None, None),
             Err(e) => {
                 return Err(crate::runtime::builder_completion::k8s_error(
                     format!("Failed to check PVC '{}': {}", pvc_name, e),
@@ -101,6 +102,10 @@ impl KubernetesRuntime {
                 // 漂移可见：既有 PVC 的 accessModes/storageClassName 与本 service_type
                 // 期望不一致（env 切换前创建/运维预建）时 warn——静默复用会让 RWO
                 // 单容器独占的调度假设与实际存储能力脱节。
+                if auto_expand_storage && let Some(pvc) = existing_pvc.as_ref() {
+                    self.reconcile_agent_pvc_capacity(pvc_name, pvc, storage_size)
+                        .await?;
+                }
                 info!(
                     "[K8S] PVC {} already exists, skipping Bound check (WaitForFirstConsumer)",
                     pvc_name
@@ -299,6 +304,106 @@ impl KubernetesRuntime {
                         e,
                     ));
                 }
+            }
+        }
+    }
+
+    /// per-agent RBD 卷自动扩容（调大自动 patch、调小仅告警不阻塞启动）。
+    ///
+    /// 与 Userapp 生命周期卷不同，agent PVC 不经过显式 resize API：每次 ensure
+    /// 以当前期望 `storage_size` 为准收敛。K8s PVC 不支持缩容，因此请求值更小
+    /// 时保留现有容量并记录告警，不阻塞容器启动/重建；扩容 patch 失败原样上抛。
+    async fn reconcile_agent_pvc_capacity(
+        &self,
+        pvc_name: &str,
+        pvc: &PersistentVolumeClaim,
+        requested_size: &str,
+    ) -> ContainerRuntimeResult<()> {
+        let current = pvc
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.resources.as_ref())
+            .and_then(|resources| resources.requests.as_ref())
+            .and_then(|requests| requests.get("storage"))
+            .map(|quantity| quantity.0.as_str())
+            .ok_or_else(|| {
+                ContainerRuntimeError::ConfigurationError(format!(
+                    "PVC '{pvc_name}' has no spec.resources.requests.storage"
+                ))
+            })?;
+        match super::compare_storage_quantity(current, requested_size) {
+            super::StorageVerdict::Equal => {
+                info!("[K8S] PVC {} storage size unchanged: {}", pvc_name, current);
+                Ok(())
+            }
+            super::StorageVerdict::Shrink => {
+                warn!(
+                    "[K8S] PVC {} requested storage {} is smaller than current {}; shrinking is unsupported, keeping current capacity and continuing",
+                    pvc_name, requested_size, current
+                );
+                Ok(())
+            }
+            super::StorageVerdict::Grow => {
+                let uid = pvc
+                    .metadata
+                    .uid
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        ContainerRuntimeError::Conflict(format!(
+                            "PVC {pvc_name} resize identity is incomplete (missing uid)"
+                        ))
+                    })?;
+                let resource_version = pvc
+                    .metadata
+                    .resource_version
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        ContainerRuntimeError::Conflict(format!(
+                            "PVC {pvc_name} resize identity is incomplete (missing resourceVersion)"
+                        ))
+                    })?;
+                let patch = serde_json::json!({
+                    "metadata": {
+                        "uid": uid,
+                        "resourceVersion": resource_version
+                    },
+                    "spec": {
+                        "resources": {
+                            "requests": {
+                                "storage": requested_size
+                            }
+                        }
+                    }
+                });
+                self.pvcs()
+                    .patch(
+                        pvc_name,
+                        &kube::api::PatchParams::default(),
+                        &kube::api::Patch::Merge(&patch),
+                    )
+                    .await
+                    .map_err(|error| match &error {
+                        kube::Error::Api(response) if response.code == 409 => {
+                            ContainerRuntimeError::Conflict(format!(
+                                "PVC resize precondition failed for {pvc_name}: {error}"
+                            ))
+                        }
+                        _ => ContainerRuntimeError::K8sError(format!(
+                            "Failed to expand PVC '{pvc_name}' requests.storage to {requested_size}: {error}"
+                        )),
+                    })?;
+                info!(
+                    "[K8S] PVC {} expanded on ensure: {} -> {} (external-resizer async)",
+                    pvc_name, current, requested_size
+                );
+                Ok(())
+            }
+            super::StorageVerdict::Invalid => {
+                Err(ContainerRuntimeError::ConfigurationError(format!(
+                    "invalid storage quantity (current={current:?}, requested={requested_size:?}); expected K8s Quantity format like \"100Gi\""
+                )))
             }
         }
     }
@@ -546,5 +651,260 @@ mod lifecycle_ownership_tests {
         let mut incomplete = metadata;
         incomplete.uid = None;
         assert!(validate_owned_pvc(&incomplete, &family, &next_operation).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "kubernetes"))]
+mod agent_pvc_capacity_tests {
+    use super::*;
+    use crate::runtime::k8s_pvc::K8sPvcOps;
+    use shared_types::ServiceType;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn runtime(client: kube::Client) -> KubernetesRuntime {
+        use crate::runtime::kubernetes_runtime::KubernetesRuntimeConfig;
+        KubernetesRuntime {
+            client,
+            namespace: "review-test".into(),
+            config: KubernetesRuntimeConfig {
+                namespace: "review-test".into(),
+                cluster_domain: "cluster.local".into(),
+                pod_ttl_seconds: None,
+                image_pull_secret: None,
+                service_account_name: "test".into(),
+                nfs_server: "unused".into(),
+                nfs_path: "/unused".into(),
+                storage_class: "unused".into(),
+                access_mode: "ReadWriteOnce".into(),
+                docker_manager_config: Default::default(),
+                kubernetes_config: Default::default(),
+                execution_authority: "k8s:test".into(),
+            },
+            pod_cache: Default::default(),
+            subvolume_path_cache: Default::default(),
+            workspace_exists_cache: Default::default(),
+            workspace_provisioned: Default::default(),
+            event_publisher: Default::default(),
+            event_counters: Arc::new(
+                crate::runtime::k8s_event_publisher::PublisherCounters::default(),
+            ),
+        }
+    }
+
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let (head, offset, length) = loop {
+            let count = stream.read(&mut chunk).await.expect("read");
+            assert!(count > 0);
+            bytes.extend_from_slice(&chunk[..count]);
+            if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&bytes[..end]).into_owned();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().expect("length"))
+                    })
+                    .unwrap_or(0);
+                break (head, end + 4, length);
+            }
+        };
+        while bytes.len() < offset + length {
+            let count = stream.read(&mut chunk).await.expect("body");
+            assert!(count > 0);
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        (head, bytes[offset..offset + length].to_vec())
+    }
+
+    async fn write_reply(
+        stream: &mut tokio::net::TcpStream,
+        status: u16,
+        body: &serde_json::Value,
+    ) {
+        let body = serde_json::to_vec(body).expect("reply body");
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status} Result\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("reply head");
+        stream.write_all(&body).await.expect("reply body");
+    }
+
+    fn existing_pvc(name: &str, size: &str) -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {
+                "name": name,
+                "namespace": "review-test",
+                "uid": "agent-pvc-uid",
+                "resourceVersion": "47",
+                "labels": {"service_type": ServiceType::ComputerAgentRunner.to_string()}
+            },
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "storageClassName": "ceph-rbd",
+                "resources": {"requests": {"storage": size}}
+            }
+        })
+    }
+
+    async fn ensure_agent_pvc(
+        runtime: &KubernetesRuntime,
+        identifier: &str,
+        size: &str,
+    ) -> ContainerRuntimeResult<()> {
+        let name = runtime.workspace_pvc_name(identifier, &ServiceType::ComputerAgentRunner)?;
+        runtime
+            .ensure_pvc_core(
+                &name,
+                &ServiceType::ComputerAgentRunner.to_string(),
+                "ReadWriteOnce".into(),
+                Some("ceph-rbd".into()),
+                size,
+                None,
+                &[],
+                true,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn larger_storage_size_expands_existing_agent_pvc() {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let address = listener.local_addr().expect("address");
+            drop(rustls::crypto::ring::default_provider().install_default());
+            let config = kube::Config::new(format!("http://{address}").parse().expect("URI"));
+            let runtime = runtime(kube::Client::try_from(config).expect("client"));
+            let name = runtime
+                .workspace_pvc_name("agent-7", &ServiceType::ComputerAgentRunner)
+                .expect("PVC name");
+            let server_name = name.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("GET");
+                let (head, _) = read_request(&mut stream).await;
+                assert!(
+                    head.starts_with("GET ") && head.contains(&server_name),
+                    "{head} name={server_name:?}"
+                );
+                write_reply(&mut stream, 200, &existing_pvc(&server_name, "50Gi")).await;
+
+                let (mut stream, _) = listener.accept().await.expect("PATCH");
+                let (head, body) = read_request(&mut stream).await;
+                assert!(
+                    head.starts_with("PATCH ")
+                        && head.contains(&format!("/persistentvolumeclaims/{server_name}")),
+                    "{head}"
+                );
+                let patch: serde_json::Value = serde_json::from_slice(&body).expect("patch");
+                assert_eq!(patch["metadata"]["uid"], "agent-pvc-uid");
+                assert_eq!(patch["metadata"]["resourceVersion"], "47");
+                assert_eq!(patch["spec"]["resources"]["requests"]["storage"], "100Gi");
+                write_reply(&mut stream, 200, &existing_pvc(&server_name, "100Gi")).await;
+            });
+            ensure_agent_pvc(&runtime, "agent-7", "100Gi")
+                .await
+                .expect("grow expands");
+            server.await.expect("wire assertions");
+        })
+        .await
+        .expect("bounded grow scenario");
+    }
+
+    #[tokio::test]
+    async fn smaller_storage_size_warns_without_blocking_or_patching() {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let address = listener.local_addr().expect("address");
+            drop(rustls::crypto::ring::default_provider().install_default());
+            let config = kube::Config::new(format!("http://{address}").parse().expect("URI"));
+            let runtime = runtime(kube::Client::try_from(config).expect("client"));
+            let name = runtime
+                .workspace_pvc_name("agent-8", &ServiceType::ComputerAgentRunner)
+                .expect("PVC name");
+            let server_name = name.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("GET");
+                let (head, _) = read_request(&mut stream).await;
+                assert!(
+                    head.starts_with("GET ") && head.contains(&server_name),
+                    "{head} name={server_name:?}"
+                );
+                write_reply(&mut stream, 200, &existing_pvc(&server_name, "200Gi")).await;
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(250), listener.accept())
+                        .await
+                        .is_err(),
+                    "shrink request must not patch the PVC"
+                );
+            });
+            ensure_agent_pvc(&runtime, "agent-8", "100Gi")
+                .await
+                .expect("shrink warns but does not block startup");
+            server.await.expect("wire assertions");
+        })
+        .await
+        .expect("bounded shrink scenario");
+    }
+
+    #[tokio::test]
+    async fn expansion_patch_failure_is_propagated() {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let address = listener.local_addr().expect("address");
+            drop(rustls::crypto::ring::default_provider().install_default());
+            let config = kube::Config::new(format!("http://{address}").parse().expect("URI"));
+            let runtime = runtime(kube::Client::try_from(config).expect("client"));
+            let name = runtime
+                .workspace_pvc_name("agent-9", &ServiceType::ComputerAgentRunner)
+                .expect("PVC name");
+            let server_name = name.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("GET");
+                drop(read_request(&mut stream).await);
+                write_reply(&mut stream, 200, &existing_pvc(&server_name, "50Gi")).await;
+
+                let (mut stream, _) = listener.accept().await.expect("PATCH");
+                let (head, _) = read_request(&mut stream).await;
+                assert!(head.starts_with("PATCH "), "{head}");
+                write_reply(
+                    &mut stream,
+                    409,
+                    &serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "reason": "Conflict",
+                        "message": "replacement PVC",
+                        "code": 409
+                    }),
+                )
+                .await;
+            });
+            let result = ensure_agent_pvc(&runtime, "agent-9", "100Gi").await;
+            assert!(
+                matches!(result, Err(ContainerRuntimeError::Conflict(_))),
+                "grow failure must propagate: {result:?}"
+            );
+            server.await.expect("wire assertions");
+        })
+        .await
+        .expect("bounded failure scenario");
     }
 }

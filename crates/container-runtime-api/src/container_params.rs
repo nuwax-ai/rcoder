@@ -5,6 +5,10 @@ use std::collections::HashMap;
 
 use super::types::{AppHealthCheck, AppPortSpec, AppResourceRequirements};
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Parameters for creating a container
 ///
 /// Bundles all parameters needed for container creation to avoid
@@ -57,6 +61,10 @@ pub struct ContainerCreateParams {
     /// PVC storage size (K8s resource format, e.g., "10Gi", "100Mi")
     /// Only effective in K8s mode, Docker mode ignores this parameter
     pub storage_size: Option<String>,
+    /// When true, `storage_size` is an expansion-only target (e.g. derived from
+    /// the `x-resource-storage` header): shrinking is a no-op rather than an error.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub storage_expand_only: bool,
 
     // ===== Userapp 专用字段（agent 路径不传，全 Option 向后兼容）=====
     /// 镜像覆盖（Userapp 必填，优先于 ServiceType 驱动的 select_image）
@@ -174,6 +182,7 @@ pub struct ContainerCreateParamsBuilder {
     tenant_id: Option<String>,
     space_id: Option<String>,
     storage_size: Option<String>,
+    storage_expand_only: bool,
     image_override: Option<String>,
     command: Option<Vec<String>>,
     args: Option<Vec<String>>,
@@ -251,6 +260,11 @@ impl ContainerCreateParamsBuilder {
         self
     }
 
+    pub fn storage_expand_only(mut self, storage_expand_only: bool) -> Self {
+        self.storage_expand_only = storage_expand_only;
+        self
+    }
+
     pub fn image_override(mut self, image: impl Into<String>) -> Self {
         self.image_override = Some(image.into());
         self
@@ -319,6 +333,7 @@ impl ContainerCreateParamsBuilder {
             tenant_id: self.tenant_id,
             space_id: self.space_id,
             storage_size: self.storage_size,
+            storage_expand_only: self.storage_expand_only,
             image_override: self.image_override,
             command: self.command,
             args: self.args,

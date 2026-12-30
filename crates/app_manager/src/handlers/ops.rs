@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 use axum::extract::{Json, Path, Query, State};
+use axum::http::HeaderMap;
 use garde::Validate as _;
 use tracing::{info, instrument};
 
 use shared_types::{AppError, HttpResult};
 
+use super::parse_header_resources;
 use super::state::AppManagerState;
 use crate::models::{AppRuntimeInfo, RecyclePolicyRequest, StartAppRequest, StartAppResult};
 
@@ -44,7 +46,11 @@ impl StartAccessQuery {
     path = "/api/v1/userapp/{app_id}/start",
     params(
         ("app_id" = String, Path, description = "应用 ID"),
-        ("user_id" = Option<String>, Query, description = "可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）")
+        ("user_id" = Option<String>, Query, description = "可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）"),
+        ("x-resource-memory" = Option<String>, Header, description = "可选：容器内存上限（字节）"),
+        ("x-resource-cpu" = Option<String>, Header, description = "可选：CPU 核心数"),
+        ("x-resource-storage" = Option<String>, Header, description = "可选：per-app PVC 目标容量（如 100Gi，仅扩不缩）"),
+        ("x-resource-swap" = Option<String>, Header, description = "可选：Swap 上限（字节）；Userapp 业务容器不写入 swap 限额")
     ),
     request_body(
         content = StartAppRequest,
@@ -60,11 +66,13 @@ pub async fn start_app(
     State(state): State<Arc<AppManagerState>>,
     Path(app_id): Path<String>,
     Query(query): Query<StartAccessQuery>,
+    headers: HeaderMap,
     body: Result<Json<StartAppRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<HttpResult<StartAppResult>>, AppError> {
     query.validate()?;
     let Json(mut request) =
         body.map_err(|_| AppError::validation_error("A valid start JSON body is required"))?;
+    request.header_resources = parse_header_resources(&headers)?.map(Box::new);
     request
         .validate()
         .map_err(shared_types::garde_err_to_app_error)?;
@@ -165,7 +173,11 @@ pub async fn stop_app(
     path = "/api/v1/userapp/{app_id}/restart",
     params(
         ("app_id" = String, Path, description = "应用 ID"),
-        ("user_id" = Option<String>, Query, description = "可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）")
+        ("user_id" = Option<String>, Query, description = "可选归属用户 ID（白名单校验；宿主树 `dev/{user_id}/{app_id}` 分区预留，当前不参与定位）"),
+        ("x-resource-memory" = Option<String>, Header, description = "可选：容器内存上限（字节）"),
+        ("x-resource-cpu" = Option<String>, Header, description = "可选：CPU 核心数"),
+        ("x-resource-storage" = Option<String>, Header, description = "可选：per-app PVC 目标容量（如 100Gi，仅扩不缩）"),
+        ("x-resource-swap" = Option<String>, Header, description = "可选：Swap 上限（字节）；Userapp 业务容器不写入 swap 限额")
     ),
     request_body(
         content = StartAppRequest,
@@ -192,11 +204,13 @@ pub async fn restart_app(
     State(state): State<Arc<AppManagerState>>,
     Path(app_id): Path<String>,
     Query(query): Query<StartAccessQuery>,
+    headers: HeaderMap,
     body: Result<Json<StartAppRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<HttpResult<StartAppResult>>, AppError> {
     query.validate()?;
     let Json(mut request) =
         body.map_err(|_| AppError::validation_error("A valid restart JSON body is required"))?;
+    request.header_resources = parse_header_resources(&headers)?.map(Box::new);
     request
         .validate()
         .map_err(shared_types::garde_err_to_app_error)?;
@@ -364,6 +378,99 @@ async fn await_deployment_response<T>(
 #[cfg(test)]
 mod deployment_response_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn start_app_applies_resource_headers() {
+        use tower::ServiceExt as _;
+        crate::test_support::restart_image_env();
+        let directory = tempfile::tempdir().expect("handler test directory");
+        let runtime = Arc::new(crate::test_support::MockRuntime::default());
+        let service =
+            Arc::new(crate::test_support::test_service(directory.path(), runtime.clone()).await);
+        let router = axum::Router::new()
+            .route(
+                "/api/v1/userapp/{app_id}/start",
+                axum::routing::post(start_app),
+            )
+            .layer(axum::middleware::from_fn(
+                shared_types::userapp_http::envelope_errors,
+            ))
+            .with_state(Arc::new(AppManagerState {
+                app_service: service.clone(),
+                http_client: reqwest::Client::new(),
+            }));
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/userapp/appheader/start")
+            .header("content-type", "application/json")
+            .header("x-resource-cpu", "4")
+            .header("x-resource-memory", "8589934592")
+            .header("x-resource-storage", "150Gi")
+            .body(axum::body::Body::from("{}"))
+            .expect("request");
+        let response = router.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body bytes");
+        let envelope: serde_json::Value = serde_json::from_slice(&bytes).expect("envelope");
+        assert_eq!(envelope["success"], true, "{envelope}");
+        let params = runtime
+            .create_params_history
+            .get("appheader")
+            .and_then(|history| history.last().cloned())
+            .expect("created params");
+        let resources = params.app_resources.expect("resources captured");
+        assert_eq!(resources.cpu.as_deref(), Some("4"));
+        assert_eq!(resources.memory.as_deref(), Some("8589934592"));
+        assert_eq!(resources.storage.as_deref(), Some("150Gi"));
+    }
+
+    #[tokio::test]
+    async fn start_app_rejects_invalid_resource_headers_before_creation() {
+        use tower::ServiceExt as _;
+        let directory = tempfile::tempdir().expect("handler test directory");
+        let runtime = Arc::new(crate::test_support::MockRuntime::default());
+        let service =
+            Arc::new(crate::test_support::test_service(directory.path(), runtime.clone()).await);
+        let router = axum::Router::new()
+            .route(
+                "/api/v1/userapp/{app_id}/start",
+                axum::routing::post(start_app),
+            )
+            .layer(axum::middleware::from_fn(
+                shared_types::userapp_http::envelope_errors,
+            ))
+            .with_state(Arc::new(AppManagerState {
+                app_service: service.clone(),
+                http_client: reqwest::Client::new(),
+            }));
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/userapp/appbadhdr/start")
+            .header("content-type", "application/json")
+            .header("x-resource-cpu", "999")
+            .body(axum::body::Body::from("{}"))
+            .expect("request");
+        let response = router.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body bytes");
+        let envelope: serde_json::Value = serde_json::from_slice(&bytes).expect("envelope");
+        assert_eq!(envelope["success"], false);
+        assert_eq!(
+            envelope["code"],
+            shared_types::error_codes::ERR_INVALID_RESOURCE_LIMITS
+        );
+        assert_eq!(
+            runtime
+                .create_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "invalid header must fail before any creation"
+        );
+    }
 
     #[tokio::test]
     async fn invalid_start_and_restart_bodies_use_the_business_envelope() {

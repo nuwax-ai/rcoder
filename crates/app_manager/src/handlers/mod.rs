@@ -19,8 +19,11 @@ pub mod lifecycle;
 pub mod logs;
 pub mod ops;
 pub mod query;
+mod resource_limits;
 pub mod state;
 pub mod storage;
+
+pub(crate) use resource_limits::parse_header_resources;
 
 /// 路径段 `{app_stage}` 解析（非法统一 400 + 全站一致文案）。
 ///

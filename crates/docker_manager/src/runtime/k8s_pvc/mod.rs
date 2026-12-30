@@ -270,12 +270,18 @@ impl K8sPvcOps for KubernetesRuntime {
         storage_size: Option<&str>,
     ) -> ContainerRuntimeResult<()> {
         let pvc_name = self.workspace_pvc_name(identifier, service_type)?;
+        let per_agent_rbd = shared_types::per_agent_rbd_enabled();
+        let auto_expand_storage = per_agent_rbd
+            && matches!(
+                service_type,
+                ServiceType::ComputerAgentRunner | ServiceType::ComputerNormalProject
+            );
         let (access_mode, storage_class_name, default_size) = select_volume_spec(
             service_type,
             &self.config.access_mode,
             &self.config.storage_class,
             userapp_storage_class(),
-            shared_types::per_agent_rbd_enabled(),
+            per_agent_rbd,
             Some(per_agent_rbd_storage_class()),
         );
         let mut extra_labels: Vec<(String, String)> = Vec::new();
@@ -296,6 +302,7 @@ impl K8sPvcOps for KubernetesRuntime {
             storage_size.unwrap_or(default_size),
             None,
             &extra_labels,
+            auto_expand_storage,
         )
         .await
     }
@@ -310,12 +317,18 @@ impl K8sPvcOps for KubernetesRuntime {
         storage_size: Option<&str>,
     ) -> ContainerRuntimeResult<()> {
         let pvc_name = self.workspace_pvc_name(identifier, service_type)?;
+        let per_agent_rbd = shared_types::per_agent_rbd_enabled();
+        let auto_expand_storage = per_agent_rbd
+            && matches!(
+                service_type,
+                ServiceType::ComputerAgentRunner | ServiceType::ComputerNormalProject
+            );
         let (access_mode, storage_class_name, default_size) = select_volume_spec(
             service_type,
             &self.config.access_mode,
             &self.config.storage_class,
             userapp_storage_class(),
-            shared_types::per_agent_rbd_enabled(),
+            per_agent_rbd,
             Some(per_agent_rbd_storage_class()),
         );
         let extra_labels = vec![(
@@ -330,6 +343,7 @@ impl K8sPvcOps for KubernetesRuntime {
             storage_size.unwrap_or(default_size),
             None,
             &extra_labels,
+            auto_expand_storage,
         )
         .await
     }
@@ -516,6 +530,7 @@ impl KubernetesRuntime {
             storage_size.unwrap_or(DEFAULT_USERAPP_PVC_STORAGE_SIZE),
             Some(context),
             &[],
+            false,
         )
         .await
     }

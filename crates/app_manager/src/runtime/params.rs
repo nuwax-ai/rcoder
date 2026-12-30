@@ -12,6 +12,7 @@ use container_runtime_api::{
 };
 use shared_types::ServiceType;
 
+use crate::models::merge_request_resource_limits;
 use crate::models::*;
 use crate::release_flow::identity::{ensure_no_reserved_env, strip_release_identity};
 use crate::service::AppService;
@@ -34,6 +35,8 @@ struct AppParamsInput {
     ports: Option<Vec<PortConfig>>,
     health_check: Option<HealthCheckConfig>,
     resources: Option<ResourceLimits>,
+    /// 仅 header 派生的 storage 允许缩容时 no-op（见 merge_request_resource_limits）。
+    storage_expand_only: bool,
     tenant_id: Option<String>,
     space_id: Option<String>,
     recycle_enabled: Option<bool>,
@@ -58,6 +61,7 @@ impl AppService {
                 ports: request.ports.clone(),
                 health_check: request.health_check.clone(),
                 resources: request.resources.clone(),
+                storage_expand_only: false,
                 tenant_id: request.tenant_id.clone(),
                 space_id: request.space_id.clone(),
                 recycle_enabled: request.recycle_enabled,
@@ -92,6 +96,10 @@ impl AppService {
         // `command`/`ports`/`health_check` **恒 live 回退**——v2 四要素平台内定（命令=manifest
         // 自动、HTTP 端口=pingap 9080 唯一、探针=app-cli 3010），UpdateAppRequest 已不再
         // 暴露这三字段（防调用方误传破坏发布链内定值），update 无权更改。
+        let (request_resources, storage_expand_only) = merge_request_resource_limits(
+            request.resources.as_ref(),
+            request.header_resources.as_deref(),
+        );
         let (command, env, secrets, resources, health_check, ports) = match self
             .runtime
             .get_app_container_spec(app_id)
@@ -111,10 +119,10 @@ impl AppService {
                     }),
                 },
                 request.secrets.clone().or(spec.secrets),
-                // resources **字段级**合并（非整体 or）：request 携带字段生效，None 字段
-                // 回退 live 值——整体回退会让"只传 storage 扩容"清空 live 的 cpu/memory
-                // limit，且 ephemeral-storage 回退链跳到新 storage 值。
-                merge_resource_limits(request.resources.as_ref(), spec.resources.as_ref()),
+                // resources **字段级**合并（非整体 or）：request/header 携带字段生效，
+                // None 字段回退 live 值——整体回退会让"只传 storage 扩容"清空 live 的
+                // cpu/memory limit，且 ephemeral-storage 回退链跳到新 storage 值。
+                merge_resource_limits(request_resources.as_ref(), spec.resources.as_ref()),
                 spec.health_check.map(health_check_from_snapshot),
                 spec.ports
                     .map(|ps| ps.iter().map(port_config_from_snapshot).collect()),
@@ -140,6 +148,7 @@ impl AppService {
                 ports,
                 health_check,
                 resources,
+                storage_expand_only,
                 tenant_id: request.tenant_id.clone(),
                 space_id: request.space_id.clone(),
                 recycle_enabled: request.recycle_enabled.or(current.recycle_enabled),
@@ -169,6 +178,7 @@ impl AppService {
             ports,
             health_check,
             resources,
+            storage_expand_only,
             tenant_id,
             space_id,
             recycle_enabled,
@@ -258,6 +268,9 @@ impl AppService {
         // ephemeral_storage 仍限 overlay 可写层。
         if let Some(ss) = app_resources.storage.clone() {
             builder = builder.storage_size(ss);
+        }
+        if storage_expand_only {
+            builder = builder.storage_expand_only(true);
         }
         builder = builder.app_resources(app_resources);
         // tenant/space：进 ContainerCreateParams → build_app_labels 打 rcoder.io/tenant、
@@ -397,6 +410,7 @@ mod tests {
             env: None,
             secrets: None,
             resources: None,
+            header_resources: None,
             tenant_id: None,
             space_id: None,
             recycle_enabled: None,

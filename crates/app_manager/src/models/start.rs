@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use super::commons::ResourceLimits;
+
 /// `POST /api/v1/userapp/{app_id}/start|restart` 请求体（全可选——无参数即传统启停语义）。
 ///
 /// 带 `url` 即触发**轻量部署**（容器内下载/校验/解压 → 换 code → 编排启动），
@@ -44,6 +46,12 @@ pub struct StartAppRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
     pub env: Option<HashMap<String, String>>,
+    /// `x-resource-*` header 解析出的资源限制（内部字段，不对外暴露）。
+    /// `storage` 为 per-app PVC 目标容量（仅扩不缩）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    #[schema(ignore)]
+    pub header_resources: Option<Box<ResourceLimits>>,
     /// 闲置回收超时（秒）。0 = 不回收（常驻）。
     #[serde(skip_serializing_if = "Option::is_none")]
     #[garde(skip)]

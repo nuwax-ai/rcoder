@@ -5,12 +5,14 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{Path, State},
+    http::HeaderMap,
 };
 use garde::Validate as _;
 use tracing::{info, instrument};
 
 use shared_types::{AppError, HttpResult};
 
+use super::parse_header_resources;
 use super::state::AppManagerState;
 use crate::models::{
     AppRuntimeInfo, DeleteAppRequest, PaginatedResponse, PurgeAppRequest, QueryAppsRequest,
@@ -105,7 +107,11 @@ pub async fn get_app(
     post,
     path = "/api/v1/userapp/{app_id}/update",
     params(
-        ("app_id" = String, Path, description = "应用 ID")
+        ("app_id" = String, Path, description = "应用 ID"),
+        ("x-resource-memory" = Option<String>, Header, description = "可选：容器内存上限（字节）；请求体 resources.memory 字段优先"),
+        ("x-resource-cpu" = Option<String>, Header, description = "可选：CPU 核心数；请求体 resources.cpu 字段优先"),
+        ("x-resource-storage" = Option<String>, Header, description = "可选：per-app PVC 目标容量（如 100Gi，仅扩不缩）；请求体 resources.storage 字段优先"),
+        ("x-resource-swap" = Option<String>, Header, description = "可选：Swap 上限（字节）；Userapp 业务容器不写入 swap 限额")
     ),
     request_body = UpdateAppRequest,
     responses(
@@ -117,15 +123,16 @@ pub async fn get_app(
 pub async fn update_app(
     State(state): State<Arc<AppManagerState>>,
     Path(app_id): Path<String>,
+    headers: HeaderMap,
     request: Result<Json<UpdateAppRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<HttpResult<AppRuntimeInfo>>, AppError> {
-    let Json(request) =
+    let Json(mut request) =
         request.map_err(|_| AppError::validation_error("A valid update JSON body is required"))?;
+    request.header_resources = parse_header_resources(&headers)?.map(Box::new);
     request
         .validate()
         .map_err(shared_types::garde_err_to_app_error)?;
     info!("[APP] updating app: {}", app_id);
-    let mut request = request;
     let request_id = request
         .request_id
         .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())

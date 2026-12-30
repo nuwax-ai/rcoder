@@ -717,7 +717,11 @@ impl AppService {
         {
             request.release_id = Some(super::start::generate_release_id());
         }
-        let params = if has_url || request.env.is_some() || previous.is_none() {
+        let params = if has_url
+            || request.env.is_some()
+            || request.header_resources.is_some()
+            || previous.is_none()
+        {
             let mut env = if let Some(env) = &request.env {
                 env.clone()
             } else if previous.is_some() {
@@ -772,6 +776,7 @@ impl AppService {
                         env: Some(env),
                         secrets: None,
                         resources: None,
+                        header_resources: request.header_resources.clone(),
                         tenant_id: None,
                         space_id: None,
                         expected_resource_version: current.resource_version.clone(),
@@ -788,6 +793,7 @@ impl AppService {
                     Some(env),
                     request.lifecycle_id.as_deref(),
                 )?;
+                create.resources = request.header_resources.as_deref().cloned();
                 create.recycle_enabled = request.idle_timeout_seconds.map(|value| value > 0);
                 create.idle_timeout_seconds = request.idle_timeout_seconds;
                 self.build_container_params(app_id, &create).await?

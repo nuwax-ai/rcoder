@@ -146,6 +146,12 @@ pub struct UpdateAppRequest {
     /// 资源限制（None=沿用 live 值）
     #[garde(skip)]
     pub resources: Option<ResourceLimits>,
+    /// `x-resource-*` header 解析出的资源限制（内部字段，不对外暴露）。
+    /// 与 `resources` 字段级合并时请求体显式字段优先；`storage` 只扩不缩。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    #[schema(ignore)]
+    pub header_resources: Option<Box<ResourceLimits>>,
     /// 租户 ID（携带以保持 label）
     #[garde(skip)]
     pub tenant_id: Option<String>,

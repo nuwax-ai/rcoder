@@ -9,7 +9,7 @@ pub use defaults::{default_agent_runner_service_config, default_rcoder_service_c
 pub use image::{ConfigValidationResult, ServiceImageConfig, ServiceMountConfig};
 pub use resource::{
     DEFAULT_AGENT_CPU_LIMIT_CORES, DEFAULT_AGENT_MEMORY_LIMIT_BYTES, ServiceResourceLimits,
-    ServiceSecurityConfig,
+    ServiceSecurityConfig, validate_resource_limits,
 };
 
 #[cfg(test)]

@@ -126,6 +126,7 @@ async fn failed_update_restores_registered_ports_not_drifted_live_ports() {
         env: None,
         secrets: None,
         resources: None,
+        header_resources: None,
         tenant_id: None,
         space_id: None,
         recycle_enabled: None,
@@ -1294,6 +1295,7 @@ pub(crate) async fn update_app_without_name_keeps_metadata_name() {
         env: None,
         secrets: None,
         resources: None,
+        header_resources: None,
         tenant_id: None,
         space_id: None,
         recycle_enabled: None,
@@ -1352,6 +1354,7 @@ pub(crate) async fn update_app_conflicts_while_release_lock_held() {
         env: None,
         secrets: None,
         resources: None,
+        header_resources: None,
         tenant_id: None,
         space_id: None,
         recycle_enabled: None,
@@ -1407,6 +1410,7 @@ fn update_request_with_storage(storage: Option<&str>) -> UpdateAppRequest {
             storage: Some(s.to_string()),
             ephemeral_storage: None,
         }),
+        header_resources: None,
         tenant_id: None,
         space_id: None,
         recycle_enabled: None,
@@ -2220,6 +2224,80 @@ pub(crate) async fn update_app_storage_resize_failure_blocks_update() {
         runtime.create_calls.load(Ordering::SeqCst),
         create_calls_before,
         "patch_deployment must NOT run when resize failed"
+    );
+}
+
+/// header 派生的 storage 只扩不缩：小于当前 PVC 时忽略（不阻塞 update），
+/// 其他 header 资源字段仍生效；大于当前时照常扩容。
+#[tokio::test]
+pub(crate) async fn update_header_storage_shrink_is_ignored_while_other_limits_apply() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (service, runtime) = created_app_service(root.path(), "apphdrshrink").await;
+    *runtime.resize_outcome.lock().expect("outcome lock") =
+        Some(StorageResizeOutcome::ShrinkRejected {
+            current: "200Gi".into(),
+            requested: "50Gi".into(),
+        });
+    let create_calls_before = runtime.create_calls.load(Ordering::SeqCst);
+    let mut request = update_request_with_storage(None);
+    request.header_resources = Some(Box::new(ResourceLimits {
+        cpu: Some("4".into()),
+        memory: Some("8Gi".into()),
+        storage: Some("50Gi".into()),
+        ephemeral_storage: None,
+    }));
+    service
+        .update_app("apphdrshrink", request)
+        .await
+        .expect("header storage shrink must not block update");
+    assert_eq!(
+        runtime.create_calls.load(Ordering::SeqCst),
+        create_calls_before + 1,
+        "update still patches deployment for cpu/memory"
+    );
+    let params = runtime
+        .create_params_history
+        .get("apphdrshrink")
+        .and_then(|history| history.last().cloned())
+        .expect("updated params");
+    let resources = params.app_resources.expect("resources");
+    assert_eq!(resources.cpu.as_deref(), Some("4"));
+    assert_eq!(resources.memory.as_deref(), Some("8Gi"));
+    assert_eq!(
+        resources.storage, None,
+        "ignored shrink header storage must not be written"
+    );
+    assert_eq!(params.storage_size, None);
+    assert_eq!(
+        runtime.resize_calls.get("apphdrshrink").map(|c| c.clone()),
+        Some(vec!["50Gi".to_string()])
+    );
+
+    *runtime.resize_outcome.lock().expect("outcome lock") = None;
+    let mut grow = update_request_with_storage(None);
+    grow.header_resources = Some(Box::new(ResourceLimits {
+        cpu: None,
+        memory: None,
+        storage: Some("300Gi".into()),
+        ephemeral_storage: None,
+    }));
+    service
+        .update_app("apphdrshrink", grow)
+        .await
+        .expect("header storage grow applies");
+    let params = runtime
+        .create_params_history
+        .get("apphdrshrink")
+        .and_then(|history| history.last().cloned())
+        .expect("grown params");
+    assert_eq!(
+        params.app_resources.expect("resources").storage.as_deref(),
+        Some("300Gi")
+    );
+    assert_eq!(params.storage_size.as_deref(), Some("300Gi"));
+    assert_eq!(
+        runtime.resize_calls.get("apphdrshrink").map(|c| c.clone()),
+        Some(vec!["50Gi".to_string(), "300Gi".to_string()])
     );
 }
 
@@ -3045,6 +3123,7 @@ async fn failed_update_preparation_releases_lease_for_next_update() {
         env: None,
         secrets: None,
         resources: None,
+        header_resources: None,
         tenant_id: None,
         space_id: None,
         recycle_enabled: None,

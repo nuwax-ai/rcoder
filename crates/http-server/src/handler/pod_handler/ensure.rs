@@ -29,7 +29,7 @@ use axum::response::IntoResponse;
     tag = "pod",
     operation_id = "pod_ensure",
     summary = "启动/确保容器存在（幂等）",
-    description = "根据 user_id 和 project_id 启动或获取已存在的容器，仅启动容器不启动 Agent 服务。UserApp 已有控制器但计算资源停止时走高优先级物理控制操作，Kubernetes 启动时将 Pod 模板更新为当前平台镜像并保留 PVC；HTTP 202 返回 operation_id，业务 Ready 单独查询。已运行的容器直接返回，不因 ensure 升级镜像。Stop/Restart 正在执行时快失败，不内部排队。"
+    description = "根据 user_id 和 project_id 启动或获取已存在的容器，仅启动容器不启动 Agent 服务。UserApp 已有控制器但计算资源停止时走高优先级物理控制操作，Kubernetes 启动时将 Pod 模板更新为当前平台镜像并保留 PVC；HTTP 202 返回 operation_id，业务 Ready 单独查询。已运行的容器直接返回，不因 ensure 升级镜像。UserApp prod 创建空容器或从停止恢复时应用合并后的 resource_limits（请求体字段优先于 x-resource-* header，header 派生 storage 仅扩不缩）；dev 开发容器暂不使用该资源覆盖。Stop/Restart 正在执行时快失败，不内部排队。"
 )]
 #[instrument(skip(state), fields(user_id = %request.user_id, project_id = %request.project_id))]
 pub async fn pod_ensure(
@@ -50,7 +50,42 @@ pub async fn pod_ensure(
             return ensure_userapp_dev(&state, locale, app_id, request.user_id.as_str()).await;
         }
         Ok(AppTarget::Prod(app_id)) => {
-            return ensure_userapp_prod(&state, locale, app_id, request.user_id.as_str()).await;
+            let merged = resource_limits.merged_with(request.resource_limits.clone());
+            let resource_limits = match merged {
+                Ok(Some(limits)) => {
+                    match rcoder_engine::service::resource_limits::validate_resource_limits(&limits)
+                    {
+                        Ok(()) => Some(limits),
+                        Err(e) => {
+                            error!("[POD_ENSURE] resource limits invalid: {}", e);
+                            return Ok(HttpResult::<EnsurePodResponse>::error_with_message(
+                                shared_types::error_codes::ERR_INVALID_RESOURCE_LIMITS,
+                                locale,
+                                &e,
+                            )
+                            .into_response());
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    error!("[POD_ENSURE] resource limits header invalid: {}", e);
+                    return Ok(HttpResult::<EnsurePodResponse>::error_with_message(
+                        shared_types::error_codes::ERR_INVALID_RESOURCE_LIMITS,
+                        locale,
+                        &e,
+                    )
+                    .into_response());
+                }
+            };
+            return ensure_userapp_prod(
+                &state,
+                locale,
+                app_id,
+                request.user_id.as_str(),
+                resource_limits,
+            )
+            .await;
         }
         Err(e) => {
             error!("[POD_ENSURE] invalid app target: {}", e);
@@ -313,11 +348,12 @@ async fn ensure_userapp_prod(
     locale: &str,
     app_id: String,
     _user_id: &str,
+    resource_limits: Option<ServiceResourceLimits>,
 ) -> Result<axum::response::Response, AppError> {
     let runtime = match state.app_service.get_app(&app_id).await {
         Ok(runtime) => runtime,
         Err(app_manager::AppOperationError::NotFound(_)) => {
-            return ensure_userapp_prod_created(state, locale, app_id)
+            return ensure_userapp_prod_created(state, locale, app_id, resource_limits)
                 .await
                 .map(IntoResponse::into_response);
         }
@@ -330,7 +366,7 @@ async fn ensure_userapp_prod(
             info!(
                 "[POD_ENSURE] retained app without physical workload, following creation path: app_id={app_id}"
             );
-            return ensure_userapp_prod_created(state, locale, app_id)
+            return ensure_userapp_prod_created(state, locale, app_id, resource_limits)
                 .await
                 .map(IntoResponse::into_response);
         }
@@ -370,6 +406,34 @@ async fn ensure_userapp_prod(
             ),
         })
         .into_response());
+    }
+    if let Some(resources) = resource_limits
+        .as_ref()
+        .map(app_manager::models::ResourceLimits::from_service_limits)
+        .filter(|resources| !resources.is_empty())
+    {
+        state
+            .app_service
+            .update_app(
+                &app_id,
+                app_manager::models::UpdateAppRequest {
+                    request_id: None,
+                    lifecycle_id: None,
+                    name: None,
+                    image: None,
+                    env: None,
+                    secrets: None,
+                    resources: None,
+                    header_resources: Some(Box::new(resources)),
+                    tenant_id: None,
+                    space_id: None,
+                    recycle_enabled: None,
+                    idle_timeout_seconds: None,
+                    expected_resource_version: None,
+                },
+            )
+            .await
+            .map_err(AppError::from)?;
     }
     let operation = crate::userapp_builder::compute_control::submit_physical_start(
         state,
@@ -552,8 +616,16 @@ async fn ensure_userapp_prod_created(
     state: &Arc<AppState>,
     locale: &str,
     app_id: String,
+    resource_limits: Option<ServiceResourceLimits>,
 ) -> Result<HttpResult<EnsurePodResponse>, AppError> {
-    let request = app_manager::models::StartAppRequest::default();
+    let resources = resource_limits
+        .as_ref()
+        .map(app_manager::models::ResourceLimits::from_service_limits)
+        .filter(|resources| !resources.is_empty());
+    let request = app_manager::models::StartAppRequest {
+        header_resources: resources.map(Box::new),
+        ..Default::default()
+    };
     match state.app_service.start_app_enhanced(&app_id, request).await {
         Ok(result) => {
             info!(

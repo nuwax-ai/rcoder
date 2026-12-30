@@ -171,3 +171,37 @@ impl ServiceResourceLimits {
         (self, false)
     }
 }
+
+/// 验证请求入口传入的资源限制（`x-resource-*` header、`/pod/ensure`、`/pod/restart`、
+/// app_manager 资源入口共用）。
+///
+/// 边界：CPU >0 且 ≤128 核、内存 512MB–128GB、swap ≥512MB、storage 走
+/// [`crate::validate_k8s_storage_size`]（1Gi–100Ti）。范围外的值必须由调用方 fail-fast
+/// 拒绝，不能落成建容器阶段的通用失败。
+pub fn validate_resource_limits(limits: &ServiceResourceLimits) -> Result<(), String> {
+    if let Some(cpu) = limits.cpu {
+        if cpu <= 0.0 {
+            return Err("cpu must be greater than 0".to_string());
+        }
+        if cpu > 128.0 {
+            return Err("cpu cannot exceed 128 cores".to_string());
+        }
+    }
+    if let Some(memory) = limits.memory {
+        if memory < 512_000_000.0 {
+            return Err("memory must be at least 512MB".to_string());
+        }
+        if memory > 128_000_000_000.0 {
+            return Err("memory cannot exceed 128GB".to_string());
+        }
+    }
+    if let Some(swap) = limits.swap
+        && swap < 512_000_000.0
+    {
+        return Err("swap must be at least 512MB".to_string());
+    }
+    if let Some(ref storage_size) = limits.storage_size {
+        crate::validate_k8s_storage_size(storage_size)?;
+    }
+    Ok(())
+}
