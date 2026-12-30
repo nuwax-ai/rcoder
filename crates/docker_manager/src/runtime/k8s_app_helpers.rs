@@ -296,17 +296,17 @@ pub(crate) fn build_hostname_spread_constraint(label_value: &str) -> TopologySpr
 
 /// Userapp 资源需求 → ResourceRequirements（包一层共享 `build_decoupled_resources`）。
 ///
-/// Userapp 的 `ephemeral_storage` 未指定时回退 `storage`（与 agent 侧
-/// `ephemeral_storage_limit.or(storage_size)` 对称），二者同义（overlay 可写层配额）。
+/// Userapp 的 `ephemeral_storage` 与 PVC `storage` 解耦：未显式指定时不设置
+/// ephemeral-storage（业务容器默认 50Gi 由 app_manager 在构建参数时填充）。
 #[cfg(feature = "kubernetes")]
 pub(crate) fn build_app_resource_requirements(
     req: &AppResourceRequirements,
 ) -> Option<ResourceRequirements> {
-    let ephemeral = req
-        .ephemeral_storage
-        .clone()
-        .or_else(|| req.storage.clone());
-    build_decoupled_resources(req.cpu.clone(), req.memory.clone(), ephemeral)
+    build_decoupled_resources(
+        req.cpu.clone(),
+        req.memory.clone(),
+        req.ephemeral_storage.clone(),
+    )
 }
 
 #[cfg(all(test, feature = "kubernetes"))]
@@ -439,16 +439,20 @@ mod tests {
         assert_eq!(min_memory_request("weird"), "weird");
     }
 
-    // ---- build_app_resource_requirements：ephemeral 回退 storage ----
+    // ---- build_app_resource_requirements：ephemeral 与 storage 解耦 ----
 
     #[test]
-    fn app_resources_ephemeral_falls_back_to_storage() {
+    fn app_resources_storage_does_not_imply_ephemeral_limit() {
         let req = AppResourceRequirements {
+            cpu: Some("1".into()),
             storage: Some("5Gi".into()),
             ..Default::default()
         };
         let rr = build_app_resource_requirements(&req).unwrap();
-        assert_eq!(rr.limits.unwrap()["ephemeral-storage"].0.clone(), "5Gi");
+        assert!(
+            !rr.limits.unwrap().contains_key("ephemeral-storage"),
+            "storage must not implicitly set ephemeral-storage"
+        );
     }
 
     #[test]

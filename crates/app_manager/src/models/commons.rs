@@ -12,11 +12,11 @@ pub struct ResourceLimits {
     pub memory: Option<String>,
     /// 存储: "100Gi"（仅 K8s 有效，per-app PVC 容量）。create=首次容量（缺省
     /// 100Gi）；update=扩容目标（**仅扩不缩**，缩容请求返回 400；在线生效不
-    /// 重建 Pod）。未指定 ephemeral_storage 时亦回退本值。Docker 模式无 PVC
-    /// 容量语义（no-op）
+    /// 重建 Pod）。与 ephemeral_storage 解耦，不影响临时盘上限。Docker 模式
+    /// 无 PVC 容量语义（no-op）
     pub storage: Option<String>,
     /// 临时存储限制（overlay 可写层，K8s ephemeral-storage）
-    /// 未指定时回退到 storage 值
+    /// 未指定时默认 50Gi（与 PVC storage 解耦）
     pub ephemeral_storage: Option<String>,
 }
 

@@ -18,10 +18,12 @@ use crate::release_flow::identity::{ensure_no_reserved_env, strip_release_identi
 use crate::service::AppService;
 use crate::utils::*;
 
-/// Userapp 业务容器默认 CPU/内存上限：与开发容器默认规格一致（2 核 / 6Gi）。
+/// Userapp 业务容器默认 CPU/内存/临时盘上限：与开发容器默认规格一致（2 核 / 6Gi），
+/// 临时盘（overlay 可写层）默认 50Gi 并与 PVC 容量解耦（与 agent 侧对齐）。
 /// 仅在请求和 live 快照都未提供对应字段时兜底；storage 缺省仍走 per-app PVC 默认 100Gi。
 const DEFAULT_USERAPP_CPU_LIMIT: &str = "2";
 const DEFAULT_USERAPP_MEMORY_LIMIT: &str = "6Gi";
+const DEFAULT_USERAPP_EPHEMERAL_STORAGE_LIMIT: &str = "50Gi";
 
 /// build_params_inner 的入参聚合（消除 too_many_arguments，create/update 两路统一填充）。
 ///
@@ -121,7 +123,7 @@ impl AppService {
                 request.secrets.clone().or(spec.secrets),
                 // resources **字段级**合并（非整体 or）：request/header 携带字段生效，
                 // None 字段回退 live 值——整体回退会让"只传 storage 扩容"清空 live 的
-                // cpu/memory limit，且 ephemeral-storage 回退链跳到新 storage 值。
+                // cpu/memory limit。ephemeral_storage 独立回退（不跟随 storage）。
                 merge_resource_limits(request_resources.as_ref(), spec.resources.as_ref()),
                 spec.health_check.map(health_check_from_snapshot),
                 spec.ports
@@ -230,7 +232,8 @@ impl AppService {
 
         // 资源：models::ResourceLimits → AppResourceRequirements。
         // cpu/memory 未显式指定时回退业务容器默认规格（2 核 / 6Gi，与开发容器一致）；
-        // storage 保持 None 走 per-app PVC 默认 100Gi，避免把 ephemeral_storage 也隐式设成 100Gi。
+        // ephemeral_storage 未显式指定时默认 50Gi，与 PVC storage 解耦；
+        // storage 保持 None 走 per-app PVC 默认 100Gi。
         let app_resources = AppResourceRequirements {
             cpu: resources
                 .as_ref()
@@ -241,7 +244,10 @@ impl AppService {
                 .and_then(|r| r.memory.clone())
                 .or_else(|| Some(DEFAULT_USERAPP_MEMORY_LIMIT.to_string())),
             storage: resources.as_ref().and_then(|r| r.storage.clone()),
-            ephemeral_storage: resources.as_ref().and_then(|r| r.ephemeral_storage.clone()),
+            ephemeral_storage: resources
+                .as_ref()
+                .and_then(|r| r.ephemeral_storage.clone())
+                .or_else(|| Some(DEFAULT_USERAPP_EPHEMERAL_STORAGE_LIMIT.to_string())),
         };
 
         // 挂载：K8s per-app PVC 由 runtime ensure；Docker 亦由 runtime 统一走
@@ -318,8 +324,8 @@ fn resource_limits_from_snapshot(r: AppResourceRequirements) -> ResourceLimits {
 
 /// update 的 resources 字段级合并：request 携带字段生效，None 字段回退 live 值；
 /// request 整体为 None 时保持旧语义（live 整体回退）。
-/// ephemeral_storage 独立回退（不跳 storage 值——那是 create 侧 build 链的兜底，
-/// update 语义下 live 值才是权威）。
+/// ephemeral_storage 独立回退（不跟随 storage 值；update 语义下 live 值才是权威，
+/// live 缺失时由 build_params_inner 回退默认 50Gi）。
 fn merge_resource_limits(
     request: Option<&ResourceLimits>,
     live: Option<&AppResourceRequirements>,
@@ -678,7 +684,7 @@ mod tests {
         assert!(error.to_string().contains("reserved"), "{error}");
     }
 
-    /// 创建业务容器未显式传 resources：默认 2 核 / 6Gi；storage 留给 per-app PVC 默认 100Gi。
+    /// 创建业务容器未显式传 resources：默认 2 核 / 6Gi / 临时盘 50Gi；storage 留给 per-app PVC 默认 100Gi。
     #[tokio::test]
     async fn create_without_resources_gets_default_userapp_limits() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -711,7 +717,10 @@ mod tests {
             Some(DEFAULT_USERAPP_MEMORY_LIMIT)
         );
         assert_eq!(resources.storage, None);
-        assert_eq!(resources.ephemeral_storage, None);
+        assert_eq!(
+            resources.ephemeral_storage.as_deref(),
+            Some(DEFAULT_USERAPP_EPHEMERAL_STORAGE_LIMIT)
+        );
         assert!(
             params.storage_size.is_none(),
             "PVC default 100Gi stays in runtime"
@@ -735,7 +744,7 @@ mod tests {
             resources: Some(ResourceLimits {
                 cpu: Some("4".into()),
                 memory: None,
-                storage: Some("50Gi".into()),
+                storage: Some("150Gi".into()),
                 ephemeral_storage: None,
             }),
             ports: None,
@@ -755,8 +764,49 @@ mod tests {
             resources.memory.as_deref(),
             Some(DEFAULT_USERAPP_MEMORY_LIMIT)
         );
-        assert_eq!(resources.storage.as_deref(), Some("50Gi"));
-        assert_eq!(params.storage_size.as_deref(), Some("50Gi"));
+        assert_eq!(resources.storage.as_deref(), Some("150Gi"));
+        assert_eq!(params.storage_size.as_deref(), Some("150Gi"));
+        assert_eq!(
+            resources.ephemeral_storage.as_deref(),
+            Some(DEFAULT_USERAPP_EPHEMERAL_STORAGE_LIMIT),
+            "storage must not drive ephemeral-storage limit"
+        );
+    }
+
+    /// 显式 ephemeral_storage 优先于默认 50Gi，且与 storage 解耦。
+    #[tokio::test]
+    async fn explicit_ephemeral_storage_overrides_default() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let service = service_with_release_lock(root.path(), "appeph").await;
+        let request = CreateAppRequest {
+            app_id: Some("appeph".into()),
+            lifecycle_id: None,
+            request_id: None,
+            name: "appeph".into(),
+            image: Some("img:v1".into()),
+            command: None,
+            env: None,
+            secrets: None,
+            resources: Some(ResourceLimits {
+                cpu: None,
+                memory: None,
+                storage: Some("150Gi".into()),
+                ephemeral_storage: Some("20Gi".into()),
+            }),
+            ports: None,
+            health_check: None,
+            tenant_id: None,
+            space_id: None,
+            recycle_enabled: None,
+            idle_timeout_seconds: None,
+        };
+        let params = service
+            .build_container_params("appeph", &request)
+            .await
+            .expect("params");
+        let resources = params.app_resources.expect("resources");
+        assert_eq!(resources.storage.as_deref(), Some("150Gi"));
+        assert_eq!(resources.ephemeral_storage.as_deref(), Some("20Gi"));
     }
 
     /// live 快照缺字段（如 Docker 的 secrets/health_check 恒 None）→ 维持旧行为（空）。
@@ -788,7 +838,10 @@ mod tests {
             resources.storage, None,
             "storage keeps per-app PVC default 100Gi"
         );
-        assert_eq!(resources.ephemeral_storage, None);
+        assert_eq!(
+            resources.ephemeral_storage.as_deref(),
+            Some(DEFAULT_USERAPP_EPHEMERAL_STORAGE_LIMIT)
+        );
         assert!(params.health_check.is_none());
     }
 

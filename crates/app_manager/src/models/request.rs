@@ -38,7 +38,7 @@ pub struct CreateAppRequest {
     pub env: Option<HashMap<String, String>>,
     /// 敏感信息（存储到 Secret）
     pub secrets: Option<HashMap<String, String>>,
-    /// 资源限制（cpu/memory 缺省为 2 核 / 6Gi；storage 缺省走 per-app PVC 100Gi）
+    /// 资源限制（cpu/memory 缺省为 2 核 / 6Gi；ephemeral_storage 缺省 50Gi；storage 缺省走 per-app PVC 100Gi）
     pub resources: Option<ResourceLimits>,
     /// 端口配置
     pub ports: Option<Vec<PortConfig>>,

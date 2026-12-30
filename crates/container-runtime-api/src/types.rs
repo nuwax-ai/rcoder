@@ -935,7 +935,7 @@ pub struct AppResourceRequirements {
     pub memory: Option<String>,
     pub storage: Option<String>,
     /// 临时存储限制（overlay 可写层，K8s ephemeral-storage）
-    /// 未指定时回退到 storage 值
+    /// 与 storage 解耦；未指定时不设置（Userapp 默认 50Gi 由 app_manager 填充）
     pub ephemeral_storage: Option<String>,
 }
 
