@@ -28,6 +28,30 @@ fn checkpoint_wake_resources(
     }
 }
 
+async fn wake_resource_limits_for_recovery(
+    operation: &OwnedOperation,
+    snapshot: &UserAppOperationRecord,
+) -> AppResult<Option<shared_types::ServiceResourceLimits>> {
+    if let Some(limits) = checkpoint_wake_resources(&snapshot.checkpoint)? {
+        return Ok(Some(limits));
+    }
+    if !matches!(
+        snapshot.command.as_ref(),
+        Some(Command::Start { traffic: true })
+    ) {
+        return Ok(None);
+    }
+    match operation.execution_input().await {
+        Ok(input) => {
+            Ok(super::super::wake::WakeExecutionInput::decode(&input)?.into_resource_limits())
+        }
+        // Legacy Pending wake operations admitted before private input
+        // persistence have no input row; they continue with no overrides.
+        Err(AppOperationError::OperationNotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 impl AppService {
     /// Observe a compute-only creation that returned an error after its physical
     /// create/start. This never reopens the executor or sends another resource
@@ -855,7 +879,8 @@ impl AppService {
             let target = self
                 .capture_bound_app_target(&context, previous.resource_version.as_deref())
                 .await?;
-            let wake_resource_limits = checkpoint_wake_resources(&snapshot.checkpoint)?;
+            let wake_resource_limits =
+                wake_resource_limits_for_recovery(&operation, snapshot).await?;
             operation
                 .checkpoint(
                     "recovery_control_target",
@@ -929,41 +954,67 @@ impl AppService {
                 Command::Start { traffic } => {
                     if !*traffic || previous.phase != "Running" {
                         guard.mark_mutating()?;
+                        if wake_resource_limits.is_some() {
+                            match self
+                                .runtime
+                                .prepare_app_start_resources(&target, wake_resource_limits.as_ref())
+                                .await
+                            {
+                                Ok(()) => {
+                                    operation
+                                        .checkpoint(
+                                            "traffic_wake_resources_prepared",
+                                            serde_json::json!({
+                                                "target": &target,
+                                                "resources": &wake_resource_limits,
+                                                "resource_prepare_acknowledged": true,
+                                            }),
+                                        )
+                                        .await?;
+                                }
+                                Err(error) => {
+                                    if error.is_definitive_rejection() {
+                                        guard.mark_rejected_before_mutation();
+                                    }
+                                    return Err(map_runtime_mutation_error(
+                                        "container_resource_prepare",
+                                        "Prepare captured recovery resources",
+                                        error,
+                                    ));
+                                }
+                            }
+                        }
                         // 流量冷唤醒与显式启动统一对齐平台当前镜像（spec
                         // sandbox-image-version-drift R1）；非平台镜像由 k8s
                         // 写边界归属守卫保留模板。env 缺失时保留模板镜像。
                         let image = crate::runtime::params::platform_restart_image(
                             &std::env::var("RCODER_RUNTIME_IMAGE_DIGEST").ok(),
                         );
-                        if wake_resource_limits.is_some() {
-                            self.runtime
-                                .start_app_target_with_image_and_resources(
-                                    &target,
-                                    image.as_deref(),
-                                    wake_resource_limits.as_ref(),
-                                )
-                                .await
-                                .map_err(|error| {
-                                    map_runtime_mutation_error(
-                                        "container_start",
-                                        "Start captured recovery target",
-                                        error,
-                                    )
-                                })?;
-                        } else {
-                            self.runtime
-                                .start_app_target_with_image(&target, image.as_deref())
-                                .await
-                                .map_err(|error| {
-                                    map_runtime_mutation_error(
-                                        "container_start",
-                                        "Start captured recovery target",
-                                        error,
-                                    )
-                                })?;
+                        let observed_target = match self
+                            .runtime
+                            .start_app_target_with_image_observed(
+                                &target,
+                                image.as_deref(),
+                                wake_resource_limits.as_ref(),
+                            )
+                            .await
+                        {
+                            Ok(observed) => observed,
+                            Err(error) => {
+                                if error.is_definitive_rejection() {
+                                    guard.mark_rejected_before_mutation();
+                                }
+                                return Err(map_runtime_mutation_error(
+                                    "container_start",
+                                    "Start captured recovery target",
+                                    error,
+                                ));
+                            }
+                        };
+                        if *traffic {
+                            self.wait_for_captured_wake(&observed_target).await?;
                         }
-                    }
-                    if *traffic {
+                    } else if *traffic {
                         self.wait_for_captured_wake(&target).await?;
                     }
                 }

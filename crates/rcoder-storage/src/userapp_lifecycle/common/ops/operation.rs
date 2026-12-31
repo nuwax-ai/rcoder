@@ -84,9 +84,17 @@ pub(crate) async fn validated_execution_input(
     tx: &mut dyn Executor,
     op: &UserAppOperationRecord,
 ) -> Result<UserAppExecutionInput, Error> {
-    let row = models::OperationInput::get_by_operation_id(tx, &op.operation_id)
+    let row = models::OperationInput::filter_by_operation_id(&op.operation_id)
+        .first()
+        .exec(tx)
         .await
         .map_err(storage)?;
+    let Some(row) = row else {
+        // Legacy operations may legitimately have no private execution input
+        // (e.g. old traffic wakes or control commands). Distinguish absence
+        // from a storage failure so recoverers can apply their legacy path.
+        return Err(Error::NotFound);
+    };
     if row.app_id != op.app_id || row.lifecycle_id != op.lifecycle_id || row.payload_version != 1 {
         return Err(Error::LifecycleConflict);
     }

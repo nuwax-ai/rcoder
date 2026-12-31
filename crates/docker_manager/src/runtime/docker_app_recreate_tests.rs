@@ -137,7 +137,7 @@ async fn recorded_at_delete_and_create(
 ) -> (
     ScriptedDaemon,
     Vec<Vec<PathBuf>>,
-    container_runtime_api::ContainerRuntimeResult<()>,
+    container_runtime_api::ContainerRuntimeResult<UserAppMutationTarget>,
 ) {
     let mounts = prod_mounts(covered);
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -162,7 +162,7 @@ async fn recorded_at_delete_and_create(
     let result = runtime
         .recreate_captured_target_with_image(&target(), "registry.test/app-runtime:0.2.0")
         .await;
-    (daemon, seen.lock().unwrap().clone(), result.map(|_| ()))
+    (daemon, seen.lock().unwrap().clone(), result)
 }
 
 /// 数据目录不在日志根里：重建照常。从删旧容器之前到新容器建出来，数据目录的 bind 源一直
@@ -178,7 +178,8 @@ async fn a_recreated_application_keeps_its_data_directories_registered_across_th
     let (daemon, seen, result) =
         recorded_at_delete_and_create(covered.path(), covered.path().join("container")).await;
 
-    result.unwrap_or_else(|error| panic!("the rebuild must converge: {error:#}"));
+    let observed = result.unwrap_or_else(|error| panic!("the rebuild must converge: {error:#}"));
+    assert_eq!(observed.resource.uid, NEW_UID);
     daemon.assert_followed(7);
     assert_eq!(
         seen.len(),

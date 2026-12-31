@@ -587,10 +587,10 @@ impl DockerRuntime {
             // replacement from the verified live container, then delete and
             // recreate under the captured name (the prepare-then-delete
             // ordering of patch_deployment_impl).
-            Some(image) => {
-                self.recreate_captured_target_with_image(target, image)
-                    .await
-            }
+            Some(image) => self
+                .recreate_captured_target_with_image(target, image)
+                .await
+                .map(|_| ()),
         }
     }
 
@@ -602,7 +602,7 @@ impl DockerRuntime {
         &self,
         target: &shared_types::UserAppMutationTarget,
         image: &str,
-    ) -> ContainerRuntimeResult<()> {
+    ) -> ContainerRuntimeResult<shared_types::UserAppMutationTarget> {
         target
             .context
             .validate_identity(&target.context.app_id)
@@ -672,8 +672,11 @@ impl DockerRuntime {
             operation_id: target.context.operation_id.clone(),
             resources: vec![target.resource.clone()],
         };
-        self.replace_app_container(prepared, &snapshot).await?;
-        Ok(())
+        let replacement = self.replace_app_container(prepared, &snapshot).await?;
+        let mut observed = target.clone();
+        observed.resource.uid = replacement.container_id;
+        observed.resource.resource_version = None;
+        Ok(observed)
     }
 
     pub(super) async fn start_captured_target(

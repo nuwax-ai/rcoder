@@ -42,6 +42,11 @@ fn validate_input(
             ),
             Some(input),
         ) if *input_digest == input.digest() => Ok(()),
+        (Some(UserAppControlCommand::Start { traffic: true }), Some(input))
+            if fingerprint == input.digest() =>
+        {
+            Ok(())
+        }
         (
             Some(
                 UserAppControlCommand::Create { .. }

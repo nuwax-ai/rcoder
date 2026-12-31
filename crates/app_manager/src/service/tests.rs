@@ -3783,6 +3783,169 @@ async fn traffic_wake_applies_resource_headers_to_existing_start() {
 }
 
 #[tokio::test]
+async fn definitive_resource_prepare_rejection_allows_corrected_wake_retry() {
+    restart_image_env();
+    let root = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(root.path(), "wakeprep").await;
+    service
+        .stop_app_controlled(
+            "wakeprep",
+            shared_types::UserAppControlRequest {
+                lifecycle_id: None,
+                request_id: Some("stop-before-prep-reject".into()),
+            },
+        )
+        .await
+        .expect("stop");
+    let limits = shared_types::ServiceResourceLimits {
+        cpu: Some(4.0),
+        memory: Some(8_589_934_592.0),
+        storage_size: Some("150Gi".into()),
+        ..Default::default()
+    };
+    runtime
+        .prepare_resource_rejected
+        .store(true, Ordering::SeqCst);
+    let error = service
+        .wake_app_on_traffic_with_resources(
+            "wakeprep",
+            std::time::Duration::from_secs(5),
+            Some(limits.clone()),
+        )
+        .await
+        .expect_err("explicit PVC rejection must fail the wake");
+    assert!(
+        matches!(
+            &error,
+            AppOperationError::Operation { source, .. }
+                if matches!(source.as_ref(), AppOperationError::RuntimeRejected(_))
+        ),
+        "{error:?}"
+    );
+    assert!(
+        service
+            .metadata
+            .store
+            .unfinished_operations(None, 10)
+            .await
+            .expect("operations")
+            .is_empty(),
+        "explicit rejection must not leave a recovery fence"
+    );
+    let identity = service.get_lifecycle("wakeprep").await.expect("identity");
+    assert!(identity.active_operations.prod.is_none());
+
+    runtime
+        .prepare_resource_rejected
+        .store(false, Ordering::SeqCst);
+    let outcome = service
+        .wake_app_on_traffic_with_resources(
+            "wakeprep",
+            std::time::Duration::from_secs(5),
+            Some(limits),
+        )
+        .await
+        .expect("corrected wake must be admitted after explicit rejection");
+    assert!(
+        matches!(
+            outcome,
+            shared_types::WakeOutcome::Ready | shared_types::WakeOutcome::AlreadyRunning
+        ),
+        "{outcome:?}"
+    );
+    let recorded = runtime.start_resource_limits.lock().expect("limits");
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].is_some());
+}
+
+#[tokio::test]
+async fn pending_wake_recovers_original_resource_limits_from_admission_input() {
+    restart_image_env();
+    let root = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(root.path(), "wakepending").await;
+    service
+        .stop_app_controlled(
+            "wakepending",
+            shared_types::UserAppControlRequest {
+                lifecycle_id: None,
+                request_id: Some("stop-before-pending-wake".into()),
+            },
+        )
+        .await
+        .expect("stop");
+    let identity = service
+        .get_lifecycle("wakepending")
+        .await
+        .expect("identity");
+    let limits = shared_types::ServiceResourceLimits {
+        cpu: Some(4.0),
+        memory: Some(8_589_934_592.0),
+        storage_size: Some("150Gi".into()),
+        ..Default::default()
+    };
+    let mut payload = serde_json::json!({
+        "version": 1,
+        "trigger": "traffic",
+        "lifecycle_id": identity.lifecycle_id,
+        "resource_limits": limits.clone(),
+    });
+    payload.sort_all_objects();
+    let input = shared_types::UserAppExecutionInput::new(
+        serde_json::to_string(&payload).expect("encode wake input"),
+    );
+    let admission = shared_types::UserAppAdmission {
+        runtime_policy_on_success: None,
+        command: Some(shared_types::UserAppControlCommand::Start { traffic: true }),
+        metadata: None,
+        app_id: "wakepending".into(),
+        lifecycle_id: Some(identity.lifecycle_id.clone()),
+        operation_id: "pending-wake-operation".into(),
+        request_id: None,
+        request_fingerprint: input.digest(),
+        kind: shared_types::UserAppOperationKind::Start,
+    };
+    let pending = match service
+        .metadata
+        .store
+        .admit_with_input(&admission, Some(&input))
+        .await
+        .expect("admit pending wake")
+    {
+        shared_types::UserAppAdmissionOutcome::Accepted(record) => record,
+        shared_types::UserAppAdmissionOutcome::Existing(_) => {
+            panic!("pending wake must be newly admitted")
+        }
+    };
+    assert_eq!(pending.state, shared_types::UserAppOperationState::Pending);
+
+    assert!(
+        service
+            .resume_pending_control(&pending)
+            .await
+            .expect("resume pending wake")
+    );
+    {
+        let recorded = runtime.start_resource_limits.lock().expect("limits");
+        assert_eq!(recorded.len(), 1);
+        let captured = recorded[0].as_ref().expect("resource limits recovered");
+        assert_eq!(captured.cpu, Some(4.0));
+        assert_eq!(captured.memory, Some(8_589_934_592.0));
+        assert_eq!(captured.storage_size.as_deref(), Some("150Gi"));
+    }
+    let finished = service
+        .metadata
+        .store
+        .get_operation("wakepending", "pending-wake-operation")
+        .await
+        .expect("operation query")
+        .expect("operation");
+    assert_eq!(
+        finished.state,
+        shared_types::UserAppOperationState::Succeeded
+    );
+}
+
+#[tokio::test]
 async fn bare_start_rolls_existing_app_to_platform_image() {
     restart_image_env();
     let root = tempfile::tempdir().expect("directory");

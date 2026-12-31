@@ -647,7 +647,10 @@ impl KubernetesRuntime {
                     .await
                     .map_err(|error| match &error {
                         kube::Error::Api(response) if response.code == 409 => ContainerRuntimeError::Conflict(format!("PVC resize precondition failed for {pvc_name}: {error}")),
-                        _ => ContainerRuntimeError::K8sError(format!("Failed to patch PVC '{pvc_name}' requests.storage to {new_size}: {error}")),
+                        _ => crate::runtime::builder_completion::k8s_error(
+                            format!("Failed to patch PVC '{pvc_name}' requests.storage to {new_size}: {error}"),
+                            error,
+                        ),
                     })?;
                 info!(
                     "[K8S] PVC {} resize requested: {} -> {} (external-resizer async, online)",

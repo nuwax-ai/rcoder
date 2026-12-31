@@ -1710,8 +1710,27 @@ pub trait UserAppDeploymentRuntime: Send + Sync {
         }
     }
 
+    /// Prepare non-start resource writes (K8s PVC expansion, Docker in-place
+    /// limit update) before the application start write. Keeping this phase
+    /// separate lets the coordinator record an explicit rejection independently
+    /// from a possibly-ambiguous start write.
+    async fn prepare_app_start_resources(
+        &self,
+        _target: &shared_types::UserAppMutationTarget,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
+    ) -> ContainerRuntimeResult<()> {
+        if resource_limits.is_some() {
+            return Err(ContainerRuntimeError::ConfigurationError(
+                "Request-scoped resource preparation is not supported by this runtime".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Start a captured application with optional request-scoped resource
-    /// overrides (`x-resource-*` headers) applied in the same write chain.
+    /// overrides (`x-resource-*` headers) applied to the workload template in
+    /// the same start write. Call [`Self::prepare_app_start_resources`] first
+    /// for resource preparation that cannot join that write.
     /// Runtimes that cannot apply overrides must reject them explicitly rather
     /// than silently starting with stale limits.
     async fn start_app_target_with_image_and_resources(
@@ -1726,6 +1745,25 @@ pub trait UserAppDeploymentRuntime: Send + Sync {
             ));
         }
         self.start_app_target_with_image(target, image).await
+    }
+
+    /// Start a captured application and return the physical target the
+    /// coordinator must use for readiness observation. K8s keeps the captured
+    /// UID; Docker image alignment may replace the container and must return
+    /// the newly confirmed container UID.
+    async fn start_app_target_with_image_observed(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+        image: Option<&str>,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
+    ) -> ContainerRuntimeResult<shared_types::UserAppMutationTarget> {
+        if resource_limits.is_some() {
+            self.start_app_target_with_image_and_resources(target, image, resource_limits)
+                .await?;
+        } else {
+            self.start_app_target_with_image(target, image).await?;
+        }
+        Ok(target.clone())
     }
 
     /// Stop only this captured target. K8s commits wake policy and scale in one

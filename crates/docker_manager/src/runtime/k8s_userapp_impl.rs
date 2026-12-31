@@ -846,6 +846,15 @@ impl UserAppDeploymentRuntime for KubernetesRuntime {
         self.start_captured_with_policy(target, true, image).await
     }
 
+    async fn prepare_app_start_resources(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
+    ) -> ContainerRuntimeResult<()> {
+        self.prepare_captured_start_resources(target, resource_limits)
+            .await
+    }
+
     async fn start_app_target_with_image_and_resources(
         &self,
         target: &shared_types::UserAppMutationTarget,

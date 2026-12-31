@@ -130,6 +130,14 @@ impl UserAppDeploymentRuntime for MockRuntime {
         })
     }
 
+    async fn prepare_app_start_resources(
+        &self,
+        _target: &shared_types::UserAppMutationTarget,
+        _resource_limits: Option<&shared_types::ServiceResourceLimits>,
+    ) -> ContainerRuntimeResult<()> {
+        Ok(())
+    }
+
     async fn start_app_target_with_image_and_resources(
         &self,
         target: &shared_types::UserAppMutationTarget,
@@ -141,6 +149,20 @@ impl UserAppDeploymentRuntime for MockRuntime {
             .expect("resource limits")
             .push(resource_limits.cloned());
         self.start_app_target(target).await
+    }
+
+    async fn start_app_target_with_image_observed(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+        _image: Option<&str>,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
+    ) -> ContainerRuntimeResult<shared_types::UserAppMutationTarget> {
+        self.resource_limits
+            .lock()
+            .expect("resource limits")
+            .push(resource_limits.cloned());
+        self.start_app_target(target).await?;
+        Ok(target.clone())
     }
 
     async fn start_app_target(

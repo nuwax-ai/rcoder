@@ -203,6 +203,10 @@ async fn start_patches_with_resources(
     let target = captured_target();
     if let Some(resources) = resources.as_ref() {
         runtime
+            .prepare_app_start_resources(&target, Some(resources))
+            .await
+            .expect("prepare resources");
+        runtime
             .start_app_target_with_image_and_resources(&target, desired, Some(resources))
             .await
             .expect("aligned start with resources");

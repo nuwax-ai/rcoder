@@ -61,6 +61,10 @@ pub(crate) struct MockRuntime {
     pub restart_images: std::sync::Mutex<Vec<Option<String>>>,
     /// start_app_target_with_image_and_resources 收到的请求级资源规格。
     pub start_resource_limits: std::sync::Mutex<Vec<Option<shared_types::ServiceResourceLimits>>>,
+    /// Traffic-wake resource preparation was explicitly rejected.
+    pub prepare_resource_rejected: AtomicBool,
+    /// Traffic-wake resource preparation returned an unknown outcome.
+    pub prepare_resource_unknown: AtomicBool,
     pub lease_held: Arc<AtomicBool>,
     /// Use the trait's real unsupported observation even when no lease is held.
     pub wake_mutex_use_default_observer: AtomicBool,
@@ -1032,6 +1036,30 @@ impl UserAppDeploymentRuntime for MockRuntime {
         self.start_app_target(target).await
     }
 
+    async fn prepare_app_start_resources(
+        &self,
+        _target: &shared_types::UserAppMutationTarget,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
+    ) -> ContainerRuntimeResult<()> {
+        if resource_limits.is_none() {
+            return Ok(());
+        }
+        if self.prepare_resource_rejected.load(Ordering::SeqCst) {
+            return Err(ContainerRuntimeError::RequestRejected(
+                shared_types::RuntimeRequestRejection {
+                    status: 403,
+                    message: "PVC expansion is forbidden by storage class".into(),
+                },
+            ));
+        }
+        if self.prepare_resource_unknown.load(Ordering::SeqCst) {
+            return Err(ContainerRuntimeError::ConnectionError(
+                "resource preparation reply was lost".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn start_app_target_with_image_and_resources(
         &self,
         target: &shared_types::UserAppMutationTarget,
@@ -1047,6 +1075,24 @@ impl UserAppDeploymentRuntime for MockRuntime {
         } else {
             self.start_app_target(target).await
         }
+    }
+
+    async fn start_app_target_with_image_observed(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+        image: Option<&str>,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
+    ) -> ContainerRuntimeResult<shared_types::UserAppMutationTarget> {
+        self.start_resource_limits
+            .lock()
+            .unwrap()
+            .push(resource_limits.cloned());
+        if image.is_some() {
+            self.restart_app_target(target, image).await?;
+        } else {
+            self.start_app_target(target).await?;
+        }
+        Ok(target.clone())
     }
 
     async fn start_app_target(

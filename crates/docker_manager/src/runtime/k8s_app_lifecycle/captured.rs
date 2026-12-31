@@ -207,32 +207,6 @@ impl KubernetesRuntime {
             }
             None => None,
         };
-        if enable_traffic_wake
-            && let Some(storage) = resource_limits.and_then(|limits| limits.storage_size.as_deref())
-        {
-            // x-resource-storage from headers is an expand-only target, matching
-            // update semantics: shrinking never blocks the wake/start.
-            let resize_target = self.capture_storage_resize(&target.context).await?;
-            match self.resize_storage_target(&resize_target, storage).await? {
-                container_runtime_api::StorageResizeOutcome::Resized { from, to } => info!(
-                    app = %target.context.app_id,
-                    %from,
-                    %to,
-                    "Application storage expanded during traffic wake"
-                ),
-                container_runtime_api::StorageResizeOutcome::AlreadyEqual => {}
-                container_runtime_api::StorageResizeOutcome::Noop => {}
-                container_runtime_api::StorageResizeOutcome::ShrinkRejected {
-                    current,
-                    requested,
-                } => info!(
-                    app = %target.context.app_id,
-                    %current,
-                    %requested,
-                    "Traffic wake header storage shrink ignored; keeping current PVC capacity"
-                ),
-            }
-        }
         let receipt = serde_json::to_string(&target.context).map_err(|error| {
             ContainerRuntimeError::ConfigurationError(format!("Encode start receipt: {error}"))
         })?;
@@ -253,6 +227,45 @@ impl KubernetesRuntime {
         } else {
             self.patch_captured_app(&target.resource, patch).await
         }
+    }
+
+    /// Prepare resource writes that cannot join the Deployment start patch:
+    /// `x-resource-storage` expands the per-app PVC first (expand-only; shrink
+    /// is ignored, matching update semantics). Keeping this separate from the
+    /// start write preserves explicit-rejection vs unknown-outcome evidence.
+    pub(crate) async fn prepare_captured_start_resources(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
+    ) -> ContainerRuntimeResult<()> {
+        let Some(storage) = resource_limits.and_then(|limits| limits.storage_size.as_deref())
+        else {
+            return Ok(());
+        };
+        target
+            .context
+            .validate_identity(&target.context.app_id)
+            .map_err(ContainerRuntimeError::ConfigurationError)?;
+        let resize_target = self.capture_storage_resize(&target.context).await?;
+        match self.resize_storage_target(&resize_target, storage).await? {
+            container_runtime_api::StorageResizeOutcome::Resized { from, to } => info!(
+                app = %target.context.app_id,
+                %from,
+                %to,
+                "Application storage expanded before traffic wake start"
+            ),
+            container_runtime_api::StorageResizeOutcome::AlreadyEqual => {}
+            container_runtime_api::StorageResizeOutcome::Noop => {}
+            container_runtime_api::StorageResizeOutcome::ShrinkRejected { current, requested } => {
+                info!(
+                    app = %target.context.app_id,
+                    %current,
+                    %requested,
+                    "Traffic wake header storage shrink ignored; keeping current PVC capacity"
+                )
+            }
+        }
+        Ok(())
     }
 
     /// Cold-started legacy deployments may have empty container resources.

@@ -10,6 +10,58 @@ use crate::models::{AppOperationError, AppResult};
 use crate::service::{AppService, OwnedOperation};
 use crate::utils::{map_runtime_mutation_error, validate_app_id};
 
+/// Private replayable input for a traffic-wake operation, committed with the
+/// admission transaction so a Pending operation that loses its first executor
+/// can still reconstruct the original request-scoped resource limits.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WakeExecutionInput {
+    version: u32,
+    trigger: String,
+    lifecycle_id: String,
+    resource_limits: Option<shared_types::ServiceResourceLimits>,
+}
+
+impl WakeExecutionInput {
+    fn new(
+        lifecycle_id: String,
+        resource_limits: Option<shared_types::ServiceResourceLimits>,
+    ) -> Self {
+        Self {
+            version: 1,
+            trigger: "traffic".into(),
+            lifecycle_id,
+            resource_limits,
+        }
+    }
+
+    fn encode(&self) -> AppResult<shared_types::UserAppExecutionInput> {
+        let mut value = serde_json::to_value(self)
+            .map_err(|_| AppOperationError::Backend("Encode wake input".into()))?;
+        value.sort_all_objects();
+        Ok(shared_types::UserAppExecutionInput::new(
+            serde_json::to_string(&value)
+                .map_err(|_| AppOperationError::Backend("Encode wake input".into()))?,
+        ))
+    }
+
+    pub(super) fn decode(input: &shared_types::UserAppExecutionInput) -> AppResult<Self> {
+        let value: Self = serde_json::from_str(input.encoded()).map_err(|error| {
+            AppOperationError::InvalidState(format!("Invalid wake execution input: {error}"))
+        })?;
+        if value.version != 1 || value.trigger != "traffic" {
+            return Err(AppOperationError::InvalidState(
+                "Unsupported wake execution input version".into(),
+            ));
+        }
+        Ok(value)
+    }
+
+    pub(super) fn into_resource_limits(self) -> Option<shared_types::ServiceResourceLimits> {
+        self.resource_limits
+    }
+}
+
 impl AppService {
     /// 流量唤醒（rcoder-proxy 被动流量与 pod/ensure 共用同一语义）。拍板
     /// 2026-09-23：手动 stop 与闲置回收统一——有请求即唤醒；wake-on-traffic
@@ -239,13 +291,11 @@ impl AppService {
         // Even an already-running workload must be bound to the current lifecycle.
         // The operation records that observation and prevents a stale cache from
         // bypassing a concurrent durable control operation on another replica.
-        use sha2::Digest as _;
-        let intent = shared_types::encode_userapp_intent(&serde_json::json!({
-            "trigger":"traffic", "lifecycle_id":identity.lifecycle_id,
-        }))
-        .map_err(|error| AppOperationError::Backend(format!("Encode wake intent: {error}")))?;
+        let wake_input =
+            WakeExecutionInput::new(identity.lifecycle_id.clone(), resource_limits.clone())
+                .encode()?;
         let operation_id = uuid::Uuid::new_v4().to_string();
-        let admission = OwnedOperation::admit(
+        let admission = OwnedOperation::admit_with_input(
             self.metadata.store.clone(),
             UserAppAdmission {
                 runtime_policy_on_success: None,
@@ -255,9 +305,10 @@ impl AppService {
                 request_id: None,
                 operation_id: operation_id.clone(),
                 kind: UserAppOperationKind::Start,
-                request_fingerprint: hex::encode(sha2::Sha256::digest(intent)),
+                request_fingerprint: wake_input.digest(),
                 metadata: None,
             },
+            Some(&wake_input),
         );
         let mut operation = match timeout_at(deadline, admission).await {
             Ok(result) => result.map_err(|error| error.with_operation_id(operation_id.clone()))?,
@@ -295,9 +346,9 @@ impl AppService {
                 .checkpoint(
                     "traffic_wake_target",
                     serde_json::json!({
-                        "target": target,
-                        "image": wake_image.clone(),
-                        "resources": resource_limits,
+                        "target": &target,
+                        "image": &wake_image,
+                        "resources": &resource_limits,
                     }),
                 )
                 .await?;
@@ -309,34 +360,70 @@ impl AppService {
             let outcome = if previous.phase == "Running" {
                 WakeOutcome::AlreadyRunning
             } else {
-                guard.mark_mutating()?;
-                if resource_limits.is_some() {
-                    self.runtime
-                        .start_app_target_with_image_and_resources(
-                            &target,
-                            wake_image.as_deref(),
-                            resource_limits.as_ref(),
-                        )
+                let mut resource_prepared = false;
+                if let Some(resources) = resource_limits.as_ref() {
+                    guard.mark_mutating()?;
+                    match self
+                        .runtime
+                        .prepare_app_start_resources(&target, Some(resources))
                         .await
-                        .map_err(|error| {
-                            map_runtime_mutation_error(
-                                "container_start",
-                                "Start captured traffic wake target",
+                    {
+                        Ok(()) => {
+                            resource_prepared = true;
+                            operation
+                                .checkpoint(
+                                    "traffic_wake_resources_prepared",
+                                    serde_json::json!({
+                                        "target": &target,
+                                        "image": &wake_image,
+                                        "resources": &resource_limits,
+                                        "resource_prepare_acknowledged": true,
+                                    }),
+                                )
+                                .await?;
+                        }
+                        Err(error) => {
+                            if error.is_definitive_rejection() {
+                                // Explicit rejection proves this preparation did
+                                // not land; the operation can terminate Failed
+                                // instead of blocking corrected traffic retries.
+                                guard.mark_rejected_before_mutation();
+                            }
+                            return Err(map_runtime_mutation_error(
+                                "container_resource_prepare",
+                                "Prepare captured traffic wake resources",
                                 error,
-                            )
-                        })?;
-                } else {
-                    self.runtime
-                        .start_app_target_with_image(&target, wake_image.as_deref())
-                        .await
-                        .map_err(|error| {
-                            map_runtime_mutation_error(
-                                "container_start",
-                                "Start captured traffic wake target",
-                                error,
-                            )
-                        })?;
+                            ));
+                        }
+                    }
                 }
+                if !resource_prepared {
+                    guard.mark_mutating()?;
+                }
+                let observed_target = match self
+                    .runtime
+                    .start_app_target_with_image_observed(
+                        &target,
+                        wake_image.as_deref(),
+                        resource_limits.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(target) => target,
+                    Err(error) => {
+                        if error.is_definitive_rejection() {
+                            // No start write remains in flight. Any completed
+                            // resource preparation is already recorded and
+                            // idempotent; release the operation for retry.
+                            guard.mark_rejected_before_mutation();
+                        }
+                        return Err(map_runtime_mutation_error(
+                            "container_start",
+                            "Start captured traffic wake target",
+                            error,
+                        ));
+                    }
+                };
                 // Both runtimes have returned from their complete write chain.
                 // Persist that boundary before entering read-only observation.
                 // A cancelled/failed commit still retains the original lease;
@@ -345,12 +432,12 @@ impl AppService {
                     .checkpoint(
                         "traffic_wake_observing",
                         serde_json::json!({
-                            "target": target,
+                            "target": &observed_target,
                             "start_write_acknowledged": true,
                         }),
                     )
                     .await?;
-                self.wait_for_captured_wake(&target).await?
+                self.wait_for_captured_wake(&observed_target).await?
             };
             Ok(outcome)
         };
