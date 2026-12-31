@@ -824,15 +824,91 @@ impl UserAppDeploymentRuntime for DockerRuntime {
         image: Option<&str>,
         resource_limits: Option<&shared_types::ServiceResourceLimits>,
     ) -> ContainerRuntimeResult<()> {
-        if resource_limits.is_some() {
-            // Docker cannot change CPU/memory limits on an existing stopped
-            // container in place. Keep the physical container identity for
-            // traffic wake; creation and retained-volume restoration still
-            // apply x-resource-* overrides through their full parameter path.
-            tracing::info!(
-                app = %target.context.app_id,
-                "Docker traffic wake preserves existing container resources; x-resource-* overrides apply on create/restore"
-            );
+        if let Some(limits) = resource_limits {
+            target
+                .context
+                .validate_identity(&target.context.app_id)
+                .map_err(ContainerRuntimeError::ConfigurationError)?;
+            if target.resource.kind != shared_types::AppResourceKind::Container
+                || target.resource.name != app_deployment_name(&target.context.app_id)
+                || target.resource.uid.is_empty()
+            {
+                return Err(ContainerRuntimeError::ConfigurationError(
+                    "Invalid captured application resource start target".into(),
+                ));
+            }
+            // Recheck physical identity before the update write; the container
+            // may have been replaced after the coordinator captured its target.
+            let current = self.capture_stop_target(&target.context).await?;
+            if current.resource.uid != target.resource.uid
+                || current.resource.name != target.resource.name
+            {
+                return Err(ContainerRuntimeError::Conflict(
+                    "Docker wake target changed before resource update".into(),
+                ));
+            }
+            let client = self.inner.get_docker_client();
+            let inspect = client
+                .inspect_container(&target.resource.uid, None)
+                .await
+                .map_err(|error| {
+                    ContainerRuntimeError::DockerError(format!(
+                        "Inspect Docker wake resource target: {error}"
+                    ))
+                })?;
+            let nano_cpus = limits
+                .cpu
+                .map(|cores| {
+                    let nano = cores * 1_000_000_000.0;
+                    if !nano.is_finite() || nano <= 0.0 || nano >= i64::MAX as f64 {
+                        return Err(ContainerRuntimeError::ConfigurationError(
+                            "Application CPU limit is invalid or out of range".into(),
+                        ));
+                    }
+                    Ok(nano.round() as i64)
+                })
+                .transpose()?;
+            let memory = limits
+                .memory
+                .map(|bytes| {
+                    if !bytes.is_finite() || bytes <= 0.0 || bytes > i64::MAX as f64 {
+                        return Err(ContainerRuntimeError::ConfigurationError(
+                            "Application memory limit is invalid or out of range".into(),
+                        ));
+                    }
+                    Ok(bytes.round() as i64)
+                })
+                .transpose()?;
+            if nano_cpus.is_some() || memory.is_some() {
+                // Docker's update endpoint can change CPU/memory limits on a
+                // stopped container without replacing its physical identity.
+                // Keep the existing memory-swap semantics valid (swap >= memory).
+                let existing_swap = inspect
+                    .host_config
+                    .as_ref()
+                    .and_then(|host| host.memory_swap);
+                let memory_swap = memory.map(|memory| match existing_swap {
+                    Some(-1) => -1,
+                    Some(swap) if swap >= memory => swap,
+                    _ => memory.saturating_mul(2),
+                });
+                client
+                    .update_container(
+                        &target.resource.uid,
+                        bollard::models::ContainerUpdateBody {
+                            nano_cpus,
+                            memory,
+                            memory_swap,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(|error| {
+                        ContainerRuntimeError::DockerError(format!(
+                            "Update Docker wake resource limits: {error}"
+                        ))
+                    })?;
+            }
         }
         self.start_app_target_with_image(target, image).await
     }

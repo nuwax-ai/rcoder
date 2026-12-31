@@ -1033,8 +1033,13 @@ fn compute_start_container_resources(
     let original_limits = limits.clone();
     let original_requests = requests.clone();
     if let Some(cpu) = overrides.and_then(|limits| limits.cpu) {
-        limits.insert("cpu".into(), format!("{cpu}").into());
-        requests.insert("cpu".into(), "50m".into());
+        let cpu = format!("{cpu}");
+        let request = shared_types::parse_cpu_quantity(&cpu)
+            .filter(|cores| *cores < 0.05)
+            .map(|_| cpu.clone())
+            .unwrap_or_else(|| "50m".to_owned());
+        limits.insert("cpu".into(), cpu.into());
+        requests.insert("cpu".into(), request.into());
     }
     if let Some(memory) = overrides.and_then(|limits| limits.memory) {
         let memory = format!("{memory:.0}");
@@ -1211,6 +1216,19 @@ mod compute_start_resources_tests {
         assert_eq!(resources["requests"]["memory"], "1Gi");
         assert_eq!(resources["requests"]["ephemeral-storage"], "512Mi");
         assert_eq!(resources["requests"]["hugepages-2Mi"], "1Gi");
+    }
+
+    #[test]
+    fn tiny_cpu_override_keeps_request_within_limit() {
+        let overrides = shared_types::ServiceResourceLimits {
+            cpu: Some(0.01),
+            ..Default::default()
+        };
+        let resources =
+            compute_start_container_resources(&spec(serde_json::json!({})), Some(&overrides))
+                .expect("cpu override must update resources");
+        assert_eq!(resources["limits"]["cpu"], "0.01");
+        assert_eq!(resources["requests"]["cpu"], "0.01");
     }
 
     #[test]
