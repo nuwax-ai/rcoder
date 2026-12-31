@@ -20,6 +20,7 @@ use crate::devtool::{
     DEFAULT_PINGAP_COMMIT as PINNED_COMMIT, DEFAULT_PINGAP_VERSION as PINNED_VERSION,
 };
 const CLEANUP_GRACE: Duration = Duration::from_secs(3);
+const CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_BASIC_BYTES: usize = 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 32;
 type CapabilitySet = Arc<BTreeSet<String>>;
@@ -204,30 +205,41 @@ impl ProbeLease {
     }
 
     async fn cleanup(&mut self, deadline: Instant) -> Result<()> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(crate::supervisor::ShutdownUnconfirmed(
-                "temporary official Pingap cleanup deadline exceeded".into(),
-            )
-            .into());
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(crate::supervisor::ShutdownUnconfirmed(
+                    "temporary official Pingap cleanup remains unconfirmed".into(),
+                )
+                .into());
+            }
+            let outcome =
+                tokio::time::timeout_at(deadline, self.child()?.stop(CLEANUP_GRACE.min(remaining)))
+                    .await
+                    .map_err(|error| {
+                        crate::supervisor::ShutdownUnconfirmed(format!(
+                            "temporary official Pingap cleanup deadline exceeded: {error}"
+                        ))
+                    })?;
+            if outcome != StopOutcome::Unconfirmed {
+                self.child.take();
+                self.directory.take();
+                return Ok(());
+            }
+            // A bounded stop attempt can return Unconfirmed while the exact
+            // guardian is still completing quiescence (for example, a slow
+            // receipt publication on a shared volume). The handle remains
+            // retained, so retry the same stop within the original budget
+            // instead of failing a startup that still has ample deadline.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(crate::supervisor::ShutdownUnconfirmed(
+                    "temporary official Pingap cleanup remains unconfirmed".into(),
+                )
+                .into());
+            }
+            tokio::time::sleep(CLEANUP_RETRY_INTERVAL.min(remaining)).await;
         }
-        let outcome =
-            tokio::time::timeout_at(deadline, self.child()?.stop(CLEANUP_GRACE.min(remaining)))
-                .await
-                .map_err(|error| {
-                    crate::supervisor::ShutdownUnconfirmed(format!(
-                        "temporary official Pingap cleanup deadline exceeded: {error}"
-                    ))
-                })?;
-        if outcome == StopOutcome::Unconfirmed {
-            return Err(crate::supervisor::ShutdownUnconfirmed(
-                "temporary official Pingap cleanup remains unconfirmed".into(),
-            )
-            .into());
-        }
-        self.child.take();
-        self.directory.take();
-        Ok(())
     }
 }
 

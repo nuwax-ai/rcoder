@@ -214,6 +214,134 @@ http.server.HTTPServer((addr[0],int(addr[1])), Handler).serve_forever()
 }
 
 #[cfg(unix)]
+fn write_guardian_receipt(root: &Path, instance: &str, id: &str, phase: &str) {
+    std::fs::create_dir_all(root).unwrap();
+    let receipt = serde_json::json!({
+        "version": 2,
+        "id": id,
+        "instance_id": instance,
+        "phase": phase,
+        "command_record": null,
+        "command_digest": "00",
+    });
+    let temp = root.join("receipt.json.tmp");
+    std::fs::write(&temp, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    std::fs::rename(temp, root.join("receipt.json")).unwrap();
+}
+
+#[cfg(unix)]
+fn probe_lease_with_guardian(root: &Path) -> ProbeLease {
+    let child = Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    ProbeLease {
+        child: Some(OwnedChild::Guarded {
+            child: Box::new(child),
+            lease: None,
+            root: root.to_path_buf(),
+            receipt_unavailable_since: None,
+        }),
+        directory: None,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn temporary_probe_cleanup_retries_until_the_original_deadline_confirms() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory
+        .path()
+        .join("instance-a")
+        .join("guardians")
+        .join("guardian-a");
+    write_guardian_receipt(&root, "instance-a", "guardian-a", "Running");
+    let mut lease = probe_lease_with_guardian(&root);
+    let flip_root = root.clone();
+    tokio::spawn(async move {
+        // The first failed confirmation creates guardian.lock. Wait for that
+        // evidence and stay unconfirmed past the retry delay so the first
+        // bounded stop cannot succeed by reading the flipped receipt.
+        let lock = flip_root.join("guardian.lock");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !lock.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first stop must attempt confirmation");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        write_guardian_receipt(&flip_root, "instance-a", "guardian-a", "Quiescent");
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    lease.cleanup(deadline).await.unwrap();
+    assert!(lease.child.is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn temporary_probe_cleanup_stays_unconfirmed_until_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory
+        .path()
+        .join("instance-b")
+        .join("guardians")
+        .join("guardian-b");
+    write_guardian_receipt(&root, "instance-b", "guardian-b", "Running");
+    let mut lease = probe_lease_with_guardian(&root);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(500);
+    let error = lease.cleanup(deadline).await.unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<crate::supervisor::ShutdownUnconfirmed>()
+            .is_some()
+    );
+    assert!(format!("{error:#}").contains("temporary official Pingap cleanup"));
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "cleanup must keep retrying within the original deadline"
+    );
+    assert!(
+        lease.child.is_some(),
+        "an unconfirmed cleanup must retain the exact child"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unconfirmed_probe_drop_retains_resource_until_cleanup_confirms() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent
+        .path()
+        .join("instance-c")
+        .join("guardians")
+        .join("guardian-c");
+    write_guardian_receipt(&root, "instance-c", "guardian-c", "Running");
+    let resource = tempfile::Builder::new()
+        .prefix("probe-resource-")
+        .tempdir_in(parent.path())
+        .unwrap();
+    let resource_path = resource.path().to_path_buf();
+    let mut lease = probe_lease_with_guardian(&root);
+    lease.directory = Some(resource);
+    drop(lease);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        resource_path.exists(),
+        "unconfirmed cleanup must retain the temporary resource"
+    );
+    write_guardian_receipt(&root, "instance-c", "guardian-c", "Quiescent");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while resource_path.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("confirmed cleanup must release the retained temporary resource");
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn owned_probe_without_private_protocol_is_cached_only_after_cleanup() {
     let directory = tempfile::tempdir().unwrap();

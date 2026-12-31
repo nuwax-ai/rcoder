@@ -7,6 +7,9 @@
 /logs
 .zcode
 .claude
+.agents/
+.nuwax-harness/
+.opencode/
 # Machine-local Claude permissions are never tracked.
 /.claude/settings.local.json
 tests/sse_e2e/results
