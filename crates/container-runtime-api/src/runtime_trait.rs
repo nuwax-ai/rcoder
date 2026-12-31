@@ -1710,6 +1710,24 @@ pub trait UserAppDeploymentRuntime: Send + Sync {
         }
     }
 
+    /// Start a captured application with optional request-scoped resource
+    /// overrides (`x-resource-*` headers) applied in the same write chain.
+    /// Runtimes that cannot apply overrides must reject them explicitly rather
+    /// than silently starting with stale limits.
+    async fn start_app_target_with_image_and_resources(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+        image: Option<&str>,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
+    ) -> ContainerRuntimeResult<()> {
+        if resource_limits.is_some() {
+            return Err(ContainerRuntimeError::ConfigurationError(
+                "Request-scoped resource overrides are not supported by this runtime".into(),
+            ));
+        }
+        self.start_app_target_with_image(target, image).await
+    }
+
     /// Stop only this captured target. K8s commits wake policy and scale in one
     /// conditional write; Docker addresses the immutable physical container ID.
     async fn stop_app_target(

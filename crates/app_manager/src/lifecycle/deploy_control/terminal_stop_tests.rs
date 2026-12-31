@@ -134,6 +134,7 @@ async fn late_traffic_reconstruction_preserves_stop_completed_after_its_prefligh
             &app.lifecycle_id,
             observer.clone(),
             tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            None,
         )
         .await;
     assert!(

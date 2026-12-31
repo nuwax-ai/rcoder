@@ -3739,6 +3739,50 @@ async fn traffic_cold_wake_carries_platform_image_into_start_write() {
 }
 
 #[tokio::test]
+async fn traffic_wake_applies_resource_headers_to_existing_start() {
+    restart_image_env();
+    let root = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(root.path(), "wakeheaders").await;
+    service
+        .stop_app_controlled(
+            "wakeheaders",
+            shared_types::UserAppControlRequest {
+                lifecycle_id: None,
+                request_id: Some("stop-before-header-wake".into()),
+            },
+        )
+        .await
+        .expect("stop");
+    let limits = shared_types::ServiceResourceLimits {
+        cpu: Some(4.0),
+        memory: Some(8_589_934_592.0),
+        storage_size: Some("150Gi".into()),
+        ..Default::default()
+    };
+    let outcome = service
+        .wake_app_on_traffic_with_resources(
+            "wakeheaders",
+            std::time::Duration::from_secs(5),
+            Some(limits.clone()),
+        )
+        .await
+        .expect("cold wake with resource headers");
+    assert!(
+        matches!(
+            outcome,
+            shared_types::WakeOutcome::Ready | shared_types::WakeOutcome::AlreadyRunning
+        ),
+        "{outcome:?}"
+    );
+    let recorded = runtime.start_resource_limits.lock().expect("limits");
+    assert_eq!(recorded.len(), 1);
+    let captured = recorded[0].as_ref().expect("resource limits forwarded");
+    assert_eq!(captured.cpu, Some(4.0));
+    assert_eq!(captured.memory, Some(8_589_934_592.0));
+    assert_eq!(captured.storage_size.as_deref(), Some("150Gi"));
+}
+
+#[tokio::test]
 async fn bare_start_rolls_existing_app_to_platform_image() {
     restart_image_env();
     let root = tempfile::tempdir().expect("directory");
@@ -6557,6 +6601,51 @@ mod retained_traffic_runtime_tests {
             runtime.scale_calls.load(Ordering::SeqCst),
             0,
             "create starts the new compute; never try to start the deleted UID"
+        );
+    }
+
+    #[tokio::test]
+    async fn application_traffic_restoration_applies_resource_headers() {
+        let directory = tempfile::tempdir().unwrap();
+        let app_id = "restore-hdrs";
+        let (service, runtime) = configured_service(directory.path(), app_id).await;
+        runtime
+            .wake_mutex_use_default_observer
+            .store(true, Ordering::SeqCst);
+        let original = runtime.create_params_history.get(app_id).unwrap()[0].clone();
+        runtime.deployments.remove(app_id);
+        let limits = shared_types::ServiceResourceLimits {
+            cpu: Some(4.0),
+            memory: Some(8_589_934_592.0),
+            storage_size: Some("180Gi".into()),
+            ..Default::default()
+        };
+
+        let outcome = AppWakeControl::ensure_serving_with_resource_limits(
+            service.activity.as_ref(),
+            app_id,
+            Some(limits),
+        )
+        .await;
+        assert!(
+            matches!(outcome, WakeOutcome::Ready | WakeOutcome::AlreadyRunning),
+            "{outcome:?}"
+        );
+        let history = runtime.create_params_history.get(app_id).unwrap();
+        let restored = history.last().unwrap();
+        assert_ne!(
+            restored.execution_context.as_ref().unwrap().operation_id,
+            original.execution_context.as_ref().unwrap().operation_id,
+        );
+        let resources = restored.app_resources.as_ref().expect("resources");
+        assert_eq!(resources.cpu.as_deref(), Some("4"));
+        assert_eq!(resources.memory.as_deref(), Some("8589934592"));
+        assert_eq!(resources.storage.as_deref(), Some("180Gi"));
+        assert_eq!(restored.storage_size.as_deref(), Some("180Gi"));
+        assert!(restored.storage_expand_only);
+        assert!(
+            runtime.exec_commands.lock().unwrap().is_empty(),
+            "traffic restoration must not re-execute deployment SQL"
         );
     }
 

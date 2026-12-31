@@ -59,6 +59,8 @@ pub(crate) struct MockRuntime {
     /// restart_app_target 调用计数与每次收到的镜像（image-roll 断言用）。
     pub restart_calls: AtomicUsize,
     pub restart_images: std::sync::Mutex<Vec<Option<String>>>,
+    /// start_app_target_with_image_and_resources 收到的请求级资源规格。
+    pub start_resource_limits: std::sync::Mutex<Vec<Option<shared_types::ServiceResourceLimits>>>,
     pub lease_held: Arc<AtomicBool>,
     /// Use the trait's real unsupported observation even when no lease is held.
     pub wake_mutex_use_default_observer: AtomicBool,
@@ -1028,6 +1030,23 @@ impl UserAppDeploymentRuntime for MockRuntime {
     ) -> ContainerRuntimeResult<()> {
         self.management_start_calls.fetch_add(1, Ordering::SeqCst);
         self.start_app_target(target).await
+    }
+
+    async fn start_app_target_with_image_and_resources(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+        image: Option<&str>,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
+    ) -> ContainerRuntimeResult<()> {
+        self.start_resource_limits
+            .lock()
+            .unwrap()
+            .push(resource_limits.cloned());
+        if image.is_some() {
+            self.restart_app_target(target, image).await
+        } else {
+            self.start_app_target(target).await
+        }
     }
 
     async fn start_app_target(

@@ -5,6 +5,7 @@
 //! platform-managed reference (same repository). Foreign or pinned images keep
 //! the template and start on it unchanged.
 use super::*;
+use container_runtime_api::UserAppDeploymentRuntime as _;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -113,6 +114,14 @@ async fn aligned_start_patches(
     template_image: &str,
     desired: Option<&str>,
 ) -> Vec<serde_json::Value> {
+    start_patches_with_resources(template_image, desired, None).await
+}
+
+async fn start_patches_with_resources(
+    template_image: &str,
+    desired: Option<&str>,
+    resources: Option<shared_types::ServiceResourceLimits>,
+) -> Vec<serde_json::Value> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     drop(rustls::crypto::ring::default_provider().install_default());
@@ -192,10 +201,17 @@ async fn aligned_start_patches(
         }
     });
     let target = captured_target();
-    runtime
-        .start_captured_with_policy(&target, true, desired)
-        .await
-        .expect("aligned start");
+    if let Some(resources) = resources.as_ref() {
+        runtime
+            .start_app_target_with_image_and_resources(&target, desired, Some(resources))
+            .await
+            .expect("aligned start with resources");
+    } else {
+        runtime
+            .start_captured_with_policy(&target, true, desired)
+            .await
+            .expect("aligned start");
+    }
     server.abort();
     patches.lock().unwrap().clone()
 }
@@ -259,6 +275,39 @@ async fn start_without_desired_image_keeps_image_but_fills_resources() {
             .expect("cold start fills default resources");
         assert!(containers[0].get("image").is_none());
         assert_eq!(containers[0]["resources"]["limits"]["memory"], "6Gi");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn start_applies_request_resource_overrides_in_the_same_patch() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let resources = shared_types::ServiceResourceLimits {
+            cpu: Some(4.0),
+            memory: Some(8_589_934_592.0),
+            storage_size: Some("150Gi".into()),
+            ..Default::default()
+        };
+        let patches = start_patches_with_resources(
+            "registry.test/app-runtime:0.1.293",
+            Some("registry.test/app-runtime:0.1.450"),
+            Some(resources),
+        )
+        .await;
+        assert_eq!(patches.len(), 1, "one deployment write");
+        let containers = patches[0]["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .expect("start carries containers");
+        assert_eq!(containers[0]["resources"]["limits"]["cpu"], "4");
+        assert_eq!(containers[0]["resources"]["limits"]["memory"], "8589934592");
+        assert_eq!(
+            containers[0]["resources"]["limits"]["ephemeral-storage"],
+            "50Gi"
+        );
+        assert_eq!(containers[0]["resources"]["requests"]["cpu"], "50m");
+        assert_eq!(containers[0]["resources"]["requests"]["memory"], "1Gi");
+        assert_eq!(patches[0]["spec"]["replicas"], 1);
     })
     .await
     .unwrap();

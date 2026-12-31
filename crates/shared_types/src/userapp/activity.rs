@@ -240,6 +240,29 @@ pub trait AppWakeControl: Send + Sync {
         self.ensure_running(app_id).await
     }
 
+    /// Like [`Self::ensure_running`], carrying optional request-scoped
+    /// `x-resource-*` limits so a cold wake can apply them in the same start
+    /// write. Implementations that cannot apply overrides may use the default
+    /// (ignore them only for observation-compatible callers); production
+    /// runtimes override this to apply or explicitly reject them.
+    async fn ensure_running_with_resource_limits(
+        &self,
+        app_id: &str,
+        _resource_limits: Option<crate::ServiceResourceLimits>,
+    ) -> WakeOutcome {
+        self.ensure_running(app_id).await
+    }
+
+    /// Like [`Self::ensure_serving`], carrying optional request-scoped
+    /// `x-resource-*` limits for the serving wake/restoration path.
+    async fn ensure_serving_with_resource_limits(
+        &self,
+        app_id: &str,
+        _resource_limits: Option<crate::ServiceResourceLimits>,
+    ) -> WakeOutcome {
+        self.ensure_serving(app_id).await
+    }
+
     /// Remote stopped status (replicas==0) that needs an ordinary scale-up
     /// wake, cached to keep hot requests cheap. A starting workload is NOT
     /// pending here: tools/read routes forward to its running pod directly;

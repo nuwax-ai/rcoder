@@ -79,6 +79,7 @@ fn missing_runtime(app_id: &str) -> shared_types::WakeFailure {
 pub(super) struct WakeHandle {
     pub(super) tx: watch::Sender<Option<WakeOutcome>>,
     pub(super) purpose: WakePurpose,
+    pub(super) resource_limits: Option<shared_types::ServiceResourceLimits>,
 }
 
 /// RAII 守卫:leader 路径持有。drop 时(含 panic unwind)做两件事:
@@ -209,6 +210,7 @@ impl AppActivityRegistry {
         &self,
         app_id: &str,
         purpose: WakePurpose,
+        resource_limits: Option<shared_types::ServiceResourceLimits>,
         budget: Duration,
     ) -> WakeOutcome {
         let Some(service) = self.coordinator.get().and_then(std::sync::Weak::upgrade) else {
@@ -218,9 +220,19 @@ impl AppActivityRegistry {
                 "Activity lifecycle coordinator is unavailable",
             ));
         };
-        let outcome = match purpose {
-            WakePurpose::Existing => service.wake_app_on_traffic(app_id, budget).await,
-            WakePurpose::Serving => service.wake_app_for_serving(app_id, budget).await,
+        let outcome = match (purpose, resource_limits) {
+            (WakePurpose::Existing, None) => service.wake_app_on_traffic(app_id, budget).await,
+            (WakePurpose::Existing, Some(resource_limits)) => {
+                service
+                    .wake_app_on_traffic_with_resources(app_id, budget, Some(resource_limits))
+                    .await
+            }
+            (WakePurpose::Serving, None) => service.wake_app_for_serving(app_id, budget).await,
+            (WakePurpose::Serving, Some(resource_limits)) => {
+                service
+                    .wake_app_for_serving_with_resources(app_id, budget, Some(resource_limits))
+                    .await
+            }
         };
         match outcome {
             Ok(outcome) => outcome,
@@ -241,7 +253,14 @@ impl AppActivityRegistry {
             handle: handle.clone(),
             outcome: None,
         };
-        let r = self.wake_leader(app_id, handle.purpose, budget).await;
+        let r = self
+            .wake_leader(
+                app_id,
+                handle.purpose,
+                handle.resource_limits.clone(),
+                budget,
+            )
+            .await;
         // 写入 outcome；guard 在函数返回/panic unwind 时 drop → 广播给 follower + 移除 waking 条目。
         guard.outcome = Some(r.clone());
         r
@@ -354,12 +373,30 @@ impl AppWakeControl for AppActivityRegistry {
     }
 
     async fn ensure_running(&self, app_id: &str) -> WakeOutcome {
-        self.ensure_running_inner(app_id, WakePurpose::Existing)
+        self.ensure_running_inner(app_id, WakePurpose::Existing, None)
             .await
     }
 
     async fn ensure_serving(&self, app_id: &str) -> WakeOutcome {
-        self.ensure_running_inner(app_id, WakePurpose::Serving)
+        self.ensure_running_inner(app_id, WakePurpose::Serving, None)
+            .await
+    }
+
+    async fn ensure_running_with_resource_limits(
+        &self,
+        app_id: &str,
+        resource_limits: Option<shared_types::ServiceResourceLimits>,
+    ) -> WakeOutcome {
+        self.ensure_running_inner(app_id, WakePurpose::Existing, resource_limits)
+            .await
+    }
+
+    async fn ensure_serving_with_resource_limits(
+        &self,
+        app_id: &str,
+        resource_limits: Option<shared_types::ServiceResourceLimits>,
+    ) -> WakeOutcome {
+        self.ensure_running_inner(app_id, WakePurpose::Serving, resource_limits)
             .await
     }
 }
@@ -367,7 +404,12 @@ impl AppWakeControl for AppActivityRegistry {
 impl AppActivityRegistry {
     /// 单一入口。拍板 2026-09-23：被动流量与显式动作（pod/ensure）语义统一
     /// ——有请求即唤醒，不再有手动停档区分。
-    async fn ensure_running_inner(&self, app_id: &str, purpose: WakePurpose) -> WakeOutcome {
+    async fn ensure_running_inner(
+        &self,
+        app_id: &str,
+        purpose: WakePurpose,
+        resource_limits: Option<shared_types::ServiceResourceLimits>,
+    ) -> WakeOutcome {
         let deadline = Instant::now() + self.wake_timeout;
         // 回收过渡期的请求必须等 scale0 完成,再由唤醒 single-flight scale1。
         self.wait_for_recycle_transition(app_id).await;
@@ -409,7 +451,11 @@ impl AppActivityRegistry {
                 dashmap::mapref::entry::Entry::Occupied(e) => WakeRole::Follower(e.get().clone()),
                 dashmap::mapref::entry::Entry::Vacant(e) => {
                     let (tx, _rx) = watch::channel(None::<WakeOutcome>);
-                    let handle = Arc::new(WakeHandle { tx, purpose });
+                    let handle = Arc::new(WakeHandle {
+                        tx,
+                        purpose,
+                        resource_limits: resource_limits.clone(),
+                    });
                     e.insert(handle.clone());
                     WakeRole::Leader(handle)
                 }

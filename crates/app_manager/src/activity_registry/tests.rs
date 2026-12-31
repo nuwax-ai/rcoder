@@ -42,6 +42,8 @@ struct MockRuntime {
     status_calls: AtomicU32,
     // 返回的 wake_on_traffic 注解值(manual_stop 档断言用)
     wake_on_traffic: StdMutex<Option<bool>>,
+    // 流量唤醒收到的请求级资源规格
+    resource_limits: StdMutex<Vec<Option<shared_types::ServiceResourceLimits>>>,
     // true 时 get_deployment_status 返回 Err(瞬断注入,验证 Err 不缓存)
     fail_status: AtomicBool,
 }
@@ -60,6 +62,7 @@ impl MockRuntime {
             phase: StdMutex::new("Starting".to_string()),
             status_calls: AtomicU32::new(0),
             wake_on_traffic: StdMutex::new(None),
+            resource_limits: StdMutex::new(Vec::new()),
             fail_status: AtomicBool::new(false),
         }
     }
@@ -125,6 +128,19 @@ impl UserAppDeploymentRuntime for MockRuntime {
                 resource_version: Some("1".into()),
             },
         })
+    }
+
+    async fn start_app_target_with_image_and_resources(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+        _image: Option<&str>,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
+    ) -> ContainerRuntimeResult<()> {
+        self.resource_limits
+            .lock()
+            .expect("resource limits")
+            .push(resource_limits.cloned());
+        self.start_app_target(target).await
     }
 
     async fn start_app_target(
@@ -660,6 +676,36 @@ async fn traffic_wakes_intentionally_stopped_app() {
 }
 
 #[tokio::test]
+async fn existing_wake_carries_resource_limits_into_coordinator() {
+    let runtime = Arc::new(MockRuntime::new(true));
+    *runtime.phase.lock().expect("phase") = "Stopped".into();
+    *runtime.wake_on_traffic.lock().expect("policy") = Some(false);
+    let registry = Arc::new(AppActivityRegistry::new(Duration::from_secs(2)));
+    registry.set_runtime(runtime.clone());
+    let _fixture = attach_coordinator(&registry, runtime.clone(), "resourcewake").await;
+    registry.mark_stopped("resourcewake");
+    let limits = shared_types::ServiceResourceLimits {
+        cpu: Some(4.0),
+        memory: Some(8_589_934_592.0),
+        storage_size: Some("150Gi".into()),
+        ..Default::default()
+    };
+    let outcome = registry
+        .ensure_running_with_resource_limits("resourcewake", Some(limits))
+        .await;
+    assert!(
+        matches!(outcome, WakeOutcome::Ready | WakeOutcome::AlreadyRunning),
+        "{outcome:?}"
+    );
+    let recorded = runtime.resource_limits.lock().expect("limits");
+    assert_eq!(recorded.len(), 1);
+    let captured = recorded[0].as_ref().expect("resource limits forwarded");
+    assert_eq!(captured.cpu, Some(4.0));
+    assert_eq!(captured.memory, Some(8_589_934_592.0));
+    assert_eq!(captured.storage_size.as_deref(), Some("150Gi"));
+}
+
+#[tokio::test]
 async fn cached_running_state_requires_a_durable_application_identity() {
     let runtime = Arc::new(MockRuntime::new(true));
     *runtime.phase.lock().expect("phase") = "Running".into();
@@ -801,6 +847,7 @@ async fn guard_broadcasts_failed_on_drop_when_leader_did_not_finish() {
     let handle = Arc::new(WakeHandle {
         tx,
         purpose: WakePurpose::Existing,
+        resource_limits: None,
     });
     map.insert("appg".to_string(), handle.clone());
 
@@ -863,6 +910,7 @@ fn completed_wake_is_retained_for_follower_that_has_not_subscribed_yet() {
         let handle = Arc::new(WakeHandle {
             tx,
             purpose: WakePurpose::Existing,
+            resource_limits: None,
         });
         map.insert("latefollower".into(), handle.clone());
         // The follower selected its role but has not subscribed yet.
@@ -889,6 +937,7 @@ fn deletion_outcome_is_retained_for_a_late_wake_subscriber() {
     let handle = Arc::new(WakeHandle {
         tx,
         purpose: WakePurpose::Existing,
+        resource_limits: None,
     });
     registry
         .waking
@@ -1296,7 +1345,11 @@ fn observation_flight(
 ) -> WakeGuard {
     let (tx, receiver) = watch::channel(None);
     drop(receiver);
-    let handle = Arc::new(WakeHandle { tx, purpose });
+    let handle = Arc::new(WakeHandle {
+        tx,
+        purpose,
+        resource_limits: None,
+    });
     registry.waking.insert(app_id.into(), handle.clone());
     WakeGuard {
         map: registry.waking.clone(),

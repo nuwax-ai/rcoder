@@ -818,6 +818,25 @@ impl UserAppDeploymentRuntime for DockerRuntime {
         }
     }
 
+    async fn start_app_target_with_image_and_resources(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+        image: Option<&str>,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
+    ) -> ContainerRuntimeResult<()> {
+        if resource_limits.is_some() {
+            // Docker cannot change CPU/memory limits on an existing stopped
+            // container in place. Keep the physical container identity for
+            // traffic wake; creation and retained-volume restoration still
+            // apply x-resource-* overrides through their full parameter path.
+            tracing::info!(
+                app = %target.context.app_id,
+                "Docker traffic wake preserves existing container resources; x-resource-* overrides apply on create/restore"
+            );
+        }
+        self.start_app_target_with_image(target, image).await
+    }
+
     async fn prepare_app_compute_start(
         &self,
         target: &shared_types::UserAppMutationTarget,

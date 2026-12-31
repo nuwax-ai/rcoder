@@ -37,6 +37,8 @@ struct ServingControl {
     legacy_calls: AtomicUsize,
     serving_probes: AtomicUsize,
     fresh_probes: AtomicUsize,
+    serving_resource_limits: std::sync::Mutex<Vec<Option<shared_types::ServiceResourceLimits>>>,
+    legacy_resource_limits: std::sync::Mutex<Vec<Option<shared_types::ServiceResourceLimits>>>,
 }
 
 impl ServingControl {
@@ -122,6 +124,30 @@ impl shared_types::AppWakeControl for ServingControl {
         self.service
             .add_app_backend(app_id, self.backend_port, self.backend_host.clone());
         WakeOutcome::Ready
+    }
+
+    async fn ensure_running_with_resource_limits(
+        &self,
+        app_id: &str,
+        resource_limits: Option<shared_types::ServiceResourceLimits>,
+    ) -> WakeOutcome {
+        self.legacy_resource_limits
+            .lock()
+            .expect("legacy limits lock")
+            .push(resource_limits);
+        self.ensure_running(app_id).await
+    }
+
+    async fn ensure_serving_with_resource_limits(
+        &self,
+        app_id: &str,
+        resource_limits: Option<shared_types::ServiceResourceLimits>,
+    ) -> WakeOutcome {
+        self.serving_resource_limits
+            .lock()
+            .expect("serving limits lock")
+            .push(resource_limits);
+        self.ensure_serving(app_id).await
     }
 }
 
@@ -226,6 +252,8 @@ impl Harness {
             legacy_calls: AtomicUsize::new(0),
             serving_probes: AtomicUsize::new(0),
             fresh_probes: AtomicUsize::new(0),
+            serving_resource_limits: std::sync::Mutex::new(Vec::new()),
+            legacy_resource_limits: std::sync::Mutex::new(Vec::new()),
         });
         let accesses = Arc::new(AccessCounter::default());
         manager = manager
@@ -267,14 +295,27 @@ impl Harness {
     }
 
     async fn get(&self, path: &str, key: Option<&str>) -> String {
+        self.get_with_headers(path, key, &[]).await
+    }
+
+    async fn get_with_headers(
+        &self,
+        path: &str,
+        key: Option<&str>,
+        extra_headers: &[(&str, &str)],
+    ) -> String {
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", self.proxy_port))
             .await
             .expect("proxy connect");
         let key = key
             .map(|key| format!("X-Api-Key: {key}\r\n"))
             .unwrap_or_default();
+        let extra: String = extra_headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
         let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: localhost\r\n{key}Accept: application/json\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\n{key}{extra}Accept: application/json\r\nConnection: close\r\n\r\n"
         );
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut response = Vec::new();
@@ -315,6 +356,77 @@ async fn authorized_prod_app_restores_cold_or_disappeared_workload() {
         }
         harness.finish().await;
     }
+}
+
+#[tokio::test]
+async fn prod_proxy_wake_forwards_resource_headers_to_serving_wake() {
+    let harness = Harness::start(ProbeMode::ColdMissing).await;
+    let response = harness
+        .get_with_headers(
+            APP_PATH,
+            Some(TEST_KEY),
+            &[
+                ("x-resource-cpu", "4"),
+                ("x-resource-memory", "8589934592"),
+                ("x-resource-storage", "150Gi"),
+                ("x-resource-swap", "17179869184"),
+            ],
+        )
+        .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    {
+        let captured = harness
+            .control
+            .serving_resource_limits
+            .lock()
+            .expect("limits lock");
+        assert_eq!(captured.len(), 1);
+        let limits = captured[0].as_ref().expect("resource limits captured");
+        assert_eq!(limits.cpu, Some(4.0));
+        assert_eq!(limits.memory, Some(8_589_934_592.0));
+        assert_eq!(limits.storage_size.as_deref(), Some("150Gi"));
+        assert_eq!(limits.swap, Some(17_179_869_184.0));
+    }
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn tool_proxy_wake_forwards_resource_headers_to_existing_wake() {
+    let harness = Harness::start(ProbeMode::LegacyStopped).await;
+    let response = harness
+        .get_with_headers(
+            "/api/v1/userapp/proxy/ttyd/prod/user/serving-recovery/",
+            Some(TEST_KEY),
+            &[("x-resource-cpu", "2"), ("x-resource-memory", "6442450944")],
+        )
+        .await;
+    assert!(!response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(harness.control.legacy_calls.load(Ordering::SeqCst), 1);
+    {
+        let captured = harness
+            .control
+            .legacy_resource_limits
+            .lock()
+            .expect("limits lock");
+        assert_eq!(captured.len(), 1);
+        let limits = captured[0].as_ref().expect("resource limits captured");
+        assert_eq!(limits.cpu, Some(2.0));
+        assert_eq!(limits.memory, Some(6_442_450_944.0));
+    }
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn invalid_proxy_resource_headers_fail_before_wake() {
+    let harness = Harness::start(ProbeMode::ColdMissing).await;
+    let response = harness
+        .get_with_headers(APP_PATH, Some(TEST_KEY), &[("x-resource-cpu", "999")])
+        .await;
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert_eq!(harness.control.serving_probes.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.control.serving_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.control.legacy_calls.load(Ordering::SeqCst), 0);
+    harness.finish().await;
 }
 
 #[tokio::test]

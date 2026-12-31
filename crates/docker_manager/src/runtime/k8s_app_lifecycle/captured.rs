@@ -125,7 +125,7 @@ impl KubernetesRuntime {
         }
         self.claim_app_storage_with_context(&target.context.app_id, Some(&target.context))
             .await?;
-        let resources = self.compute_start_resources(target).await?;
+        let resources = self.compute_start_resources(target, None).await?;
         let patch = app_restart_patch(&target.context.operation_id, image, resources.as_ref());
         if image.is_some() || resources.is_some() {
             // containers merge-by-name requires the strategic patch type; an
@@ -156,6 +156,17 @@ impl KubernetesRuntime {
         target: &shared_types::UserAppMutationTarget,
         enable_traffic_wake: bool,
         image: Option<&str>,
+    ) -> ContainerRuntimeResult<()> {
+        self.start_captured_with_policy_and_resources(target, enable_traffic_wake, image, None)
+            .await
+    }
+
+    pub(crate) async fn start_captured_with_policy_and_resources(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+        enable_traffic_wake: bool,
+        image: Option<&str>,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
     ) -> ContainerRuntimeResult<()> {
         target
             .context
@@ -196,11 +207,38 @@ impl KubernetesRuntime {
             }
             None => None,
         };
+        if enable_traffic_wake
+            && let Some(storage) = resource_limits.and_then(|limits| limits.storage_size.as_deref())
+        {
+            // x-resource-storage from headers is an expand-only target, matching
+            // update semantics: shrinking never blocks the wake/start.
+            let resize_target = self.capture_storage_resize(&target.context).await?;
+            match self.resize_storage_target(&resize_target, storage).await? {
+                container_runtime_api::StorageResizeOutcome::Resized { from, to } => info!(
+                    app = %target.context.app_id,
+                    %from,
+                    %to,
+                    "Application storage expanded during traffic wake"
+                ),
+                container_runtime_api::StorageResizeOutcome::AlreadyEqual => {}
+                container_runtime_api::StorageResizeOutcome::Noop => {}
+                container_runtime_api::StorageResizeOutcome::ShrinkRejected {
+                    current,
+                    requested,
+                } => info!(
+                    app = %target.context.app_id,
+                    %current,
+                    %requested,
+                    "Traffic wake header storage shrink ignored; keeping current PVC capacity"
+                ),
+            }
+        }
         let receipt = serde_json::to_string(&target.context).map_err(|error| {
             ContainerRuntimeError::ConfigurationError(format!("Encode start receipt: {error}"))
         })?;
         let resources = if enable_traffic_wake {
-            self.compute_start_resources(target).await?
+            self.compute_start_resources(target, resource_limits)
+                .await?
         } else {
             None
         };
@@ -223,6 +261,7 @@ impl KubernetesRuntime {
     async fn compute_start_resources(
         &self,
         target: &shared_types::UserAppMutationTarget,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
     ) -> ContainerRuntimeResult<Option<serde_json::Value>> {
         let deployment = self
             .deployments_api()
@@ -241,7 +280,7 @@ impl KubernetesRuntime {
         let spec = deployment.spec.as_ref().ok_or_else(|| {
             ContainerRuntimeError::ConfigurationError("Application start spec missing".into())
         })?;
-        Ok(compute_start_container_resources(spec))
+        Ok(compute_start_container_resources(spec, resource_limits))
     }
 
     /// Whether the deployment's current pod template image belongs to the
@@ -384,7 +423,7 @@ impl KubernetesRuntime {
             compute_start_single_write: true,
             volumes,
             restart_image: None,
-            resources: compute_start_container_resources(spec),
+            resources: compute_start_container_resources(spec, None),
         })
     }
 
@@ -954,12 +993,16 @@ impl KubernetesRuntime {
     }
 }
 
-/// Build the container resources object for a compute-start patch. Only missing
-/// Userapp defaults are added; existing limits/requests (including unrelated
-/// keys such as hugepages) stay byte-identical.
+/// Build the container resources object for a compute-start patch.
+///
+/// Explicit request-scoped `x-resource-*` overrides win for cpu/memory/
+/// ephemeral-storage (requests stay decoupled and never exceed the limit).
+/// Missing fields otherwise receive Userapp defaults; existing values and
+/// unrelated keys (such as hugepages) stay byte-identical.
 #[cfg(feature = "kubernetes")]
 fn compute_start_container_resources(
     spec: &k8s_openapi::api::apps::v1::DeploymentSpec,
+    overrides: Option<&shared_types::ServiceResourceLimits>,
 ) -> Option<serde_json::Value> {
     let container = spec
         .template
@@ -987,7 +1030,25 @@ fn compute_start_container_resources(
                 .collect()
         })
         .unwrap_or_default();
-    let mut changed = false;
+    let original_limits = limits.clone();
+    let original_requests = requests.clone();
+    if let Some(cpu) = overrides.and_then(|limits| limits.cpu) {
+        limits.insert("cpu".into(), format!("{cpu}").into());
+        requests.insert("cpu".into(), "50m".into());
+    }
+    if let Some(memory) = overrides.and_then(|limits| limits.memory) {
+        let memory = format!("{memory:.0}");
+        let request = super::super::k8s_app_helpers::min_memory_request(&memory);
+        limits.insert("memory".into(), memory.into());
+        requests.insert("memory".into(), request.into());
+    }
+    if let Some(ephemeral) = overrides
+        .and_then(|limits| limits.ephemeral_storage_limit.clone())
+        .filter(|value| !value.trim().is_empty())
+    {
+        limits.insert("ephemeral-storage".into(), ephemeral.into());
+        requests.insert("ephemeral-storage".into(), "512Mi".into());
+    }
     for (key, default_limit, default_request) in [
         ("cpu", shared_types::DEFAULT_USERAPP_CPU_LIMIT, "50m"),
         ("memory", shared_types::DEFAULT_USERAPP_MEMORY_LIMIT, "1Gi"),
@@ -1012,9 +1073,8 @@ fn compute_start_container_resources(
         if !requests.contains_key(key) {
             requests.insert(key.into(), default_request.into());
         }
-        changed = true;
     }
-    if !changed {
+    if limits == original_limits && requests == original_requests {
         return None;
     }
     Some(serde_json::json!({
@@ -1063,7 +1123,7 @@ mod compute_start_resources_tests {
 
     #[test]
     fn empty_resources_get_all_userapp_defaults() {
-        let resources = compute_start_container_resources(&spec(serde_json::json!({})))
+        let resources = compute_start_container_resources(&spec(serde_json::json!({})), None)
             .expect("defaults must be filled");
         assert_eq!(resources["limits"]["cpu"], "2");
         assert_eq!(resources["limits"]["memory"], "6Gi");
@@ -1079,7 +1139,7 @@ mod compute_start_resources_tests {
             "limits": {"cpu": "4", "memory": "8Gi", "ephemeral-storage": "20Gi"},
             "requests": {"cpu": "100m", "memory": "2Gi", "ephemeral-storage": "1Gi"}
         });
-        assert!(compute_start_container_resources(&spec(complete)).is_none());
+        assert!(compute_start_container_resources(&spec(complete), None).is_none());
     }
 
     #[test]
@@ -1088,7 +1148,7 @@ mod compute_start_resources_tests {
             "limits": {"cpu": "4", "hugepages-2Mi": "1Gi"},
             "requests": {"cpu": "100m", "hugepages-2Mi": "1Gi"}
         });
-        let resources = compute_start_container_resources(&spec(partial))
+        let resources = compute_start_container_resources(&spec(partial), None)
             .expect("missing defaults must be filled");
         assert_eq!(resources["limits"]["cpu"], "4");
         assert_eq!(resources["limits"]["hugepages-2Mi"], "1Gi");
@@ -1103,7 +1163,7 @@ mod compute_start_resources_tests {
         let partial = serde_json::json!({
             "requests": {"cpu": "8", "memory": "12Gi", "ephemeral-storage": "60Gi"}
         });
-        let resources = compute_start_container_resources(&spec(partial))
+        let resources = compute_start_container_resources(&spec(partial), None)
             .expect("missing defaults must be filled");
         assert_eq!(resources["limits"]["cpu"], "8");
         assert_eq!(resources["limits"]["memory"], "12Gi");
@@ -1117,7 +1177,7 @@ mod compute_start_resources_tests {
             "limits": {"cpu": "4", "memory": "8Gi"},
             "requests": {"cpu": "100m"}
         });
-        let resources = compute_start_container_resources(&spec(partial))
+        let resources = compute_start_container_resources(&spec(partial), None)
             .expect("ephemeral default must be filled");
         assert_eq!(resources["limits"]["cpu"], "4");
         assert_eq!(resources["limits"]["memory"], "8Gi");
@@ -1128,5 +1188,54 @@ mod compute_start_resources_tests {
             resources["requests"].get("memory").is_none(),
             "existing missing memory request stays absent"
         );
+    }
+    #[test]
+    fn request_resource_overrides_replace_limits_and_keep_decoupled_requests() {
+        let partial = serde_json::json!({
+            "limits": {"cpu": "1", "memory": "2Gi", "hugepages-2Mi": "1Gi"},
+            "requests": {"cpu": "100m", "memory": "1Gi", "hugepages-2Mi": "1Gi"}
+        });
+        let overrides = shared_types::ServiceResourceLimits {
+            cpu: Some(4.0),
+            memory: Some(8_589_934_592.0),
+            storage_size: Some("150Gi".into()),
+            ..Default::default()
+        };
+        let resources = compute_start_container_resources(&spec(partial), Some(&overrides))
+            .expect("overrides must update resources");
+        assert_eq!(resources["limits"]["cpu"], "4");
+        assert_eq!(resources["limits"]["memory"], "8589934592");
+        assert_eq!(resources["limits"]["ephemeral-storage"], "50Gi");
+        assert_eq!(resources["limits"]["hugepages-2Mi"], "1Gi");
+        assert_eq!(resources["requests"]["cpu"], "50m");
+        assert_eq!(resources["requests"]["memory"], "1Gi");
+        assert_eq!(resources["requests"]["ephemeral-storage"], "512Mi");
+        assert_eq!(resources["requests"]["hugepages-2Mi"], "1Gi");
+    }
+
+    #[test]
+    fn small_memory_override_keeps_request_within_limit() {
+        let overrides = shared_types::ServiceResourceLimits {
+            memory: Some(536_000_000.0),
+            ..Default::default()
+        };
+        let resources =
+            compute_start_container_resources(&spec(serde_json::json!({})), Some(&overrides))
+                .expect("memory override must update resources");
+        assert_eq!(resources["limits"]["memory"], "536000000");
+        assert_eq!(resources["requests"]["memory"], "536000000");
+    }
+
+    #[test]
+    fn storage_override_does_not_rewrite_container_resources_without_cpu_memory() {
+        let complete = serde_json::json!({
+            "limits": {"cpu": "4", "memory": "8Gi", "ephemeral-storage": "20Gi"},
+            "requests": {"cpu": "100m", "memory": "2Gi", "ephemeral-storage": "1Gi"}
+        });
+        let overrides = shared_types::ServiceResourceLimits {
+            storage_size: Some("150Gi".into()),
+            ..Default::default()
+        };
+        assert!(compute_start_container_resources(&spec(complete), Some(&overrides)).is_none());
     }
 }

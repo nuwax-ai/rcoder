@@ -20,7 +20,19 @@ impl AppService {
         app_id: &str,
         budget: Duration,
     ) -> AppResult<WakeOutcome> {
-        self.wake_existing_or_retained(app_id, budget, None).await
+        self.wake_app_on_traffic_with_resources(app_id, budget, None)
+            .await
+    }
+
+    /// 流量唤醒（工具/只读入口），可携带请求级 `x-resource-*` 规格。
+    pub(crate) async fn wake_app_on_traffic_with_resources(
+        &self,
+        app_id: &str,
+        budget: Duration,
+        resource_limits: Option<shared_types::ServiceResourceLimits>,
+    ) -> AppResult<WakeOutcome> {
+        self.wake_existing_or_retained(app_id, budget, None, resource_limits)
+            .await
     }
 
     pub(crate) async fn wake_app_for_serving(
@@ -28,7 +40,19 @@ impl AppService {
         app_id: &str,
         budget: Duration,
     ) -> AppResult<WakeOutcome> {
-        self.wake_existing_or_retained(app_id, budget, Some(self.clone()))
+        self.wake_app_for_serving_with_resources(app_id, budget, None)
+            .await
+    }
+
+    /// 生产应用流量唤醒，可携带请求级 `x-resource-*` 规格；缺失计算恢复时
+    /// 同一规格随保留卷重建参数一起应用。
+    pub(crate) async fn wake_app_for_serving_with_resources(
+        self: &std::sync::Arc<Self>,
+        app_id: &str,
+        budget: Duration,
+        resource_limits: Option<shared_types::ServiceResourceLimits>,
+    ) -> AppResult<WakeOutcome> {
+        self.wake_existing_or_retained(app_id, budget, Some(self.clone()), resource_limits)
             .await
     }
 
@@ -37,6 +61,7 @@ impl AppService {
         app_id: &str,
         budget: Duration,
         restoration_owner: Option<std::sync::Arc<Self>>,
+        resource_limits: Option<shared_types::ServiceResourceLimits>,
     ) -> AppResult<WakeOutcome> {
         validate_app_id(app_id)?;
         let deadline = Instant::now() + budget;
@@ -169,11 +194,17 @@ impl AppService {
             let worker_app_id = app_id.to_owned();
             let lifecycle_id = identity.lifecycle_id.clone();
             let owner_admission = admission.clone();
+            let restore_resources = resource_limits.clone();
             let restore = tokio::spawn(async move {
                 owner_admission.scope(async move {
                     let result = service.restore_runtime_on_traffic(
-                        &worker_app_id, &lifecycle_id, worker_observer, deadline,
-                    ).await;
+                        &worker_app_id,
+                        &lifecycle_id,
+                        worker_observer,
+                        deadline,
+                        restore_resources,
+                    )
+                    .await;
                     if let Err(error) = &result {
                         tracing::warn!(app_id = %worker_app_id, %error, "Owned application runtime restoration failed");
                     }
@@ -263,7 +294,11 @@ impl AppService {
             operation
                 .checkpoint(
                     "traffic_wake_target",
-                    serde_json::json!({"target":target, "image": wake_image.clone()}),
+                    serde_json::json!({
+                        "target": target,
+                        "image": wake_image.clone(),
+                        "resources": resource_limits,
+                    }),
                 )
                 .await?;
             // Admission and captured identity are authoritative. A stale local
@@ -275,16 +310,33 @@ impl AppService {
                 WakeOutcome::AlreadyRunning
             } else {
                 guard.mark_mutating()?;
-                self.runtime
-                    .start_app_target_with_image(&target, wake_image.as_deref())
-                    .await
-                    .map_err(|error| {
-                        map_runtime_mutation_error(
-                            "container_start",
-                            "Start captured traffic wake target",
-                            error,
+                if resource_limits.is_some() {
+                    self.runtime
+                        .start_app_target_with_image_and_resources(
+                            &target,
+                            wake_image.as_deref(),
+                            resource_limits.as_ref(),
                         )
-                    })?;
+                        .await
+                        .map_err(|error| {
+                            map_runtime_mutation_error(
+                                "container_start",
+                                "Start captured traffic wake target",
+                                error,
+                            )
+                        })?;
+                } else {
+                    self.runtime
+                        .start_app_target_with_image(&target, wake_image.as_deref())
+                        .await
+                        .map_err(|error| {
+                            map_runtime_mutation_error(
+                                "container_start",
+                                "Start captured traffic wake target",
+                                error,
+                            )
+                        })?;
+                }
                 // Both runtimes have returned from their complete write chain.
                 // Persist that boundary before entering read-only observation.
                 // A cancelled/failed commit still retains the original lease;

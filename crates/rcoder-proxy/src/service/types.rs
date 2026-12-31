@@ -333,6 +333,9 @@ pub struct TrackingCtx {
     pub streaming_route: Option<&'static str>,
     /// Captured wake failure; later readiness advice must not replace its identity.
     pub wake_failure: Option<shared_types::WakeFailure>,
+    /// Request-scoped x-resource-* limits parsed from a Prod UserApp proxy
+    /// request; applied only when this request causes a(same-flight) wake.
+    pub wake_resource_limits: Option<shared_types::ServiceResourceLimits>,
     /// Fresh UID-rechecked evidence; never copied from the advisor TTL cache.
     pub failure_hint: Option<crate::error_page::UserAppProxyFailureHint>,
     pub fresh_failure_evidence: bool,
@@ -368,6 +371,7 @@ impl TrackingCtx {
             dbx_route: None,
             streaming_route: None,
             wake_failure: None,
+            wake_resource_limits: None,
             failure_hint: None,
             fresh_failure_evidence: false,
             failure_hint_at: None,

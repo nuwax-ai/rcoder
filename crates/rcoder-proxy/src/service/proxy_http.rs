@@ -135,6 +135,7 @@ impl PortProxy {
         &self,
         app_id: &str,
         deadline: tokio::time::Instant,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
     ) -> Result<bool, shared_types::WakeFailure> {
         let Some(control) = self.wake_control.as_ref() else {
             return Ok(false);
@@ -145,7 +146,13 @@ impl PortProxy {
         ) {
             return Ok(false);
         }
-        match tokio::time::timeout_at(deadline, control.ensure_serving(app_id)).await {
+        let resources = resource_limits.cloned();
+        match tokio::time::timeout_at(
+            deadline,
+            control.ensure_serving_with_resource_limits(app_id, resources),
+        )
+        .await
+        {
             Ok(shared_types::WakeOutcome::Ready | shared_types::WakeOutcome::AlreadyRunning) => {
                 Ok(true)
             }
@@ -451,6 +458,23 @@ impl ProxyHttp for PortProxy {
             //    stopped 标记在唤醒没等到就绪后会留到下次成功唤醒，容器其实在跑：
             //    先按集群真实状态核对，容器在就直接连、不唤醒。
             if let Some(ref wc) = self.wake_control {
+                let resource_limits = match parse_wake_resource_limits(session.req_header()) {
+                    Ok(limits) => limits,
+                    Err(error) => {
+                        self.respond_wake_failure(
+                            session,
+                            ctx,
+                            shared_types::WakeFailure::new(
+                                shared_types::ERR_INVALID_RESOURCE_LIMITS,
+                                "wake_resource_limits",
+                                error,
+                            ),
+                        )
+                        .await;
+                        return Ok(true);
+                    }
+                };
+                ctx.wake_resource_limits = resource_limits.clone();
                 let deadline = tokio::time::Instant::now() + wc.wake_timeout();
                 ctx.app_connect_recovery = Some(AppConnectRecovery {
                     app_id: app_id.clone(),
@@ -501,7 +525,15 @@ impl ProxyHttp for PortProxy {
                     if touch { "app" } else { "tool" },
                     app_id
                 );
-                match wait_for_wake(wc.as_ref(), &app_id, touch, deadline).await {
+                match wait_for_wake(
+                    wc.as_ref(),
+                    &app_id,
+                    touch,
+                    deadline,
+                    resource_limits.as_ref(),
+                )
+                .await
+                {
                     WakeWait::Ready => {}
                     WakeWait::Deferred(failure) => {
                         tracing::info!(
@@ -631,7 +663,11 @@ impl ProxyHttp for PortProxy {
                     return Err(error);
                 };
                 match self
-                    .restore_missing_app_after_dispatch(&app_id, deadline)
+                    .restore_missing_app_after_dispatch(
+                        &app_id,
+                        deadline,
+                        ctx.wake_resource_limits.as_ref(),
+                    )
                     .await
                 {
                     Ok(true) => {}
@@ -1643,6 +1679,26 @@ enum WakeWait {
     Failed(shared_types::WakeFailure),
 }
 
+/// Parse optional request-scoped container limits from a Prod UserApp proxy
+/// request. Invalid headers fail fast; swap-only headers have no Userapp field
+/// and are ignored. `HeaderMap` from pingora/http shares the same http crate.
+fn parse_wake_resource_limits(
+    request: &RequestHeader,
+) -> Result<Option<shared_types::ServiceResourceLimits>, String> {
+    let Some(limits) = shared_types::parse_resource_limit_headers(&request.headers)? else {
+        return Ok(None);
+    };
+    shared_types::validate_resource_limits(&limits)?;
+    if limits.cpu.is_none()
+        && limits.memory.is_none()
+        && limits.storage_size.is_none()
+        && limits.ephemeral_storage_limit.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(limits))
+}
+
 /// 在 deadline 内按路由族唤醒并等待结果：应用业务流量走 `ensure_serving`
 /// （可恢复缺失的计算资源），工具族只做已有工作负载的普通唤醒。就绪返回
 /// [`WakeWait::Ready`]，超时/失败/准入拒绝归一为失败原因；请求过滤与连接恢复
@@ -1656,12 +1712,16 @@ async fn wait_for_wake(
     app_id: &str,
     serving: bool,
     deadline: tokio::time::Instant,
+    resource_limits: Option<&shared_types::ServiceResourceLimits>,
 ) -> WakeWait {
-    let wake = async {
+    let resources = resource_limits.cloned();
+    let wake = async move {
         if serving {
-            wc.ensure_serving(app_id).await
+            wc.ensure_serving_with_resource_limits(app_id, resources)
+                .await
         } else {
-            wc.ensure_running(app_id).await
+            wc.ensure_running_with_resource_limits(app_id, resources)
+                .await
         }
     };
     let failure = match tokio::time::timeout_at(deadline, wake).await {
@@ -1771,6 +1831,7 @@ impl PortProxy {
         deadline: tokio::time::Instant,
         ctx: &mut TrackingCtx,
     ) -> PingoraResult<()> {
+        let resource_limits = ctx.wake_resource_limits.clone();
         let action =
             match tokio::time::timeout_at(deadline, wc.remote_wake_state_fresh(app_id)).await {
                 Ok(state) => recovery_wake_action(state, serving),
@@ -1783,16 +1844,18 @@ impl PortProxy {
             }
             // 核对本身超时：原因未知，按不可用结束，不带具体失败原因。
             RecoveryWakeAction::Unconfirmed => None,
-            RecoveryWakeAction::Wake => match wait_for_wake(wc, app_id, serving, deadline).await {
-                WakeWait::Ready => return Ok(()),
-                WakeWait::Deferred(failure) => {
-                    if let Some(state) = ctx.app_connect_recovery.as_mut() {
-                        state.deferred_wake_failure = Some(failure);
+            RecoveryWakeAction::Wake => {
+                match wait_for_wake(wc, app_id, serving, deadline, resource_limits.as_ref()).await {
+                    WakeWait::Ready => return Ok(()),
+                    WakeWait::Deferred(failure) => {
+                        if let Some(state) = ctx.app_connect_recovery.as_mut() {
+                            state.deferred_wake_failure = Some(failure);
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                    WakeWait::Failed(failure) => Some(failure),
                 }
-                WakeWait::Failed(failure) => Some(failure),
-            },
+            }
         };
         if let Some(failure) = failure {
             ctx.wake_failure = Some(failure);
@@ -2065,11 +2128,11 @@ mod tests {
         for outcome in [WakeOutcome::Ready, WakeOutcome::AlreadyRunning] {
             let wc = ScriptedWake::new(outcome);
             assert_eq!(
-                wait_for_wake(&wc, "app-1", false, wake_deadline()).await,
+                wait_for_wake(&wc, "app-1", false, wake_deadline(), None).await,
                 WakeWait::Ready
             );
             assert_eq!(
-                wait_for_wake(&wc, "app-2", true, wake_deadline()).await,
+                wait_for_wake(&wc, "app-2", true, wake_deadline(), None).await,
                 WakeWait::Ready
             );
             assert_eq!(
@@ -2103,7 +2166,7 @@ mod tests {
         ] {
             let wc = ScriptedWake::new(outcome);
             assert_eq!(
-                wait_for_wake(&wc, "app-1", false, wake_deadline()).await,
+                wait_for_wake(&wc, "app-1", false, wake_deadline(), None).await,
                 WakeWait::Failed(expected.clone())
             );
         }
@@ -2119,7 +2182,8 @@ mod tests {
             message: "stop in progress".into(),
             blocker: blocker.clone(),
         });
-        let WakeWait::Failed(blocked) = wait_for_wake(&wc, "app-1", false, wake_deadline()).await
+        let WakeWait::Failed(blocked) =
+            wait_for_wake(&wc, "app-1", false, wake_deadline(), None).await
         else {
             panic!("blocked wake reports a failure");
         };
@@ -2134,7 +2198,7 @@ mod tests {
         };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
         assert_eq!(
-            wait_for_wake(&wc, "app-1", true, deadline).await,
+            wait_for_wake(&wc, "app-1", true, deadline, None).await,
             WakeWait::Failed(shared_types::WakeFailure::timeout("wake_wait", None, false))
         );
     }
@@ -2160,7 +2224,7 @@ mod tests {
                     ..ScriptedWake::new(outcome.clone())
                 };
                 assert_eq!(
-                    wait_for_wake(&wc, "app-1", false, wake_deadline()).await,
+                    wait_for_wake(&wc, "app-1", false, wake_deadline(), None).await,
                     WakeWait::Deferred(expected.clone()),
                     "{outcome:?} {state:?}"
                 );
@@ -2175,7 +2239,7 @@ mod tests {
                     ..ScriptedWake::new(outcome.clone())
                 };
                 assert_eq!(
-                    wait_for_wake(&wc, "app-1", false, wake_deadline()).await,
+                    wait_for_wake(&wc, "app-1", false, wake_deadline(), None).await,
                     WakeWait::Failed(expected.clone()),
                     "{outcome:?} {state:?}"
                 );
@@ -2185,7 +2249,7 @@ mod tests {
                 ..ScriptedWake::new(outcome.clone())
             };
             assert_eq!(
-                wait_for_wake(&wc, "app-1", true, wake_deadline()).await,
+                wait_for_wake(&wc, "app-1", true, wake_deadline(), None).await,
                 WakeWait::Failed(expected.clone()),
                 "application traffic must end with the wake failure"
             );
@@ -2210,7 +2274,8 @@ mod tests {
                 },
             })
         };
-        let WakeWait::Failed(blocked) = wait_for_wake(&wc, "app-1", false, wake_deadline()).await
+        let WakeWait::Failed(blocked) =
+            wait_for_wake(&wc, "app-1", false, wake_deadline(), None).await
         else {
             panic!("a blocked wake reports a failure");
         };
@@ -2224,7 +2289,7 @@ mod tests {
         };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
         assert_eq!(
-            wait_for_wake(&wc, "app-1", false, deadline).await,
+            wait_for_wake(&wc, "app-1", false, deadline, None).await,
             WakeWait::Failed(shared_types::WakeFailure::timeout("wake_wait", None, false))
         );
     }

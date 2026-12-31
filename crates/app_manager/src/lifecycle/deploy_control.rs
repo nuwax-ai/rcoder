@@ -242,11 +242,18 @@ impl AppService {
         lifecycle_id: &str,
         operation_id: Arc<std::sync::OnceLock<String>>,
         deadline: tokio::time::Instant,
+        resource_limits: Option<shared_types::ServiceResourceLimits>,
     ) -> AppResult<StartAppResult> {
+        let header_resources = resource_limits
+            .as_ref()
+            .map(ResourceLimits::from_service_limits)
+            .filter(|resources| !resources.is_empty())
+            .map(Box::new);
         self.deploy_controlled_prepared(
             app_id,
             StartAppRequest {
                 lifecycle_id: Some(lifecycle_id.to_owned()),
+                header_resources,
                 ..Default::default()
             },
             false,

@@ -11,6 +11,23 @@ use crate::models::{AppOperationError, AppResult};
 use crate::service::{AppService, OwnedOperation};
 use crate::utils::{map_runtime_error, map_runtime_mutation_error};
 
+/// Read request-scoped resource limits persisted by a traffic wake checkpoint.
+/// Legacy checkpoints (or non-wake controls) carry no field and default to None.
+fn checkpoint_wake_resources(
+    checkpoint: &serde_json::Value,
+) -> AppResult<Option<shared_types::ServiceResourceLimits>> {
+    match checkpoint.get("resources") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|error| {
+                AppOperationError::Conflict(format!(
+                    "Wake checkpoint resource limits are invalid: {error}"
+                ))
+            }),
+    }
+}
+
 impl AppService {
     /// Observe a compute-only creation that returned an error after its physical
     /// create/start. This never reopens the executor or sends another resource
@@ -838,10 +855,15 @@ impl AppService {
             let target = self
                 .capture_bound_app_target(&context, previous.resource_version.as_deref())
                 .await?;
+            let wake_resource_limits = checkpoint_wake_resources(&snapshot.checkpoint)?;
             operation
                 .checkpoint(
                     "recovery_control_target",
-                    serde_json::json!({"target":target,"command":command}),
+                    serde_json::json!({
+                        "target": target,
+                        "command": command,
+                        "resources": &wake_resource_limits,
+                    }),
                 )
                 .await?;
             if matches!(command, Command::Start { traffic: true }) {
@@ -913,16 +935,33 @@ impl AppService {
                         let image = crate::runtime::params::platform_restart_image(
                             &std::env::var("RCODER_RUNTIME_IMAGE_DIGEST").ok(),
                         );
-                        self.runtime
-                            .start_app_target_with_image(&target, image.as_deref())
-                            .await
-                            .map_err(|error| {
-                                map_runtime_mutation_error(
-                                    "container_start",
-                                    "Start captured recovery target",
-                                    error,
+                        if wake_resource_limits.is_some() {
+                            self.runtime
+                                .start_app_target_with_image_and_resources(
+                                    &target,
+                                    image.as_deref(),
+                                    wake_resource_limits.as_ref(),
                                 )
-                            })?;
+                                .await
+                                .map_err(|error| {
+                                    map_runtime_mutation_error(
+                                        "container_start",
+                                        "Start captured recovery target",
+                                        error,
+                                    )
+                                })?;
+                        } else {
+                            self.runtime
+                                .start_app_target_with_image(&target, image.as_deref())
+                                .await
+                                .map_err(|error| {
+                                    map_runtime_mutation_error(
+                                        "container_start",
+                                        "Start captured recovery target",
+                                        error,
+                                    )
+                                })?;
+                        }
                     }
                     if *traffic {
                         self.wait_for_captured_wake(&target).await?;
