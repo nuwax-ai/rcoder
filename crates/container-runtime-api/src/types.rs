@@ -429,6 +429,28 @@ impl ContainerRuntimeError {
         )
     }
 
+    /// Whether this failure proves that no runtime mutation remains in flight:
+    /// a definitive/local rejection, or a preparation failure that happened
+    /// before replacement/start writes. Callers may release the operation fence
+    /// and retry from the original entry; transport/5xx write failures remain
+    /// unknown and protected.
+    pub fn is_pre_mutation_failure(&self) -> bool {
+        self.is_definitive_rejection() || matches!(self, Self::PreparationFailed(_))
+    }
+
+    /// Convert a known pre-write failure into the common preparation-failure
+    /// class without flattening definitive rejection types. Must only be used
+    /// at a boundary where no write-capable request has been dispatched.
+    pub fn into_pre_mutation_failure(self) -> Self {
+        if self.is_pre_mutation_failure() {
+            self
+        } else {
+            Self::PreparationFailed(shared_types::AppPreparationFailure {
+                message: self.to_string(),
+            })
+        }
+    }
+
     /// True when this error is a creation abort carrying a whole-operation
     /// safe-finish proof (see [`CreationProgress::safe_finish_ok`]).
     pub fn creation_safe_finish(&self) -> bool {
@@ -611,6 +633,24 @@ mod creation_progress_tests {
         assert!(!ContainerRuntimeError::Timeout("pending".into()).is_definitive_rejection());
         assert!(!ContainerRuntimeError::ConnectionError("lost".into()).is_definitive_rejection());
         assert!(!ContainerRuntimeError::K8sError("503 text".into()).is_definitive_rejection());
+    }
+
+    #[test]
+    fn pre_mutation_failure_classification() {
+        let preparation =
+            ContainerRuntimeError::PreparationFailed(shared_types::AppPreparationFailure {
+                message: "read PVC failed before patch".into(),
+            });
+        assert!(preparation.is_pre_mutation_failure());
+        assert!(
+            ContainerRuntimeError::K8sError("PVC GET returned 503".into())
+                .into_pre_mutation_failure()
+                .is_pre_mutation_failure()
+        );
+        assert!(
+            !ContainerRuntimeError::ConnectionError("write reply lost".into())
+                .is_pre_mutation_failure()
+        );
     }
 
     /// 安全结束注记仅在证明成立时给出，且显式列出保留物（无保留物=

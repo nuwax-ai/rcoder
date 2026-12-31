@@ -388,7 +388,11 @@ impl KubernetesRuntime {
                 let pvc = match api.get(&name).await {
                     Ok(pvc) => pvc,
                     Err(kube::Error::Api(error)) if error.code == 404 && index == 1 => break,
-                    Err(error) => return Err(map_error("read app storage claim", error)),
+                    Err(error) => {
+                        return Err(
+                            map_error("read app storage claim", error).into_pre_mutation_failure()
+                        );
+                    }
                 };
                 ensure_userapp_pvc(&pvc)?;
                 if let Some(context) = context {

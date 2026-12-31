@@ -3859,6 +3859,201 @@ async fn definitive_resource_prepare_rejection_allows_corrected_wake_retry() {
 }
 
 #[tokio::test]
+async fn prewrite_resource_preparation_failure_allows_wake_retry() {
+    restart_image_env();
+    let root = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(root.path(), "wakeprepfail").await;
+    service
+        .stop_app_controlled(
+            "wakeprepfail",
+            shared_types::UserAppControlRequest {
+                lifecycle_id: None,
+                request_id: Some("stop-before-prep-failure".into()),
+            },
+        )
+        .await
+        .expect("stop");
+    let limits = shared_types::ServiceResourceLimits {
+        cpu: Some(4.0),
+        memory: Some(8_589_934_592.0),
+        storage_size: Some("150Gi".into()),
+        ..Default::default()
+    };
+    runtime
+        .prepare_resource_preparation_failed
+        .store(true, Ordering::SeqCst);
+    let error = service
+        .wake_app_on_traffic_with_resources(
+            "wakeprepfail",
+            std::time::Duration::from_secs(5),
+            Some(limits.clone()),
+        )
+        .await
+        .expect_err("PVC read failure before resize patch must fail the wake");
+    assert!(!error.requires_recovery(), "{error:?}");
+    assert!(
+        service
+            .metadata
+            .store
+            .unfinished_operations(None, 10)
+            .await
+            .expect("operations")
+            .is_empty(),
+        "pre-write read failure must not leave a recovery fence"
+    );
+    let identity = service
+        .get_lifecycle("wakeprepfail")
+        .await
+        .expect("identity");
+    assert!(identity.active_operations.prod.is_none());
+
+    runtime
+        .prepare_resource_preparation_failed
+        .store(false, Ordering::SeqCst);
+    let outcome = service
+        .wake_app_on_traffic_with_resources(
+            "wakeprepfail",
+            std::time::Duration::from_secs(5),
+            Some(limits),
+        )
+        .await
+        .expect("wake must retry after the transient read failure");
+    assert!(
+        matches!(
+            outcome,
+            shared_types::WakeOutcome::Ready | shared_types::WakeOutcome::AlreadyRunning
+        ),
+        "{outcome:?}"
+    );
+    let recorded = runtime.start_resource_limits.lock().expect("limits");
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].is_some());
+}
+
+#[tokio::test]
+async fn prewrite_start_preparation_failure_allows_wake_retry_after_resource_ack() {
+    restart_image_env();
+    let root = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(root.path(), "wakestartprep").await;
+    service
+        .stop_app_controlled(
+            "wakestartprep",
+            shared_types::UserAppControlRequest {
+                lifecycle_id: None,
+                request_id: Some("stop-before-start-prep-failure".into()),
+            },
+        )
+        .await
+        .expect("stop");
+    let limits = shared_types::ServiceResourceLimits {
+        cpu: Some(4.0),
+        memory: Some(8_589_934_592.0),
+        storage_size: Some("150Gi".into()),
+        ..Default::default()
+    };
+    runtime
+        .start_preparation_failed
+        .store(true, Ordering::SeqCst);
+    let error = service
+        .wake_app_on_traffic_with_resources(
+            "wakestartprep",
+            std::time::Duration::from_secs(5),
+            Some(limits.clone()),
+        )
+        .await
+        .expect_err("image preparation failure before replacement must fail the wake");
+    assert!(!error.requires_recovery(), "{error:?}");
+    assert!(
+        service
+            .metadata
+            .store
+            .unfinished_operations(None, 10)
+            .await
+            .expect("operations")
+            .is_empty(),
+        "image preparation failure before replacement must not leave a recovery fence"
+    );
+    let identity = service
+        .get_lifecycle("wakestartprep")
+        .await
+        .expect("identity");
+    assert!(identity.active_operations.prod.is_none());
+
+    runtime
+        .start_preparation_failed
+        .store(false, Ordering::SeqCst);
+    let outcome = service
+        .wake_app_on_traffic_with_resources(
+            "wakestartprep",
+            std::time::Duration::from_secs(5),
+            Some(limits),
+        )
+        .await
+        .expect("wake must retry after image preparation failure");
+    assert!(
+        matches!(
+            outcome,
+            shared_types::WakeOutcome::Ready | shared_types::WakeOutcome::AlreadyRunning
+        ),
+        "{outcome:?}"
+    );
+    let recorded = runtime.start_resource_limits.lock().expect("limits");
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].is_some());
+}
+
+#[tokio::test]
+async fn unknown_resource_prepare_write_retains_recovery_fence() {
+    restart_image_env();
+    let root = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(root.path(), "wakeprepunknown").await;
+    service
+        .stop_app_controlled(
+            "wakeprepunknown",
+            shared_types::UserAppControlRequest {
+                lifecycle_id: None,
+                request_id: Some("stop-before-prep-unknown".into()),
+            },
+        )
+        .await
+        .expect("stop");
+    let limits = shared_types::ServiceResourceLimits {
+        cpu: Some(4.0),
+        memory: Some(8_589_934_592.0),
+        storage_size: Some("150Gi".into()),
+        ..Default::default()
+    };
+    runtime
+        .prepare_resource_unknown
+        .store(true, Ordering::SeqCst);
+    let error = service
+        .wake_app_on_traffic_with_resources(
+            "wakeprepunknown",
+            std::time::Duration::from_secs(5),
+            Some(limits),
+        )
+        .await
+        .expect_err("lost write reply must fail the wake");
+    assert!(error.requires_recovery(), "{error:?}");
+    let unfinished = service
+        .metadata
+        .store
+        .unfinished_operations(None, 10)
+        .await
+        .expect("operations");
+    assert_eq!(unfinished.len(), 1);
+    assert_eq!(
+        unfinished[0].state,
+        shared_types::UserAppOperationState::RecoveryRequired
+    );
+    let identity = service
+        .get_lifecycle("wakeprepunknown")
+        .await
+        .expect("identity");
+    assert!(identity.active_operations.prod.is_some());
+}
+
+#[tokio::test]
 async fn pending_wake_recovers_original_resource_limits_from_admission_input() {
     restart_image_env();
     let root = tempfile::tempdir().expect("directory");
@@ -3942,6 +4137,128 @@ async fn pending_wake_recovers_original_resource_limits_from_admission_input() {
     assert_eq!(
         finished.state,
         shared_types::UserAppOperationState::Succeeded
+    );
+}
+
+#[tokio::test]
+async fn pending_wake_observation_read_failure_releases_after_start_ack() {
+    restart_image_env();
+    let root = tempfile::tempdir().expect("directory");
+    let (service, runtime) = created_app_service(root.path(), "wakependingfail").await;
+    service
+        .stop_app_controlled(
+            "wakependingfail",
+            shared_types::UserAppControlRequest {
+                lifecycle_id: None,
+                request_id: Some("stop-before-pending-wake-read".into()),
+            },
+        )
+        .await
+        .expect("stop");
+    let identity = service
+        .get_lifecycle("wakependingfail")
+        .await
+        .expect("identity");
+    let limits = shared_types::ServiceResourceLimits {
+        cpu: Some(4.0),
+        memory: Some(8_589_934_592.0),
+        storage_size: Some("150Gi".into()),
+        ..Default::default()
+    };
+    let mut payload = serde_json::json!({
+        "version": 1,
+        "trigger": "traffic",
+        "lifecycle_id": identity.lifecycle_id,
+        "resource_limits": limits.clone(),
+    });
+    payload.sort_all_objects();
+    let input = shared_types::UserAppExecutionInput::new(
+        serde_json::to_string(&payload).expect("encode wake input"),
+    );
+    let admission = shared_types::UserAppAdmission {
+        runtime_policy_on_success: None,
+        command: Some(shared_types::UserAppControlCommand::Start { traffic: true }),
+        metadata: None,
+        app_id: "wakependingfail".into(),
+        lifecycle_id: Some(identity.lifecycle_id.clone()),
+        operation_id: "pending-wake-read-fail".into(),
+        request_id: None,
+        request_fingerprint: input.digest(),
+        kind: shared_types::UserAppOperationKind::Start,
+    };
+    let pending = match service
+        .metadata
+        .store
+        .admit_with_input(&admission, Some(&input))
+        .await
+        .expect("admit pending wake")
+    {
+        shared_types::UserAppAdmissionOutcome::Accepted(record) => record,
+        shared_types::UserAppAdmissionOutcome::Existing(_) => {
+            panic!("pending wake must be newly admitted")
+        }
+    };
+    assert_eq!(pending.state, shared_types::UserAppOperationState::Pending);
+
+    // The first post-start GET fails after the runtime start already returned.
+    runtime
+        .post_activation_status_fails
+        .store(1, Ordering::SeqCst);
+    let error = service
+        .resume_pending_control(&pending)
+        .await
+        .expect_err("first read-only wake observation fails");
+    assert!(!error.requires_recovery(), "{error:?}");
+
+    let failed = service
+        .metadata
+        .store
+        .get_operation("wakependingfail", "pending-wake-read-fail")
+        .await
+        .expect("operation query")
+        .expect("operation");
+    assert_eq!(failed.state, shared_types::UserAppOperationState::Failed);
+    assert_eq!(failed.step, "traffic_wake_observation_failed");
+    assert_eq!(
+        failed.checkpoint.get("start_write_acknowledged"),
+        Some(&serde_json::Value::Bool(true))
+    );
+    let observed_target = failed
+        .checkpoint
+        .get("target")
+        .cloned()
+        .expect("confirmed observed target checkpoint");
+    assert!(serde_json::from_value::<shared_types::UserAppMutationTarget>(observed_target).is_ok());
+    assert!(
+        service
+            .metadata
+            .store
+            .unfinished_operations(None, 10)
+            .await
+            .expect("operations")
+            .is_empty(),
+        "confirmed start observation failure must release the operation fence"
+    );
+    let identity = service
+        .get_lifecycle("wakependingfail")
+        .await
+        .expect("identity");
+    assert!(identity.active_operations.prod.is_none());
+
+    let outcome = service
+        .wake_app_on_traffic_with_resources(
+            "wakependingfail",
+            std::time::Duration::from_secs(5),
+            Some(limits),
+        )
+        .await
+        .expect("original wake entry retries after released slot");
+    assert!(
+        matches!(
+            outcome,
+            shared_types::WakeOutcome::Ready | shared_types::WakeOutcome::AlreadyRunning
+        ),
+        "{outcome:?}"
     );
 }
 

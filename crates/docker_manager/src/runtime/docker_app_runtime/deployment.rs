@@ -788,6 +788,7 @@ impl UserAppDeploymentRuntime for DockerRuntime {
                         ContainerRuntimeError::DockerError(format!(
                             "Inspect application start target: {error}"
                         ))
+                        .into_pre_mutation_failure()
                     })?;
                 let current = inspect
                     .config
@@ -840,7 +841,10 @@ impl UserAppDeploymentRuntime for DockerRuntime {
         }
         // Recheck physical identity before the update write; the container
         // may have been replaced after the coordinator captured its target.
-        let current = self.capture_stop_target(&target.context).await?;
+        let current = self
+            .capture_stop_target(&target.context)
+            .await
+            .map_err(ContainerRuntimeError::into_pre_mutation_failure)?;
         if current.resource.uid != target.resource.uid
             || current.resource.name != target.resource.name
         {
@@ -856,6 +860,7 @@ impl UserAppDeploymentRuntime for DockerRuntime {
                 ContainerRuntimeError::DockerError(format!(
                     "Inspect Docker wake resource target: {error}"
                 ))
+                .into_pre_mutation_failure()
             })?;
         let nano_cpus = limits
             .cpu
@@ -961,6 +966,7 @@ impl UserAppDeploymentRuntime for DockerRuntime {
                         ContainerRuntimeError::DockerError(format!(
                             "Inspect application start target: {error}"
                         ))
+                        .into_pre_mutation_failure()
                     })?;
                 let current = inspect
                     .config

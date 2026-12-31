@@ -11,6 +11,8 @@ use crate::models::{AppOperationError, AppResult};
 use crate::service::{AppService, OwnedOperation};
 use crate::utils::{map_runtime_error, map_runtime_mutation_error};
 
+use super::super::wake::finish_confirmed_wake_observation_failure;
+
 /// Read request-scoped resource limits persisted by a traffic wake checkpoint.
 /// Legacy checkpoints (or non-wake controls) carry no field and default to None.
 fn checkpoint_wake_resources(
@@ -973,7 +975,7 @@ impl AppService {
                                         .await?;
                                 }
                                 Err(error) => {
-                                    if error.is_definitive_rejection() {
+                                    if error.is_pre_mutation_failure() {
                                         guard.mark_rejected_before_mutation();
                                     }
                                     return Err(map_runtime_mutation_error(
@@ -1001,7 +1003,7 @@ impl AppService {
                         {
                             Ok(observed) => observed,
                             Err(error) => {
-                                if error.is_definitive_rejection() {
+                                if error.is_pre_mutation_failure() {
                                     guard.mark_rejected_before_mutation();
                                 }
                                 return Err(map_runtime_mutation_error(
@@ -1012,6 +1014,7 @@ impl AppService {
                             }
                         };
                         if *traffic {
+                            operation.confirm_wake_start_write(&observed_target).await?;
                             self.wait_for_captured_wake(&observed_target).await?;
                         }
                     } else if *traffic {
@@ -1077,7 +1080,11 @@ impl AppService {
                 Ok(true)
             }
             Err(error) => {
-                if guard.has_unfinished_mutation() || snapshot.kind.ends_lifecycle() {
+                if operation.has_confirmed_wake_write() {
+                    // The acknowledged start write is durable; a later read-only
+                    // observation failure must not retain an unknown-write fence.
+                    finish_confirmed_wake_observation_failure(operation, guard, &error).await?;
+                } else if guard.has_unfinished_mutation() || snapshot.kind.ends_lifecycle() {
                     operation.fail(&error).await?;
                     if !guard.has_unfinished_mutation() {
                         guard.finish().await?;

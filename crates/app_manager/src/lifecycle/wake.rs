@@ -7,8 +7,21 @@ use shared_types::{UserAppAdmission, UserAppOperationKind, WakeOutcome};
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::models::{AppOperationError, AppResult};
-use crate::service::{AppService, OwnedOperation};
+use crate::service::{AppOperationGuard, AppService, OwnedOperation};
 use crate::utils::{map_runtime_mutation_error, validate_app_id};
+
+/// Shared terminal handling for a failed read-only observation after the wake
+/// start write was durably acknowledged. No write future survives that boundary,
+/// so release the operation fence instead of retaining an unknown-write record.
+pub(crate) async fn finish_confirmed_wake_observation_failure(
+    operation: OwnedOperation,
+    guard: AppOperationGuard,
+    error: &AppOperationError,
+) -> AppResult<()> {
+    operation.fail_confirmed_wake_observation(error).await?;
+    guard.mark_completed();
+    guard.finish().await
+}
 
 /// Private replayable input for a traffic-wake operation, committed with the
 /// admission transaction so a Pending operation that loses its first executor
@@ -383,10 +396,10 @@ impl AppService {
                                 .await?;
                         }
                         Err(error) => {
-                            if error.is_definitive_rejection() {
-                                // Explicit rejection proves this preparation did
-                                // not land; the operation can terminate Failed
-                                // instead of blocking corrected traffic retries.
+                            if error.is_pre_mutation_failure() {
+                                // Explicit rejection or pre-write preparation
+                                // failure proves this preparation did not leave
+                                // an unknown write; retry can be admitted.
                                 guard.mark_rejected_before_mutation();
                             }
                             return Err(map_runtime_mutation_error(
@@ -411,7 +424,7 @@ impl AppService {
                 {
                     Ok(target) => target,
                     Err(error) => {
-                        if error.is_definitive_rejection() {
+                        if error.is_pre_mutation_failure() {
                             // No start write remains in flight. Any completed
                             // resource preparation is already recorded and
                             // idempotent; release the operation for retry.
@@ -428,15 +441,7 @@ impl AppService {
                 // Persist that boundary before entering read-only observation.
                 // A cancelled/failed commit still retains the original lease;
                 // recovery must read the durable checkpoint, never a local flag.
-                operation
-                    .checkpoint(
-                        "traffic_wake_observing",
-                        serde_json::json!({
-                            "target": &observed_target,
-                            "start_write_acknowledged": true,
-                        }),
-                    )
-                    .await?;
+                operation.confirm_wake_start_write(&observed_target).await?;
                 self.wait_for_captured_wake(&observed_target).await?
             };
             Ok(outcome)
@@ -477,13 +482,7 @@ impl AppService {
                     // No write future survives this boundary: the entire runtime
                     // start returned before the durable observation checkpoint.
                     // Failure/timeout of later reads does not create an unknown write.
-                    operation
-                        .fail_confirmed_wake_observation(&error)
-                        .await
-                        .map_err(|error| error.with_operation_id(operation_id.clone()))?;
-                    guard.mark_completed();
-                    guard
-                        .finish()
+                    finish_confirmed_wake_observation_failure(operation, guard, &error)
                         .await
                         .map_err(|error| error.with_operation_id(operation_id.clone()))?;
                 } else if guard.has_unfinished_mutation() {

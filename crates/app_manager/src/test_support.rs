@@ -63,8 +63,12 @@ pub(crate) struct MockRuntime {
     pub start_resource_limits: std::sync::Mutex<Vec<Option<shared_types::ServiceResourceLimits>>>,
     /// Traffic-wake resource preparation was explicitly rejected.
     pub prepare_resource_rejected: AtomicBool,
+    /// Traffic-wake resource preparation failed before any write was dispatched.
+    pub prepare_resource_preparation_failed: AtomicBool,
     /// Traffic-wake resource preparation returned an unknown outcome.
     pub prepare_resource_unknown: AtomicBool,
+    /// Start failed during pre-write preparation (for example image pull).
+    pub start_preparation_failed: AtomicBool,
     pub lease_held: Arc<AtomicBool>,
     /// Use the trait's real unsupported observation even when no lease is held.
     pub wake_mutex_use_default_observer: AtomicBool,
@@ -1052,6 +1056,16 @@ impl UserAppDeploymentRuntime for MockRuntime {
                 },
             ));
         }
+        if self
+            .prepare_resource_preparation_failed
+            .load(Ordering::SeqCst)
+        {
+            return Err(ContainerRuntimeError::PreparationFailed(
+                shared_types::AppPreparationFailure {
+                    message: "read PVC failed before resize patch".into(),
+                },
+            ));
+        }
         if self.prepare_resource_unknown.load(Ordering::SeqCst) {
             return Err(ContainerRuntimeError::ConnectionError(
                 "resource preparation reply was lost".into(),
@@ -1083,6 +1097,13 @@ impl UserAppDeploymentRuntime for MockRuntime {
         image: Option<&str>,
         resource_limits: Option<&shared_types::ServiceResourceLimits>,
     ) -> ContainerRuntimeResult<shared_types::UserAppMutationTarget> {
+        if self.start_preparation_failed.load(Ordering::SeqCst) {
+            return Err(ContainerRuntimeError::PreparationFailed(
+                shared_types::AppPreparationFailure {
+                    message: "image pull failed before container replacement".into(),
+                },
+            ));
+        }
         self.start_resource_limits
             .lock()
             .unwrap()

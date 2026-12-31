@@ -285,6 +285,78 @@ async fn start_without_desired_image_keeps_image_but_fills_resources() {
 }
 
 #[tokio::test]
+async fn pvc_read_failure_before_resize_is_pre_mutation_preparation_failure() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(rustls::crypto::ring::default_provider().install_default());
+        let runtime = runtime(
+            kube::Client::try_from(kube::Config::new(
+                format!("http://{address}").parse().unwrap(),
+            ))
+            .unwrap(),
+        );
+        let patch_seen = Arc::new(Mutex::new(false));
+        let server_patch_seen = patch_seen.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let (head, offset, length) = loop {
+                    let count = stream.read(&mut chunk).await.unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&chunk[..count]);
+                    if let Some(end) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&bytes[..end]).into_owned();
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        break (head, end + 4, length);
+                    }
+                };
+                while bytes.len() < offset + length {
+                    let count = stream.read(&mut chunk).await.unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&chunk[..count]);
+                }
+                let method = head.split_whitespace().next().unwrap();
+                if method == "PATCH" {
+                    *server_patch_seen.lock().unwrap() = true;
+                }
+                // Drop the connection before replying to model a lost read-only
+                // PVC GET; no mutation was dispatched yet.
+                drop(stream);
+            }
+        });
+        let resources = shared_types::ServiceResourceLimits {
+            storage_size: Some("150Gi".into()),
+            ..Default::default()
+        };
+        let error = runtime
+            .prepare_app_start_resources(&captured_target(), Some(&resources))
+            .await
+            .expect_err("PVC GET disconnect must abort resource preparation");
+        server.abort();
+        assert!(
+            matches!(&error, ContainerRuntimeError::PreparationFailed(_)),
+            "pre-write PVC read failure must be a safe preparation failure, got {error:?}"
+        );
+        assert!(
+            !*patch_seen.lock().unwrap(),
+            "no PVC or Deployment PATCH may be sent when the pre-read fails"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn start_applies_request_resource_overrides_in_the_same_patch() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let resources = shared_types::ServiceResourceLimits {

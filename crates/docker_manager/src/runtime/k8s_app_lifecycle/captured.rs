@@ -246,7 +246,10 @@ impl KubernetesRuntime {
             .context
             .validate_identity(&target.context.app_id)
             .map_err(ContainerRuntimeError::ConfigurationError)?;
-        let resize_target = self.capture_storage_resize(&target.context).await?;
+        let resize_target = self
+            .capture_storage_resize(&target.context)
+            .await
+            .map_err(ContainerRuntimeError::into_pre_mutation_failure)?;
         match self.resize_storage_target(&resize_target, storage).await? {
             container_runtime_api::StorageResizeOutcome::Resized { from, to } => info!(
                 app = %target.context.app_id,
@@ -284,6 +287,7 @@ impl KubernetesRuntime {
                 ContainerRuntimeError::K8sError(format!(
                     "Read application start resources: {error}"
                 ))
+                .into_pre_mutation_failure()
             })?;
         if deployment.metadata.uid.as_deref() != Some(target.resource.uid.as_str()) {
             return Err(ContainerRuntimeError::Conflict(
@@ -311,6 +315,7 @@ impl KubernetesRuntime {
         let name = self.app_deployment_name(&target.context.app_id);
         let deployment = self.deployments_api().get(&name).await.map_err(|error| {
             ContainerRuntimeError::K8sError(format!("Read application template image: {error}"))
+                .into_pre_mutation_failure()
         })?;
         if deployment.metadata.uid.as_deref().unwrap_or_default() != target.resource.uid {
             return Err(ContainerRuntimeError::Conflict(
@@ -368,7 +373,10 @@ impl KubernetesRuntime {
             .deployments_api()
             .get(&target.resource.name)
             .await
-            .map_err(|e| ContainerRuntimeError::K8sError(format!("Read restart workload: {e}")))?;
+            .map_err(|e| {
+                ContainerRuntimeError::K8sError(format!("Read restart workload: {e}"))
+                    .into_pre_mutation_failure()
+            })?;
         if target.resource.kind != shared_types::AppResourceKind::Deployment
             || target.resource.name != self.app_deployment_name(&target.context.app_id)
             || deployment.metadata.uid.as_deref() != Some(target.resource.uid.as_str())
@@ -404,6 +412,7 @@ impl KubernetesRuntime {
             };
             let pvc = pvc_api.get(&claim.claim_name).await.map_err(|e| {
                 ContainerRuntimeError::K8sError(format!("Read restart volume: {e}"))
+                    .into_pre_mutation_failure()
             })?;
             if pvc.metadata.deletion_timestamp.is_some() {
                 return Err(ContainerRuntimeError::Conflict(
@@ -456,6 +465,7 @@ impl KubernetesRuntime {
             .await
             .map_err(|e| {
                 ContainerRuntimeError::K8sError(format!("Observe original compute start: {e}"))
+                    .into_pre_mutation_failure()
             })?;
         if deployment.metadata.uid.as_deref() != Some(target.resource.uid.as_str()) {
             return Err(ContainerRuntimeError::Conflict(

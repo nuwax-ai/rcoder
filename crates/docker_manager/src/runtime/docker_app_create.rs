@@ -47,7 +47,9 @@ impl DockerRuntime {
         prepared: PreparedAppContainer,
         snapshot: &shared_types::AppDeletionSnapshot,
     ) -> ContainerRuntimeResult<ContainerBasicInfo> {
-        let mut mounts = super::docker_app_mounts::app_mount_guard(self, &prepared.config).await?;
+        let mut mounts = super::docker_app_mounts::app_mount_guard(self, &prepared.config)
+            .await
+            .map_err(ContainerRuntimeError::into_pre_mutation_failure)?;
         self.delete_app_snapshot(snapshot).await?;
         mounts
             .until_settled(self.create_prepared_app_container(prepared))
@@ -624,6 +626,7 @@ impl DockerRuntime {
                 ContainerRuntimeError::DockerError(format!(
                     "Inspect application restart target: {error}"
                 ))
+                .into_pre_mutation_failure()
             })?;
         let uid = validate_app_container_target(&target.context.app_id, &inspect)?;
         if uid != target.resource.uid {
@@ -641,6 +644,7 @@ impl DockerRuntime {
             })?;
         let live_config = inspect.config.clone().ok_or_else(|| {
             ContainerRuntimeError::DockerError("Restart target has no container config".into())
+                .into_pre_mutation_failure()
         })?;
         let host_config = inspect.host_config.clone();
         let inspected_network = host_config
@@ -657,6 +661,7 @@ impl DockerRuntime {
                     ContainerRuntimeError::DockerError(format!(
                         "prepare application network: {error}"
                     ))
+                    .into_pre_mutation_failure()
                 })?,
         };
         let prepared = PreparedAppContainer {

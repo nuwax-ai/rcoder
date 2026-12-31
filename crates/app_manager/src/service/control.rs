@@ -418,6 +418,22 @@ impl OwnedOperation {
             .await
     }
 
+    /// Persist the acknowledged wake start boundary before any read-only
+    /// observation. Shared by the normal traffic-wake path and Pending takeover.
+    pub(crate) async fn confirm_wake_start_write(
+        &mut self,
+        observed_target: &shared_types::UserAppMutationTarget,
+    ) -> AppResult<()> {
+        self.checkpoint(
+            "traffic_wake_observing",
+            serde_json::json!({
+                "target": observed_target,
+                "start_write_acknowledged": true,
+            }),
+        )
+        .await
+    }
+
     /// Evidence for this executor's completed wake write, not business readiness.
     pub(crate) fn has_confirmed_wake_write(&self) -> bool {
         if self.record.kind != shared_types::UserAppOperationKind::Start
