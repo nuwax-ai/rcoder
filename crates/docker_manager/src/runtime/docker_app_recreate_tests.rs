@@ -160,7 +160,7 @@ async fn recorded_at_delete_and_create(
     .await;
     let runtime = runtime(&daemon, reclaim_root, covered);
     let result = runtime
-        .recreate_captured_target_with_image(&target(), "registry.test/app-runtime:0.2.0")
+        .recreate_captured_target_with_image(&target(), "registry.test/app-runtime:0.2.0", None)
         .await;
     (daemon, seen.lock().unwrap().clone(), result)
 }

@@ -108,6 +108,34 @@ fn captured_target() -> shared_types::UserAppMutationTarget {
     }
 }
 
+async fn read_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let (head, offset, length) = loop {
+        let count = stream.read(&mut chunk).await.unwrap();
+        assert!(count > 0);
+        bytes.extend_from_slice(&chunk[..count]);
+        if let Some(end) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&bytes[..end]).into_owned();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            break (head, end + 4, length);
+        }
+    };
+    while bytes.len() < offset + length {
+        let count = stream.read(&mut chunk).await.unwrap();
+        assert!(count > 0);
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    (head, bytes[offset..offset + length].to_vec())
+}
+
 /// One aligned start attempt against a mock API server. Returns the final
 /// deployment PATCH bodies (claim writes go to PVCs, not the deployment).
 async fn aligned_start_patches(
@@ -137,30 +165,7 @@ async fn start_patches_with_resources(
     let server = tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let (head, offset, length) = loop {
-                let count = stream.read(&mut chunk).await.unwrap();
-                assert!(count > 0);
-                bytes.extend_from_slice(&chunk[..count]);
-                if let Some(end) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&bytes[..end]).into_owned();
-                    let length = head
-                        .lines()
-                        .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap_or(0);
-                    break (head, end + 4, length);
-                }
-            };
-            while bytes.len() < offset + length {
-                let count = stream.read(&mut chunk).await.unwrap();
-                assert!(count > 0);
-                bytes.extend_from_slice(&chunk[..count]);
-            }
+            let (head, body) = read_request(&mut stream).await;
             let method = head.split_whitespace().next().unwrap();
             let path = head
                 .split_whitespace()
@@ -171,8 +176,7 @@ async fn start_patches_with_resources(
                 .unwrap();
             let (code, value) = if path.ends_with("/deployments/rcoder-app-9") {
                 if method == "PATCH" {
-                    let patch: serde_json::Value =
-                        serde_json::from_slice(&bytes[offset..offset + length]).unwrap();
+                    let patch: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     server_patches.lock().unwrap().push(patch);
                 }
                 (200, deployment.clone())
@@ -203,7 +207,7 @@ async fn start_patches_with_resources(
     let target = captured_target();
     if let Some(resources) = resources.as_ref() {
         runtime
-            .prepare_app_start_resources(&target, Some(resources))
+            .prepare_app_start_resources(&target, Some(resources), None)
             .await
             .expect("prepare resources");
         runtime
@@ -301,30 +305,7 @@ async fn pvc_read_failure_before_resize_is_pre_mutation_preparation_failure() {
         let server = tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let (head, offset, length) = loop {
-                    let count = stream.read(&mut chunk).await.unwrap();
-                    assert!(count > 0);
-                    bytes.extend_from_slice(&chunk[..count]);
-                    if let Some(end) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&bytes[..end]).into_owned();
-                        let length = head
-                            .lines()
-                            .find_map(|line| {
-                                let (k, v) = line.split_once(':')?;
-                                k.eq_ignore_ascii_case("content-length")
-                                    .then(|| v.trim().parse::<usize>().unwrap())
-                            })
-                            .unwrap_or(0);
-                        break (head, end + 4, length);
-                    }
-                };
-                while bytes.len() < offset + length {
-                    let count = stream.read(&mut chunk).await.unwrap();
-                    assert!(count > 0);
-                    bytes.extend_from_slice(&chunk[..count]);
-                }
+                let (head, _) = read_request(&mut stream).await;
                 let method = head.split_whitespace().next().unwrap();
                 if method == "PATCH" {
                     *server_patch_seen.lock().unwrap() = true;
@@ -339,7 +320,7 @@ async fn pvc_read_failure_before_resize_is_pre_mutation_preparation_failure() {
             ..Default::default()
         };
         let error = runtime
-            .prepare_app_start_resources(&captured_target(), Some(&resources))
+            .prepare_app_start_resources(&captured_target(), Some(&resources), None)
             .await
             .expect_err("PVC GET disconnect must abort resource preparation");
         server.abort();
@@ -351,6 +332,62 @@ async fn pvc_read_failure_before_resize_is_pre_mutation_preparation_failure() {
             !*patch_seen.lock().unwrap(),
             "no PVC or Deployment PATCH may be sent when the pre-read fails"
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn wake_fence_retires_only_the_captured_pvc_version() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(rustls::crypto::ring::default_provider().install_default());
+        let runtime = runtime(
+            kube::Client::try_from(kube::Config::new(
+                format!("http://{address}").parse().unwrap(),
+            ))
+            .unwrap(),
+        );
+        let name = "rcoder-app-9-workspace";
+        let mut target = captured_target();
+        target.resource = shared_types::AppResourceIdentity {
+            kind: shared_types::AppResourceKind::PersistentVolumeClaim,
+            name: name.into(),
+            uid: format!("{name}-uid"),
+            resource_version: Some("1".into()),
+        };
+        let server = tokio::spawn(async move {
+            for (method, version) in [("GET", "1"), ("PATCH", "2"), ("GET", "2")] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (head, body) = read_request(&mut stream).await;
+                let mut fields = head.split_whitespace();
+                assert_eq!(fields.next(), Some(method));
+                assert!(fields.next().unwrap().starts_with("/api/v1/namespaces/alignment-test/persistentvolumeclaims/rcoder-app-9-workspace"));
+                if method == "PATCH" {
+                    let patch: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(
+                        patch,
+                        serde_json::json!({"metadata": {
+                            "uid": format!("{name}-uid"),
+                            "resourceVersion": "1",
+                            "annotations": {"rcoder.io/traffic-wake-write-fence": "start-align:1"}
+                        }})
+                    );
+                }
+                let mut pvc = pvc_fixture(name);
+                pvc["metadata"]["resourceVersion"] = version.into();
+                let body = pvc.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        assert!(runtime.fence_app_wake_write(&target).await.expect("retire version 1"));
+        assert!(runtime.fence_app_wake_write(&target).await.expect("version already retired"));
+        server.await.unwrap();
     })
     .await
     .unwrap();

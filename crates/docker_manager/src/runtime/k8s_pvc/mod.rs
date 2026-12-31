@@ -481,7 +481,7 @@ impl K8sPvcOps for KubernetesRuntime {
                     "PVC '{pvc_name}' has no spec.resources.requests.storage"
                 ))
             })?;
-        self.resize_captured_pvc(&identity, &current, new_size)
+        self.resize_captured_pvc(&identity, &current, new_size, None)
             .await
     }
 
@@ -581,6 +581,7 @@ impl KubernetesRuntime {
         &self,
         target: &shared_types::UserAppStorageResizeTarget,
         new_size: &str,
+        writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<StorageResizeOutcome> {
         target
             .context
@@ -600,7 +601,7 @@ impl KubernetesRuntime {
                 "Incomplete captured storage resize identity".into(),
             ));
         }
-        self.resize_captured_pvc(&target.resource, &target.current_size, new_size)
+        self.resize_captured_pvc(&target.resource, &target.current_size, new_size, writes)
             .await
     }
 
@@ -609,6 +610,7 @@ impl KubernetesRuntime {
         identity: &shared_types::AppResourceIdentity,
         current: &str,
         new_size: &str,
+        mut writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<StorageResizeOutcome> {
         let pvc_name = &identity.name;
         let current = current.to_owned();
@@ -638,6 +640,9 @@ impl KubernetesRuntime {
                     "metadata": {"uid": identity.uid, "resourceVersion": identity.resource_version},
                     "spec": { "resources": { "requests": { "storage": new_size } } }
                 });
+                if let Some(writes) = writes.as_deref_mut() {
+                    writes.before_write(identity).await?;
+                }
                 self.pvcs()
                     .patch(
                         pvc_name,
@@ -652,6 +657,9 @@ impl KubernetesRuntime {
                             error,
                         ),
                     })?;
+                if let Some(writes) = writes {
+                    writes.write_finished();
+                }
                 info!(
                     "[K8S] PVC {} resize requested: {} -> {} (external-resizer async, online)",
                     pvc_name, current, new_size

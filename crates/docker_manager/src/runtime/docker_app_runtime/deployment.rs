@@ -823,6 +823,7 @@ impl UserAppDeploymentRuntime for DockerRuntime {
         &self,
         target: &shared_types::UserAppMutationTarget,
         resource_limits: Option<&shared_types::ServiceResourceLimits>,
+        mut writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<()> {
         let Some(limits) = resource_limits else {
             return Ok(());
@@ -898,6 +899,9 @@ impl UserAppDeploymentRuntime for DockerRuntime {
                 Some(swap) if swap >= memory => swap,
                 _ => memory.saturating_mul(2),
             });
+            if let Some(writes) = writes.as_deref_mut() {
+                writes.before_write(&target.resource).await?;
+            }
             client
                 .update_container(
                     &target.resource.uid,
@@ -929,6 +933,9 @@ impl UserAppDeploymentRuntime for DockerRuntime {
                         _ => ContainerRuntimeError::DockerError(message),
                     }
                 })?;
+            if let Some(writes) = writes {
+                writes.write_finished();
+            }
         }
         Ok(())
     }
@@ -954,6 +961,7 @@ impl UserAppDeploymentRuntime for DockerRuntime {
         target: &shared_types::UserAppMutationTarget,
         image: Option<&str>,
         _resource_limits: Option<&shared_types::ServiceResourceLimits>,
+        writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<shared_types::UserAppMutationTarget> {
         let aligned = match image {
             Some(desired) => {
@@ -991,12 +999,20 @@ impl UserAppDeploymentRuntime for DockerRuntime {
             None => None,
         };
         if let Some(image) = aligned {
-            self.recreate_captured_target_with_image(target, &image)
+            self.recreate_captured_target_with_image(target, &image, writes)
                 .await
         } else {
-            self.start_captured_target(target).await?;
+            self.dispatch_captured_app_start(target, writes).await?;
             Ok(target.clone())
         }
+    }
+
+    async fn refresh_app_wake_address(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+    ) -> ContainerRuntimeResult<()> {
+        self.refresh_deploy_host_registration(&target.context.app_id, &target.resource.uid)
+            .await
     }
 
     async fn prepare_app_compute_start(

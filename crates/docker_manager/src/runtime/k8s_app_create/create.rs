@@ -712,7 +712,7 @@ impl KubernetesRuntime {
             .retained_idempotent_resources
             .push(format!("workspace pvc ensured: {ensured_pvc}"));
         if let Err(error) = self
-            .claim_app_storage_with_context(app_id, params.execution_context.as_ref())
+            .claim_app_storage_with_context(app_id, params.execution_context.as_ref(), None)
             .await
         {
             // claim 逐 PVC 顺序执行：失败时无法从外部得知已成功标注了几个——

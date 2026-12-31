@@ -24,6 +24,19 @@ use super::types::{
 // app_manager 多处使用，trait 方法 stream_app_logs 用到）
 pub use tokio::sync::mpsc;
 
+/// Observe the submission boundary of each runtime write in a traffic wake.
+/// Reads and local preparation stay outside that boundary.
+#[async_trait]
+pub trait UserAppWakeWrites: Send {
+    async fn before_write(
+        &mut self,
+        resource: &shared_types::AppResourceIdentity,
+    ) -> ContainerRuntimeResult<()>;
+
+    /// The reply confirms the write, or proves that it was rejected.
+    fn write_finished(&mut self);
+}
+
 // ============================================================================
 // Group A — AgentContainerRuntime (13 方法)
 // agent 容器生命周期: create / find / stop / list / health / sync / inplace-restart.
@@ -1718,6 +1731,7 @@ pub trait UserAppDeploymentRuntime: Send + Sync {
         &self,
         _target: &shared_types::UserAppMutationTarget,
         resource_limits: Option<&shared_types::ServiceResourceLimits>,
+        _writes: Option<&mut dyn UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<()> {
         if resource_limits.is_some() {
             return Err(ContainerRuntimeError::ConfigurationError(
@@ -1756,14 +1770,35 @@ pub trait UserAppDeploymentRuntime: Send + Sync {
         target: &shared_types::UserAppMutationTarget,
         image: Option<&str>,
         resource_limits: Option<&shared_types::ServiceResourceLimits>,
+        writes: Option<&mut dyn UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<shared_types::UserAppMutationTarget> {
-        if resource_limits.is_some() {
-            self.start_app_target_with_image_and_resources(target, image, resource_limits)
-                .await?;
-        } else {
-            self.start_app_target_with_image(target, image).await?;
+        if let Some(writes) = writes {
+            writes.before_write(&target.resource).await?;
         }
+        let result = if resource_limits.is_some() {
+            self.start_app_target_with_image_and_resources(target, image, resource_limits)
+                .await
+        } else {
+            self.start_app_target_with_image(target, image).await
+        };
+        result?;
         Ok(target.clone())
+    }
+
+    /// Refresh readiness observations after confirming the startup write.
+    async fn refresh_app_wake_address(
+        &self,
+        _target: &shared_types::UserAppMutationTarget,
+    ) -> ContainerRuntimeResult<()> {
+        Ok(())
+    }
+
+    /// Confirm or retire an exact unresolved wake write without replaying it.
+    async fn fence_app_wake_write(
+        &self,
+        _target: &shared_types::UserAppMutationTarget,
+    ) -> ContainerRuntimeResult<bool> {
+        Ok(false)
     }
 
     /// Stop only this captured target. K8s commits wake policy and scale in one

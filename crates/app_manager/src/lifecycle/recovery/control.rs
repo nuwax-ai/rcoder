@@ -954,71 +954,38 @@ impl AppService {
                     self.refresh_pingora_after_restart(&snapshot.app_id).await;
                 }
                 Command::Start { traffic } => {
-                    if !*traffic || previous.phase != "Running" {
-                        guard.mark_mutating()?;
-                        if wake_resource_limits.is_some() {
-                            match self
-                                .runtime
-                                .prepare_app_start_resources(&target, wake_resource_limits.as_ref())
-                                .await
-                            {
-                                Ok(()) => {
-                                    operation
-                                        .checkpoint(
-                                            "traffic_wake_resources_prepared",
-                                            serde_json::json!({
-                                                "target": &target,
-                                                "resources": &wake_resource_limits,
-                                                "resource_prepare_acknowledged": true,
-                                            }),
-                                        )
-                                        .await?;
-                                }
-                                Err(error) => {
-                                    if error.is_pre_mutation_failure() {
-                                        guard.mark_rejected_before_mutation();
-                                    }
-                                    return Err(map_runtime_mutation_error(
-                                        "container_resource_prepare",
-                                        "Prepare captured recovery resources",
-                                        error,
-                                    ));
-                                }
-                            }
-                        }
-                        // 流量冷唤醒与显式启动统一对齐平台当前镜像（spec
-                        // sandbox-image-version-drift R1）；非平台镜像由 k8s
-                        // 写边界归属守卫保留模板。env 缺失时保留模板镜像。
-                        let image = crate::runtime::params::platform_restart_image(
-                            &std::env::var("RCODER_RUNTIME_IMAGE_DIGEST").ok(),
-                        );
-                        let observed_target = match self
-                            .runtime
-                            .start_app_target_with_image_observed(
+                    let image = crate::runtime::params::platform_restart_image(
+                        &std::env::var("RCODER_RUNTIME_IMAGE_DIGEST").ok(),
+                    );
+                    if *traffic {
+                        if previous.phase == "Running" {
+                            self.wait_for_captured_wake(&target).await?;
+                        } else {
+                            self.start_traffic_wake(
+                                &mut operation,
+                                &guard,
                                 &target,
                                 image.as_deref(),
                                 wake_resource_limits.as_ref(),
                             )
+                            .await?;
+                        }
+                    } else {
+                        guard.mark_mutating()?;
+                        if let Err(error) = self
+                            .runtime
+                            .start_app_target_with_image(&target, image.as_deref())
                             .await
                         {
-                            Ok(observed) => observed,
-                            Err(error) => {
-                                if error.is_pre_mutation_failure() {
-                                    guard.mark_rejected_before_mutation();
-                                }
-                                return Err(map_runtime_mutation_error(
-                                    "container_start",
-                                    "Start captured recovery target",
-                                    error,
-                                ));
+                            if error.is_pre_mutation_failure() {
+                                guard.mark_rejected_before_mutation();
                             }
-                        };
-                        if *traffic {
-                            operation.confirm_wake_start_write(&observed_target).await?;
-                            self.wait_for_captured_wake(&observed_target).await?;
+                            return Err(map_runtime_mutation_error(
+                                "container_start",
+                                "Start captured recovery target",
+                                error,
+                            ));
                         }
-                    } else if *traffic {
-                        self.wait_for_captured_wake(&target).await?;
                     }
                 }
             }

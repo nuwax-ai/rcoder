@@ -3931,6 +3931,162 @@ async fn prewrite_resource_preparation_failure_allows_wake_retry() {
 }
 
 #[tokio::test]
+async fn stalled_wake_pre_read_releases_the_slot_when_the_request_expires() {
+    let root = tempfile::tempdir().expect("directory");
+    let app = "wake-pre-read";
+    let (service, runtime) = created_app_service(root.path(), app).await;
+    let service = Arc::new(service);
+    service.attach_activity_coordinator().expect("coordinator");
+    service
+        .stop_app_controlled(
+            app,
+            shared_types::UserAppControlRequest {
+                lifecycle_id: None,
+                request_id: None,
+            },
+        )
+        .await
+        .expect("stop");
+    let specs = shared_types::ServiceResourceLimits {
+        storage_size: Some("150Gi".into()),
+        ..Default::default()
+    };
+    runtime
+        .prepare_resource_read_stalled
+        .store(true, Ordering::SeqCst);
+    let waiter = {
+        let service = service.clone();
+        let specs = specs.clone();
+        tokio::spawn(async move {
+            service
+                .wake_app_on_traffic_with_resources(
+                    app,
+                    std::time::Duration::from_secs(1),
+                    Some(specs),
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        runtime.prepare_resource_read_entered.notified(),
+    )
+    .await
+    .expect("entered PVC read before any write");
+    let active = service
+        .get_lifecycle(app)
+        .await
+        .expect("identity")
+        .active_operations
+        .prod
+        .expect("admitted wake");
+    waiter.abort();
+    assert!(waiter.await.expect_err("request dropped").is_cancelled());
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let record = service
+                .metadata
+                .store
+                .get_operation(app, &active)
+                .await
+                .expect("read wake")
+                .expect("admitted wake");
+            if record.state.is_terminal() && service.operation_flight().active() == 0 {
+                assert_eq!(record.state, shared_types::UserAppOperationState::Failed);
+                assert_eq!(record.step, "rejected_without_mutation");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("owned coordinator finishes the read timeout");
+    assert!(
+        runtime
+            .start_resource_limits
+            .lock()
+            .expect("starts")
+            .is_empty()
+    );
+    assert!(
+        service
+            .get_lifecycle(app)
+            .await
+            .expect("identity")
+            .active_operations
+            .prod
+            .is_none()
+    );
+    runtime
+        .prepare_resource_read_stalled
+        .store(false, Ordering::SeqCst);
+    assert_eq!(
+        service
+            .wake_app_on_traffic_with_resources(app, std::time::Duration::from_secs(5), Some(specs))
+            .await
+            .expect("ordinary retry"),
+        shared_types::WakeOutcome::Ready
+    );
+}
+
+#[tokio::test]
+async fn wake_address_refresh_failure_preserves_the_confirmed_start() {
+    let root = tempfile::tempdir().expect("directory");
+    let app = "wake-address";
+    let (service, runtime) = created_app_service(root.path(), app).await;
+    service
+        .stop_app_controlled(
+            app,
+            shared_types::UserAppControlRequest {
+                lifecycle_id: None,
+                request_id: None,
+            },
+        )
+        .await
+        .expect("stop");
+    runtime
+        .wake_address_refresh_failed
+        .store(true, Ordering::SeqCst);
+    let error = service
+        .wake_app_on_traffic(app, std::time::Duration::from_secs(5))
+        .await
+        .expect_err("post-start addressing failure");
+    let id = error.operation_id().expect("wake operation id");
+    let record = service
+        .metadata
+        .store
+        .get_operation(app, id)
+        .await
+        .expect("read wake")
+        .expect("wake record");
+    assert_eq!(record.step, "traffic_wake_observation_failed");
+    assert_eq!(record.checkpoint["start_write_acknowledged"], true);
+    assert!(
+        service
+            .get_lifecycle(app)
+            .await
+            .expect("identity")
+            .active_operations
+            .prod
+            .is_none()
+    );
+    runtime
+        .wake_address_refresh_failed
+        .store(false, Ordering::SeqCst);
+    assert_eq!(
+        service
+            .wake_app_on_traffic(app, std::time::Duration::from_secs(5))
+            .await
+            .expect("retry the address refresh"),
+        shared_types::WakeOutcome::AlreadyRunning
+    );
+    assert_eq!(
+        runtime.start_resource_limits.lock().expect("starts").len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn prewrite_start_preparation_failure_allows_wake_retry_after_resource_ack() {
     restart_image_env();
     let root = tempfile::tempdir().expect("directory");

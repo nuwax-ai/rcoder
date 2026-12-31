@@ -109,6 +109,21 @@ pub(crate) async fn settle_fenced_operation(
     if op != *snapshot || op.state != UserAppOperationState::RecoveryRequired {
         return Err(Error::VersionConflict);
     }
+    if op.is_traffic_wake() {
+        let target = op.captured_wake_write();
+        let observed = evidence.get("target").and_then(|target| {
+            serde_json::from_value::<UserAppMutationTarget>(target.clone()).ok()
+        });
+        if target.is_none()
+            || target != observed
+            || evidence.get("kind").and_then(serde_json::Value::as_str)
+                != Some("captured_wake_write_fenced")
+        {
+            return Err(Error::InvalidOperation(
+                "Traffic wake settlement requires evidence for the original captured write".into(),
+            ));
+        }
+    }
     let before_app = app.clone();
     // Neither a claimed checkpoint nor a missing SQL receipt proves that
     // creation was never dispatched. Require the historical preflight result

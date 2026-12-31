@@ -134,6 +134,7 @@ impl UserAppDeploymentRuntime for MockRuntime {
         &self,
         _target: &shared_types::UserAppMutationTarget,
         _resource_limits: Option<&shared_types::ServiceResourceLimits>,
+        _writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<()> {
         Ok(())
     }
@@ -156,7 +157,11 @@ impl UserAppDeploymentRuntime for MockRuntime {
         target: &shared_types::UserAppMutationTarget,
         _image: Option<&str>,
         resource_limits: Option<&shared_types::ServiceResourceLimits>,
+        writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<shared_types::UserAppMutationTarget> {
+        if let Some(writes) = writes {
+            writes.before_write(&target.resource).await?;
+        }
         self.resource_limits
             .lock()
             .expect("resource limits")

@@ -213,7 +213,7 @@ impl AppActivityRegistry {
         resource_limits: Option<shared_types::ServiceResourceLimits>,
         budget: Duration,
     ) -> WakeOutcome {
-        let Some(service) = self.coordinator.get().and_then(std::sync::Weak::upgrade) else {
+        let Some(service) = self.lifecycle_coordinator() else {
             return WakeOutcome::Failed(shared_types::WakeFailure::new(
                 shared_types::ERR_RUNTIME_UNAVAILABLE,
                 "wake_coordinator",

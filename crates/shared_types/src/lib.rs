@@ -256,9 +256,9 @@ pub mod app_resource_deletion;
 pub mod runtime_request_failure;
 pub use app_resource_deletion::{
     AppDeletionSnapshot, AppFileMutationMarker, AppOperationLease, AppPreparationFailure,
-    AppResourceIdentity, AppResourceKind, AppRestartTemplate, USERAPP_DOCKER_APP_ID_LABEL,
-    UserAppDeletionCheckpoint, UserAppDeletionStage, UserAppMutationTarget,
-    UserAppStorageDestruction, UserAppStorageResizeTarget,
+    AppResourceIdentity, AppResourceKind, AppRestartTemplate, TRAFFIC_WAKE_WRITE_STEP,
+    USERAPP_DOCKER_APP_ID_LABEL, UserAppDeletionCheckpoint, UserAppDeletionStage,
+    UserAppMutationTarget, UserAppStorageDestruction, UserAppStorageResizeTarget,
 };
 pub use runtime_request_failure::RuntimeRequestRejection;
 

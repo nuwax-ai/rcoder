@@ -65,10 +65,13 @@ pub(crate) struct MockRuntime {
     pub prepare_resource_rejected: AtomicBool,
     /// Traffic-wake resource preparation failed before any write was dispatched.
     pub prepare_resource_preparation_failed: AtomicBool,
+    pub prepare_resource_read_stalled: AtomicBool,
+    pub prepare_resource_read_entered: tokio::sync::Notify,
     /// Traffic-wake resource preparation returned an unknown outcome.
     pub prepare_resource_unknown: AtomicBool,
     /// Start failed during pre-write preparation (for example image pull).
     pub start_preparation_failed: AtomicBool,
+    pub wake_address_refresh_failed: AtomicBool,
     pub lease_held: Arc<AtomicBool>,
     /// Use the trait's real unsupported observation even when no lease is held.
     pub wake_mutex_use_default_observer: AtomicBool,
@@ -1042,11 +1045,16 @@ impl UserAppDeploymentRuntime for MockRuntime {
 
     async fn prepare_app_start_resources(
         &self,
-        _target: &shared_types::UserAppMutationTarget,
+        target: &shared_types::UserAppMutationTarget,
         resource_limits: Option<&shared_types::ServiceResourceLimits>,
+        mut writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<()> {
         if resource_limits.is_none() {
             return Ok(());
+        }
+        if self.prepare_resource_read_stalled.load(Ordering::SeqCst) {
+            self.prepare_resource_read_entered.notify_one();
+            std::future::pending::<()>().await;
         }
         if self.prepare_resource_rejected.load(Ordering::SeqCst) {
             return Err(ContainerRuntimeError::RequestRejected(
@@ -1066,10 +1074,16 @@ impl UserAppDeploymentRuntime for MockRuntime {
                 },
             ));
         }
+        if let Some(writes) = writes.as_deref_mut() {
+            writes.before_write(&target.resource).await?;
+        }
         if self.prepare_resource_unknown.load(Ordering::SeqCst) {
             return Err(ContainerRuntimeError::ConnectionError(
                 "resource preparation reply was lost".into(),
             ));
+        }
+        if let Some(writes) = writes {
+            writes.write_finished();
         }
         Ok(())
     }
@@ -1096,6 +1110,7 @@ impl UserAppDeploymentRuntime for MockRuntime {
         target: &shared_types::UserAppMutationTarget,
         image: Option<&str>,
         resource_limits: Option<&shared_types::ServiceResourceLimits>,
+        writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<shared_types::UserAppMutationTarget> {
         if self.start_preparation_failed.load(Ordering::SeqCst) {
             return Err(ContainerRuntimeError::PreparationFailed(
@@ -1103,6 +1118,9 @@ impl UserAppDeploymentRuntime for MockRuntime {
                     message: "image pull failed before container replacement".into(),
                 },
             ));
+        }
+        if let Some(writes) = writes {
+            writes.before_write(&target.resource).await?;
         }
         self.start_resource_limits
             .lock()
@@ -1114,6 +1132,18 @@ impl UserAppDeploymentRuntime for MockRuntime {
             self.start_app_target(target).await?;
         }
         Ok(target.clone())
+    }
+
+    async fn refresh_app_wake_address(
+        &self,
+        _target: &shared_types::UserAppMutationTarget,
+    ) -> ContainerRuntimeResult<()> {
+        if self.wake_address_refresh_failed.load(Ordering::SeqCst) {
+            return Err(ContainerRuntimeError::ConnectionError(
+                "post-start Docker inspect failed".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn start_app_target(

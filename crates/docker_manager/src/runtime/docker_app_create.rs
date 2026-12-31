@@ -35,7 +35,7 @@ impl DockerRuntime {
         let prepared = self.prepare_app_container(params).await?;
         let mut mounts = super::docker_app_mounts::app_mount_guard(self, &prepared.config).await?;
         mounts
-            .until_settled(self.create_prepared_app_container(prepared))
+            .until_settled(self.create_prepared_app_container(prepared, true))
             .await
     }
 
@@ -46,14 +46,34 @@ impl DockerRuntime {
         &self,
         prepared: PreparedAppContainer,
         snapshot: &shared_types::AppDeletionSnapshot,
+        wake_write: Option<(
+            &shared_types::AppResourceIdentity,
+            &mut dyn container_runtime_api::UserAppWakeWrites,
+        )>,
     ) -> ContainerRuntimeResult<ContainerBasicInfo> {
         let mut mounts = super::docker_app_mounts::app_mount_guard(self, &prepared.config)
             .await
             .map_err(ContainerRuntimeError::into_pre_mutation_failure)?;
-        self.delete_app_snapshot(snapshot).await?;
-        mounts
-            .until_settled(self.create_prepared_app_container(prepared))
-            .await
+        let resolve_address = wake_write.is_none() || !shared_types::is_deploy_host();
+        let result = async {
+            self.delete_app_snapshot(snapshot).await?;
+            mounts
+                .until_settled(self.create_prepared_app_container(prepared, resolve_address))
+                .await
+        };
+        if let Some((resource, writes)) = wake_write {
+            writes.before_write(resource).await?;
+            // A rejection during create cannot prove the preceding delete did
+            // not land. Keep the replacement protected through its full chain.
+            let replacement = result.await.map_err(|error| {
+                ContainerRuntimeError::DockerError(format!(
+                    "Replace captured wake container: {error}"
+                ))
+            })?;
+            Ok(replacement)
+        } else {
+            result.await
+        }
     }
 
     async fn prepare_app_container(
@@ -272,6 +292,7 @@ impl DockerRuntime {
     async fn create_prepared_app_container(
         &self,
         prepared: PreparedAppContainer,
+        resolve_address: bool,
     ) -> ContainerRuntimeResult<ContainerBasicInfo> {
         use bollard::query_parameters::{CreateContainerOptions, StartContainerOptions};
         let PreparedAppContainer {
@@ -353,7 +374,10 @@ impl DockerRuntime {
         let preferred = Some(main_network.as_str());
         let ip = {
             let mut ip = String::new();
-            for attempt in 0..6u32 {
+            // A deploy-host wake publishes the address after its coordinator
+            // commits the new UID as the acknowledged startup result.
+            let attempts = if resolve_address { 6 } else { 0 };
+            for attempt in 0..attempts {
                 #[cfg(feature = "deploy-host")]
                 let observation = shared_types::published::begin_physical_observation(&created.id);
                 match client.inspect_container(&created.id, None).await {
@@ -389,14 +413,14 @@ impl DockerRuntime {
                         );
                     }
                 }
-                if attempt < 5 {
+                if attempt + 1 < attempts {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
             ip
         };
 
-        if ip.is_empty() {
+        if resolve_address && ip.is_empty() {
             tracing::warn!(
                 "[APP-DOCKER] container {} started but IP not ready after polling; \
                  Pingora/gRPC 注册前应确认可达，否则会掩盖启动故障",
@@ -456,7 +480,7 @@ impl DockerRuntime {
                 message: error.to_string(),
             })
         })?;
-        self.replace_app_container(prepared, &snapshot).await
+        self.replace_app_container(prepared, &snapshot, None).await
     }
 
     pub(crate) async fn scale_deployment_impl(
@@ -590,7 +614,7 @@ impl DockerRuntime {
             // recreate under the captured name (the prepare-then-delete
             // ordering of patch_deployment_impl).
             Some(image) => self
-                .recreate_captured_target_with_image(target, image)
+                .recreate_captured_target_with_image(target, image, None)
                 .await
                 .map(|_| ()),
         }
@@ -604,6 +628,7 @@ impl DockerRuntime {
         &self,
         target: &shared_types::UserAppMutationTarget,
         image: &str,
+        writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<shared_types::UserAppMutationTarget> {
         target
             .context
@@ -677,7 +702,13 @@ impl DockerRuntime {
             operation_id: target.context.operation_id.clone(),
             resources: vec![target.resource.clone()],
         };
-        let replacement = self.replace_app_container(prepared, &snapshot).await?;
+        let replacement = self
+            .replace_app_container(
+                prepared,
+                &snapshot,
+                writes.map(|writes| (&target.resource, writes)),
+            )
+            .await?;
         let mut observed = target.clone();
         observed.resource.uid = replacement.container_id;
         observed.resource.resource_version = None;
@@ -687,6 +718,16 @@ impl DockerRuntime {
     pub(super) async fn start_captured_target(
         &self,
         target: &shared_types::UserAppMutationTarget,
+    ) -> ContainerRuntimeResult<()> {
+        self.dispatch_captured_app_start(target, None).await?;
+        self.refresh_deploy_host_registration(&target.context.app_id, &target.resource.uid)
+            .await
+    }
+
+    pub(super) async fn dispatch_captured_app_start(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+        mut writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<()> {
         use bollard::query_parameters::StartContainerOptions;
         target
@@ -701,6 +742,9 @@ impl DockerRuntime {
                 "Invalid captured application start target".into(),
             ));
         }
+        if let Some(writes) = writes.as_deref_mut() {
+            writes.before_write(&target.resource).await?;
+        }
         match self
             .inner
             .get_docker_client()
@@ -712,14 +756,24 @@ impl DockerRuntime {
                 status_code: 304, ..
             }) => {}
             Err(error) => {
+                if writes.is_some() {
+                    let message = format!("Start captured application: {error}");
+                    if let bollard::errors::Error::DockerResponseServerError { status_code, .. } =
+                        &error
+                        && let Some(rejection) = shared_types::RuntimeRequestRejection::from_status(
+                            *status_code,
+                            message.clone(),
+                        )
+                    {
+                        return Err(ContainerRuntimeError::RequestRejected(rejection));
+                    }
+                    return Err(ContainerRuntimeError::DockerError(message));
+                }
                 return Err(ContainerRuntimeError::ContainerStartError(format!(
                     "Start captured application: {error}"
                 )));
             }
         }
-        // deploy-host：start 后刷新寻址登记（IP 随 start 就绪/漂移）
-        self.refresh_deploy_host_registration(&target.context.app_id, &target.resource.uid)
-            .await?;
         Ok(())
     }
 
@@ -886,7 +940,7 @@ impl DockerRuntime {
     /// Confirm the started physical app and its current host reach before
     /// reporting an activation as complete. A missing IP is polled boundedly;
     /// it never authorizes container deletion.
-    async fn refresh_deploy_host_registration(
+    pub(super) async fn refresh_deploy_host_registration(
         &self,
         app_id: &str,
         expected_uid: &str,

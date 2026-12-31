@@ -153,6 +153,10 @@ impl AppActivityRegistry {
         })
     }
 
+    pub(crate) fn lifecycle_coordinator(&self) -> Option<Arc<crate::service::AppService>> {
+        self.coordinator.get().and_then(std::sync::Weak::upgrade)
+    }
+
     /// 标记 app 为 stopped(scale0，可被流量唤醒)。手动 stop 与闲置回收
     /// 统一使用本档（拍板 2026-09-23）。
     pub fn mark_stopped(&self, app_id: &str) {

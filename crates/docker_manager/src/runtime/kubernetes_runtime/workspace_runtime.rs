@@ -452,7 +452,7 @@ impl WorkspaceRuntime for KubernetesRuntime {
         target: &shared_types::UserAppStorageResizeTarget,
         new_size: &str,
     ) -> ContainerRuntimeResult<StorageResizeOutcome> {
-        self.resize_storage_target(target, new_size).await
+        self.resize_storage_target(target, new_size, None).await
     }
 
     async fn resize_app_storage(

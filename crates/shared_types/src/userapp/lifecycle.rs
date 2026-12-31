@@ -523,6 +523,29 @@ pub const LEGACY_BUILDER_PREFLIGHT_ABSENCE_EVIDENCE: &str =
     "legacy_creation_preflight_rejected_compute_absent";
 
 impl UserAppOperationRecord {
+    pub fn is_traffic_wake(&self) -> bool {
+        self.kind == UserAppOperationKind::Start
+            && matches!(
+                self.command,
+                Some(UserAppControlCommand::Start { traffic: true })
+            )
+    }
+
+    pub fn captured_wake_write(&self) -> Option<crate::UserAppMutationTarget> {
+        if !self.is_traffic_wake() || self.step != crate::TRAFFIC_WAKE_WRITE_STEP {
+            return None;
+        }
+        let target: crate::UserAppMutationTarget =
+            serde_json::from_value(self.checkpoint.get("target")?.clone()).ok()?;
+        let context = &target.context;
+        (context.app_id == self.app_id
+            && context.lifecycle_id == self.lifecycle_id
+            && context.operation_id == self.operation_id
+            && Some(context.executor_id.as_str()) == self.executor_id.as_deref()
+            && context.request_fingerprint == self.request_fingerprint)
+            .then_some(target)
+    }
+
     /// Recognize the historical read-side identity rejection before creation.
     /// A generic `claimed` checkpoint does not prove that no write was sent.
     pub fn is_legacy_builder_preflight_rejection(&self) -> bool {

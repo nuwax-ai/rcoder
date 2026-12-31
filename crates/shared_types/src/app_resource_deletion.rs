@@ -62,6 +62,9 @@ pub struct UserAppMutationTarget {
     pub resource: AppResourceIdentity,
 }
 
+/// Checkpoint containing the exact target of the last dispatched wake write.
+pub const TRAFFIC_WAKE_WRITE_STEP: &str = "traffic_wake_write";
+
 /// Operation-bound restart archive for application (prod) compute. Restoring
 /// always begins at zero replicas; the volume witnesses pin the workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

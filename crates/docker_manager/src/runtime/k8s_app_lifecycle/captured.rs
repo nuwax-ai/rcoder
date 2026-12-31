@@ -1,4 +1,6 @@
+use super::super::k8s_pvc::K8sPvcOps;
 use super::*;
+use shared_types::ServiceType;
 
 impl KubernetesRuntime {
     pub(crate) async fn patch_captured_policy(
@@ -123,7 +125,7 @@ impl KubernetesRuntime {
                 "Invalid captured application restart target".into(),
             ));
         }
-        self.claim_app_storage_with_context(&target.context.app_id, Some(&target.context))
+        self.claim_app_storage_with_context(&target.context.app_id, Some(&target.context), None)
             .await?;
         let resources = self.compute_start_resources(target, None).await?;
         let patch = app_restart_patch(&target.context.operation_id, image, resources.as_ref());
@@ -157,8 +159,14 @@ impl KubernetesRuntime {
         enable_traffic_wake: bool,
         image: Option<&str>,
     ) -> ContainerRuntimeResult<()> {
-        self.start_captured_with_policy_and_resources(target, enable_traffic_wake, image, None)
-            .await
+        self.start_captured_with_policy_and_resources(
+            target,
+            enable_traffic_wake,
+            image,
+            None,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn start_captured_with_policy_and_resources(
@@ -167,6 +175,7 @@ impl KubernetesRuntime {
         enable_traffic_wake: bool,
         image: Option<&str>,
         resource_limits: Option<&shared_types::ServiceResourceLimits>,
+        mut writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<()> {
         target
             .context
@@ -185,8 +194,24 @@ impl KubernetesRuntime {
                 "Invalid captured application start target".into(),
             ));
         }
-        self.claim_app_storage_with_context(&target.context.app_id, Some(&target.context))
-            .await?;
+        match writes.as_mut() {
+            Some(writes) => {
+                self.claim_app_storage_with_context(
+                    &target.context.app_id,
+                    Some(&target.context),
+                    Some(&mut **writes),
+                )
+                .await?;
+            }
+            None => {
+                self.claim_app_storage_with_context(
+                    &target.context.app_id,
+                    Some(&target.context),
+                    None,
+                )
+                .await?;
+            }
+        }
         // Start-path image alignment only rolls workloads already running a
         // platform-managed image: the pod template's repository must equal the
         // platform reference's repository. Foreign or explicitly pinned images
@@ -221,12 +246,16 @@ impl KubernetesRuntime {
         } else {
             serde_json::json!({"metadata":{"annotations":{"rcoder.io/compute-start-receipt":receipt}},"spec":{"replicas":1}})
         };
+        if let Some(writes) = writes {
+            writes.before_write(&target.resource).await?;
+        }
         if enable_traffic_wake && (image.is_some() || resources.is_some()) {
             self.patch_captured_app_strategic(&target.resource, patch)
-                .await
+                .await?;
         } else {
-            self.patch_captured_app(&target.resource, patch).await
+            self.patch_captured_app(&target.resource, patch).await?;
         }
+        Ok(())
     }
 
     /// Prepare resource writes that cannot join the Deployment start patch:
@@ -237,6 +266,7 @@ impl KubernetesRuntime {
         &self,
         target: &shared_types::UserAppMutationTarget,
         resource_limits: Option<&shared_types::ServiceResourceLimits>,
+        writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<()> {
         let Some(storage) = resource_limits.and_then(|limits| limits.storage_size.as_deref())
         else {
@@ -250,7 +280,10 @@ impl KubernetesRuntime {
             .capture_storage_resize(&target.context)
             .await
             .map_err(ContainerRuntimeError::into_pre_mutation_failure)?;
-        match self.resize_storage_target(&resize_target, storage).await? {
+        match self
+            .resize_storage_target(&resize_target, storage, writes)
+            .await?
+        {
             container_runtime_api::StorageResizeOutcome::Resized { from, to } => info!(
                 app = %target.context.app_id,
                 %from,
@@ -696,6 +729,103 @@ impl KubernetesRuntime {
         // ready_replicas may depend on the user's HTTP readiness probe; a
         // failing application must not hold the compute operation forever.
         self.current_app_compute_pod_running(&deployment).await
+    }
+
+    /// Retire the exact resourceVersion used by an unresolved wake PATCH.
+    /// Another write at a newer version already excludes the delayed PATCH.
+    pub(crate) async fn fence_captured_wake_write(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+    ) -> ContainerRuntimeResult<bool> {
+        use shared_types::AppResourceKind as Kind;
+        let context = &target.context;
+        context
+            .validate_identity(&context.app_id)
+            .map_err(ContainerRuntimeError::ConfigurationError)?;
+        let resource = &target.resource;
+        let valid_name = match resource.kind {
+            Kind::Deployment => resource.name == self.app_deployment_name(&context.app_id),
+            Kind::PersistentVolumeClaim => {
+                resource.name == self.workspace_pvc_name(&context.app_id, &ServiceType::Userapp)?
+                    || resource.name == self.app_data_pvc_name(&context.app_id)?
+            }
+            Kind::Container
+            | Kind::StatefulSet
+            | Kind::Service
+            | Kind::ConfigMap
+            | Kind::Secret
+            | Kind::HttpRoute
+            | Kind::HostPath
+            | Kind::File => false,
+        };
+        let Some(original_version) = resource
+            .resource_version
+            .as_deref()
+            .filter(|v| !v.is_empty())
+        else {
+            return Ok(false);
+        };
+        if !valid_name || resource.uid.is_empty() {
+            return Ok(false);
+        }
+        let api = self.deletion_api(resource.kind)?;
+        let Some(current) = api.get_opt(&resource.name).await.map_err(|error| {
+            ContainerRuntimeError::K8sError(format!("Read captured wake write target: {error}"))
+        })?
+        else {
+            // A delayed UID-conditional write cannot create a missing object.
+            return Ok(true);
+        };
+        if current.metadata.uid.as_deref() != Some(resource.uid.as_str()) {
+            return Ok(true);
+        }
+        let annotations = current.metadata.annotations.as_ref().ok_or_else(|| {
+            ContainerRuntimeError::Conflict("Wake write target has no lifecycle".into())
+        })?;
+        context
+            .validate_application_metadata(annotations)
+            .map_err(ContainerRuntimeError::Conflict)?;
+        let Some(current_version) = current
+            .metadata
+            .resource_version
+            .as_deref()
+            .filter(|v| !v.is_empty())
+        else {
+            return Ok(false);
+        };
+        if current_version != original_version {
+            return Ok(true);
+        }
+        let patch = serde_json::json!({
+            "metadata": {
+                "uid": resource.uid,
+                "resourceVersion": original_version,
+                "annotations": {
+                    "rcoder.io/traffic-wake-write-fence": format!("{}:{original_version}", context.operation_id)
+                }
+            }
+        });
+        let fenced = api
+            .patch(
+                &resource.name,
+                &PatchParams::default(),
+                &Patch::Merge(&patch),
+            )
+            .await
+            .map_err(|error| {
+                crate::runtime::builder_completion::k8s_error(
+                    format!("Fence captured wake write: {error}"),
+                    error,
+                )
+            })?;
+        Ok(
+            fenced.metadata.uid.as_deref() == Some(resource.uid.as_str())
+                && fenced
+                    .metadata
+                    .resource_version
+                    .as_deref()
+                    .is_some_and(|v| !v.is_empty() && v != original_version),
+        )
     }
 
     async fn current_app_compute_pod_running(

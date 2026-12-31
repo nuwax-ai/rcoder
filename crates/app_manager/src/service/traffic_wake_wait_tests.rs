@@ -69,8 +69,11 @@ impl UserAppDeploymentRuntime for ReplicaRuntime {
         &self,
         target: &UserAppMutationTarget,
         resources: Option<&shared_types::ServiceResourceLimits>,
+        writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<()> {
-        self.0.prepare_app_start_resources(target, resources).await
+        self.0
+            .prepare_app_start_resources(target, resources, writes)
+            .await
     }
     async fn start_app_target_with_image_and_resources(
         &self,
@@ -87,9 +90,10 @@ impl UserAppDeploymentRuntime for ReplicaRuntime {
         target: &UserAppMutationTarget,
         image: Option<&str>,
         resources: Option<&shared_types::ServiceResourceLimits>,
+        writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<UserAppMutationTarget> {
         self.0
-            .start_app_target_with_image_observed(target, image, resources)
+            .start_app_target_with_image_observed(target, image, resources, writes)
             .await
     }
     async fn acquire_vacant_app_operation(

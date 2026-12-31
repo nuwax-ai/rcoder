@@ -3,12 +3,13 @@
 
 use std::time::Duration;
 
+use container_runtime_api::{ContainerRuntimeError, ContainerRuntimeResult, UserAppWakeWrites};
 use shared_types::{UserAppAdmission, UserAppOperationKind, WakeOutcome};
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::models::{AppOperationError, AppResult};
 use crate::service::{AppOperationGuard, AppService, OwnedOperation};
-use crate::utils::{map_runtime_mutation_error, validate_app_id};
+use crate::utils::{map_runtime_error, map_runtime_mutation_error, validate_app_id};
 
 /// Shared terminal handling for a failed read-only observation after the wake
 /// start write was durably acknowledged. No write future survives that boundary,
@@ -21,6 +22,40 @@ pub(crate) async fn finish_confirmed_wake_observation_failure(
     operation.fail_confirmed_wake_observation(error).await?;
     guard.mark_completed();
     guard.finish().await
+}
+
+struct WakeWrites<'a> {
+    operation: &'a mut OwnedOperation,
+    guard: &'a AppOperationGuard,
+}
+
+#[async_trait::async_trait]
+impl UserAppWakeWrites for WakeWrites<'_> {
+    async fn before_write(
+        &mut self,
+        resource: &shared_types::AppResourceIdentity,
+    ) -> ContainerRuntimeResult<()> {
+        let target = shared_types::UserAppMutationTarget {
+            context: self.operation.execution_context(),
+            resource: resource.clone(),
+        };
+        self.operation
+            .checkpoint(
+                shared_types::TRAFFIC_WAKE_WRITE_STEP,
+                serde_json::json!({"target": target}),
+            )
+            .await
+            .and_then(|()| self.guard.mark_mutating())
+            .map_err(|error| {
+                ContainerRuntimeError::PreparationFailed(shared_types::AppPreparationFailure {
+                    message: error.to_string(),
+                })
+            })
+    }
+
+    fn write_finished(&mut self) {
+        self.guard.mark_completed();
+    }
 }
 
 /// Private replayable input for a traffic-wake operation, committed with the
@@ -206,10 +241,7 @@ impl AppService {
                         .get_deployment_status(app_id)
                         .await
                         .map_err(|error| {
-                            crate::utils::map_runtime_error(
-                                "Read application serving runtime",
-                                error,
-                            )
+                            map_runtime_error("Read application serving runtime", error)
                         })?
                 } else {
                     Some(self.fetch_runtime_status_or_err(app_id).await?)
@@ -323,7 +355,7 @@ impl AppService {
             },
             Some(&wake_input),
         );
-        let mut operation = match timeout_at(deadline, admission).await {
+        let operation = match timeout_at(deadline, admission).await {
             Ok(result) => result.map_err(|error| error.with_operation_id(operation_id.clone()))?,
             // A cancelled SQL commit may have succeeded. Do not retry admission;
             // persisted Pending/Running records are reconciled by recovery.
@@ -336,12 +368,38 @@ impl AppService {
                 ));
             }
         };
-        let operation_id = operation.execution_context().operation_id;
         #[cfg(test)]
         crate::service::traffic_wake_wait::pause_at(
             crate::service::traffic_wake_wait::WakePausePoint::AdmittedUnbound,
         )
         .await;
+        // Once admitted, the execution owns its deadline and terminal cleanup.
+        // A disconnected HTTP waiter must not drop the coordinator mid-stage.
+        if let Some(service) = restoration_owner.or_else(|| self.activity.lifecycle_coordinator()) {
+            let task = tokio::spawn(async move {
+                service
+                    .execute_admitted_wake(operation, guard, previous, deadline, resource_limits)
+                    .await
+            });
+            return task.await.map_err(|error| {
+                AppOperationError::Backend(format!("Owned wake executor failed: {error}"))
+            })?;
+        }
+        self.execute_admitted_wake(operation, guard, previous, deadline, resource_limits)
+            .await
+    }
+
+    async fn execute_admitted_wake(
+        &self,
+        mut operation: OwnedOperation,
+        guard: AppOperationGuard,
+        previous: container_runtime_api::DeploymentStatus,
+        deadline: Instant,
+        resource_limits: Option<shared_types::ServiceResourceLimits>,
+    ) -> AppResult<WakeOutcome> {
+        let context = operation.execution_context();
+        let app_id = context.app_id.as_str();
+        let operation_id = context.operation_id;
         let activation = async {
             operation.bind_lease(&guard).await?;
             let context = operation.execution_context();
@@ -371,78 +429,17 @@ impl AppService {
             operation.authorize_mutation().await?;
             self.activity.prepare_traffic_wake(app_id);
             let outcome = if previous.phase == "Running" {
+                self.refresh_wake_address(&target).await?;
                 WakeOutcome::AlreadyRunning
             } else {
-                let mut resource_prepared = false;
-                if let Some(resources) = resource_limits.as_ref() {
-                    guard.mark_mutating()?;
-                    match self
-                        .runtime
-                        .prepare_app_start_resources(&target, Some(resources))
-                        .await
-                    {
-                        Ok(()) => {
-                            resource_prepared = true;
-                            operation
-                                .checkpoint(
-                                    "traffic_wake_resources_prepared",
-                                    serde_json::json!({
-                                        "target": &target,
-                                        "image": &wake_image,
-                                        "resources": &resource_limits,
-                                        "resource_prepare_acknowledged": true,
-                                    }),
-                                )
-                                .await?;
-                        }
-                        Err(error) => {
-                            if error.is_pre_mutation_failure() {
-                                // Explicit rejection or pre-write preparation
-                                // failure proves this preparation did not leave
-                                // an unknown write; retry can be admitted.
-                                guard.mark_rejected_before_mutation();
-                            }
-                            return Err(map_runtime_mutation_error(
-                                "container_resource_prepare",
-                                "Prepare captured traffic wake resources",
-                                error,
-                            ));
-                        }
-                    }
-                }
-                if !resource_prepared {
-                    guard.mark_mutating()?;
-                }
-                let observed_target = match self
-                    .runtime
-                    .start_app_target_with_image_observed(
-                        &target,
-                        wake_image.as_deref(),
-                        resource_limits.as_ref(),
-                    )
-                    .await
-                {
-                    Ok(target) => target,
-                    Err(error) => {
-                        if error.is_pre_mutation_failure() {
-                            // No start write remains in flight. Any completed
-                            // resource preparation is already recorded and
-                            // idempotent; release the operation for retry.
-                            guard.mark_rejected_before_mutation();
-                        }
-                        return Err(map_runtime_mutation_error(
-                            "container_start",
-                            "Start captured traffic wake target",
-                            error,
-                        ));
-                    }
-                };
-                // Both runtimes have returned from their complete write chain.
-                // Persist that boundary before entering read-only observation.
-                // A cancelled/failed commit still retains the original lease;
-                // recovery must read the durable checkpoint, never a local flag.
-                operation.confirm_wake_start_write(&observed_target).await?;
-                self.wait_for_captured_wake(&observed_target).await?
+                self.start_traffic_wake(
+                    &mut operation,
+                    &guard,
+                    &target,
+                    wake_image.as_deref(),
+                    resource_limits.as_ref(),
+                )
+                .await?
             };
             Ok(outcome)
         };
@@ -478,6 +475,7 @@ impl AppService {
             }
             Err(error) => {
                 let confirmed = operation.has_confirmed_wake_write();
+                let dispatched = guard.has_unfinished_mutation();
                 if confirmed {
                     // No write future survives this boundary: the entire runtime
                     // start returned before the durable observation checkpoint.
@@ -485,7 +483,7 @@ impl AppService {
                     finish_confirmed_wake_observation_failure(operation, guard, &error)
                         .await
                         .map_err(|error| error.with_operation_id(operation_id.clone()))?;
-                } else if guard.has_unfinished_mutation() {
+                } else if dispatched {
                     operation
                         .fail(&error)
                         .await
@@ -507,10 +505,16 @@ impl AppService {
                             Some(operation_id),
                             true,
                         )
-                    } else {
+                    } else if dispatched {
                         shared_types::WakeFailure::unknown_timeout(
                             "wake_write_outcome_unknown",
                             operation_id,
+                        )
+                    } else {
+                        shared_types::WakeFailure::timeout(
+                            "wake_preparation",
+                            Some(operation_id),
+                            true,
                         )
                     }))
                 } else {
@@ -520,10 +524,66 @@ impl AppService {
         }
     }
 
+    pub(super) async fn start_traffic_wake(
+        &self,
+        operation: &mut OwnedOperation,
+        guard: &AppOperationGuard,
+        target: &shared_types::UserAppMutationTarget,
+        image: Option<&str>,
+        resources: Option<&shared_types::ServiceResourceLimits>,
+    ) -> AppResult<WakeOutcome> {
+        let mut writes = WakeWrites { operation, guard };
+        if resources.is_some()
+            && let Err(error) = self
+                .runtime
+                .prepare_app_start_resources(target, resources, Some(&mut writes))
+                .await
+        {
+            if error.is_pre_mutation_failure() {
+                guard.mark_rejected_before_mutation();
+            }
+            return Err(map_runtime_mutation_error(
+                "container_resource_prepare",
+                "Prepare captured traffic wake resources",
+                error,
+            ));
+        }
+        let observed = match self
+            .runtime
+            .start_app_target_with_image_observed(target, image, resources, Some(&mut writes))
+            .await
+        {
+            Ok(observed) => observed,
+            Err(error) => {
+                if error.is_pre_mutation_failure() {
+                    guard.mark_rejected_before_mutation();
+                }
+                return Err(map_runtime_mutation_error(
+                    "container_start",
+                    "Start captured traffic wake target",
+                    error,
+                ));
+            }
+        };
+        operation.confirm_wake_start_write(&observed).await?;
+        self.wait_for_captured_wake(&observed).await
+    }
+
+    async fn refresh_wake_address(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+    ) -> AppResult<()> {
+        self.runtime
+            .refresh_app_wake_address(target)
+            .await
+            .map_err(|error| map_runtime_error("Refresh captured wake address", error))
+    }
+
     pub(crate) async fn wait_for_captured_wake(
         &self,
         target: &shared_types::UserAppMutationTarget,
     ) -> AppResult<WakeOutcome> {
+        self.refresh_wake_address(target).await?;
         let context = &target.context;
         let app_id = &context.app_id;
         loop {

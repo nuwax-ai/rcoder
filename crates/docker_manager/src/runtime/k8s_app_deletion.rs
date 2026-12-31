@@ -358,13 +358,15 @@ impl KubernetesRuntime {
 
     /// Every writer that reuses storage advances its CAS version before starting a pod.
     pub(super) async fn claim_app_storage(&self, app_id: &str) -> Result<()> {
-        self.claim_app_storage_with_context(app_id, None).await
+        self.claim_app_storage_with_context(app_id, None, None)
+            .await
     }
 
     pub(super) async fn claim_app_storage_with_context(
         &self,
         app_id: &str,
         context: Option<&shared_types::UserAppExecutionContext>,
+        mut writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> Result<()> {
         let operation_id = context
             .map(|context| context.operation_id.clone())
@@ -428,12 +430,27 @@ impl KubernetesRuntime {
                 let version = pvc.metadata.resource_version.ok_or_else(|| {
                     Error::ConfigurationError("app storage has no resourceVersion".into())
                 })?;
+                if let Some(writes) = writes.as_deref_mut() {
+                    writes
+                        .before_write(&AppResourceIdentity {
+                            kind: Kind::PersistentVolumeClaim,
+                            name: name.clone(),
+                            uid: uid.clone(),
+                            resource_version: Some(version.clone()),
+                        })
+                        .await?;
+                }
                 let patch = serde_json::json!({"metadata":{"uid":uid,"resourceVersion":version,"annotations":{"rcoder.io/storage-use-operation":operation_id}}});
                 match api
                     .patch(&name, &PatchParams::default(), &Patch::Merge(patch))
                     .await
                 {
-                    Ok(_) => break,
+                    Ok(_) => {
+                        if let Some(writes) = writes.as_deref_mut() {
+                            writes.write_finished();
+                        }
+                        break;
+                    }
                     // spec §5：4 次/3 秒总预算——次数与总时限双限（GET/PATCH
                     // 各自的等待时间计入预算，超时即上抛由上层裁决）。
                     Err(kube::Error::Api(conflict))
@@ -441,6 +458,9 @@ impl KubernetesRuntime {
                             && attempts < 4
                             && std::time::Instant::now() < claim_deadline =>
                     {
+                        if let Some(writes) = writes.as_deref_mut() {
+                            writes.write_finished();
+                        }
                         tracing::warn!(
                             pvc = %name,
                             attempt = attempts,

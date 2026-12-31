@@ -850,8 +850,9 @@ impl UserAppDeploymentRuntime for KubernetesRuntime {
         &self,
         target: &shared_types::UserAppMutationTarget,
         resource_limits: Option<&shared_types::ServiceResourceLimits>,
+        writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
     ) -> ContainerRuntimeResult<()> {
-        self.prepare_captured_start_resources(target, resource_limits)
+        self.prepare_captured_start_resources(target, resource_limits, writes)
             .await
     }
 
@@ -861,8 +862,27 @@ impl UserAppDeploymentRuntime for KubernetesRuntime {
         image: Option<&str>,
         resource_limits: Option<&shared_types::ServiceResourceLimits>,
     ) -> ContainerRuntimeResult<()> {
-        self.start_captured_with_policy_and_resources(target, true, image, resource_limits)
+        self.start_captured_with_policy_and_resources(target, true, image, resource_limits, None)
             .await
+    }
+
+    async fn start_app_target_with_image_observed(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+        image: Option<&str>,
+        resource_limits: Option<&shared_types::ServiceResourceLimits>,
+        writes: Option<&mut dyn container_runtime_api::UserAppWakeWrites>,
+    ) -> ContainerRuntimeResult<shared_types::UserAppMutationTarget> {
+        self.start_captured_with_policy_and_resources(target, true, image, resource_limits, writes)
+            .await?;
+        Ok(target.clone())
+    }
+
+    async fn fence_app_wake_write(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+    ) -> ContainerRuntimeResult<bool> {
+        self.fence_captured_wake_write(target).await
     }
 
     async fn app_compute_absent(

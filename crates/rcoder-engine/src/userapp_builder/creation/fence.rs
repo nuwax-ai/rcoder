@@ -271,6 +271,7 @@ pub(crate) async fn observe_fence_evidence(
         }
         // prod 启停族：相位确定即收束（记录实际相位留痕——目标未达成时
         // 后继显式操作会重新观测并执行，好于永久挡死）。
+        UserAppOperationKind::Start if record.is_traffic_wake() => FenceEvidence::Insufficient,
         UserAppOperationKind::Start | UserAppOperationKind::Restart => {
             match state.app_service.get_app(&record.app_id).await {
                 Ok(info) => FenceEvidence::Observed(serde_json::json!({
@@ -500,6 +501,38 @@ pub(crate) async fn reconcile_fenced_ensure(
         );
         return Ok(());
     };
+    if record.is_traffic_wake() {
+        let Some(target) = record.captured_wake_write() else {
+            // Older checkpoints may name the Deployment even while a PVC
+            // write was in flight. They do not identify the write to retire.
+            return Ok(());
+        };
+        let Some(binding) = state
+            .userapp_store
+            .get_operation_lease(&record.app_id, &record.operation_id)
+            .await?
+        else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            binding.context == target.context,
+            "Captured wake write and original lease belong to different executors"
+        );
+        if state.runtime().fence_app_wake_write(&target).await? {
+            let evidence =
+                serde_json::json!({"kind":"captured_wake_write_fenced", "target":target});
+            state
+                .userapp_store
+                .settle_fenced_operation(
+                    &record,
+                    &evidence,
+                    "original traffic wake write version retired",
+                )
+                .await?;
+            release_settlement_receipt(state, None, Some(&binding)).await?;
+        }
+        return Ok(());
+    }
     // Claimed records can already have a native holder or a dispatched write.
     // Only the known historical read-side rejection has affirmative evidence
     // that it was rejected before the write. Also verify physical absence.

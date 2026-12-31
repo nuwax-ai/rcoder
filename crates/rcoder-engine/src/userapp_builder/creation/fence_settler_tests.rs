@@ -79,6 +79,7 @@ pub(crate) struct FenceRuntime {
         )>,
     >,
     pub(crate) compute_release_succeeds: std::sync::atomic::AtomicBool,
+    wake_write_version_retired: std::sync::atomic::AtomicBool,
     pub(crate) compute_stall: std::sync::atomic::AtomicBool,
     pub(crate) compute_inspection: Mutex<Option<shared_types::ComputeLeaseInspection>>,
     /// Optional actual OS lease fixture; other runtime behavior stays unchanged.
@@ -176,6 +177,7 @@ impl FenceRuntime {
             previous_compute_releases: Default::default(),
             previous_compute_arguments: Mutex::new(Vec::new()),
             compute_release_succeeds: Default::default(),
+            wake_write_version_retired: Default::default(),
             compute_stall: Default::default(),
             compute_inspection: Default::default(),
             physical_compute_runtime: Default::default(),
@@ -494,6 +496,17 @@ impl WorkspaceRuntime for FenceRuntime {}
 
 #[async_trait::async_trait]
 impl UserAppDeploymentRuntime for FenceRuntime {
+    async fn fence_app_wake_write(
+        &self,
+        target: &shared_types::UserAppMutationTarget,
+    ) -> ContainerRuntimeResult<bool> {
+        assert_eq!(target.resource.kind, AppResourceKind::PersistentVolumeClaim);
+        assert_eq!(target.resource.uid, "workspace-uid");
+        assert_eq!(target.resource.resource_version.as_deref(), Some("9"));
+        Ok(self
+            .wake_write_version_retired
+            .load(std::sync::atomic::Ordering::SeqCst))
+    }
     async fn discover_retained_app_storage(
         &self,
         _app_id: &str,
@@ -1086,9 +1099,15 @@ async fn fence_state_on_store(
             }),
             true,
         ),
-        UserAppOperationKind::Start => {
-            (Some(UserAppControlCommand::Start { traffic: false }), false)
-        }
+        UserAppOperationKind::Start => (
+            Some(UserAppControlCommand::Start {
+                traffic: matches!(
+                    seed.step,
+                    "traffic_wake_target" | shared_types::TRAFFIC_WAKE_WRITE_STEP
+                ),
+            }),
+            false,
+        ),
         UserAppOperationKind::Restart => (Some(UserAppControlCommand::Restart), false),
         UserAppOperationKind::Stop => (
             Some(UserAppControlCommand::Stop {
@@ -1217,9 +1236,18 @@ async fn fence_state_on_store(
         .await
         .expect("read")
         .expect("running record");
-    let checkpoint = seed
+    let mut checkpoint = seed
         .checkpoint
         .unwrap_or_else(|| running.checkpoint.clone());
+    if seed.step == shared_types::TRAFFIC_WAKE_WRITE_STEP {
+        checkpoint["target"]["context"] = serde_json::json!({
+            "app_id": running.app_id,
+            "lifecycle_id": running.lifecycle_id,
+            "operation_id": running.operation_id,
+            "executor_id": running.executor_id,
+            "request_fingerprint": running.request_fingerprint,
+        });
+    }
     seed_terminal_fence(
         &store,
         &running,
@@ -1273,6 +1301,81 @@ pub(crate) async fn settled(state: &Arc<AppState>, operation_id: &str) -> UserAp
 
 /// app 154 事故类：发布 rollout 已完成（活代=本操作、相位 Running）→
 /// 围栏必须被证据化收束为 Failed（修复前永久卡死，需人工 SQL）。
+#[tokio::test]
+async fn unknown_wake_write_keeps_its_slot_until_the_exact_version_is_retired() {
+    for step in ["traffic_wake_target", shared_types::TRAFFIC_WAKE_WRITE_STEP] {
+        let id = "unknown-wake-write";
+        let runtime = FenceRuntime::scenario(Some(status_of("Stopped", 0)), None);
+        runtime
+            .compute_release_succeeds
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let lease = shared_types::UserAppOperationLeaseReceipt::Kubernetes {
+            service_type: ServiceType::Userapp,
+            namespace: "test-ns".into(),
+            name: "rcoder-operation-fenced".into(),
+            uid: "leased-uid".into(),
+            resource_version: "1".into(),
+            token: "wake-worker".into(),
+        };
+        let (state, _dir) = fence_state_on_store_wrapped(
+            runtime.clone(),
+            UserAppOperationKind::Start,
+            id,
+            None,
+            Some(lease.clone()),
+            TerminalSeed {
+                state: UserAppOperationState::RecoveryRequired,
+                step,
+                checkpoint: Some(serde_json::json!({"target": {"resource": {
+                    "kind": "PersistentVolumeClaim", "name": "rcoder-app-fenced-workspace",
+                    "uid": "workspace-uid", "resource_version": "9"
+                }}})),
+                error_message: Some("resource preparation reply was lost"),
+            },
+        )
+        .await;
+        let snapshot = settled(&state, id).await;
+        assert!(snapshot.is_traffic_wake());
+        assert!(
+            state
+                .userapp_store
+                .settle_fenced_operation(
+                    &snapshot,
+                    &serde_json::json!({"kind":"prod_phase_definite"}),
+                    "phase alone",
+                )
+                .await
+                .is_err(),
+        );
+        reconcile_fenced_ensure(&state, &snapshot)
+            .await
+            .expect("observe");
+        assert_eq!(settled(&state, id).await, snapshot);
+        assert!(runtime.released_receipts.lock().expect("leases").is_empty());
+        runtime
+            .wake_write_version_retired
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        reconcile_fenced_ensure(&state, &snapshot)
+            .await
+            .expect("reconcile");
+        let record = settled(&state, id).await;
+        if step == shared_types::TRAFFIC_WAKE_WRITE_STEP {
+            assert_eq!(record.state, UserAppOperationState::Failed);
+            assert_eq!(
+                record.checkpoint["fence_released_evidence"]["kind"],
+                "captured_wake_write_fenced"
+            );
+            assert_eq!(
+                *runtime.released_receipts.lock().expect("leases"),
+                vec![lease]
+            );
+        } else {
+            assert_eq!(record, snapshot);
+            assert!(runtime.released_receipts.lock().expect("leases").is_empty());
+        }
+    }
+}
+
 #[tokio::test]
 async fn start_deployment_fence_settles_when_rollout_completed() {
     let operation_id = "op-rollout-done";
