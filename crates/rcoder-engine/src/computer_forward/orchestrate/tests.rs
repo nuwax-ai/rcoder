@@ -178,9 +178,11 @@ fn app_errors_keep_their_http_semantics_when_projected() {
 }
 
 #[test]
-fn running_agent_is_restarted_whatever_the_later_observation() {
+fn running_agent_is_restarted_only_when_nothing_woken_during_cutover() {
     assert_eq!(AgentRestore::decide(true, false), AgentRestore::Restart);
-    assert_eq!(AgentRestore::decide(true, true), AgentRestore::Restart);
+    // 切换前在运行 + 翻标记时已在 = 切换期间被唤醒在旧卷上重建：
+    // 复用会留下"标记已翻、agent 仍挂旧卷"的双卷读写分裂，必须先停再重建。
+    assert_eq!(AgentRestore::decide(true, true), AgentRestore::ReplaceWoken);
 }
 
 #[test]
@@ -235,6 +237,8 @@ pub(crate) mod backfill_orchestration {
         pub(crate) pvc_exists: bool,
         /// 停之前 agent 在跑（卷被它挂着）。
         pub(crate) agent_running: bool,
+        /// 停掉之后、收尾之前，agent 被其他副本的流量唤醒重建（生产 2026-01-01 的竞态）。
+        pub(crate) wake_during_backfill: bool,
         pub(crate) backfill_fails: bool,
         /// ensure 的观察点执行一次 fresh-init 写门禁排空（验证请求未先持有写准入）。
         pub(crate) ensure_checks_write_gate: bool,
@@ -247,6 +251,7 @@ pub(crate) mod backfill_orchestration {
         pub(crate) attached: AtomicBool,
         pub(crate) agent_present: AtomicBool,
         pub(crate) backfill_fails: AtomicBool,
+        pub(crate) wake_during_backfill: AtomicBool,
         pub(crate) ensure_checks_write_gate: AtomicBool,
         /// 运行时被调用的轨迹。
         pub(crate) calls: Mutex<Vec<String>>,
@@ -460,6 +465,11 @@ pub(crate) mod backfill_orchestration {
                 "backfill:{src_pvc}:{:?}/{:?}",
                 backfill.paths, backfill.only
             ));
+            if self.state.wake_during_backfill.load(Ordering::SeqCst) {
+                // Job 还在跑, 收尾还没到：别的副本的流量把 agent 拉了起来（卷又被它挂着）。
+                self.state.agent_present.store(true, Ordering::SeqCst);
+                self.state.attached.store(true, Ordering::SeqCst);
+            }
             if self.state.backfill_fails.load(Ordering::SeqCst) {
                 return Err(ContainerRuntimeError::K8sError(
                     "workspace backfill job 'j' did not succeed (failed=3, active=0): out of space"
@@ -506,6 +516,9 @@ pub(crate) mod backfill_orchestration {
         state
             .backfill_fails
             .store(scenario.backfill_fails, Ordering::SeqCst);
+        state
+            .wake_during_backfill
+            .store(scenario.wake_during_backfill, Ordering::SeqCst);
         state
             .ensure_checks_write_gate
             .store(scenario.ensure_checks_write_gate, Ordering::SeqCst);
@@ -708,6 +721,50 @@ pub(crate) mod backfill_orchestration {
                 "ensure",
             ],
             "顺序不能变: 先停、再补、最后才拉起 agent"
+        );
+        assert!(
+            harness.probe.agent_present.load(Ordering::SeqCst),
+            "agent 要回来"
+        );
+    }
+
+    /// 在跑的 agent 在 Job 期间被流量唤醒重建（切换前在运行 + 停后又在）：不能按"切换前在
+    /// 运行"被 ensure 原样复用，必须先停再重建到目标卷。2026-01-01 生产 1797215851 /
+    /// 1796909351 正是复用了唤醒在旧卷上的 agent，留下"标记已翻、agent 仍挂共享卷"的
+    /// 双卷读写分裂（其中一例 API 还 rc=0 静默通过）。
+    #[tokio::test]
+    async fn an_agent_woken_during_backfill_is_replaced_not_reused() {
+        let harness = harness_of(&Scenario {
+            migrated: true,
+            pvc_exists: true,
+            agent_running: true,
+            wake_during_backfill: true,
+            ..Default::default()
+        })
+        .await;
+        let outcome = backfill(
+            &harness.state,
+            USER,
+            "shared-pvc",
+            &request(&["*", "proj-a"], &["node_modules/**"]),
+        )
+        .await
+        .expect("补迁应该成功");
+        assert_eq!(
+            outcome.migration.steps.last().map(String::as_str),
+            Some("agent woken during backfill replaced on RBD"),
+            "被唤醒的 agent 不能按'切换前在运行'原样复用: {:?}",
+            outcome.migration.steps
+        );
+        assert_eq!(
+            harness.probe.calls(),
+            [
+                "stop",
+                "backfill:shared-pvc:[\"*\", \"proj-a\"]/[\"node_modules/**\"]",
+                "stop",
+                "ensure",
+            ],
+            "Job 之后被唤醒的 agent 必须先停，再重建"
         );
         assert!(
             harness.probe.agent_present.load(Ordering::SeqCst),

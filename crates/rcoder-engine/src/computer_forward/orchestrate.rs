@@ -170,21 +170,26 @@ async fn rebuild_agent_on_current_volume(
 /// 切换收尾对 agent 的处置（纯决策，便于单测）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AgentRestore {
-    /// 切换前 agent 在运行：按原样重建（标记已翻 → 挂目标卷）。
+    /// 切换前 agent 在运行、翻标记时已不在：按原样重建（标记已翻 → 挂目标卷）。
     Restart,
-    /// 切换前 agent 不在（闲置已回收）：保持停止，不为它拉起 agent。
+    /// 切换前 agent 不在（闲置已回收）、翻标记时也不在：保持停止，不为它拉起 agent。
     KeepStopped,
-    /// 切换前不在、翻标记时已在：切换期间（agent 已停、标记未翻）其他副本
-    /// 的流量唤醒在**旧卷**上重建了 agent——ensure 幂等会原样复用它，必须
-    /// 先停再重建到目标卷。
+    /// 翻标记时 agent 已在——不论切换前是否在运行。切换期间（agent 已停、标记
+    /// 未翻）其他副本的流量唤醒在**旧卷**上重建了 agent；ensure 幂等会原样复用
+    /// 它，必须先停再重建到目标卷。切换前在运行时同样适用：若按 Restart 复用，
+    /// 会留下"标记已翻、agent 仍挂旧卷"的双卷读写分裂——有持续流量的用户在
+    /// stop→翻标记的窗口内几乎必然被唤醒，且 cutover 的 API 可能 rc=0 静默通过。
     ReplaceWoken,
 }
 
 impl AgentRestore {
     fn decide(was_present: bool, present_after_flip: bool) -> Self {
         match (was_present, present_after_flip) {
-            (true, _) => Self::Restart,
-            (false, true) => Self::ReplaceWoken,
+            // 翻标记时已在场的 agent，是切换期间（标记未翻 → 旧卷）被唤醒重建的；
+            // 即便恰在翻标记之后才建到新卷，多停一次重建也无害，但无法区分，
+            // 所以一律不能复用。
+            (true, true) | (false, true) => Self::ReplaceWoken,
+            (true, false) => Self::Restart,
             (false, false) => Self::KeepStopped,
         }
     }
