@@ -37,6 +37,7 @@ use crate::service::computer_container_manager::{
     ComputerContainerManager, ContainerCreateOptions,
 };
 use crate::service::computer_wake::WakeTouchThrottle as FileWakeTouchThrottle;
+use crate::utils::paths::DataPlane;
 
 use super::{TargetResolution, is_pass_through_path, resolve_target};
 
@@ -52,6 +53,32 @@ const FAST_PATH_PROBE: Duration = Duration::from_millis(750);
 /// ~200ms-2s；预上线集群上 start-up.sh 起桌面栈更慢，实测容器启动后 4.2s 才可答
 /// （2026-11-30），3s 会卡在边缘，故放宽到 10s。
 const WAKE_PROBE: Duration = Duration::from_secs(10);
+
+/// 全新用户（无 PVC、共享目录不存在）首次唤醒的预算：这条 ensure 要走 fresh-init——
+/// 建 PVC → STS → 调度 → 挂 RBD → 容器 Running → 文件入口就绪。生产实测冷启动
+/// 10–25s（2027-01-01 夜间多次 "readiness observation finished in 10-23s"），会超过
+/// 常规 WAKE_BUDGET(15s)；开户类调用（项目模板初始化）是一次性请求，可以等。
+/// env `RCODER_COMPUTER_FORWARD_FIRST_WAKE_BUDGET_SECS`（缺省 90；非法/非正值回落
+/// 缺省并 warn）。超预算仍按既有 503+Retry-After 降级。
+static FIRST_WAKE_BUDGET: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+    const ENV: &str = "RCODER_COMPUTER_FORWARD_FIRST_WAKE_BUDGET_SECS";
+    const DEFAULT_SECS: u64 = 90;
+    match std::env::var(ENV).ok().map(|v| v.trim().to_owned()) {
+        None => Duration::from_secs(DEFAULT_SECS),
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(secs) if secs > 0 => Duration::from_secs(secs),
+            _ => {
+                tracing::warn!(
+                    value = %raw,
+                    env = ENV,
+                    default = DEFAULT_SECS,
+                    "[COMPUTER_FORWARD] invalid first wake budget, using default"
+                );
+                Duration::from_secs(DEFAULT_SECS)
+            }
+        },
+    }
+});
 
 /// agent 容器的文件入口：file-server-proxy 监听的 60000。Rust 与 TS 谁来服务由容器内的
 /// 代理按策略决定，转发层只认这个入口。
@@ -518,6 +545,94 @@ async fn handle_sandbox_files_request(state: Arc<AppState>, req: Request) -> Res
     finish_with_guard(response, write_admission)
 }
 
+/// computer 用户请求的数据面归属（[`decide_data_plane`]）所需的运行时输入。
+///
+/// 已迁移用户直接归 per-agent 卷，不读 PVC 与目录（与改造前一致）；其余用户读取
+/// PVC 存在性与共享目录三态。任一读取失败 → 503（fail-closed）：猜测会把 RBD 用户
+/// 的请求落到旧共享卷（读旧数据 + 写丢失）。
+#[allow(clippy::result_large_err)]
+async fn resolve_data_plane(
+    state: &AppState,
+    user_id: &str,
+    per_agent_rbd_enabled: bool,
+) -> Result<DataPlane, Response> {
+    let migration_state = match state
+        .runtime()
+        .workspace_migration_state(user_id, &ServiceType::ComputerAgentRunner)
+        .await
+    {
+        Ok(state) => Some(state),
+        Err(error) => {
+            // fail-closed(终审修正): Migrated 用户遇 API 抖动时静默放行落
+            // 共享卷 = 读旧数据 + 写丢失(与 Invalid→400 同理由)——改 503,
+            // 调用方重试吸收。
+            tracing::warn!(
+                user_id,
+                %error,
+                "[COMPUTER_FORWARD] migration state check failed, 503 fail-closed"
+            );
+            return Err(service_unavailable(
+                "workspace state temporarily unavailable",
+            ));
+        }
+    };
+    if matches!(
+        migration_state,
+        Some(shared_types::WorkspaceMigrationState::Migrated)
+    ) {
+        return Ok(crate::utils::paths::decide_data_plane(
+            per_agent_rbd_enabled,
+            migration_state,
+            None,
+            Ok(crate::utils::paths::SharedUserDirProbe::Absent),
+        ));
+    }
+    let pvc_exists = match state
+        .runtime()
+        .workspace_pvc_exists(user_id, &ServiceType::ComputerAgentRunner)
+        .await
+    {
+        Ok(exists) => Some(exists),
+        Err(error) => {
+            tracing::warn!(
+                user_id,
+                %error,
+                "[COMPUTER_FORWARD] workspace PVC check failed, 503 fail-closed"
+            );
+            return Err(service_unavailable(
+                "workspace state temporarily unavailable",
+            ));
+        }
+    };
+    let shared_dir = crate::utils::paths::probe_shared_user_dir(user_id).await;
+    if let Err(error) = &shared_dir {
+        tracing::warn!(
+            user_id,
+            %error,
+            "[COMPUTER_FORWARD] invalid user identifier for shared workspace probe, rejecting"
+        );
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid user identifier",
+        )
+            .into_response());
+    }
+    Ok(crate::utils::paths::decide_data_plane(
+        per_agent_rbd_enabled,
+        migration_state,
+        pvc_exists,
+        shared_dir,
+    ))
+}
+
+/// 本地写准入是否需要登记（纯逻辑, 供单测）。全新 computer 用户（转发前由唤醒
+/// ensure 完成 fresh-init）**不登记**：fresh-init 要先关写门禁并排空该用户的在途写，
+/// 若此处持有本次请求的凭据，排空永远等不到归零（自等待 10s 后放弃，每次重试都
+/// 失败）；且该请求不会写本地——内容随转发进入 per-agent 卷。
+fn should_admit_local_write(is_write: bool, fresh_init_pending: bool) -> bool {
+    is_write && !fresh_init_pending
+}
+
 /// computer 域 RBD 转发拦截（axum middleware）。
 ///
 /// 沙箱文件管理的 12 个登记端点在 RBD/K8s 闸门之前独立处理：它们始终经用户自己的
@@ -645,11 +760,53 @@ pub async fn computer_rbd_intercept(
                 .into_response();
         }
     };
+    // 数据面归属决策先于写准入（2027-01-01 批量开户落共享卷的根因修复）：
+    // 开关开启时，尚无 PVC 且共享目录不存在的全新用户也归 per-agent 卷——本次
+    // 请求转发前由唤醒 ensure 完成 fresh-init，模板/项目内容随请求写进 RBD 卷，
+    // 共享目录不会被创建。此前只认 Migrated，新用户的 init-project-template 被放行
+    // 到本地 file-server，`create_dir_all` 把用户固定在了共享卷。
+    //
+    // 这类请求**不登记本地在途写**（与沙箱文件族同口径）：fresh-init 要先关写门禁
+    // 并排空该用户的在途写，若此处持有本次请求的准入凭据，排空永远等不到归零
+    // （自等待 10s 后放弃 → 每次重试都失败）。它不会写本地——内容随转发进入
+    // per-agent 卷。其余用户保持原顺序：先准入再决策，与编排 begin 互斥。
+    let data_plane = match resolve_data_plane(
+        &state,
+        &target.user_id,
+        shared_types::per_agent_rbd_enabled(),
+    )
+    .await
+    {
+        Ok(plane) => plane,
+        Err(response) => return response,
+    };
+    let fresh_init_pending = matches!(
+        data_plane,
+        DataPlane::PerAgent {
+            fresh_init_pending: true
+        }
+    );
+    let is_per_agent = matches!(data_plane, DataPlane::PerAgent { .. });
+    if matches!(data_plane, DataPlane::Unknown) {
+        tracing::warn!(
+            user_id = %target.user_id,
+            path,
+            "[COMPUTER_FORWARD] data plane undetermined, 503 fail-closed"
+        );
+        return service_unavailable("workspace state temporarily unavailable");
+    }
+    if fresh_init_pending {
+        tracing::info!(
+            user_id = %target.user_id,
+            path,
+            "[COMPUTER_FORWARD] brand-new computer user -> per-agent volume (wake ensures fresh-init, no local write admission)"
+        );
+    }
     // 迁移写门禁 + 在途写登记（终审 F1 + 第四轮 P1 原子化）：检查与计数在
     // migration_gate 的同一把短锁内完成——cutover begin 置位后，此处必然
     // 拒绝，drain 归零即真正排空边界。guard 注入响应流（见 finish_with_guard），
     // 流式正文的发送期仍在途。
-    let write_admission = if is_write {
+    let write_admission = if should_admit_local_write(is_write, fresh_init_pending) {
         match super::migration_gate::admit_write(&target.user_id) {
             super::migration_gate::WriteAdmission::Admitted(guard) => {
                 // 副本一：request extension——本地路径的 file-server handler
@@ -669,39 +826,26 @@ pub async fn computer_rbd_intercept(
     } else {
         None
     };
-    // 混住判据: PVC 存在 **且 migrated 标记生效**才转发。
+    // 混住判据（扩：含应生于 RBD 的全新用户）。
     // 只有 PVC 存在(phase-a 预同步中/已切流未完成)不够——那期间用户仍在
     // 共享卷读写, 转发会把请求送进 RBD 旧副本(读到过时数据)。
-    let migration_state = match state
-        .runtime()
-        .workspace_migration_state(&target.user_id, &ServiceType::ComputerAgentRunner)
-        .await
-    {
-        Ok(state) => state,
-        Err(error) => {
-            // fail-closed(终审修正): Migrated 用户遇 API 抖动时静默放行落
-            // 共享卷 = 读旧数据 + 写丢失(与 Invalid→400 同理由)——改 503,
-            // 调用方重试吸收。共享用户不受影响(其请求不走本分支的 Err 路径)。
-            tracing::warn!(
-                user_id = %target.user_id,
-                error = %error,
-                "[COMPUTER_FORWARD] migration state check failed, 503 fail-closed"
-            );
-            return service_unavailable("workspace state temporarily unavailable");
-        }
-    };
-    let is_rbd_user = migration_state == shared_types::WorkspaceMigrationState::Migrated;
-    if decide(true, true, true, is_rbd_user) == InterceptDecision::PassThrough {
+    if decide(true, true, true, is_per_agent) == InterceptDecision::PassThrough {
         return finish_with_guard(next.run(req).await, write_admission);
     }
     tracing::info!(
         user_id = %target.user_id,
         source = ?target.source,
+        fresh_init_pending,
         "[COMPUTER_FORWARD] {} -> agent container",
         req.uri().path()
     );
+    let wake_budget = if fresh_init_pending {
+        *FIRST_WAKE_BUDGET
+    } else {
+        WAKE_BUDGET
+    };
     finish_with_guard(
-        forward_to_agent(&state, &target.user_id, req).await,
+        forward_to_agent(&state, &target.user_id, req, wake_budget).await,
         write_admission,
     )
 }
@@ -740,8 +884,15 @@ fn finish_with_guard(
     Response::from_parts(parts, Body::from_stream(guarded))
 }
 
-/// wake（幂等 ensure agent 容器, ≤WAKE_BUDGET）+ 全流式转发到其文件入口 :60000。
-async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Response {
+/// wake（幂等 ensure agent 容器, ≤`wake_budget`）+ 全流式转发到其文件入口 :60000。
+/// 常规唤醒用 [`WAKE_BUDGET`]；全新用户的首次唤醒（ensure 内含 fresh-init：建 PVC、
+/// 挂 RBD）用 [`FIRST_WAKE_BUDGET`]。
+async fn forward_to_agent(
+    state: &AppState,
+    user_id: &str,
+    req: Request,
+    wake_budget: Duration,
+) -> Response {
     let api_limits = match parse_and_validate_resource_limit_headers(&req) {
         Ok(limits) => limits,
         Err(response) => return response,
@@ -776,8 +927,8 @@ async fn forward_to_agent(state: &AppState, user_id: &str, req: Request) -> Resp
             return response;
         }
     }
-    // ② 慢路径: wake（幂等 ensure + 补合成登记, ≤WAKE_BUDGET）。
-    let info = match ensure_woken_agent(state, user_id, api_limits).await {
+    // ② 慢路径: wake（幂等 ensure + 补合成登记, ≤wake_budget）。
+    let info = match ensure_woken_agent_with_budget(state, user_id, api_limits, wake_budget).await {
         Ok(info) => info,
         Err(response) => return response,
     };
@@ -850,6 +1001,18 @@ async fn ensure_woken_agent(
     user_id: &str,
     api_limits: Option<shared_types::ServiceResourceLimits>,
 ) -> Result<shared_types::ContainerBasicInfo, Response> {
+    ensure_woken_agent_with_budget(state, user_id, api_limits, WAKE_BUDGET).await
+}
+
+/// [`ensure_woken_agent`] 的预算参数化形态：全新用户首次唤醒（ensure 内含
+/// fresh-init，建 PVC + 挂 RBD，冷启动更长）传 [`FIRST_WAKE_BUDGET`]。
+#[allow(clippy::result_large_err)]
+async fn ensure_woken_agent_with_budget(
+    state: &AppState,
+    user_id: &str,
+    api_limits: Option<shared_types::ServiceResourceLimits>,
+    wake_budget: Duration,
+) -> Result<shared_types::ContainerBasicInfo, Response> {
     let resource_limits = resolve_wake_resource_limits(state, user_id, api_limits)?;
     let options = ContainerCreateOptions {
         user_id: user_id.to_string(),
@@ -864,7 +1027,7 @@ async fn ensure_woken_agent(
         service_type: ServiceType::ComputerAgentRunner,
     };
     let info = match tokio::time::timeout(
-        WAKE_BUDGET,
+        wake_budget,
         ComputerContainerManager::ensure_container_for_user_with_type(&options, state.runtime()),
     )
     .await
@@ -1255,6 +1418,71 @@ mod tests {
         assert_eq!(
             decide(true, true, true, false),
             InterceptDecision::PassThrough
+        );
+    }
+
+    /// 全新 computer 用户（无 PVC、共享目录不存在）在开关开启时数据面归 per-agent 卷，
+    /// 转发前由唤醒 ensure 完成 fresh-init（2026-01-01 批量开户落共享卷的反例）。
+    /// 这类请求不登记本地在途写：fresh-init 要排空该用户的在途写，自持凭据会让排空
+    /// 永不归零（自等待 10s 后放弃，每次重试都失败）；它也不写本地。
+    #[test]
+    fn fresh_init_requests_take_no_local_write_admission() {
+        assert!(should_admit_local_write(true, false), "普通写照旧登记");
+        assert!(!should_admit_local_write(true, true), "全新用户的写不登记");
+        assert!(!should_admit_local_write(false, false), "读从不登记");
+        assert!(!should_admit_local_write(false, true));
+    }
+
+    /// 首次唤醒预算缺省 90s，且必须大于常规 15s（建 PVC + 挂 RBD 的冷启动更长）。
+    #[test]
+    fn first_wake_budget_defaults_above_the_regular_budget() {
+        assert_eq!(*FIRST_WAKE_BUDGET, Duration::from_secs(90));
+        assert!(*FIRST_WAKE_BUDGET > WAKE_BUDGET);
+    }
+
+    /// 数据面归属随运行时真实状态：已迁移 → per-agent（不读 PVC/目录）；有 PVC 未迁移
+    /// → 共享（phase-a 预同步中/回滚后，共享卷仍是数据面）；无 PVC 且共享目录不存在
+    /// （测试机上 `{COMPUTER_WORKSPACE_ROOT}/<user>` 不存在）→ per-agent 且 fresh-init
+    /// 待完成。
+    #[tokio::test]
+    async fn resolve_data_plane_follows_runtime_state() {
+        use crate::computer_forward::orchestrate::tests::backfill_orchestration::{
+            Scenario, harness_of,
+        };
+        let user = "plane-u1";
+
+        let migrated = harness_of(&Scenario {
+            migrated: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(
+            resolve_data_plane(&migrated.state, user, true)
+                .await
+                .unwrap(),
+            DataPlane::PerAgent {
+                fresh_init_pending: false
+            }
+        );
+
+        let syncing = harness_of(&Scenario {
+            pvc_exists: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(
+            resolve_data_plane(&syncing.state, user, true)
+                .await
+                .unwrap(),
+            DataPlane::LegacyShared
+        );
+
+        let fresh = harness_of(&Scenario::default()).await;
+        assert_eq!(
+            resolve_data_plane(&fresh.state, user, true).await.unwrap(),
+            DataPlane::PerAgent {
+                fresh_init_pending: true
+            }
         );
     }
 
@@ -2264,7 +2492,7 @@ mod tests {
                 if sandbox {
                     handle_sandbox_files_request(harness.state.clone(), request).await
                 } else {
-                    forward_to_agent(&harness.state, "valid-header-u", request).await
+                    forward_to_agent(&harness.state, "valid-header-u", request, WAKE_BUDGET).await
                 }
             })
             .await;
@@ -2340,7 +2568,7 @@ mod tests {
             "/api/computer/get-file-list",
             &[(shared_types::RESOURCE_MEMORY_HEADER, "bad")],
         );
-        let response = forward_to_agent(&harness.state, "bad-header-u", request).await;
+        let response = forward_to_agent(&harness.state, "bad-header-u", request, WAKE_BUDGET).await;
         assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
         assert!(
             harness.probe.calls().is_empty(),

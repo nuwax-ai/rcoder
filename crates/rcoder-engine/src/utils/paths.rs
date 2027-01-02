@@ -307,6 +307,91 @@ pub fn user_dir(user_id: &str) -> Result<String, PathValidationError> {
         .into_owned())
 }
 
+/// 共享卷上该用户目录的探测三态（主容器视角），与
+/// `docker_manager::runtime::k8s_agent_create::probe_shared_dir`（fresh-init 判据）
+/// 同语义：目录不存在**或为空** → `Absent`（真新用户）；有条目 → `NonEmpty`
+/// （存量）；其它 IO 错误 → `ProbeFailed`——**不是** Absent，探测失败与"确实没有"
+/// 必须可区分，混为一谈会把存量用户当成新用户。转发层的数据面决策与 fresh-init
+/// 共用这套判据，两处不得漂移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SharedUserDirProbe {
+    Absent,
+    NonEmpty,
+    ProbeFailed,
+}
+
+/// 探测共享卷上 `{COMPUTER_WORKSPACE_ROOT}/{user_id}` 的三态。标识符非法 → `Err`。
+pub(crate) async fn probe_shared_user_dir(
+    user_id: &str,
+) -> Result<SharedUserDirProbe, PathValidationError> {
+    let path = user_dir(user_id)?;
+    let mut entries = match tokio::fs::read_dir(&path).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SharedUserDirProbe::Absent);
+        }
+        Err(_) => return Ok(SharedUserDirProbe::ProbeFailed),
+    };
+    match entries.next_entry().await {
+        Ok(Some(_)) => Ok(SharedUserDirProbe::NonEmpty),
+        Ok(None) => Ok(SharedUserDirProbe::Absent),
+        Err(_) => Ok(SharedUserDirProbe::ProbeFailed),
+    }
+}
+
+/// computer 用户请求的数据面归属（转发层 `computer_rbd_intercept` 的决策结果）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DataPlane {
+    /// 请求应转发到用户 agent 容器（它挂着 per-agent 卷）。
+    /// `fresh_init_pending == true`：尚无 PVC、共享目录也不存在的全新用户——
+    /// 转发前的唤醒 ensure 会完成 fresh-init（直接初始化到 RBD），请求内容随转发
+    /// 写进 per-agent 卷，共享目录不会被创建。
+    PerAgent { fresh_init_pending: bool },
+    /// 存量共享卷用户（迁移前）：放行主实例本地 file-server（共享卷是其数据面）。
+    LegacyShared,
+    /// 任一输入不可得：fail-closed（503），不放行本地写——猜测会把 RBD 用户的写
+    /// 落到旧共享卷。
+    Unknown,
+}
+
+/// computer 用户请求的数据面归属决策（纯函数，供单测）。
+///
+/// 与 fresh-init 判据（`k8s_agent_create`）一致：开关开启时，"已迁移"或"无 PVC 且
+/// 共享目录不存在/为空"的用户数据面在 per-agent 卷；"共享目录非空"或"有 PVC 但
+/// 未迁移"（phase-a 预同步中/回滚后）的用户数据面仍在共享卷。开关关闭恒共享。
+pub(crate) fn decide_data_plane(
+    per_agent_rbd_enabled: bool,
+    migration_state: Option<WorkspaceMigrationState>,
+    pvc_exists: Option<bool>,
+    shared_dir: Result<SharedUserDirProbe, PathValidationError>,
+) -> DataPlane {
+    if !per_agent_rbd_enabled {
+        return DataPlane::LegacyShared;
+    }
+    match migration_state {
+        Some(WorkspaceMigrationState::Migrated) => DataPlane::PerAgent {
+            fresh_init_pending: false,
+        },
+        Some(WorkspaceMigrationState::NotMigrated) => match (pvc_exists, shared_dir) {
+            (Some(false), Ok(SharedUserDirProbe::Absent)) => DataPlane::PerAgent {
+                fresh_init_pending: true,
+            },
+            // 共享目录非空是"数据在共享卷"的权威证据：无论 PVC 是否可读都不是新用户
+            // （PVC 读失败不该把存量用户的请求变成 503）。
+            (_, Ok(SharedUserDirProbe::NonEmpty)) => DataPlane::LegacyShared,
+            // 有 PVC 但未迁移（phase-a 预同步中/回滚后）：共享卷仍是数据面，目录探测
+            // 失败也保守共享
+            (Some(true), Ok(SharedUserDirProbe::Absent | SharedUserDirProbe::ProbeFailed)) => {
+                DataPlane::LegacyShared
+            }
+            (Some(false), Ok(SharedUserDirProbe::ProbeFailed))
+            | (None, Ok(SharedUserDirProbe::Absent | SharedUserDirProbe::ProbeFailed))
+            | (_, Err(_)) => DataPlane::Unknown,
+        },
+        None => DataPlane::Unknown,
+    }
+}
+
 /// 构建项目目录路径（Computer Use 模式，project 隔离）
 ///
 /// # 示例
@@ -486,6 +571,112 @@ pub fn map_container_work_dir_to_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn absent() -> Result<SharedUserDirProbe, PathValidationError> {
+        Ok(SharedUserDirProbe::Absent)
+    }
+    fn non_empty() -> Result<SharedUserDirProbe, PathValidationError> {
+        Ok(SharedUserDirProbe::NonEmpty)
+    }
+    fn probe_failed() -> Result<SharedUserDirProbe, PathValidationError> {
+        Ok(SharedUserDirProbe::ProbeFailed)
+    }
+    const MIGRATED: Option<WorkspaceMigrationState> = Some(WorkspaceMigrationState::Migrated);
+    const NOT_MIGRATED: Option<WorkspaceMigrationState> =
+        Some(WorkspaceMigrationState::NotMigrated);
+
+    #[test]
+    fn migrated_user_is_per_agent_regardless_of_shared_dir() {
+        let probes: [fn() -> Result<SharedUserDirProbe, PathValidationError>; 3] =
+            [absent, non_empty, probe_failed];
+        for probe in probes {
+            for pvc in [None, Some(true), Some(false)] {
+                assert_eq!(
+                    decide_data_plane(true, MIGRATED, pvc, probe()),
+                    DataPlane::PerAgent {
+                        fresh_init_pending: false
+                    }
+                );
+            }
+        }
+    }
+
+    /// 开关打开时新用户跟随开关：无 PVC 且共享目录不存在/为空 → 数据面在 per-agent 卷，
+    /// 由转发前的唤醒 ensure 完成 fresh-init（2026-01-01 批量开户落共享卷的反例）。
+    #[test]
+    fn brand_new_user_follows_the_per_agent_switch() {
+        assert_eq!(
+            decide_data_plane(true, NOT_MIGRATED, Some(false), absent()),
+            DataPlane::PerAgent {
+                fresh_init_pending: true
+            }
+        );
+    }
+
+    /// 共享目录已有内容（存量用户，或 ensure 之前被别的写入者建过目录）：维持共享，
+    /// 不得当成新用户——那会让存量数据"消失"。
+    #[test]
+    fn user_with_shared_data_stays_on_shared_volume() {
+        for pvc in [None, Some(false), Some(true)] {
+            assert_eq!(
+                decide_data_plane(true, NOT_MIGRATED, pvc, non_empty()),
+                DataPlane::LegacyShared
+            );
+        }
+    }
+
+    /// 有 PVC 但未迁移（phase-a 预同步中/回滚后）：共享卷仍是数据面，目录探测失败也保守共享。
+    #[test]
+    fn pvc_without_migration_marker_stays_on_shared_volume() {
+        let probes: [fn() -> Result<SharedUserDirProbe, PathValidationError>; 2] =
+            [absent, probe_failed];
+        for probe in probes {
+            assert_eq!(
+                decide_data_plane(true, NOT_MIGRATED, Some(true), probe()),
+                DataPlane::LegacyShared
+            );
+        }
+    }
+
+    #[test]
+    fn switch_off_keeps_shared_volume_for_everyone() {
+        let probes: [fn() -> Result<SharedUserDirProbe, PathValidationError>; 3] =
+            [absent, non_empty, probe_failed];
+        for state in [MIGRATED, NOT_MIGRATED, None] {
+            for pvc in [None, Some(true), Some(false)] {
+                for probe in probes {
+                    assert_eq!(
+                        decide_data_plane(false, state, pvc, probe()),
+                        DataPlane::LegacyShared
+                    );
+                }
+            }
+        }
+    }
+
+    /// 输入不可得 → Unknown（调用方 fail-closed 503）：迁移状态读失败、PVC 读失败、
+    /// 无 PVC 用户的目录探测失败、标识符非法。
+    #[test]
+    fn unknown_inputs_are_fail_closed() {
+        assert_eq!(
+            decide_data_plane(true, None, Some(false), absent()),
+            DataPlane::Unknown
+        );
+        assert_eq!(
+            decide_data_plane(true, NOT_MIGRATED, None, absent()),
+            DataPlane::Unknown
+        );
+        assert_eq!(
+            decide_data_plane(true, NOT_MIGRATED, Some(false), probe_failed()),
+            DataPlane::Unknown
+        );
+        let invalid = user_dir("../evil").map(|_| SharedUserDirProbe::Absent);
+        assert!(invalid.is_err());
+        assert_eq!(
+            decide_data_plane(true, NOT_MIGRATED, Some(false), invalid),
+            DataPlane::Unknown
+        );
+    }
 
     /// 测试期望的 workspace 根：deploy-host 编译下 build_* 经映射产生
     /// ~/.rcoder 路径（HOME 存在时），否则容器常量——与生产出口同一分叉。

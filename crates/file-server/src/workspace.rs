@@ -352,10 +352,115 @@ impl WorkspaceResolver for SubvolumeWorkspaceResolver {
     }
 }
 
+/// 主容器形态下，是否允许在共享卷上为该 computer 用户创建工作区（纯决策，供单测）。
+///
+/// 2026-01-01 批量开户 17 人落共享卷的根因：开户先调 `/init-project-template`，
+/// 请求被放行到主实例本地 file-server，`create_dir_all(共享根/{userId}/...)` 让用户
+/// 家目录变成"非空"，随后首次 ensure 的 fresh-init 判据（目录不存在才直上 RBD）失效。
+/// 转发层已把这类用户改为转发进 agent（唤醒 ensure 完成 fresh-init）；这里是其
+/// 纵深防御——请求若仍落到本地（转发层被绕过/回归/新调用方），**拒绝**而不是静默
+/// 在共享卷建目录。
+///
+/// 放行条件（任一成立）：开关关闭；agent 容器形态（`PROJECT_SOURCE_DIR` 显式注入，
+/// 转发过去的请求在这里落盘到 per-agent 卷）；目标路径不在共享 computer 根下
+/// （Userapp 开发卷等）；用户目录已存在（存量共享用户，迁移前共享卷是其数据面）。
+/// 目标在共享根下但用户目录不存在 → 拒绝；目录存在性探测失败 → 拒绝（fail-closed）。
+pub fn refuse_fresh_computer_user_decision(
+    per_agent_rbd_enabled: bool,
+    main_instance: bool,
+    user_under_shared_root: Option<&str>,
+    user_dir_exists: Option<bool>,
+) -> AppResult<()> {
+    if !per_agent_rbd_enabled || !main_instance {
+        return Ok(());
+    }
+    let Some(user_id) = user_under_shared_root else {
+        return Ok(());
+    };
+    match user_dir_exists {
+        Some(true) => Ok(()),
+        Some(false) => {
+            warn!(
+                user_id,
+                "[FILE_SERVER] refusing to create workspace on the shared volume for a \
+                 brand-new computer user (per-agent RBD enabled): the request bypassed the \
+                 forward layer"
+            );
+            Err(AppError::business(format!(
+                "new computer user '{user_id}' must be initialized on its per-agent volume: \
+                 send the request through the user's agent (rcoder forward layer), not the main \
+                 instance shared volume"
+            )))
+        }
+        None => Err(AppError::system(format!(
+            "cannot probe the shared workspace for user '{user_id}': refusing to create it"
+        ))),
+    }
+}
+
+/// [`refuse_fresh_computer_user_decision`] 的运行时形态：从 `ws` 推导共享根下的
+/// 用户段并探测其目录是否存在。
+pub async fn refuse_fresh_computer_user(
+    config: &crate::Config,
+    ws: &std::path::Path,
+) -> AppResult<()> {
+    let user_under_shared_root = ws
+        .strip_prefix(&config.computer_workspace_dir)
+        .ok()
+        .and_then(|relative| relative.components().next())
+        .and_then(|component| match component {
+            std::path::Component::Normal(segment) => segment.to_str().map(str::to_owned),
+            _ => None,
+        });
+    let user_dir_exists = match &user_under_shared_root {
+        Some(user_id) => {
+            match tokio::fs::try_exists(config.computer_workspace_dir.join(user_id)).await {
+                Ok(exists) => Some(exists),
+                Err(error) => {
+                    warn!(user_id, %error, "[FILE_SERVER] shared workspace probe failed, fail-closed");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    refuse_fresh_computer_user_decision(
+        shared_types::per_agent_rbd_enabled(),
+        !config.project_source_dir_explicit,
+        user_under_shared_root.as_deref(),
+        user_dir_exists,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// 纵深防御：开关开启 + 主实例 + 共享根下 + 用户目录不存在 → 拒绝（根因反例）。
+    #[test]
+    fn fresh_computer_user_is_refused_on_the_shared_volume() {
+        let error =
+            refuse_fresh_computer_user_decision(true, true, Some("1798814361"), Some(false))
+                .expect_err("brand-new user must not be created on the shared volume");
+        assert!(error.to_string().contains("per-agent volume"), "{error}");
+    }
+
+    #[test]
+    fn existing_shared_user_agent_form_and_other_roots_are_allowed() {
+        assert!(refuse_fresh_computer_user_decision(true, true, Some("u1"), Some(true)).is_ok());
+        // agent 容器形态（转发过去的请求在 per-agent 卷落盘）
+        assert!(refuse_fresh_computer_user_decision(true, false, Some("u1"), Some(false)).is_ok());
+        // 开关关闭
+        assert!(refuse_fresh_computer_user_decision(false, true, Some("u1"), Some(false)).is_ok());
+        // 目标不在共享 computer 根下（Userapp 开发卷等）
+        assert!(refuse_fresh_computer_user_decision(true, true, None, None).is_ok());
+    }
+
+    /// 探测失败不得当成"目录不存在"放行，也不得当成"存在"——按拒绝处理。
+    #[test]
+    fn probe_failure_is_fail_closed() {
+        assert!(refuse_fresh_computer_user_decision(true, true, Some("u1"), None).is_err());
+    }
     /// FS-01 消费层验收: 单 app 归属（文件声明、env 未清除）必须实际生效——
     /// 不匹配 appId 拒绝、customTargetDir 拒绝、匹配 appId 返回卷根。
     #[test]

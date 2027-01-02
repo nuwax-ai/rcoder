@@ -74,6 +74,23 @@ pub(crate) async fn computer_root_for_request(
 
 /// computer 域定位核心（服务场景类型 + 用户维度工作目录的**单一收口**——
 /// task-local 薄壳与 git 族 serviceContext 分支共用，消除多处独立 if 的漂移面）。
+/// 出口经 [`crate::workspace::refuse_fresh_computer_user`]：主实例上不得为"应生于
+/// per-agent 卷的全新 computer 用户"在共享卷创建工作区（见该函数文档）。
+pub(crate) async fn computer_root_for_context(
+    state: &AppState,
+    user_id: &str,
+    cid: &str,
+    kind: Option<shared_types::ComputerServiceKind>,
+    app_id: Option<&str>,
+    workspace_path: Option<&str>,
+) -> Result<PathBuf, AppError> {
+    let root =
+        computer_root_for_context_inner(state, user_id, cid, kind, app_id, workspace_path).await?;
+    crate::workspace::refuse_fresh_computer_user(&state.config, &root).await?;
+    Ok(root)
+}
+
+/// 定位规则（由 [`computer_root_for_context`] 的出口守卫包裹）：
 ///
 /// `kind`/`app_id` 由调用方合并（header 通道 task-local 或 body/query 显式值）；
 /// `workspace_path` 传入**未与 header 合并**的显式值，本函数内经
@@ -104,7 +121,7 @@ pub(crate) async fn computer_root_for_request(
 ///    与 resolve_userapp_dev 同源纪律；主容器形态 userId 同理）。
 /// 4. 默认 resolver（pageApp/taskAgent/缺省：Local `{root}/{userId}/{cId}` /
 ///    Subvolume per-agent PVC）。
-pub(crate) async fn computer_root_for_context(
+async fn computer_root_for_context_inner(
     state: &AppState,
     user_id: &str,
     cid: &str,

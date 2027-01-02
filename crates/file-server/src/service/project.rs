@@ -93,6 +93,9 @@ pub async fn create_project(
     if try_exists(&project_path).await? {
         return Err(AppError::business("Project directory already exists"));
     }
+    // 主实例上不得为应生于 per-agent 卷的全新 computer 用户在共享卷建项目
+    // （与 computer 族 `computer_root_for_context` 出口同一守卫）。
+    crate::workspace::refuse_fresh_computer_user(config, &project_path).await?;
     fs::create_dir_all(&project_path).await?;
 
     // 模板: zip 优先, 其次目录
