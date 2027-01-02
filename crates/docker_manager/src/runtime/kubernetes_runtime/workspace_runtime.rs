@@ -136,6 +136,24 @@ impl WorkspaceRuntime for KubernetesRuntime {
         Ok(state)
     }
 
+    /// 卷来源标的即时读取（不进 30s 判据缓存）：只在"有卷未迁移且共享目录不存在"
+    /// 的过渡态被转发层读取。PVC 不存在 → `None`。
+    async fn workspace_volume_origin(
+        &self,
+        identifier: &str,
+        service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<Option<shared_types::legacy_workspace::WorkspaceVolumeOrigin>> {
+        use crate::runtime::k8s_pvc::K8sPvcOps;
+        let pvc_name = self.workspace_pvc_name(identifier, service_type)?;
+        match self.pvcs().get_opt(&pvc_name).await {
+            Ok(Some(pvc)) => Ok(Some(crate::runtime::k8s_pvc::pvc_volume_origin(&pvc))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(ContainerRuntimeError::K8sError(format!(
+                "workspace_volume_origin: get PVC '{pvc_name}' failed: {e}"
+            ))),
+        }
+    }
+
     /// 翻迁移状态（patch PVC annotation; NotMigrated = 移除 annotation）。
     /// 成功后即时写缓存（否则 30s TTL 窗口内判据滞后——cutover 后首个
     /// 请求可能仍走共享卷）。PVC 不存在 → NotFound。

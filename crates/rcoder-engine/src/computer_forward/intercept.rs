@@ -38,6 +38,7 @@ use crate::service::computer_container_manager::{
 };
 use crate::service::computer_wake::WakeTouchThrottle as FileWakeTouchThrottle;
 use crate::utils::paths::DataPlane;
+use crate::utils::paths::{SharedUserDirProbe, probe_shared_user_dir};
 
 use super::{TargetResolution, is_pass_through_path, resolve_target};
 
@@ -547,15 +548,47 @@ async fn handle_sandbox_files_request(state: Arc<AppState>, req: Request) -> Res
 
 /// computer 用户请求的数据面归属（[`decide_data_plane`]）所需的运行时输入。
 ///
-/// 已迁移用户直接归 per-agent 卷，不读 PVC 与目录（与改造前一致）；其余用户读取
-/// PVC 存在性与共享目录三态。任一读取失败 → 503（fail-closed）：猜测会把 RBD 用户
-/// 的请求落到旧共享卷（读旧数据 + 写丢失）。
+/// 标识符非法 → 400；随后探测共享目录并交给 [`resolve_data_plane_with`] 决策。
 #[allow(clippy::result_large_err)]
 async fn resolve_data_plane(
     state: &AppState,
     user_id: &str,
     per_agent_rbd_enabled: bool,
 ) -> Result<DataPlane, Response> {
+    if let Err(error) = crate::utils::paths::validate_identifier(user_id, "user_id") {
+        tracing::warn!(
+            user_id,
+            %error,
+            "[COMPUTER_FORWARD] invalid user identifier, rejecting"
+        );
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid user identifier",
+        )
+            .into_response());
+    }
+    // 共享目录探测与 ensure 的 fresh-init 判定是同一实现（env `COMPUTER_WORKSPACE_DIR`
+    // 为根；未设/共享根不可读 → ProbeFailed，不会把任何人判成新用户）。
+    let shared_dir = probe_shared_user_dir(user_id).await;
+    resolve_data_plane_with(state, user_id, per_agent_rbd_enabled, shared_dir).await
+}
+
+/// [`resolve_data_plane`] 的决策主体：共享目录探测结果由调用方传入（探测是 IO，
+/// 单测直接给定三态；中间件经 [`resolve_data_plane`] 取真实探测）。
+///
+/// 已迁移用户直接归 per-agent 卷，不读 PVC 与目录（与改造前一致）；其余用户读取
+/// PVC 存在性，只在"有卷且共享目录不存在"的过渡态再读卷来历。读取失败按"输入
+/// 不可得"交给 [`decide_data_plane`]：结论不随该输入变化时照常决策（如共享目录
+/// 非空的存量用户），否则 503（fail-closed）——猜测会把 RBD 用户的请求落到旧共享
+/// 卷（读旧数据 + 写丢失）。
+#[allow(clippy::result_large_err)]
+async fn resolve_data_plane_with(
+    state: &AppState,
+    user_id: &str,
+    per_agent_rbd_enabled: bool,
+    shared_dir: SharedUserDirProbe,
+) -> Result<DataPlane, Response> {
+    use crate::utils::paths::decide_data_plane;
     let migration_state = match state
         .runtime()
         .workspace_migration_state(user_id, &ServiceType::ComputerAgentRunner)
@@ -576,16 +609,14 @@ async fn resolve_data_plane(
             ));
         }
     };
+    // 已迁移用户的结论与卷/目录/来历无关（判据表对 Migrated 不读这些输入）。
     if matches!(
         migration_state,
         Some(shared_types::WorkspaceMigrationState::Migrated)
     ) {
-        return Ok(crate::utils::paths::decide_data_plane(
-            per_agent_rbd_enabled,
-            migration_state,
-            None,
-            Ok(crate::utils::paths::SharedUserDirProbe::Absent),
-        ));
+        return Ok(DataPlane::PerAgent {
+            fresh_init_pending: false,
+        });
     }
     let pvc_exists = match state
         .runtime()
@@ -597,32 +628,54 @@ async fn resolve_data_plane(
             tracing::warn!(
                 user_id,
                 %error,
-                "[COMPUTER_FORWARD] workspace PVC check failed, 503 fail-closed"
+                "[COMPUTER_FORWARD] workspace PVC check failed (treated as unknown)"
             );
-            return Err(service_unavailable(
-                "workspace state temporarily unavailable",
-            ));
+            None
         }
     };
-    let shared_dir = crate::utils::paths::probe_shared_user_dir(user_id).await;
-    if let Err(error) = &shared_dir {
-        tracing::warn!(
-            user_id,
-            %error,
-            "[COMPUTER_FORWARD] invalid user identifier for shared workspace probe, rejecting"
-        );
-        return Err((
-            axum::http::StatusCode::BAD_REQUEST,
-            "invalid user identifier",
-        )
-            .into_response());
-    }
-    Ok(crate::utils::paths::decide_data_plane(
+    // 卷来历只在"有卷且共享目录不存在"时有意义（判据表仅这一行读来历）：区分
+    // 首建中断（fresh-init 卷，转发续接）与应留共享的卷。读取失败按不可得处理 →
+    // 结论有分歧 → Unknown（503）。其它组合不读，避免给 phase-a 用户的每个请求
+    // 增加一次即时 API 读。
+    let volume_origin = if pvc_exists == Some(true) && shared_dir == SharedUserDirProbe::Absent {
+        match state
+            .runtime()
+            .workspace_volume_origin(user_id, &ServiceType::ComputerAgentRunner)
+            .await
+        {
+            Ok(origin) => origin,
+            Err(error) => {
+                tracing::warn!(
+                    user_id,
+                    %error,
+                    "[COMPUTER_FORWARD] workspace volume origin check failed (treated as unknown)"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let data_plane = decide_data_plane(
         per_agent_rbd_enabled,
         migration_state,
         pvc_exists,
+        volume_origin,
         shared_dir,
-    ))
+    );
+    if matches!(data_plane, DataPlane::Unknown) {
+        // fail-closed：输入不可得且结论随取值变化（见 decide_data_plane）。
+        tracing::warn!(
+            user_id,
+            ?shared_dir,
+            pvc = ?pvc_exists,
+            "[COMPUTER_FORWARD] data plane undetermined, 503 fail-closed"
+        );
+        return Err(service_unavailable(
+            "workspace state temporarily unavailable",
+        ));
+    }
+    Ok(data_plane)
 }
 
 /// 本地写准入是否需要登记（纯逻辑, 供单测）。全新 computer 用户（转发前由唤醒
@@ -787,14 +840,6 @@ pub async fn computer_rbd_intercept(
         }
     );
     let is_per_agent = matches!(data_plane, DataPlane::PerAgent { .. });
-    if matches!(data_plane, DataPlane::Unknown) {
-        tracing::warn!(
-            user_id = %target.user_id,
-            path,
-            "[COMPUTER_FORWARD] data plane undetermined, 503 fail-closed"
-        );
-        return service_unavailable("workspace state temporarily unavailable");
-    }
     if fresh_init_pending {
         tracing::info!(
             user_id = %target.user_id,
@@ -1440,10 +1485,9 @@ mod tests {
         assert!(*FIRST_WAKE_BUDGET > WAKE_BUDGET);
     }
 
-    /// 数据面归属随运行时真实状态：已迁移 → per-agent（不读 PVC/目录）；有 PVC 未迁移
-    /// → 共享（phase-a 预同步中/回滚后，共享卷仍是数据面）；无 PVC 且共享目录不存在
-    /// （测试机上 `{COMPUTER_WORKSPACE_ROOT}/<user>` 不存在）→ per-agent 且 fresh-init
-    /// 待完成。
+    /// 数据面归属随运行时真实状态：已迁移 → per-agent；有 PVC 未迁移且来历不是
+    /// fresh-init → 共享（phase-a 预同步中/回滚后，共享卷仍是数据面）；无 PVC 且共享
+    /// 目录不存在 → per-agent 且 fresh-init 待完成。
     #[tokio::test]
     async fn resolve_data_plane_follows_runtime_state() {
         use crate::computer_forward::orchestrate::tests::backfill_orchestration::{
@@ -1457,7 +1501,16 @@ mod tests {
         })
         .await;
         assert_eq!(
-            resolve_data_plane(&migrated.state, user, true)
+            resolve_data_plane_with(&migrated.state, user, true, SharedUserDirProbe::Absent)
+                .await
+                .unwrap(),
+            DataPlane::PerAgent {
+                fresh_init_pending: false
+            }
+        );
+        // 已迁移用户的结论与目录无关（探测失败也照旧转发）。
+        assert_eq!(
+            resolve_data_plane_with(&migrated.state, user, true, SharedUserDirProbe::ProbeFailed)
                 .await
                 .unwrap(),
             DataPlane::PerAgent {
@@ -1471,7 +1524,7 @@ mod tests {
         })
         .await;
         assert_eq!(
-            resolve_data_plane(&syncing.state, user, true)
+            resolve_data_plane_with(&syncing.state, user, true, SharedUserDirProbe::Absent)
                 .await
                 .unwrap(),
             DataPlane::LegacyShared
@@ -1479,11 +1532,130 @@ mod tests {
 
         let fresh = harness_of(&Scenario::default()).await;
         assert_eq!(
-            resolve_data_plane(&fresh.state, user, true).await.unwrap(),
+            resolve_data_plane_with(&fresh.state, user, true, SharedUserDirProbe::Absent)
+                .await
+                .unwrap(),
             DataPlane::PerAgent {
                 fresh_init_pending: true
             }
         );
+    }
+
+    /// 探测不可信（共享卷未挂载/env 未设）时，无卷用户的请求 503——不猜"新用户"，
+    /// 与 ensure 拒绝 fresh-init 同口径；有卷用户保守共享。
+    #[tokio::test]
+    async fn an_untrusted_shared_probe_is_fail_closed_for_users_without_a_volume() {
+        use crate::computer_forward::orchestrate::tests::backfill_orchestration::{
+            Scenario, harness_of,
+        };
+        let user = "plane-u3";
+        let fresh = harness_of(&Scenario::default()).await;
+        let response =
+            resolve_data_plane_with(&fresh.state, user, true, SharedUserDirProbe::ProbeFailed)
+                .await
+                .expect_err("无卷 + 探测失败必须 fail-closed");
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let with_volume = harness_of(&Scenario {
+            pvc_exists: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(
+            resolve_data_plane_with(
+                &with_volume.state,
+                user,
+                true,
+                SharedUserDirProbe::ProbeFailed
+            )
+            .await
+            .unwrap(),
+            DataPlane::LegacyShared
+        );
+    }
+
+    /// 首建中断（卷带 fresh-init 来源标、迁移标记未落、共享目录不存在）：请求仍
+    /// 转发给 agent（唤醒 ensure 重放标记完成初始化），不得判成共享卷——否则重试
+    /// 被放行到本地、再被 file-server 纵深防御拒绝，用户卡在"无 agent、无目录"。
+    /// 卷来历只在"有卷且共享目录不存在"时读取：已迁移用户与无卷用户都不发这次读。
+    #[tokio::test]
+    async fn an_interrupted_first_init_is_forwarded_for_resume_through_the_runtime() {
+        use crate::computer_forward::orchestrate::tests::backfill_orchestration::{
+            Scenario, harness_of,
+        };
+        let user = "plane-u2";
+
+        let interrupted = harness_of(&Scenario {
+            pvc_exists: true,
+            fresh_init_volume: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(
+            resolve_data_plane_with(&interrupted.state, user, true, SharedUserDirProbe::Absent)
+                .await
+                .unwrap(),
+            DataPlane::PerAgent {
+                fresh_init_pending: true
+            }
+        );
+        assert!(
+            interrupted.probe.calls().contains(&"origin".to_string()),
+            "有卷 + 共享目录不存在必须读卷来历"
+        );
+
+        // 同形但卷无 fresh-init 来源标（phase-a 残留/存量卷）：保持共享，与 ensure 一致。
+        let unlabeled = harness_of(&Scenario {
+            pvc_exists: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(
+            resolve_data_plane_with(&unlabeled.state, user, true, SharedUserDirProbe::Absent)
+                .await
+                .unwrap(),
+            DataPlane::LegacyShared
+        );
+
+        let fresh = harness_of(&Scenario::default()).await;
+        resolve_data_plane_with(&fresh.state, user, true, SharedUserDirProbe::Absent)
+            .await
+            .unwrap();
+        assert!(
+            !fresh.probe.calls().contains(&"origin".to_string()),
+            "无卷用户不读卷来历"
+        );
+        // 目录非空（存量）时不读卷来历，即使有卷。
+        let legacy = harness_of(&Scenario {
+            pvc_exists: true,
+            fresh_init_volume: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(
+            resolve_data_plane_with(&legacy.state, user, true, SharedUserDirProbe::NonEmpty)
+                .await
+                .unwrap(),
+            DataPlane::LegacyShared
+        );
+        assert!(!legacy.probe.calls().contains(&"origin".to_string()));
+    }
+
+    /// 标识符非法 → 400（在探测与任何运行时读之前拒绝）。
+    #[tokio::test]
+    async fn an_invalid_user_identifier_is_rejected_before_any_probe() {
+        use crate::computer_forward::orchestrate::tests::backfill_orchestration::{
+            Scenario, harness_of,
+        };
+        let harness = harness_of(&Scenario::default()).await;
+        let response = resolve_data_plane(&harness.state, "../evil", true)
+            .await
+            .expect_err("path traversal in user id must be rejected");
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(harness.probe.calls().is_empty(), "不得触达运行时");
     }
 
     #[test]

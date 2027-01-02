@@ -200,6 +200,30 @@ pub(crate) fn per_agent_rbd_storage_class() -> String {
         .unwrap_or_else(|| "ceph-rbd".to_string())
 }
 
+/// 工作区卷的初始化来源标记（复审第四轮 P1）：ensure 的首建续接分支只认
+/// fresh-init——phase-a 卷（不打标）、存量卷（无标）、rolled-back 卷都不会
+/// 被自动切回 RBD。常量与解析的单一事实源在 `shared_types::legacy_workspace`
+/// （转发层数据面决策与 ensure 读同一张判据表，不得在此重复定义）。
+#[cfg(feature = "kubernetes")]
+pub(crate) use shared_types::legacy_workspace::VOLUME_ORIGIN_LABEL;
+pub(crate) use shared_types::legacy_workspace::{
+    VOLUME_ORIGIN_FRESH_INIT, VOLUME_ORIGIN_ROLLED_BACK,
+};
+
+/// PVC 来源标的类型化读取（判据词表的单一出口，不裸比字符串）。
+#[cfg(feature = "kubernetes")]
+pub(crate) fn pvc_volume_origin(
+    pvc: &k8s_openapi::api::core::v1::PersistentVolumeClaim,
+) -> shared_types::legacy_workspace::WorkspaceVolumeOrigin {
+    let label = pvc
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(VOLUME_ORIGIN_LABEL))
+        .map(String::as_str);
+    shared_types::legacy_workspace::WorkspaceVolumeOrigin::from_label(label)
+}
+
 /// workspace PVC 卷型选择（`ensure_workspace_pvc` 决策核心, 纯函数供单测）。
 ///
 /// 三臂: ① Userapp 域恒 RWO+RBD(env 可覆盖, 由调用方解析传入) ② 主线 agent 域 +
@@ -208,14 +232,6 @@ pub(crate) fn per_agent_rbd_storage_class() -> String {
 /// 共享语义——CephFS 卷不构成业务容量约束)。② 仅在 RCODER_PER_AGENT_RBD_ENABLED=true
 /// 生效, 关闭时与现状逐字节一致。env 读取全部在调用方完成——本函数不触 env,
 /// 单测无需进程级 env 写入（crate 禁 unsafe, edition 2024 下 env::set_var 不可用）。
-#[cfg(feature = "kubernetes")]
-/// 工作区卷的初始化来源标记（复审第四轮 P1）：ensure 的首建续接分支只认
-/// fresh-init——phase-a 卷（不打标）、存量卷（无标）、rolled-back 卷都不会
-/// 被自动切回 RBD。
-pub(crate) const VOLUME_ORIGIN_LABEL: &str = "rcoder.io/volume-origin";
-pub(crate) const VOLUME_ORIGIN_FRESH_INIT: &str = "fresh-init";
-pub(crate) const VOLUME_ORIGIN_ROLLED_BACK: &str = "rolled-back";
-
 fn select_volume_spec(
     service_type: &ServiceType,
     global_access_mode: &str,

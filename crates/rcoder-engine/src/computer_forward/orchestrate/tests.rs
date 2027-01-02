@@ -219,6 +219,7 @@ pub(crate) mod backfill_orchestration {
         ContainerRuntimeStatus, RuntimeContainerInfo, UserAppDeploymentRuntime, WorkspaceRuntime,
     };
     use dashmap::DashMap;
+    use shared_types::legacy_workspace::WorkspaceVolumeOrigin;
     use shared_types::{
         ApiKeyAuthConfig, ServiceType, WorkspaceBackfill, WorkspaceBackfillReport,
         WorkspaceMigrationState,
@@ -242,6 +243,8 @@ pub(crate) mod backfill_orchestration {
         pub(crate) backfill_fails: bool,
         /// ensure 的观察点执行一次 fresh-init 写门禁排空（验证请求未先持有写准入）。
         pub(crate) ensure_checks_write_gate: bool,
+        /// PVC 带 fresh-init 来源标（首建中断待续接的卷；仅在 pvc_exists 时有意义）。
+        pub(crate) fresh_init_volume: bool,
     }
 
     #[derive(Default)]
@@ -253,6 +256,7 @@ pub(crate) mod backfill_orchestration {
         pub(crate) backfill_fails: AtomicBool,
         pub(crate) wake_during_backfill: AtomicBool,
         pub(crate) ensure_checks_write_gate: AtomicBool,
+        pub(crate) fresh_init_volume: AtomicBool,
         /// 运行时被调用的轨迹。
         pub(crate) calls: Mutex<Vec<String>>,
     }
@@ -442,6 +446,21 @@ pub(crate) mod backfill_orchestration {
             })
         }
 
+        async fn workspace_volume_origin(
+            &self,
+            _: &str,
+            _: &ServiceType,
+        ) -> ContainerRuntimeResult<Option<WorkspaceVolumeOrigin>> {
+            self.state.record("origin".to_string());
+            Ok(self.state.pvc_exists.load(Ordering::SeqCst).then(|| {
+                if self.state.fresh_init_volume.load(Ordering::SeqCst) {
+                    WorkspaceVolumeOrigin::FreshInit
+                } else {
+                    WorkspaceVolumeOrigin::Unlabeled
+                }
+            }))
+        }
+
         async fn check_workspace_migration_config(&self) -> ContainerRuntimeResult<()> {
             Ok(())
         }
@@ -522,6 +541,9 @@ pub(crate) mod backfill_orchestration {
         state
             .ensure_checks_write_gate
             .store(scenario.ensure_checks_write_gate, Ordering::SeqCst);
+        state
+            .fresh_init_volume
+            .store(scenario.fresh_init_volume, Ordering::SeqCst);
         let runtime: Arc<dyn container_runtime_api::ContainerRuntime> = Arc::new(ProbeRuntime {
             state: state.clone(),
         });

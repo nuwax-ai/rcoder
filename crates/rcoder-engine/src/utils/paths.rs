@@ -307,63 +307,44 @@ pub fn user_dir(user_id: &str) -> Result<String, PathValidationError> {
         .into_owned())
 }
 
-/// 共享卷上该用户目录的探测三态（主容器视角），与
-/// `docker_manager::runtime::k8s_agent_create::probe_shared_dir`（fresh-init 判据）
-/// 同语义：目录不存在**或为空** → `Absent`（真新用户）；有条目 → `NonEmpty`
-/// （存量）；其它 IO 错误 → `ProbeFailed`——**不是** Absent，探测失败与"确实没有"
-/// 必须可区分，混为一谈会把存量用户当成新用户。转发层的数据面决策与 fresh-init
-/// 共用这套判据，两处不得漂移。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SharedUserDirProbe {
-    Absent,
-    NonEmpty,
-    ProbeFailed,
-}
-
-/// 探测共享卷上 `{COMPUTER_WORKSPACE_ROOT}/{user_id}` 的三态。标识符非法 → `Err`。
-pub(crate) async fn probe_shared_user_dir(
-    user_id: &str,
-) -> Result<SharedUserDirProbe, PathValidationError> {
-    let path = user_dir(user_id)?;
-    let mut entries = match tokio::fs::read_dir(&path).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(SharedUserDirProbe::Absent);
-        }
-        Err(_) => return Ok(SharedUserDirProbe::ProbeFailed),
-    };
-    match entries.next_entry().await {
-        Ok(Some(_)) => Ok(SharedUserDirProbe::NonEmpty),
-        Ok(None) => Ok(SharedUserDirProbe::Absent),
-        Err(_) => Ok(SharedUserDirProbe::ProbeFailed),
-    }
-}
-
 /// computer 用户请求的数据面归属（转发层 `computer_rbd_intercept` 的决策结果）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DataPlane {
     /// 请求应转发到用户 agent 容器（它挂着 per-agent 卷）。
-    /// `fresh_init_pending == true`：尚无 PVC、共享目录也不存在的全新用户——
-    /// 转发前的唤醒 ensure 会完成 fresh-init（直接初始化到 RBD），请求内容随转发
-    /// 写进 per-agent 卷，共享目录不会被创建。
+    /// `fresh_init_pending == true`：真新用户，或首建中断（卷已建、迁移标记未落）
+    /// 的用户——转发前的唤醒 ensure 会完成/续接 fresh-init（直接初始化到 RBD），
+    /// 请求内容随转发写进 per-agent 卷，共享目录不会被创建。
     PerAgent { fresh_init_pending: bool },
     /// 存量共享卷用户（迁移前）：放行主实例本地 file-server（共享卷是其数据面）。
     LegacyShared,
-    /// 任一输入不可得：fail-closed（503），不放行本地写——猜测会把 RBD 用户的写
-    /// 落到旧共享卷。
+    /// 任一输入不可得且结论随之不同：fail-closed（503），不放行本地写——猜测会把
+    /// RBD 用户的写落到旧共享卷。
     Unknown,
 }
 
+// 共享卷用户目录探测的唯一实现（ensure 的 fresh-init 判定读同一实现）。
+pub(crate) use shared_types::legacy_workspace::{
+    LegacyWorkspaceClass, SharedUserDirProbe, WorkspaceVolumeOrigin, classify_legacy_workspace,
+    probe_shared_user_dir,
+};
+
 /// computer 用户请求的数据面归属决策（纯函数，供单测）。
 ///
-/// 与 fresh-init 判据（`k8s_agent_create`）一致：开关开启时，"已迁移"或"无 PVC 且
-/// 共享目录不存在/为空"的用户数据面在 per-agent 卷；"共享目录非空"或"有 PVC 但
-/// 未迁移"（phase-a 预同步中/回滚后）的用户数据面仍在共享卷。开关关闭恒共享。
+/// 判据表只有一张：`shared_types::legacy_workspace::classify_legacy_workspace`（ensure
+/// 的 fresh-init 判定读同一张表，两处不得各自展开）。开关开启时，"已迁移"的用户
+/// 数据面在 per-agent 卷；未迁移用户按该表归类——真新用户/首建中断 → 转发给 agent，
+/// 共享存量 → 放行本地。开关关闭恒共享。
+///
+/// 输入不可得（`None`：卷存在性或卷来历读失败）时，对它的所有取值分别归类，
+/// **结论一致才采纳**，否则 [`DataPlane::Unknown`]（调用方 503）：共享目录非空时
+/// 无论卷是否可读都是存量共享（PVC 读失败不该把存量用户的请求变成 503）；而
+/// "有卷、目录不存在"时来历读失败无法区分首建中断与应留共享的卷 → 503。
 pub(crate) fn decide_data_plane(
     per_agent_rbd_enabled: bool,
     migration_state: Option<WorkspaceMigrationState>,
     pvc_exists: Option<bool>,
-    shared_dir: Result<SharedUserDirProbe, PathValidationError>,
+    volume_origin: Option<WorkspaceVolumeOrigin>,
+    shared_dir: SharedUserDirProbe,
 ) -> DataPlane {
     if !per_agent_rbd_enabled {
         return DataPlane::LegacyShared;
@@ -372,24 +353,43 @@ pub(crate) fn decide_data_plane(
         Some(WorkspaceMigrationState::Migrated) => DataPlane::PerAgent {
             fresh_init_pending: false,
         },
-        Some(WorkspaceMigrationState::NotMigrated) => match (pvc_exists, shared_dir) {
-            (Some(false), Ok(SharedUserDirProbe::Absent)) => DataPlane::PerAgent {
-                fresh_init_pending: true,
-            },
-            // 共享目录非空是"数据在共享卷"的权威证据：无论 PVC 是否可读都不是新用户
-            // （PVC 读失败不该把存量用户的请求变成 503）。
-            (_, Ok(SharedUserDirProbe::NonEmpty)) => DataPlane::LegacyShared,
-            // 有 PVC 但未迁移（phase-a 预同步中/回滚后）：共享卷仍是数据面，目录探测
-            // 失败也保守共享
-            (Some(true), Ok(SharedUserDirProbe::Absent | SharedUserDirProbe::ProbeFailed)) => {
-                DataPlane::LegacyShared
+        Some(WorkspaceMigrationState::NotMigrated) => {
+            match classify_unanimously(pvc_exists, volume_origin, shared_dir) {
+                Some(
+                    LegacyWorkspaceClass::NewUser | LegacyWorkspaceClass::InterruptedFreshInit,
+                ) => DataPlane::PerAgent {
+                    fresh_init_pending: true,
+                },
+                Some(LegacyWorkspaceClass::SharedVolume) => DataPlane::LegacyShared,
+                Some(LegacyWorkspaceClass::ProbeUntrusted) | None => DataPlane::Unknown,
             }
-            (Some(false), Ok(SharedUserDirProbe::ProbeFailed))
-            | (None, Ok(SharedUserDirProbe::Absent | SharedUserDirProbe::ProbeFailed))
-            | (_, Err(_)) => DataPlane::Unknown,
-        },
+        }
         None => DataPlane::Unknown,
     }
+}
+
+/// 对"不可得输入"的所有取值分别套用判据表，结论一致才返回该结论（`None` = 有
+/// 分歧，调用方 fail-closed）。重复值不影响一致性判断。
+fn classify_unanimously(
+    pvc_exists: Option<bool>,
+    volume_origin: Option<WorkspaceVolumeOrigin>,
+    shared_dir: SharedUserDirProbe,
+) -> Option<LegacyWorkspaceClass> {
+    let pvc_values = match pvc_exists {
+        Some(value) => [value, value],
+        None => [true, false],
+    };
+    let origin_values = match volume_origin {
+        Some(origin) => [origin; 4],
+        None => WorkspaceVolumeOrigin::ALL,
+    };
+    let mut classes = pvc_values.iter().flat_map(|pvc| {
+        origin_values
+            .iter()
+            .map(move |origin| classify_legacy_workspace(*pvc, *origin, shared_dir))
+    });
+    let first = classes.next()?;
+    classes.all(|class| class == first).then_some(first)
 }
 
 /// 构建项目目录路径（Computer Use 模式，project 隔离）
@@ -572,109 +572,154 @@ pub fn map_container_work_dir_to_host(
 mod tests {
     use super::*;
 
-    fn absent() -> Result<SharedUserDirProbe, PathValidationError> {
-        Ok(SharedUserDirProbe::Absent)
-    }
-    fn non_empty() -> Result<SharedUserDirProbe, PathValidationError> {
-        Ok(SharedUserDirProbe::NonEmpty)
-    }
-    fn probe_failed() -> Result<SharedUserDirProbe, PathValidationError> {
-        Ok(SharedUserDirProbe::ProbeFailed)
-    }
+    use SharedUserDirProbe::{Absent, NonEmpty, ProbeFailed};
+    use WorkspaceVolumeOrigin as Origin;
+
     const MIGRATED: Option<WorkspaceMigrationState> = Some(WorkspaceMigrationState::Migrated);
     const NOT_MIGRATED: Option<WorkspaceMigrationState> =
         Some(WorkspaceMigrationState::NotMigrated);
+    const FRESH: DataPlane = DataPlane::PerAgent {
+        fresh_init_pending: true,
+    };
+    const PER_AGENT: DataPlane = DataPlane::PerAgent {
+        fresh_init_pending: false,
+    };
 
     #[test]
-    fn migrated_user_is_per_agent_regardless_of_shared_dir() {
-        let probes: [fn() -> Result<SharedUserDirProbe, PathValidationError>; 3] =
-            [absent, non_empty, probe_failed];
-        for probe in probes {
+    fn migrated_user_is_per_agent_regardless_of_other_inputs() {
+        for probe in [Absent, NonEmpty, ProbeFailed] {
             for pvc in [None, Some(true), Some(false)] {
-                assert_eq!(
-                    decide_data_plane(true, MIGRATED, pvc, probe()),
-                    DataPlane::PerAgent {
-                        fresh_init_pending: false
-                    }
-                );
-            }
-        }
-    }
-
-    /// 开关打开时新用户跟随开关：无 PVC 且共享目录不存在/为空 → 数据面在 per-agent 卷，
-    /// 由转发前的唤醒 ensure 完成 fresh-init（2026-01-01 批量开户落共享卷的反例）。
-    #[test]
-    fn brand_new_user_follows_the_per_agent_switch() {
-        assert_eq!(
-            decide_data_plane(true, NOT_MIGRATED, Some(false), absent()),
-            DataPlane::PerAgent {
-                fresh_init_pending: true
-            }
-        );
-    }
-
-    /// 共享目录已有内容（存量用户，或 ensure 之前被别的写入者建过目录）：维持共享，
-    /// 不得当成新用户——那会让存量数据"消失"。
-    #[test]
-    fn user_with_shared_data_stays_on_shared_volume() {
-        for pvc in [None, Some(false), Some(true)] {
-            assert_eq!(
-                decide_data_plane(true, NOT_MIGRATED, pvc, non_empty()),
-                DataPlane::LegacyShared
-            );
-        }
-    }
-
-    /// 有 PVC 但未迁移（phase-a 预同步中/回滚后）：共享卷仍是数据面，目录探测失败也保守共享。
-    #[test]
-    fn pvc_without_migration_marker_stays_on_shared_volume() {
-        let probes: [fn() -> Result<SharedUserDirProbe, PathValidationError>; 2] =
-            [absent, probe_failed];
-        for probe in probes {
-            assert_eq!(
-                decide_data_plane(true, NOT_MIGRATED, Some(true), probe()),
-                DataPlane::LegacyShared
-            );
-        }
-    }
-
-    #[test]
-    fn switch_off_keeps_shared_volume_for_everyone() {
-        let probes: [fn() -> Result<SharedUserDirProbe, PathValidationError>; 3] =
-            [absent, non_empty, probe_failed];
-        for state in [MIGRATED, NOT_MIGRATED, None] {
-            for pvc in [None, Some(true), Some(false)] {
-                for probe in probes {
+                for origin in [None, Some(Origin::FreshInit), Some(Origin::Unlabeled)] {
                     assert_eq!(
-                        decide_data_plane(false, state, pvc, probe()),
-                        DataPlane::LegacyShared
+                        decide_data_plane(true, MIGRATED, pvc, origin, probe),
+                        PER_AGENT,
+                        "probe={probe:?} pvc={pvc:?} origin={origin:?}"
                     );
                 }
             }
         }
     }
 
-    /// 输入不可得 → Unknown（调用方 fail-closed 503）：迁移状态读失败、PVC 读失败、
-    /// 无 PVC 用户的目录探测失败、标识符非法。
+    /// 开关打开时新用户跟随开关：无卷且共享目录不存在/为空 → 数据面在 per-agent 卷，
+    /// 由转发前的唤醒 ensure 完成 fresh-init（2026-01-01 批量开户落共享卷的反例）。
+    #[test]
+    fn brand_new_user_follows_the_per_agent_switch() {
+        for origin in Origin::ALL {
+            assert_eq!(
+                decide_data_plane(true, NOT_MIGRATED, Some(false), Some(origin), Absent),
+                FRESH,
+                "{origin:?}"
+            );
+        }
+    }
+
+    /// 首建中断（卷已建、标记未落，例如首次唤醒被客户端超时取消）：重试的请求仍
+    /// 转发给 agent，由唤醒 ensure 重放标记完成初始化。若判成共享卷，重试会被放行
+    /// 到本地、再被 file-server 的纵深防御拒绝，用户卡在"无 agent、无目录"。
+    #[test]
+    fn an_interrupted_first_init_is_still_forwarded_for_resume() {
+        assert_eq!(
+            decide_data_plane(
+                true,
+                NOT_MIGRATED,
+                Some(true),
+                Some(Origin::FreshInit),
+                Absent
+            ),
+            FRESH
+        );
+    }
+
+    /// 共享目录已有内容（存量用户，或 ensure 之前被别的写入者建过目录）：维持共享，
+    /// 不得当成新用户——那会让存量数据"消失"。卷是否可读、来历如何都不改变结论。
+    #[test]
+    fn user_with_shared_data_stays_on_shared_volume() {
+        for pvc in [None, Some(false), Some(true)] {
+            for origin in [None, Some(Origin::FreshInit), Some(Origin::Unlabeled)] {
+                assert_eq!(
+                    decide_data_plane(true, NOT_MIGRATED, pvc, origin, NonEmpty),
+                    DataPlane::LegacyShared,
+                    "pvc={pvc:?} origin={origin:?}"
+                );
+            }
+        }
+    }
+
+    /// 有卷但未迁移（phase-a 预同步中/回滚后）：共享卷仍是数据面；只有带 fresh-init
+    /// 来源标的卷才会被续接（与 ensure 的判据表一致）。
+    #[test]
+    fn pvc_without_migration_marker_stays_on_shared_volume() {
+        for origin in [Origin::RolledBack, Origin::Unlabeled, Origin::Other] {
+            assert_eq!(
+                decide_data_plane(true, NOT_MIGRATED, Some(true), Some(origin), Absent),
+                DataPlane::LegacyShared,
+                "{origin:?}"
+            );
+        }
+        // 有卷 + 探测失败：保守共享
+        assert_eq!(
+            decide_data_plane(true, NOT_MIGRATED, Some(true), None, ProbeFailed),
+            DataPlane::LegacyShared
+        );
+    }
+
+    #[test]
+    fn switch_off_keeps_shared_volume_for_everyone() {
+        for state in [MIGRATED, NOT_MIGRATED, None] {
+            for pvc in [None, Some(true), Some(false)] {
+                for origin in [None, Some(Origin::FreshInit)] {
+                    for probe in [Absent, NonEmpty, ProbeFailed] {
+                        assert_eq!(
+                            decide_data_plane(false, state, pvc, origin, probe),
+                            DataPlane::LegacyShared
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// 输入不可得且结论随取值变化 → Unknown（调用方 fail-closed 503）：迁移状态读
+    /// 失败、无卷用户的目录探测失败、卷读不到、来历读不到的分歧行。
     #[test]
     fn unknown_inputs_are_fail_closed() {
         assert_eq!(
-            decide_data_plane(true, None, Some(false), absent()),
+            decide_data_plane(true, None, Some(false), None, Absent),
             DataPlane::Unknown
         );
         assert_eq!(
-            decide_data_plane(true, NOT_MIGRATED, None, absent()),
-            DataPlane::Unknown
+            decide_data_plane(true, NOT_MIGRATED, None, None, Absent),
+            DataPlane::Unknown,
+            "卷读不到：可能是新用户也可能是应留共享的卷"
         );
         assert_eq!(
-            decide_data_plane(true, NOT_MIGRATED, Some(false), probe_failed()),
+            decide_data_plane(true, NOT_MIGRATED, Some(false), None, ProbeFailed),
+            DataPlane::Unknown,
+            "无卷 + 探测不可信：拒绝"
+        );
+        assert_eq!(
+            decide_data_plane(true, NOT_MIGRATED, Some(true), None, Absent),
+            DataPlane::Unknown,
+            "有卷 + 目录不存在 + 来历读不到：无法区分首建中断与应留共享"
+        );
+        assert_eq!(
+            decide_data_plane(true, NOT_MIGRATED, None, None, ProbeFailed),
             DataPlane::Unknown
         );
-        let invalid = user_dir("../evil").map(|_| SharedUserDirProbe::Absent);
-        assert!(invalid.is_err());
+    }
+
+    /// 输入不可得但结论不随取值变化 → 照常决策：共享目录非空时卷读不到也是存量
+    /// 共享，不能把存量用户的请求变成 503。
+    #[test]
+    fn unanimous_conclusion_survives_an_unreadable_input() {
         assert_eq!(
-            decide_data_plane(true, NOT_MIGRATED, Some(false), invalid),
-            DataPlane::Unknown
+            decide_data_plane(true, NOT_MIGRATED, None, None, NonEmpty),
+            DataPlane::LegacyShared
+        );
+        assert_eq!(
+            decide_data_plane(true, NOT_MIGRATED, Some(false), None, Absent),
+            FRESH,
+            "无卷时判据表不读来历"
         );
     }
 

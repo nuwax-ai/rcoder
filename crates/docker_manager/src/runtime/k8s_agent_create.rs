@@ -13,6 +13,9 @@ use k8s_openapi::api::core::v1::{
     PersistentVolumeClaimVolumeSource, PodSecurityContext, PodSpec, Probe, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use shared_types::legacy_workspace::{
+    LegacyWorkspaceClass, SharedUserDirProbe, classify_legacy_workspace, probe_shared_user_dir,
+};
 use shared_types::{
     ContainerBasicInfo, K8sSidecarSpec, K8sVolumeMountSpec, K8sVolumeSpec, ServiceType,
 };
@@ -127,16 +130,13 @@ impl KubernetesRuntime {
                                 "cannot read workspace PVC state for '{identifier}': {error}"
                             ))
                         })?;
-                    let volume_origin = pvc.as_ref().and_then(|existing| {
-                        existing
-                            .metadata
-                            .labels
-                            .as_ref()
-                            .and_then(|labels| {
-                                labels.get(crate::runtime::k8s_pvc::VOLUME_ORIGIN_LABEL)
-                            })
-                            .cloned()
-                    });
+                    // 无卷时分类表不读来历（占位仅为类型完整）。
+                    let volume_origin = pvc
+                        .as_ref()
+                        .map(crate::runtime::k8s_pvc::pvc_volume_origin)
+                        .unwrap_or(
+                            shared_types::legacy_workspace::WorkspaceVolumeOrigin::Unlabeled,
+                        );
                     // 写排空后探测（复审第五轮 P1）：受理中的共享写尚未创建
                     // 目录时，盲探测会误判 Absent——先关该用户的新写（begin，
                     // 与 intercept 的 admit_write 同一把锁），排空在途写，再
@@ -175,23 +175,19 @@ impl KubernetesRuntime {
                              (left={drain_left}); refusing fresh-init decision, retry later"
                             )));
                         }
-                        let shared_state = probe_shared_dir(identifier).await;
-                        // 探测异常时也走统一收尾路径（下方 ProbeFailed 分支 return 前
-                        // 先 end，恢复该用户可写）。
-                        let fresh_init_decision = match (
+                        let shared_state = probe_shared_user_dir(identifier).await;
+                        // 判据表在 shared_types::legacy_workspace（与转发层数据面决策读
+                        // 同一张表，不得在此展开）：真新用户/首建中断 → RBD；共享存量 →
+                        // 共享路径；探测不可信 → 拒绝。探测异常时也走统一收尾路径
+                        // （ProbeUntrusted 分支 return 前由 MigrationGuard 的 Drop 恢复
+                        // 该用户可写）。
+                        let fresh_init_decision = match classify_legacy_workspace(
                             pvc.is_some(),
-                            volume_origin.as_deref(),
+                            volume_origin,
                             shared_state,
                         ) {
-                            // phase-a 预同步卷(共享卷有存量/无来源标) 或 探测不可
-                            // 信: 保持共享路径。phase-a 与存量卷不打 fresh-init 标,
-                            // rolled-back 卷显式排除在续接之外(复审第四轮 P1: 回滚
-                            // 后的 ensure 不得撤销刚写入的切回决定)。
-                            (true, _, SharedDirProbe::NonEmpty)
-                            | (true, _, SharedDirProbe::ProbeFailed)
-                            | (false, _, SharedDirProbe::NonEmpty) => false,
                             // 真新用户: 初始化直上 RBD（fresh-init 标记来源）
-                            (false, _, SharedDirProbe::Absent) => {
+                            LegacyWorkspaceClass::NewUser => {
                                 // begin 之后的所有失败路径必须先 end 再上抛——end 由
                                 // MigrationGuard 的 Drop 自动执行（含 `?` 直接 return），
                                 // 不会冻结该用户写准入。
@@ -217,11 +213,7 @@ impl KubernetesRuntime {
                             // Migrated 完成初始化(幂等)。无标卷(phase-a 残留/同步
                             // 失败留卷/存量卷)与 rolled-back 卷一律走共享, 不凭
                             // "空目录"推断卷的来历。
-                            (
-                                true,
-                                Some(crate::runtime::k8s_pvc::VOLUME_ORIGIN_FRESH_INIT),
-                                SharedDirProbe::Absent,
-                            ) => {
+                            LegacyWorkspaceClass::InterruptedFreshInit => {
                                 marker_completer(
                                     self,
                                     migration_gate.take(),
@@ -235,17 +227,19 @@ impl KubernetesRuntime {
                                 );
                                 true
                             }
-                            // 有卷但无 fresh-init 凭据 + 共享 Absent: 保守共享路径
-                            // (phase-a 残留 / rolled-back / 存量卷的统一归宿)。
-                            (true, _, SharedDirProbe::Absent) => false,
+                            // phase-a 预同步卷(共享卷有存量/无来源标)、存量卷、rolled-back
+                            // 卷, 或有卷但探测不可信: 保持共享路径。phase-a 与存量卷不打
+                            // fresh-init 标, rolled-back 卷显式排除在续接之外(复审第四轮
+                            // P1: 回滚后的 ensure 不得撤销刚写入的切回决定)。
+                            LegacyWorkspaceClass::SharedVolume => false,
                             // 探测不可信(env 未设/IO 错误/共享根缺失): fail-closed
                             // 拒绝初始化——误判新用户会让存量用户数据"消失"(空
                             // RBD 卷+存在即转发)。上抛可重试错误, 不静默回落。
-                            (false, _, SharedDirProbe::ProbeFailed) => {
+                            LegacyWorkspaceClass::ProbeUntrusted => {
                                 return Err(ContainerRuntimeError::ConnectionError(format!(
                                     "cannot probe shared workspace for '{identifier}' \
-                                 (COMPUTER_WORKSPACE_DIR unset, IO error or shared root missing); \
-                                 refusing new-user RBD initialization"
+                                     (COMPUTER_WORKSPACE_DIR unset, IO error or shared root missing); \
+                                     refusing new-user RBD initialization"
                                 )));
                             }
                         };
@@ -287,7 +281,10 @@ impl KubernetesRuntime {
                         service_type,
                         ServiceType::ComputerAgentRunner | ServiceType::ComputerNormalProject
                     )
-                    && matches!(probe_shared_dir(identifier).await, SharedDirProbe::NonEmpty)
+                    && matches!(
+                        probe_shared_user_dir(identifier).await,
+                        SharedUserDirProbe::NonEmpty
+                    )
                 {
                     // PVC 已存在(phase-a 建过/已迁移) = 流程内用户, 不拦;
                     // PVC 缺失 + 共享卷非空 = 未迁移存量用户误触, 拒绝。
@@ -944,51 +941,6 @@ impl KubernetesRuntime {
         env.retain(|entry| entry.name != "APP_CLI_DEPLOY_TOKEN");
         env.push(credential);
         Ok(())
-    }
-}
-
-/// 共享 CephFS 卷在 rcoder 容器内的挂载根（env `COMPUTER_WORKSPACE_DIR`，
-/// 与 file-server LocalWorkspaceResolver 同源；未设 → None = 不探测）。
-fn legacy_shared_root() -> Option<std::path::PathBuf> {
-    std::env::var("COMPUTER_WORKSPACE_DIR")
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-}
-
-/// 该 identifier 的共享卷目录是否非空。NotFound → Absent（新用户）；
-/// 其他 IO 错误 → ProbeFailed（**不是** false——三态改造后"探测失败"与
-/// "确实没有存量"必须可区分，混为一谈会让存量用户被当成新用户）。
-/// 共享卷探测三态（终审 P1）：Absent=目录不存在（真新用户）；
-/// NonEmpty=有存量（存量用户）；ProbeFailed=无法探测（env 未设/IO 错误）。
-/// 消费方语义相反：legacy 防护把 ProbeFailed 当"无存量"放行（fail-open，
-/// 保持共享=安全方向）；F8 初始化把 ProbeFailed 上抛（fail-closed——
-/// 当新用户处理会让存量用户数据"消失"，探测不可信时必须拒绝初始化）。
-enum SharedDirProbe {
-    Absent,
-    NonEmpty,
-    ProbeFailed,
-}
-
-async fn probe_shared_dir(identifier: &str) -> SharedDirProbe {
-    let Some(root) = legacy_shared_root() else {
-        return SharedDirProbe::ProbeFailed;
-    };
-    // 共享根本身缺失/不可读 = 环境配置错误或卷未挂载, 不是"该用户无数据"
-    // ——按探测失败处理(fail-closed), 不能当 Absent 误判新用户(复审第四轮 P1)。
-    if tokio::fs::metadata(&root).await.is_err() {
-        return SharedDirProbe::ProbeFailed;
-    }
-    let path = root.join(identifier);
-    match tokio::fs::read_dir(&path).await {
-        Ok(mut rd) => match rd.next_entry().await {
-            Ok(Some(_)) => SharedDirProbe::NonEmpty,
-            Ok(None) => SharedDirProbe::Absent,
-            Err(_) => SharedDirProbe::ProbeFailed,
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SharedDirProbe::Absent,
-        Err(_) => SharedDirProbe::ProbeFailed,
     }
 }
 

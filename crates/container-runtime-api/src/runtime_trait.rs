@@ -1087,8 +1087,10 @@ pub trait WorkspaceRuntime: Send + Sync {
 
     /// 该 identifier 的 per-agent workspace PVC 是否存在（**纯存在性, 不创建**）。
     ///
-    /// per-agent RBD 转发层的混住判据读侧：PVC 存在 = 该用户已切 RBD（请求转发到
-    /// agent 容器）；不存在 = 共享用户（请求走 rcoder 本地共享卷直读）。
+    /// per-agent RBD 转发层数据面判据的输入之一：与迁移状态、共享目录探测、卷来历
+    /// 一起经 `shared_types::legacy_workspace::classify_legacy_workspace` 归类。
+    /// "不存在"**不再**等于共享用户——无卷且共享目录不存在的真新用户同样转发给
+    /// agent（由唤醒 ensure 完成 fresh-init），不得仅凭本方法判定路由。
     /// 与 [`Self::ensure_workspace`] 的关键差异：ensure 会创建（把共享用户误变
     /// RBD 用户），本方法只读。K8s 实现带短 TTL 缓存（30s，对齐 userapp 探活
     /// 缓存口径——迁移翻转标记后最多一个 TTL 窗口内判据滞后）；Docker 模式
@@ -1113,6 +1115,21 @@ pub trait WorkspaceRuntime: Send + Sync {
         _service_type: &ServiceType,
     ) -> ContainerRuntimeResult<shared_types::WorkspaceMigrationState> {
         Ok(shared_types::WorkspaceMigrationState::NotMigrated)
+    }
+
+    /// per-agent workspace 卷的来源标（PVC `rcoder.io/volume-origin` 的类型化读侧）。
+    ///
+    /// 供转发层数据面决策区分"首建中断待续接"（fresh-init 卷、未迁移、共享目录不
+    /// 存在 → 请求转发给 agent，由唤醒 ensure 重放标记完成初始化）与"应留在共享
+    /// 卷"的卷，判据表见 `shared_types::legacy_workspace::classify_legacy_workspace`。
+    /// **不走** 30s 判据缓存：只在"有卷未迁移且共享目录不存在"的过渡态读取，需要
+    /// 即时值。PVC 不存在 → `None`；Docker 等无 per-agent PVC 的形态恒 `None`。
+    async fn workspace_volume_origin(
+        &self,
+        _identifier: &str,
+        _service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<Option<shared_types::legacy_workspace::WorkspaceVolumeOrigin>> {
+        Ok(None)
     }
 
     /// 翻迁移状态（cutover 落 / 回滚撤）。K8s: patch PVC annotation
