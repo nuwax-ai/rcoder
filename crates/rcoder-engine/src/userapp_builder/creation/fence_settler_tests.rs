@@ -36,6 +36,8 @@ struct TerminalSeed {
     state: UserAppOperationState,
     step: &'static str,
     checkpoint: Option<serde_json::Value>,
+    /// 由已认领的记录构造 checkpoint（证据需引用记录的 lifecycle / executor 身份）。
+    checkpoint_from: Option<fn(&UserAppOperationRecord) -> serde_json::Value>,
     error_message: Option<&'static str>,
 }
 
@@ -45,6 +47,7 @@ impl TerminalSeed {
             state,
             step: "runtime_updated",
             checkpoint: None,
+            checkpoint_from: None,
             error_message: None,
         }
     }
@@ -53,6 +56,7 @@ impl TerminalSeed {
             state: UserAppOperationState::RecoveryRequired,
             step: "compute_confirmed",
             checkpoint: Some(checkpoint),
+            checkpoint_from: None,
             error_message: None,
         }
     }
@@ -100,6 +104,8 @@ pub(crate) struct FenceRuntime {
     status: Mutex<Option<Option<DeploymentStatus>>>,
     generation: Mutex<Option<String>>,
     pub(crate) builder_workload: Mutex<Option<String>>,
+    /// 现场观察到的 builder Pod 身份（None = 夹具默认不报告 Pod）。
+    pub(crate) builder_pod: Mutex<Option<shared_types::BuilderPodIdentity>>,
     pub(crate) receipt_verdict: Mutex<ReceiptVerdict>,
     /// app_compute_absent 探测开关，正向证实 image-roll 目标已不存在。
     pub(crate) app_target_absent: std::sync::atomic::AtomicBool,
@@ -193,6 +199,7 @@ impl FenceRuntime {
             status: Mutex::new(Some(status)),
             generation: Mutex::new(generation.map(str::to_string)),
             builder_workload: Mutex::new(None),
+            builder_pod: Mutex::new(None),
             receipt_verdict: Mutex::new(ReceiptVerdict::NotHeld),
             app_target_absent: Default::default(),
             builder_absent_proven: Default::default(),
@@ -474,6 +481,7 @@ impl AgentContainerRuntime for FenceRuntime {
         context: &shared_types::UserAppExecutionContext,
     ) -> ContainerRuntimeResult<BuilderControlTarget> {
         let workload = self.builder_workload.lock().expect("lock").clone();
+        let pod = self.builder_pod.lock().expect("lock").clone();
         Ok(BuilderControlTarget {
             builder_startup_mode: Default::default(),
             resource_binding: None,
@@ -484,7 +492,7 @@ impl AgentContainerRuntime for FenceRuntime {
                 uid: "builder-uid".into(),
                 resource_version: Some("3".into()),
             }),
-            pod: None,
+            pod,
             restart_image: None,
             restart_runtime_workspace: None,
         })
@@ -1236,9 +1244,11 @@ async fn fence_state_on_store(
         .await
         .expect("read")
         .expect("running record");
-    let mut checkpoint = seed
-        .checkpoint
-        .unwrap_or_else(|| running.checkpoint.clone());
+    let mut checkpoint = match (seed.checkpoint.clone(), seed.checkpoint_from) {
+        (Some(checkpoint), _) => checkpoint,
+        (None, Some(build)) => build(&running),
+        (None, None) => running.checkpoint.clone(),
+    };
     if seed.step == shared_types::TRAFFIC_WAKE_WRITE_STEP {
         checkpoint["target"]["context"] = serde_json::json!({
             "app_id": running.app_id,
@@ -1324,6 +1334,7 @@ async fn unknown_wake_write_keeps_its_slot_until_the_exact_version_is_retired() 
             None,
             Some(lease.clone()),
             TerminalSeed {
+                checkpoint_from: None,
                 state: UserAppOperationState::RecoveryRequired,
                 step,
                 checkpoint: Some(serde_json::json!({"target": {"resource": {
@@ -2258,7 +2269,7 @@ async fn default_recovery_settles_acknowledged_legacy_identity_rejection_only_wi
             .unwrap(),
         );
         let (state,_) = fence_state_on_store(runtime,UserAppOperationKind::EnsureBuilder,"legacy-preflight",store,None,None,
-            TerminalSeed {state:UserAppOperationState::RecoveryRequired,step:"creation_result",checkpoint:Some(serde_json::Value::Null),
+            TerminalSeed { checkpoint_from: None, state:UserAppOperationState::RecoveryRequired,step:"creation_result",checkpoint:Some(serde_json::Value::Null),
                 error_message:Some("ensure UserappBuilder failed: Concurrent resource update: Application resource identity mismatch: rcoder.io/application-id")}).await;
         let snapshot = settled(&state, "legacy-preflight").await;
         reconcile_default_recovery_before_ensure(
@@ -2330,7 +2341,7 @@ async fn default_recovery_metadata_claim_reconciles_but_unknown_generation_write
         };
         *runtime.retained_storage.lock().unwrap() = Some(captured.clone());
         let (state,_)=fence_state_on_store(runtime,UserAppOperationKind::EnsureBuilder,"metadata-claim",store,None,None,
-            TerminalSeed {state:UserAppOperationState::RecoveryRequired,step:"creation_result",error_message:Some("metadata reply lost"),
+            TerminalSeed { checkpoint_from: None, state:UserAppOperationState::RecoveryRequired,step:"creation_result",error_message:Some("metadata reply lost"),
                 checkpoint:Some(serde_json::json!({"retained_storage":captured,"creation_abort":container_runtime_api::CreationProgress {failed_at:stage,definitive_rejection:false,retained_idempotent_resources:vec!["original volume".into()]}}))}).await;
         let record = settled(&state, "metadata-claim").await;
         reconcile_fenced_ensure(&state, &record).await.unwrap();
@@ -2382,6 +2393,7 @@ async fn unclaimed_fence_state(
 
 fn legacy_preflight_seed() -> TerminalSeed {
     TerminalSeed {
+        checkpoint_from: None,
         state: UserAppOperationState::RecoveryRequired,
         step: "creation_result",
         checkpoint: Some(serde_json::Value::Null),
@@ -2491,6 +2503,7 @@ async fn unclaimed_fences_without_preflight_and_runtime_evidence_stay_fenced() {
         (
             "claimed",
             TerminalSeed {
+                checkpoint_from: None,
                 state: UserAppOperationState::RecoveryRequired,
                 step: "claimed",
                 checkpoint: Some(serde_json::Value::Null),
@@ -2634,6 +2647,7 @@ pub(crate) async fn timed_out_captured_fence_with(
         fence_settle_grace_secs,
         None,
         TerminalSeed {
+            checkpoint_from: None,
             state: UserAppOperationState::RecoveryRequired,
             step: "creation_confirmation_timed_out",
             checkpoint: Some(checkpoint),
@@ -2686,5 +2700,1183 @@ async fn timed_out_creation_age_fallback_does_not_bypass_authority() {
         settled(&state, &record.operation_id).await.state,
         UserAppOperationState::RecoveryRequired,
         "age alone must not close a creation fence while the lease is active"
+    );
+}
+
+// ============================================================================
+// 2026-01-03 执行者已消失的 Running 操作 / 目标被替换的创建围栏：有界收束
+//
+// 生产事故：app 521（Start/claimed）与 app 414（StartDeployment/explicit_pg_applied）
+// 的执行者 Pod 在服务滚动重启中消失后，`running` 记录被扫描器静默跳过，各围栏 3–4 天；
+// app 523 的 EnsureBuilder 围栏因 builder Pod 在恢复期间被重建，每次恢复都被拒，围栏 8 天。
+// ============================================================================
+
+/// Running 操作夹具：admit → claim（executor-fenced）→ 可选租约绑定，停在没有任何
+/// step 级恢复器认领的 step。
+pub(crate) async fn orphaned_running_state(
+    runtime: Arc<FenceRuntime>,
+    kind: UserAppOperationKind,
+    operation_id: &str,
+    fence_settle_grace_secs: Option<u64>,
+    bind_receipt: Option<shared_types::UserAppOperationLeaseReceipt>,
+) -> (Arc<AppState>, tempfile::TempDir) {
+    fence_state_with_terminal(
+        runtime,
+        kind,
+        operation_id,
+        UserAppOperationState::Running,
+        fence_settle_grace_secs,
+        bind_receipt,
+    )
+    .await
+}
+
+fn k8s_receipt(operation_id: &str) -> shared_types::UserAppOperationLeaseReceipt {
+    shared_types::UserAppOperationLeaseReceipt::Kubernetes {
+        service_type: ServiceType::Userapp,
+        namespace: "test-ns".into(),
+        name: format!("rcoder-operation-prod-{operation_id}"),
+        uid: "lease-uid".into(),
+        resource_version: "1".into(),
+        token: "lease-token".into(),
+    }
+}
+
+/// 围栏时落库的创建证据。`pod_uid` 是当时观察到的 builder Pod 物理身份。
+fn creation_evidence(running: &UserAppOperationRecord, pod_uid: &str) -> serde_json::Value {
+    let context = shared_types::UserAppExecutionContext {
+        app_id: running.app_id.clone(),
+        lifecycle_id: running.lifecycle_id.clone(),
+        operation_id: running.operation_id.clone(),
+        executor_id: running.executor_id.clone().expect("claimed record"),
+        request_fingerprint: running.request_fingerprint.clone(),
+    };
+    serde_json::to_value(shared_types::BuilderCreationEvidence {
+        creation_lease_released: true,
+        registration_predecessor: None,
+        container: ContainerBasicInfo {
+            container_id: pod_uid.into(),
+            container_name: "rcoder-app-builder-fenced".into(),
+            container_ip: "127.0.0.1".into(),
+            internal_port: 60000,
+            external_port: 0,
+            project_id: running.app_id.clone(),
+            status: "Running".into(),
+            created_at: chrono::Utc::now(),
+            service_url: "http://127.0.0.1:60000".into(),
+            workload_uid: Some("builder-uid".into()),
+        },
+        target: BuilderControlTarget {
+            builder_startup_mode: Default::default(),
+            resource_binding: None,
+            context,
+            workload: Some(AppResourceIdentity {
+                kind: AppResourceKind::StatefulSet,
+                name: "rcoder-app-builder-fenced".into(),
+                uid: "builder-uid".into(),
+                resource_version: Some("3".into()),
+            }),
+            pod: Some(shared_types::BuilderPodIdentity {
+                name: "rcoder-app-builder-fenced-0".into(),
+                uid: pod_uid.into(),
+                resource_version: "9".into(),
+            }),
+            restart_image: None,
+            restart_runtime_workspace: None,
+        },
+    })
+    .expect("evidence")
+}
+
+/// `runtime` 的租约判定 / Pod 观察由调用方控制；夹具里 builder workload 与证据一致。
+async fn replaced_target_fence(
+    runtime: Arc<FenceRuntime>,
+    operation_id: &str,
+    grace: Option<u64>,
+    bind_receipt: Option<shared_types::UserAppOperationLeaseReceipt>,
+) -> Arc<AppState> {
+    *runtime.builder_workload.lock().expect("lock") = Some("rcoder-app-builder-fenced".into());
+    let (state, _dir) = fence_state_on_store_wrapped(
+        runtime,
+        UserAppOperationKind::EnsureBuilder,
+        operation_id,
+        grace,
+        bind_receipt,
+        TerminalSeed {
+            state: UserAppOperationState::RecoveryRequired,
+            step: "builder_created_observed",
+            checkpoint: None,
+            checkpoint_from: Some(|running| creation_evidence(running, "old-pod-uid")),
+            error_message: Some("Builder readiness deadline exceeded: deadline has elapsed"),
+        },
+    )
+    .await;
+    state
+}
+
+/// app 523 形态：EnsureBuilder 围栏的 builder Pod 在恢复期间被重建（记录的 Pod UID
+/// 已不存在，替换证据）。持有者已死（无租约回执）且围栏超龄 → 收束为可重试的
+/// Failed、释放 dev 槽位。修复前：每 5 秒重试失败一次，围栏 8 天。
+#[tokio::test]
+async fn replaced_creation_target_settles_the_builder_fence_once_the_holder_is_gone() {
+    let runtime = FenceRuntime::scenario(None, None);
+    runtime
+        .compute_release_succeeds
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let state = replaced_target_fence(runtime, "op-replaced-target", Some(0), None).await;
+    let fenced = settled(&state, "op-replaced-target").await;
+    assert_eq!(fenced.state, UserAppOperationState::RecoveryRequired);
+    assert_eq!(fenced.step, "builder_created_observed");
+
+    assert!(
+        reconcile_created(&state, &fenced).await.unwrap(),
+        "the replaced target is settled, not retried"
+    );
+
+    let record = settled(&state, "op-replaced-target").await;
+    assert_eq!(
+        record.state,
+        UserAppOperationState::Failed,
+        "never manufacture success"
+    );
+    assert_eq!(record.step, "builder_created_observed");
+    assert_eq!(
+        record.error_code.as_deref(),
+        Some("ERR_BACKEND_ERROR"),
+        "the original error code is preserved"
+    );
+    assert!(
+        record
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("fence released")),
+        "the release reason is appended to the original error"
+    );
+    let evidence = &record.checkpoint["fence_released_evidence"];
+    assert_eq!(evidence["kind"], "creation_target_replaced");
+    assert_eq!(evidence["recorded"]["pod_uid"], "old-pod-uid");
+    assert_eq!(evidence["recorded"]["executor_id"], "executor-fenced");
+    assert!(
+        evidence["observed"]["pod_uid"].is_null(),
+        "the live target has no matching pod"
+    );
+    assert_eq!(
+        record.checkpoint["creation_lease_released"], true,
+        "the original creation evidence is kept for audit"
+    );
+    assert!(
+        state
+            .userapp_store
+            .get_application("fenced")
+            .await
+            .unwrap()
+            .unwrap()
+            .active_operations
+            .dev
+            .is_none(),
+        "the dev slot is released with the terminal write"
+    );
+    assert!(
+        state
+            .userapp_store
+            .get_operation_lease("fenced", "op-replaced-target")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// 替换证据不是唯一门槛：围栏未超龄，或原租约仍被持有者续期，一律保持——
+/// 创建阶段"证据不足不按年龄兜底、不绕过原生权威"的约束不变。
+#[tokio::test]
+async fn replaced_creation_target_keeps_the_fence_within_grace_or_with_a_live_holder() {
+    // 未超龄（宽限 1h），无租约回执。
+    let state = replaced_target_fence(
+        FenceRuntime::scenario(None, None),
+        "op-replaced-grace",
+        Some(3600),
+        None,
+    )
+    .await;
+    let fenced = settled(&state, "op-replaced-grace").await;
+    assert!(!reconcile_created(&state, &fenced).await.unwrap());
+    let record = settled(&state, "op-replaced-grace").await;
+    assert_eq!(
+        record.state,
+        UserAppOperationState::RecoveryRequired,
+        "within grace"
+    );
+    assert!(record.checkpoint.get("fence_released_evidence").is_none());
+
+    // 已超龄（宽限 0），但原租约仍被持有者续期。
+    let runtime = FenceRuntime::scenario(None, None);
+    *runtime.receipt_verdict.lock().expect("lock") = ReceiptVerdict::Held;
+    let receipt = shared_types::UserAppOperationLeaseReceipt::Kubernetes {
+        service_type: ServiceType::UserappBuilder,
+        namespace: "test-ns".into(),
+        name: "rcoder-operation-builder-op-replaced-live".into(),
+        uid: "lease-uid".into(),
+        resource_version: "1".into(),
+        token: "lease-token".into(),
+    };
+    let state = replaced_target_fence(runtime, "op-replaced-live", Some(0), Some(receipt)).await;
+    let fenced = settled(&state, "op-replaced-live").await;
+    assert!(!reconcile_created(&state, &fenced).await.unwrap());
+    let record = settled(&state, "op-replaced-live").await;
+    assert_eq!(
+        record.state,
+        UserAppOperationState::RecoveryRequired,
+        "a live holder keeps the fence regardless of the replacement"
+    );
+    assert!(record.checkpoint.get("fence_released_evidence").is_none());
+    assert!(
+        state
+            .userapp_store
+            .get_operation_lease("fenced", "op-replaced-live")
+            .await
+            .unwrap()
+            .is_some(),
+        "the live lease binding is untouched"
+    );
+}
+
+/// 物理身份一致的不是"替换"：恢复照常走就绪观察（此处尚无就绪结果 → 本轮不处理），
+/// 绝不会被收束。
+#[tokio::test]
+async fn matching_creation_target_is_never_settled_as_replaced() {
+    let runtime = FenceRuntime::scenario(None, None);
+    *runtime.builder_workload.lock().expect("lock") = Some("rcoder-app-builder-fenced".into());
+    *runtime.builder_pod.lock().expect("lock") = Some(shared_types::BuilderPodIdentity {
+        name: "rcoder-app-builder-fenced-0".into(),
+        uid: "live-pod-uid".into(),
+        resource_version: "9".into(),
+    });
+    let (state, _dir) = fence_state_on_store_wrapped(
+        runtime.clone(),
+        UserAppOperationKind::EnsureBuilder,
+        "op-replaced-match",
+        Some(0),
+        None,
+        TerminalSeed {
+            state: UserAppOperationState::RecoveryRequired,
+            step: "builder_created_observed",
+            checkpoint: None,
+            checkpoint_from: Some(|running| creation_evidence(running, "live-pod-uid")),
+            error_message: Some("Builder readiness deadline exceeded: deadline has elapsed"),
+        },
+    )
+    .await;
+    let fenced = settled(&state, "op-replaced-match").await;
+    assert!(!reconcile_created(&state, &fenced).await.unwrap());
+    let record = settled(&state, "op-replaced-match").await;
+    assert_eq!(record.state, UserAppOperationState::RecoveryRequired);
+    assert!(record.checkpoint.get("fence_released_evidence").is_none());
+}
+
+/// app 521 形态：Start 认领后执行者在服务滚动重启中消失，原生租约已过期。
+/// 持有者死亡证明 → 收束为 Failed、释放 prod 槽位、释放回执并遗忘租约绑定；
+/// 同一用户的重试随即被受理。与宽限无关：租约 TTL 本身就是死亡证明。
+#[tokio::test]
+async fn orphaned_running_with_expired_lease_settles_and_frees_the_slot() {
+    let runtime = FenceRuntime::scenario(None, None);
+    *runtime.receipt_verdict.lock().expect("lock") = ReceiptVerdict::NotHeld;
+    runtime
+        .compute_release_succeeds
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (state, _dir) = orphaned_running_state(
+        runtime.clone(),
+        UserAppOperationKind::Start,
+        "op-orphan-expired",
+        Some(3600),
+        Some(k8s_receipt("op-orphan-expired")),
+    )
+    .await;
+    let running = settled(&state, "op-orphan-expired").await;
+    assert_eq!(running.state, UserAppOperationState::Running);
+    assert_eq!(
+        state
+            .userapp_store
+            .get_application("fenced")
+            .await
+            .unwrap()
+            .unwrap()
+            .active_operations
+            .prod
+            .as_deref(),
+        Some("op-orphan-expired"),
+        "the dead executor still fences the prod slot"
+    );
+
+    reconcile_orphaned_running(&state, &running).await.unwrap();
+
+    let record = settled(&state, "op-orphan-expired").await;
+    assert_eq!(
+        record.state,
+        UserAppOperationState::Failed,
+        "never manufacture success"
+    );
+    assert_eq!(
+        record.executor_id.as_deref(),
+        running.executor_id.as_deref()
+    );
+    assert_eq!(
+        record.checkpoint["fence_released_evidence"]["kind"],
+        "lease_expired"
+    );
+    assert_eq!(
+        record.checkpoint["fence_released_evidence"]["step"],
+        "runtime_updated"
+    );
+    assert!(
+        record
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("orphaned running released"))
+    );
+    assert!(
+        state
+            .userapp_store
+            .get_operation_lease("fenced", "op-orphan-expired")
+            .await
+            .unwrap()
+            .is_none(),
+        "the lease binding is forgotten after the release"
+    );
+    assert_eq!(runtime.released_receipts.lock().expect("leases").len(), 1);
+    let app = state
+        .userapp_store
+        .get_application("fenced")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        app.active_operations.prod.is_none(),
+        "the prod slot is released"
+    );
+
+    // 原入口可重复使用：重试被受理为后继操作。
+    let retry = UserAppAdmission {
+        app_id: "fenced".into(),
+        lifecycle_id: Some(app.lifecycle_id.clone()),
+        operation_id: "op-orphan-retry".into(),
+        request_id: Some("req-op-orphan-retry".into()),
+        request_fingerprint: "ef".repeat(32),
+        kind: UserAppOperationKind::Start,
+        command: Some(UserAppControlCommand::Start { traffic: false }),
+        metadata: None,
+        runtime_policy_on_success: None,
+    };
+    assert!(matches!(
+        state.userapp_store.admit(&retry).await.unwrap(),
+        UserAppAdmissionOutcome::Accepted(_)
+    ));
+}
+
+/// 租约仍被持有者续期 = 执行者活着：保持，不动租约绑定。
+#[tokio::test]
+async fn orphaned_running_with_a_live_lease_is_kept() {
+    let runtime = FenceRuntime::scenario(None, None);
+    *runtime.receipt_verdict.lock().expect("lock") = ReceiptVerdict::Held;
+    let (state, _dir) = orphaned_running_state(
+        runtime.clone(),
+        UserAppOperationKind::Start,
+        "op-orphan-live",
+        Some(0),
+        Some(k8s_receipt("op-orphan-live")),
+    )
+    .await;
+    let running = settled(&state, "op-orphan-live").await;
+    reconcile_orphaned_running(&state, &running).await.unwrap();
+    assert_eq!(
+        settled(&state, "op-orphan-live").await.state,
+        UserAppOperationState::Running,
+        "a live holder must never be settled"
+    );
+    assert!(
+        state
+            .userapp_store
+            .get_operation_lease("fenced", "op-orphan-live")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(runtime.released_receipts.lock().expect("leases").is_empty());
+}
+
+/// 回执释放失败：记录仍已收束为终态（原入口不再被围栏），租约绑定保留给终态租约
+/// 扫描器重试清理——与围栏收束路径同一约定。
+#[tokio::test]
+async fn orphaned_running_settles_even_when_the_receipt_release_fails() {
+    let runtime = FenceRuntime::scenario(None, None);
+    // 夹具默认：释放回执失败。
+    let (state, _dir) = orphaned_running_state(
+        runtime.clone(),
+        UserAppOperationKind::Start,
+        "op-orphan-release-fails",
+        Some(0),
+        Some(k8s_receipt("op-orphan-release-fails")),
+    )
+    .await;
+    let running = settled(&state, "op-orphan-release-fails").await;
+    reconcile_orphaned_running(&state, &running).await.unwrap();
+    let record = settled(&state, "op-orphan-release-fails").await;
+    assert_eq!(
+        record.state,
+        UserAppOperationState::Failed,
+        "the record is terminal regardless"
+    );
+    assert!(
+        state
+            .userapp_store
+            .get_operation_lease("fenced", "op-orphan-release-fails")
+            .await
+            .unwrap()
+            .is_some(),
+        "a failed release stays bound for the terminal lease discovery"
+    );
+    assert!(
+        state
+            .userapp_store
+            .get_application("fenced")
+            .await
+            .unwrap()
+            .unwrap()
+            .active_operations
+            .prod
+            .is_none()
+    );
+}
+
+/// 探针传输失败（fail-safe）：不判死、不收束，错误上抛交给扫描器的去重告警。
+#[tokio::test]
+async fn orphaned_running_probe_transport_failure_keeps_the_record() {
+    let runtime = FenceRuntime::scenario(None, None);
+    *runtime.receipt_verdict.lock().expect("lock") = ReceiptVerdict::Transport;
+    let (state, _dir) = orphaned_running_state(
+        runtime,
+        UserAppOperationKind::Start,
+        "op-orphan-transport",
+        Some(0),
+        Some(k8s_receipt("op-orphan-transport")),
+    )
+    .await;
+    let running = settled(&state, "op-orphan-transport").await;
+    assert!(
+        reconcile_orphaned_running(&state, &running).await.is_err(),
+        "an unavailable probe is reported, never treated as death"
+    );
+    assert_eq!(
+        settled(&state, "op-orphan-transport").await.state,
+        UserAppOperationState::Running
+    );
+}
+
+/// 没有租约回执的已认领记录（claim 与绑定之间执行者死亡）：只有自最近一次状态
+/// 变更起超过收束宽限才算证明；宽限内保持。
+#[tokio::test]
+async fn orphaned_running_without_a_receipt_settles_only_beyond_the_grace() {
+    let runtime = FenceRuntime::scenario(None, None);
+    let (state, _dir) = orphaned_running_state(
+        runtime.clone(),
+        UserAppOperationKind::Start,
+        "op-orphan-fresh",
+        Some(3600),
+        None,
+    )
+    .await;
+    let running = settled(&state, "op-orphan-fresh").await;
+    reconcile_orphaned_running(&state, &running).await.unwrap();
+    assert_eq!(
+        settled(&state, "op-orphan-fresh").await.state,
+        UserAppOperationState::Running,
+        "a recent claim without a receipt may still be binding its lease"
+    );
+
+    let (state, _dir) = orphaned_running_state(
+        runtime,
+        UserAppOperationKind::Start,
+        "op-orphan-aged",
+        Some(0),
+        None,
+    )
+    .await;
+    let running = settled(&state, "op-orphan-aged").await;
+    reconcile_orphaned_running(&state, &running).await.unwrap();
+    let record = settled(&state, "op-orphan-aged").await;
+    assert_eq!(record.state, UserAppOperationState::Failed);
+    assert_eq!(
+        record.checkpoint["fence_released_evidence"]["kind"],
+        "no_receipt_beyond_grace"
+    );
+}
+
+/// 离开当前快照的记录（并发推进/收束）不被处理。
+#[tokio::test]
+async fn orphaned_running_ignores_a_stale_snapshot() {
+    let runtime = FenceRuntime::scenario(None, None);
+    let (state, _dir) = orphaned_running_state(
+        runtime,
+        UserAppOperationKind::Start,
+        "op-orphan-stale",
+        Some(0),
+        None,
+    )
+    .await;
+    let mut stale = settled(&state, "op-orphan-stale").await;
+    stale.revision += 7;
+    reconcile_orphaned_running(&state, &stale).await.unwrap();
+    assert_eq!(
+        settled(&state, "op-orphan-stale").await.state,
+        UserAppOperationState::Running
+    );
+}
+
+/// 流量唤醒在 `traffic_wake_target`（已捕获唤醒写、尚未观察）时执行者消失、租约已
+/// 过期：**不能**凭租约过期收束——那次唤醒写可能已派发，唤醒恢复协议要求先核对其
+/// 结局（"no age/policy-based takeover of uncertain or foreign work"）。
+#[tokio::test]
+async fn a_captured_traffic_wake_is_never_settled_on_a_dead_lease_alone() {
+    let runtime = FenceRuntime::scenario(None, None);
+    runtime
+        .compute_release_succeeds
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (state, _dir) = fence_state_on_store_wrapped(
+        runtime.clone(),
+        UserAppOperationKind::Start,
+        "op-wake-captured",
+        Some(0),
+        Some(k8s_receipt("op-wake-captured")),
+        TerminalSeed {
+            state: UserAppOperationState::Running,
+            step: "traffic_wake_target",
+            checkpoint: None,
+            checkpoint_from: Some(|running| {
+                serde_json::json!({
+                    "target": {
+                        "context": {
+                            "app_id": running.app_id,
+                            "lifecycle_id": running.lifecycle_id,
+                            "operation_id": running.operation_id,
+                            "executor_id": running.executor_id,
+                            "request_fingerprint": running.request_fingerprint,
+                        },
+                        "resource": {
+                            "kind": "Deployment",
+                            "name": "captureddeployment",
+                            "uid": "capturedworkloaduid",
+                            "resource_version": "1",
+                        },
+                    },
+                })
+            }),
+            error_message: None,
+        },
+    )
+    .await;
+    let record = settled(&state, "op-wake-captured").await;
+    assert!(
+        record.is_traffic_wake(),
+        "the fixture seeds a traffic wake with a captured write"
+    );
+    assert_eq!(record.state, UserAppOperationState::Running);
+
+    reconcile_orphaned_running(&state, &record).await.unwrap();
+
+    assert_eq!(
+        settled(&state, "op-wake-captured").await,
+        record,
+        "a possibly dispatched wake write is left to the wake recovery protocol"
+    );
+    assert!(
+        state
+            .userapp_store
+            .get_operation_lease("fenced", "op-wake-captured")
+            .await
+            .unwrap()
+            .is_some(),
+        "the captured write's lease binding is untouched"
+    );
+    assert!(runtime.released_receipts.lock().expect("leases").is_empty());
+}
+
+/// 真实认领形态的记录：admit → advance(Running, `claimed`, 空 checkpoint) → 可选绑定
+/// 回执。与执行器的第一步完全一致（不带围栏种子的错误字段），用于"确定从未派发"的
+/// 用例；回执族随记录的 scope 取（dev ↔ builder 族是绑定契约）。
+pub(crate) async fn claimed_state(
+    runtime: Arc<FenceRuntime>,
+    kind: UserAppOperationKind,
+    command: Option<UserAppControlCommand>,
+    operation_id: &str,
+    fence_settle_grace_secs: Option<u64>,
+    bind_lease: bool,
+) -> (
+    Arc<AppState>,
+    Arc<rcoder_storage::userapp_lifecycle::TursoUserAppStore>,
+) {
+    let metadata_dir = tempfile::tempdir().expect("metadata directory");
+    let store = Arc::new(
+        rcoder_storage::userapp_lifecycle::TursoUserAppStore::open_exclusive(
+            &metadata_dir.path().join("userapp.turso.db"),
+        )
+        .await
+        .expect("store"),
+    );
+    let state = runtime_state_with_config(
+        runtime,
+        store.clone(),
+        crate::config::AppConfig {
+            fence_settle_grace_secs,
+            unclaimed_settle_grace_secs: fence_settle_grace_secs,
+            ..Default::default()
+        },
+        app_manager::config::AppAccessMode::Docker,
+    )
+    .await;
+    let lifecycle = store.ensure_identity("fenced").await.expect("identity");
+    // 采用类受理时必须携带原始输入摘要（与执行器相同的受理形态）。
+    let input = shared_types::UserAppExecutionInput::new("{}".into());
+    let (fingerprint, input) = if kind == UserAppOperationKind::AdoptBuilder {
+        (input.digest(), Some(&input))
+    } else {
+        ("cd".repeat(32), None)
+    };
+    let admitted = store
+        .admit_with_input(
+            &UserAppAdmission {
+                app_id: "fenced".into(),
+                lifecycle_id: Some(lifecycle.lifecycle_id.clone()),
+                operation_id: operation_id.into(),
+                request_id: Some(format!("req-{operation_id}")),
+                request_fingerprint: fingerprint,
+                kind,
+                command,
+                metadata: None,
+                runtime_policy_on_success: None,
+            },
+            input,
+        )
+        .await
+        .expect("admit");
+    let record = match admitted {
+        UserAppAdmissionOutcome::Accepted(record) => record,
+        other => panic!("unexpected admission: {other:?}"),
+    };
+    store
+        .advance(&UserAppOperationProgress {
+            app_id: record.app_id.clone(),
+            lifecycle_id: record.lifecycle_id.clone(),
+            operation_id: record.operation_id.clone(),
+            expected_revision: record.revision,
+            executor_id: "executor-fenced".into(),
+            state: UserAppOperationState::Running,
+            step: "claimed".into(),
+            checkpoint: serde_json::Value::Null,
+            error_code: None,
+            error_message: None,
+        })
+        .await
+        .expect("claim");
+    if bind_lease {
+        let dev = record.scope == shared_types::UserAppOperationScope::Dev;
+        store
+            .bind_operation_lease(
+                &shared_types::UserAppExecutionContext {
+                    app_id: "fenced".into(),
+                    lifecycle_id: lifecycle.lifecycle_id.clone(),
+                    operation_id: operation_id.into(),
+                    executor_id: "executor-fenced".into(),
+                    request_fingerprint: record.request_fingerprint.clone(),
+                },
+                &shared_types::UserAppOperationLeaseReceipt::Kubernetes {
+                    service_type: if dev {
+                        ServiceType::UserappBuilder
+                    } else {
+                        ServiceType::Userapp
+                    },
+                    namespace: "test-ns".into(),
+                    name: format!(
+                        "rcoder-operation-{}-{operation_id}",
+                        if dev { "builder" } else { "prod" }
+                    ),
+                    uid: "lease-uid".into(),
+                    resource_version: "1".into(),
+                    token: "lease-token".into(),
+                },
+            )
+            .await
+            .expect("bind lease");
+    }
+    // TempDir 必须活过测试（与 fence_state_on_store_wrapped 同一处理）。
+    std::mem::forget(metadata_dir);
+    (state, store)
+}
+
+async fn no_slots(state: &Arc<AppState>) -> bool {
+    let app = state
+        .userapp_store
+        .get_application("fenced")
+        .await
+        .expect("read")
+        .expect("app");
+    app.active_operations.dev.is_none()
+        && app.active_operations.prod.is_none()
+        && app.active_operations.application.is_none()
+}
+
+/// 流量唤醒死在认领之后、捕获目标之前（`claimed` + 空 checkpoint）：确定从未派发，
+/// 租约过期即收束、与宽限无关。不收束的后果比 521 更直接——serving 侧恢复遇到非空
+/// 的 prod 槽位一律拒绝，应用会被自己的死唤醒记录堵死。
+#[tokio::test]
+async fn a_claimed_traffic_wake_whose_executor_vanished_settles_and_reopens_the_app() {
+    let runtime = FenceRuntime::scenario(None, None);
+    runtime
+        .compute_release_succeeds
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (state, _store) = claimed_state(
+        runtime.clone(),
+        UserAppOperationKind::Start,
+        Some(UserAppControlCommand::Start { traffic: true }),
+        "op-wake-claimed",
+        Some(3600),
+        true,
+    )
+    .await;
+    let record = settled(&state, "op-wake-claimed").await;
+    assert!(
+        record.is_traffic_wake() && record.never_dispatched(),
+        "the fixture seeds a traffic wake that never dispatched"
+    );
+
+    reconcile_orphaned_running(&state, &record).await.unwrap();
+
+    let record = settled(&state, "op-wake-claimed").await;
+    assert_eq!(
+        record.state,
+        UserAppOperationState::Failed,
+        "never manufacture success"
+    );
+    assert_eq!(record.step, "claimed");
+    assert_eq!(
+        record.checkpoint["fence_released_evidence"]["kind"],
+        "lease_expired"
+    );
+    assert_eq!(
+        record.error_code.as_deref(),
+        Some("ERR_OPERATION_RECOVERY"),
+        "no prior error: the settlement names its own reason"
+    );
+    assert!(
+        state
+            .userapp_store
+            .get_operation_lease("fenced", "op-wake-claimed")
+            .await
+            .unwrap()
+            .is_none(),
+        "the lease binding is forgotten after the release"
+    );
+    assert_eq!(runtime.released_receipts.lock().expect("leases").len(), 1);
+    assert!(no_slots(&state).await, "the prod slot is released");
+
+    // 原入口可重复使用：下一次流量唤醒被正常受理。
+    let next = UserAppAdmission {
+        app_id: "fenced".into(),
+        lifecycle_id: Some(record.lifecycle_id.clone()),
+        operation_id: "op-wake-next".into(),
+        request_id: Some("req-op-wake-next".into()),
+        request_fingerprint: "ef".repeat(32),
+        kind: UserAppOperationKind::Start,
+        command: Some(UserAppControlCommand::Start { traffic: true }),
+        metadata: None,
+        runtime_policy_on_success: None,
+    };
+    assert!(matches!(
+        state.userapp_store.admit(&next).await.unwrap(),
+        UserAppAdmissionOutcome::Accepted(_)
+    ));
+}
+
+/// 有自有权威协议的 kind 死在 `claimed` + 空 checkpoint：没有任何已派发的写需要核对，
+/// 持有者死亡证明即足够——与执行器自身的失败路径（`OwnedOperation::fail` 在同一判定下
+/// 直接 Failed）一致。逐个 kind 验证领域层的终态校验确实接受这种收束：哪个 kind 被
+/// 拒绝，这里会直接失败，而不是留到线上变成永久失败的恢复循环。
+#[tokio::test]
+async fn every_protocol_owning_kind_settles_once_it_provably_never_dispatched() {
+    let commands = protocol_owning_commands();
+    for (index, (kind, command)) in commands.into_iter().enumerate() {
+        let runtime = FenceRuntime::scenario(None, None);
+        runtime
+            .compute_release_succeeds
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let operation_id = format!("op-never-{index}");
+        let (state, _store) =
+            claimed_state(runtime, kind, command, &operation_id, Some(3600), true).await;
+        let record = settled(&state, &operation_id).await;
+        assert!(record.never_dispatched(), "{kind:?}");
+        assert!(orphan_settlement_allowed(&record), "{kind:?}");
+        reconcile_orphaned_running(&state, &record)
+            .await
+            .unwrap_or_else(|error| panic!("{kind:?}: {error:#}"));
+        let record = settled(&state, &operation_id).await;
+        assert_eq!(record.state, UserAppOperationState::Failed, "{kind:?}");
+        assert!(
+            no_slots(&state).await,
+            "{kind:?}: the admission slot is released"
+        );
+    }
+}
+
+/// 有自有权威协议的 kind 离开"确定从未派发"之后：租约过期不是收束依据，保持。
+/// 数据库密码流程是最隐蔽的形态——步骤一直是 `claimed`，但 checkpoint 已依次落下
+/// `Captured` / `WriteSubmitted` 证据，`WriteSubmitted` 之后 SQL 可能已在途。
+#[tokio::test]
+async fn a_protocol_owning_record_with_dispatched_evidence_is_never_settled() {
+    let runtime = FenceRuntime::scenario(None, None);
+    runtime
+        .compute_release_succeeds
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (state, store) = claimed_state(
+        runtime.clone(),
+        UserAppOperationKind::ResetProdDatabasePassword,
+        Some(UserAppControlCommand::ResetDatabasePassword {
+            production: true,
+            username: "app".into(),
+        }),
+        "op-reset-dispatched",
+        Some(0),
+        true,
+    )
+    .await;
+    // 真实流程：claimed（空）→ Captured 证据（只读预检前）→ WriteSubmitted 证据 → SQL。
+    let password_evidence =
+        |record: &UserAppOperationRecord, stage: shared_types::DatabasePasswordStage| {
+            serde_json::to_value(shared_types::DatabasePasswordEvidence {
+                receipt_protocol: Some(1),
+                context: shared_types::UserAppExecutionContext {
+                    app_id: record.app_id.clone(),
+                    lifecycle_id: record.lifecycle_id.clone(),
+                    operation_id: record.operation_id.clone(),
+                    executor_id: record.executor_id.clone().expect("claimed"),
+                    request_fingerprint: record.request_fingerprint.clone(),
+                },
+                username: "app".into(),
+                target: shared_types::DatabasePasswordTarget::Prod(
+                    shared_types::RuntimeConfigurationTarget {
+                        physical_uid: "pod-uid".into(),
+                        deployment_generation: "7".into(),
+                    },
+                ),
+                stage,
+            })
+            .expect("evidence")
+        };
+    let mut record = settled(&state, "op-reset-dispatched").await;
+    assert!(
+        record.never_dispatched(),
+        "nothing is dispatched at the bare claim"
+    );
+    for stage in [
+        shared_types::DatabasePasswordStage::Captured,
+        shared_types::DatabasePasswordStage::WriteSubmitted,
+    ] {
+        record = store
+            .advance(&UserAppOperationProgress {
+                app_id: record.app_id.clone(),
+                lifecycle_id: record.lifecycle_id.clone(),
+                operation_id: record.operation_id.clone(),
+                expected_revision: record.revision,
+                executor_id: record.executor_id.clone().expect("claimed"),
+                state: UserAppOperationState::Running,
+                step: "claimed".into(),
+                checkpoint: password_evidence(&record, stage),
+                error_code: None,
+                error_message: None,
+            })
+            .await
+            .expect("password evidence");
+    }
+    assert_eq!(record.step, "claimed");
+    assert!(
+        !record.never_dispatched(),
+        "the SQL write may be in flight although the step is still `claimed`"
+    );
+
+    reconcile_orphaned_running(&state, &record).await.unwrap();
+
+    assert_eq!(
+        settled(&state, "op-reset-dispatched").await,
+        record,
+        "an in-flight SQL write is left to the database write fence protocol"
+    );
+    assert!(runtime.released_receipts.lock().expect("leases").is_empty());
+
+    // 热部署离开 `claimed` 之后同样保持（热执行/收敛步骤另有 step 级恢复器）。
+    let (state, _dir) = orphaned_running_state(
+        runtime,
+        UserAppOperationKind::HotDeploy,
+        "op-hot-later",
+        Some(0),
+        Some(k8s_receipt("op-hot-later")),
+    )
+    .await;
+    let record = settled(&state, "op-hot-later").await;
+    reconcile_orphaned_running(&state, &record).await.unwrap();
+    assert_eq!(
+        settled(&state, "op-hot-later").await,
+        record,
+        "a hot deployment past its claim keeps its own recovery protocol"
+    );
+}
+
+/// `AdoptApplication` 不在此表：`userapp_operations` 的 `operation_scope` CHECK 约束
+/// prod 列表自引入起就没有 `'adopt_application'`，真实存储上受理即被拒绝（既有缺陷，
+/// 与本改动无关，已单独上报）；它的收束判定由纯白名单用例覆盖。
+fn protocol_owning_commands() -> [(UserAppOperationKind, Option<UserAppControlCommand>); 12] {
+    [
+        (UserAppOperationKind::AdoptBuilder, None),
+        (UserAppOperationKind::HotDeploy, None),
+        (
+            UserAppOperationKind::DeleteCompute,
+            Some(UserAppControlCommand::DeleteResources {
+                purge: false,
+                expected_resource_version: None,
+            }),
+        ),
+        (
+            UserAppOperationKind::PurgeResources,
+            Some(UserAppControlCommand::DeleteResources {
+                purge: true,
+                expected_resource_version: None,
+            }),
+        ),
+        (
+            UserAppOperationKind::DeleteApplication,
+            Some(UserAppControlCommand::DeleteApplication),
+        ),
+        (
+            UserAppOperationKind::DestroyDevStorage,
+            Some(UserAppControlCommand::DestroyStorage { production: false }),
+        ),
+        (
+            UserAppOperationKind::DestroyProdStorage,
+            Some(UserAppControlCommand::DestroyStorage { production: true }),
+        ),
+        (
+            UserAppOperationKind::ClearDevStorage,
+            Some(UserAppControlCommand::ClearStorage { production: false }),
+        ),
+        (
+            UserAppOperationKind::ClearProdStorage,
+            Some(UserAppControlCommand::ClearStorage { production: true }),
+        ),
+        (
+            UserAppOperationKind::ResetDevDatabasePassword,
+            Some(UserAppControlCommand::ResetDatabasePassword {
+                production: false,
+                username: "app".into(),
+            }),
+        ),
+        (
+            UserAppOperationKind::ResetProdDatabasePassword,
+            Some(UserAppControlCommand::ResetDatabasePassword {
+                production: true,
+                username: "app".into(),
+            }),
+        ),
+        (
+            UserAppOperationKind::PrepareProdDatabase,
+            Some(UserAppControlCommand::PrepareProdDatabase),
+        ),
+    ]
+}
+
+/// 收束白名单是穷尽决定，且按形态分两档：
+/// - **确定从未派发**（`claimed` + 空 checkpoint）：任何 kind 都没有需要核对的已派发写，
+///   持有者死亡证明即足够；
+/// - **离开 `claimed` 之后**：只有没有自有权威协议的 kind 才开放；删除/存储/数据库族、
+///   采用、热部署与流量唤醒各有需要先核对结局的写。
+#[test]
+fn orphan_settlement_allowlist_decides_every_kind_in_both_shapes() {
+    use shared_types::UserAppOperationScope as Scope;
+    use shared_types::UserAppOperationState as State;
+    let record = |kind: UserAppOperationKind,
+                  command: Option<UserAppControlCommand>,
+                  step: &str,
+                  checkpoint: serde_json::Value| {
+        UserAppOperationRecord {
+            runtime_policy_on_success: None,
+            command,
+            admitted_metadata: None,
+            operation_id: "op".into(),
+            app_id: "app".into(),
+            lifecycle_id: "lifecycle".into(),
+            request_id: Some("request".into()),
+            request_fingerprint: "ab".repeat(32),
+            kind,
+            scope: Scope::Prod,
+            state: State::Running,
+            revision: 3,
+            executor_id: Some("executor".into()),
+            step: step.into(),
+            checkpoint,
+            error_code: None,
+            error_message: None,
+            created_at: chrono::Utc::now(),
+        }
+    };
+    let wake = Some(UserAppControlCommand::Start { traffic: true });
+    let dispatched = serde_json::json!({"captured": "target"});
+    for (kind, own_protocol) in [
+        (UserAppOperationKind::EnsureBuilder, false),
+        (UserAppOperationKind::Start, false),
+        (UserAppOperationKind::StartDeployment, false),
+        (UserAppOperationKind::RestartDeployment, false),
+        (UserAppOperationKind::Create, false),
+        (UserAppOperationKind::Update, false),
+        (UserAppOperationKind::Restart, false),
+        (UserAppOperationKind::Stop, false),
+        (UserAppOperationKind::SetRecyclePolicy, false),
+        (UserAppOperationKind::StopBuilder, false),
+        (UserAppOperationKind::RestartBuilder, false),
+        (UserAppOperationKind::AdoptBuilder, true),
+        (UserAppOperationKind::AdoptApplication, true),
+        (UserAppOperationKind::HotDeploy, true),
+        (UserAppOperationKind::DeleteCompute, true),
+        (UserAppOperationKind::PurgeResources, true),
+        (UserAppOperationKind::DeleteApplication, true),
+        (UserAppOperationKind::DestroyDevStorage, true),
+        (UserAppOperationKind::DestroyProdStorage, true),
+        (UserAppOperationKind::ClearDevStorage, true),
+        (UserAppOperationKind::ClearProdStorage, true),
+        (UserAppOperationKind::ResetDevDatabasePassword, true),
+        (UserAppOperationKind::ResetProdDatabasePassword, true),
+        (UserAppOperationKind::PrepareProdDatabase, true),
+    ] {
+        // 确定从未派发：任何 kind 都开放（流量唤醒亦然）。
+        assert!(
+            orphan_settlement_allowed(&record(kind, None, "claimed", serde_json::Value::Null)),
+            "{kind:?}: a claim that never dispatched carries no protocol to honour"
+        );
+        assert!(
+            orphan_settlement_allowed(&record(
+                kind,
+                wake.clone(),
+                "claimed",
+                serde_json::Value::Null
+            )) || kind != UserAppOperationKind::Start,
+            "{kind:?}: an undispatched traffic wake is settleable"
+        );
+        // 离开 claimed 之后：只有没有自有权威协议的 kind 才开放。
+        assert_eq!(
+            orphan_settlement_allowed(&record(kind, None, "runtime_updated", dispatched.clone())),
+            !own_protocol,
+            "{kind:?}"
+        );
+    }
+    // 流量唤醒离开 claimed 之后一律不开放（旧版本在 traffic_wake_target 即可能有
+    // PVC 写在途，checkpoint 形状无法区分版本；observing 另有超时恢复）。
+    for step in [
+        "traffic_wake_target",
+        shared_types::TRAFFIC_WAKE_WRITE_STEP,
+        "traffic_wake_observing",
+    ] {
+        assert!(
+            !orphan_settlement_allowed(&record(
+                UserAppOperationKind::Start,
+                wake.clone(),
+                step,
+                serde_json::json!({"target": {"resource": "Deployment"}}),
+            )),
+            "{step}"
+        );
+    }
+    // 普通启动不受流量唤醒规则影响。
+    assert!(orphan_settlement_allowed(&record(
+        UserAppOperationKind::Start,
+        Some(UserAppControlCommand::Start { traffic: false }),
+        "runtime_updated",
+        dispatched.clone(),
+    )));
+    assert!(orphan_settlement_allowed(&record(
+        UserAppOperationKind::Start,
+        None,
+        "runtime_updated",
+        dispatched,
+    )));
+    // 步骤仍是 `claimed` 但已落证据（数据库密码流程的 WriteSubmitted）不算"从未派发"。
+    assert!(!orphan_settlement_allowed(&record(
+        UserAppOperationKind::ResetProdDatabasePassword,
+        None,
+        "claimed",
+        serde_json::json!({"stage": "WriteSubmitted"}),
+    )));
+}
+
+/// 替换判定是纯身份比较：执行上下文、workload UID、Pod UID 任一不同即为"已被替换"，
+/// 全部一致才不是。Pod 重建、Pod 消失 / 新出现、STS 重建、执行者变更都被识别；判定
+/// 不触发任何运行时变更，也不会把"尚未就绪"误判成替换。
+#[test]
+fn creation_target_replaced_recognizes_every_physical_identity_change() {
+    let running = UserAppOperationRecord {
+        runtime_policy_on_success: None,
+        command: None,
+        admitted_metadata: None,
+        operation_id: "op-identity".into(),
+        app_id: "fenced".into(),
+        lifecycle_id: "lifecycle-1".into(),
+        request_id: Some("request-identity".into()),
+        request_fingerprint: "ab".repeat(32),
+        kind: UserAppOperationKind::EnsureBuilder,
+        scope: shared_types::UserAppOperationScope::Dev,
+        state: UserAppOperationState::RecoveryRequired,
+        revision: 2,
+        executor_id: Some("executor-1".into()),
+        step: "builder_created_observed".into(),
+        checkpoint: serde_json::Value::Null,
+        error_code: None,
+        error_message: None,
+        created_at: chrono::Utc::now(),
+    };
+    let evidence: shared_types::BuilderCreationEvidence =
+        serde_json::from_value(creation_evidence(&running, "pod-a"))
+            .expect("evidence deserializes");
+    let recorded = evidence.target.clone();
+    assert!(
+        !creation_target_replaced(&evidence, &recorded),
+        "an unchanged target is not a replacement"
+    );
+
+    // Pod 重建：同名、新 UID。
+    let mut current = recorded.clone();
+    current.pod.as_mut().expect("recorded pod").uid = "pod-b".into();
+    assert!(
+        creation_target_replaced(&evidence, &current),
+        "a recreated pod"
+    );
+    // Pod 消失 / 现场不再报告该 Pod。
+    current.pod = None;
+    assert!(
+        creation_target_replaced(&evidence, &current),
+        "a missing pod"
+    );
+    // 记录时没有 Pod、现场出现了 Pod，同样是目标变化。
+    let mut without_pod = evidence.clone();
+    without_pod.target.pod = None;
+    assert!(
+        creation_target_replaced(&without_pod, &recorded),
+        "a pod appeared"
+    );
+    // STS 重建：workload UID 变化，Pod UID 恰好相同也不算匹配。
+    let mut current = recorded.clone();
+    current.workload.as_mut().expect("recorded workload").uid = "builder-uid-new".into();
+    assert!(
+        creation_target_replaced(&evidence, &current),
+        "a recreated StatefulSet"
+    );
+    // 执行者变更（另一次尝试的上下文）。
+    let mut current = recorded.clone();
+    current.context.executor_id = "executor-2".into();
+    assert!(
+        creation_target_replaced(&evidence, &current),
+        "a different executor context"
     );
 }

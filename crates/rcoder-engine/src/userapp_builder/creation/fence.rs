@@ -364,7 +364,7 @@ const UNCLAIMED_RELEASE_NOTE: &str =
 /// 物理状态确定性观察收束的留痕说明。
 const DEFINITE_RELEASE_NOTE: &str = "physical state verified definite by recovery scanner";
 /// 围栏 holder 死亡兜底的默认超龄门槛（秒）：≫ 操作 deadline + 租约 TTL 60s。
-const DEFAULT_FENCE_SETTLE_GRACE_SECS: u64 = 900;
+pub(crate) const DEFAULT_FENCE_SETTLE_GRACE_SECS: u64 = 900;
 /// Minimum age before inspecting an unclaimed historical preflight rejection.
 const DEFAULT_UNCLAIMED_SETTLE_GRACE_SECS: u64 = 60;
 
@@ -374,7 +374,7 @@ const DEFAULT_UNCLAIMED_SETTLE_GRACE_SECS: u64 = 60;
 /// - holder 死亡兜底用 `created_at`（记录仅暴露该时间；它早于最近状态变更，
 ///   门槛因此更容易满足——该路径的安全依赖死亡探针，年龄只是下限）；
 /// - 无执行者路径按 `updated_at` 退避，是否能收束由已核验的证据决定。
-fn aged_beyond(timestamp: chrono::DateTime<chrono::Utc>, grace_secs: u64) -> bool {
+pub(crate) fn aged_beyond(timestamp: chrono::DateTime<chrono::Utc>, grace_secs: u64) -> bool {
     let grace_us = i64::try_from(grace_secs.saturating_mul(1_000_000)).unwrap_or(i64::MAX);
     let now_us = chrono::Utc::now().timestamp_micros();
     now_us.saturating_sub(timestamp.timestamp_micros()) >= grace_us
@@ -708,6 +708,94 @@ pub(crate) async fn reconcile_fenced_ensure(
         "Fenced operation settled as Failed: physical state verified definite"
     );
     Ok(())
+}
+
+const REPLACED_TARGET_RELEASE_NOTE: &str = "recorded builder resource was replaced; its completion can never be confirmed; retry the request";
+
+/// 记录的创建目标已被现场替换（见 [`super::observe::creation_target_replaced`]）：
+/// 记录的完成结果永远无法被确认，恢复每轮都失败，重试永无止境（生产 app 523：
+/// builder Pod 在恢复期间被重建，围栏 8 天、每 5 秒一条告警）。
+///
+/// 收束条件 = 替换证据 ∧ 围栏超龄 ∧ 持有者已死（[`holder_expired`：无租约回执或
+/// 运行时死亡探针判死）。创建阶段"证据不足不按年龄兜底"（独立评审 P1，2026-12-02）
+/// 的约束不变——这里收束的依据是替换证据，年龄与持有者死亡只是附加门槛。
+/// 收束一律 Failed（可重试），绝不把现场的替代资源伪造成本操作的成功。
+///
+/// 调用方须已持有该 app 的生命周期锁（与 `reconcile_created` 同一把）。
+pub(crate) async fn settle_replaced_creation_target(
+    state: &AppState,
+    snapshot: &UserAppOperationRecord,
+    evidence: &shared_types::BuilderCreationEvidence,
+    current: &shared_types::BuilderControlTarget,
+) -> Result<bool> {
+    let Some(record) = state
+        .userapp_store
+        .get_operation(&snapshot.app_id, &snapshot.operation_id)
+        .await?
+        .filter(|record| {
+            record.state == UserAppOperationState::RecoveryRequired
+                && record.kind == UserAppOperationKind::EnsureBuilder
+                && record.step == "builder_created_observed"
+                && record.revision == snapshot.revision
+        })
+    else {
+        tracing::debug!(
+            operation_id = %snapshot.operation_id,
+            app_id = %snapshot.app_id,
+            "Replaced creation target not settled: record advanced concurrently"
+        );
+        return Ok(false);
+    };
+    if !holder_expired(state, &record).await {
+        tracing::debug!(
+            operation_id = %record.operation_id,
+            app_id = %record.app_id,
+            "Fence kept: creation target replaced but the holder is not provably gone or the fence is within the settle grace"
+        );
+        return Ok(false);
+    }
+    let binding = state
+        .userapp_store
+        .get_operation_lease(&record.app_id, &record.operation_id)
+        .await?;
+    let identity = |identity: Option<&shared_types::AppResourceIdentity>| {
+        identity.map(|item| item.uid.clone())
+    };
+    let pod_identity =
+        |identity: Option<&shared_types::BuilderPodIdentity>| identity.map(|item| item.uid.clone());
+    let replacement = serde_json::json!({
+        "kind": "creation_target_replaced",
+        "recorded": {
+            "executor_id": evidence.target.context.executor_id,
+            "workload_uid": identity(evidence.target.workload.as_ref()),
+            "pod_uid": pod_identity(evidence.target.pod.as_ref()),
+            "container_id": evidence.container.container_id,
+        },
+        "observed": {
+            "workload_uid": identity(current.workload.as_ref()),
+            "pod_uid": pod_identity(current.pod.as_ref()),
+        },
+        "checked_at_us": chrono::Utc::now().timestamp_micros(),
+    });
+    state
+        .userapp_store
+        .settle_fenced_operation(&record, &replacement, REPLACED_TARGET_RELEASE_NOTE)
+        .await?;
+    // The record is terminal: the native fence has done its job. A failed
+    // release stays bound and the terminal lease discovery retries it.
+    if let Err(error) = release_settlement_receipt(state, None, binding.as_ref()).await {
+        tracing::warn!(
+            operation_id = %record.operation_id,
+            %error,
+            "Settled replaced creation lease cleanup remains pending for terminal lease discovery"
+        );
+    }
+    tracing::warn!(
+        operation_id = %record.operation_id,
+        app_id = %record.app_id,
+        "Fenced EnsureBuilder settled as Failed: the recorded builder resource was replaced; retry is admitted"
+    );
+    Ok(true)
 }
 
 pub(crate) async fn reconcile_default_recovery_before_ensure(

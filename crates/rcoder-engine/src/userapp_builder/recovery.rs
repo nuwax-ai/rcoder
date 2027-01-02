@@ -5,13 +5,21 @@ mod discovery;
 mod hot_tests;
 #[cfg(all(test, feature = "userapp-turso"))]
 mod interrupted_update_tests;
+#[cfg(all(test, feature = "userapp-turso"))]
+mod orphaned_running_scan_tests;
 #[cfg(test)]
 mod predecessor_timeout_tests;
 use crate::app_state::AppState;
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
-use shared_types::{AppWakeControl as _, UserAppOperationKind, UserAppOperationState};
+use shared_types::{
+    AppWakeControl as _, UserAppOperationKind, UserAppOperationRecord, UserAppOperationState,
+};
 use std::{
-    collections::HashSet, future::Future, panic::AssertUnwindSafe, sync::Weak, time::Duration,
+    collections::{HashMap, HashSet},
+    future::Future,
+    panic::AssertUnwindSafe,
+    sync::Weak,
+    time::{Duration, Instant},
 };
 
 const MAX_RECOVERIES: usize = 8;
@@ -45,12 +53,113 @@ async fn sweep_legacy_locks(
 
 type RecoveryResult = (String, anyhow::Result<()>);
 
+/// 同一操作的恢复失败告警节流：首次失败与错误文本变化时告警，期间每
+/// [`FAILURE_SUMMARY_INTERVAL`] 汇总提醒一次，其余降到 debug。恢复每 5 秒一轮，
+/// 无节流时一条永久失败的围栏会以 36 条/分钟淹没日志（生产 app 523 持续 8 天）。
+const FAILURE_SUMMARY_INTERVAL: Duration = Duration::from_secs(300);
+
+/// 恢复失败的去重记账（纯逻辑，供单测；`now` 由调用方传入）。
+///
+/// 只跟踪 `discover()` 分发过的未终态操作。只有任务成功才会离开失败表；被别处收束、
+/// 删除或不再出现在未终态扫描里的操作永远不会"成功"，所以扫描每回到游标起点（一次
+/// 完整遍历结束）就把本轮没再见到的条目清掉——gauge 不多计，标签表也不随进程生命周期增长。
+#[derive(Default)]
+struct RecoveryOutcomes {
+    failing: HashMap<String, FailureStreak>,
+    /// operation_id → 便于定位受影响 app 的上下文（app / kind / step / state）。
+    labels: HashMap<String, String>,
+    /// 本轮遍历（从游标起点回到起点）见过的操作。
+    seen: HashSet<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FailureLogLevel {
+    First,
+    Changed,
+    Summary,
+    Quiet,
+}
+
+struct FailureStreak {
+    error: String,
+    first_failed: Instant,
+    last_warned: Instant,
+}
+
+impl RecoveryOutcomes {
+    fn label(&mut self, operation: &UserAppOperationRecord) {
+        self.seen.insert(operation.operation_id.clone());
+        self.labels.insert(
+            operation.operation_id.clone(),
+            format!(
+                "app={} kind={:?} step={} state={:?}",
+                operation.app_id, operation.kind, operation.step, operation.state
+            ),
+        );
+    }
+
+    /// 一次完整遍历结束：清理本轮没再见到的操作。
+    fn sweep_complete(&mut self) {
+        self.failing
+            .retain(|operation_id, _| self.seen.contains(operation_id));
+        self.labels
+            .retain(|operation_id, _| self.seen.contains(operation_id));
+        self.seen.clear();
+    }
+
+    /// 记录一次失败并决定本次是否告警。
+    fn record_failure(&mut self, operation_id: &str, error: &str, now: Instant) -> FailureLogLevel {
+        match self.failing.get_mut(operation_id) {
+            Some(streak) if streak.error == error => {
+                if now.duration_since(streak.last_warned) >= FAILURE_SUMMARY_INTERVAL {
+                    streak.last_warned = now;
+                    FailureLogLevel::Summary
+                } else {
+                    FailureLogLevel::Quiet
+                }
+            }
+            Some(streak) => {
+                streak.error = error.to_owned();
+                streak.last_warned = now;
+                FailureLogLevel::Changed
+            }
+            None => {
+                self.failing.insert(
+                    operation_id.to_owned(),
+                    FailureStreak {
+                        error: error.to_owned(),
+                        first_failed: now,
+                        last_warned: now,
+                    },
+                );
+                FailureLogLevel::First
+            }
+        }
+    }
+
+    /// 该操作连续失败的时长（未在失败中 → `None`）。
+    fn failing_for(&self, operation_id: &str, now: Instant) -> Option<Duration> {
+        self.failing
+            .get(operation_id)
+            .map(|streak| now.saturating_duration_since(streak.first_failed))
+    }
+
+    fn record_success(&mut self, operation_id: &str) {
+        self.failing.remove(operation_id);
+    }
+
+    fn failing_count(&self) -> u64 {
+        self.failing.len() as u64
+    }
+}
+
 /// Bounded process-local scheduling only. Durable claims and resource leases
 /// remain authoritative; occupying a slot does not authorize a resource write.
 #[derive(Default)]
 struct RecoveryTasks {
     active: HashSet<String>,
     pending: FuturesUnordered<BoxFuture<'static, RecoveryResult>>,
+    outcomes: RecoveryOutcomes,
 }
 
 #[cfg(test)]
@@ -66,6 +175,60 @@ pub(super) async fn run_compute_scan_for_test(
 }
 
 impl RecoveryTasks {
+    /// 记录操作的上下文标签，供恢复失败告警定位受影响的 app。
+    fn label(&mut self, operation: &UserAppOperationRecord) {
+        self.outcomes.label(operation);
+    }
+
+    /// 未终态扫描回到了游标起点：本轮没再见到的操作离开失败计数。
+    fn sweep_complete(&mut self) {
+        self.outcomes.sweep_complete();
+        rcoder_telemetry::prometheus::set_userapp_recovery_failing(self.outcomes.failing_count());
+    }
+
+    /// 恢复任务结果的统一出口：成功即离开失败计数；失败按
+    /// [`RecoveryOutcomes::record_failure`] 的节流决定告警级别，并刷新指标。
+    fn report(&mut self, operation_id: &str, result: &anyhow::Result<()>) {
+        match result {
+            Ok(()) => self.outcomes.record_success(operation_id),
+            Err(error) => {
+                let error = format!("{error:#}");
+                let context = self.outcomes.labels.get(operation_id).cloned();
+                let now = Instant::now();
+                let level = self.outcomes.record_failure(operation_id, &error, now);
+                let failing_for = self.outcomes.failing_for(operation_id, now);
+                match level {
+                    FailureLogLevel::First | FailureLogLevel::Changed => {
+                        tracing::warn!(
+                            operation_id,
+                            context = context.as_deref().unwrap_or(""),
+                            %error,
+                            "Pending userApp operation was not resumed"
+                        );
+                    }
+                    FailureLogLevel::Summary => {
+                        tracing::warn!(
+                            operation_id,
+                            context = context.as_deref().unwrap_or(""),
+                            %error,
+                            failing_for_secs = failing_for.map(|d| d.as_secs()),
+                            "Pending userApp operation recovery keeps failing"
+                        );
+                    }
+                    FailureLogLevel::Quiet => {
+                        tracing::debug!(
+                            operation_id,
+                            context = context.as_deref().unwrap_or(""),
+                            %error,
+                            "Pending userApp operation was not resumed"
+                        );
+                    }
+                }
+            }
+        }
+        rcoder_telemetry::prometheus::set_userapp_recovery_failing(self.outcomes.failing_count());
+    }
+
     fn is_full(&self) -> bool {
         self.active.len() >= MAX_RECOVERIES
     }
@@ -148,8 +311,8 @@ pub(crate) fn start_recovery(
         let reason = loop {
             tokio::select! {
                 result = tasks.next(), if !tasks.active.is_empty() => {
-                    if let Some((operation_id, Err(error))) = result {
-                        tracing::warn!(%error, %operation_id, "Pending userApp operation was not resumed");
+                    if let Some((operation_id, result)) = result {
+                        tasks.report(&operation_id, &result);
                     }
                 }
                 _ = shutdown_rx.recv() => break "shutdown",
@@ -301,8 +464,8 @@ async fn discover(
             tokio::select! {
                 result = &mut read => break result.map_err(|_| anyhow::anyhow!("UserApp recovery scan storage read timed out"))??,
                 result = tasks.next(), if !tasks.active.is_empty() => {
-                    if let Some((operation_id, Err(error))) = result {
-                        tracing::warn!(%error, %operation_id, "Pending userApp operation was not resumed");
+                    if let Some((operation_id, result)) = result {
+                        tasks.report(&operation_id, &result);
                     }
                 }
             }
@@ -314,6 +477,8 @@ async fn discover(
                 page.next_after
             };
             if page.exhausted {
+                // 游标回到起点：一次完整遍历结束。
+                tasks.sweep_complete();
                 return Ok(());
             }
             continue;
@@ -324,6 +489,7 @@ async fn discover(
                 return Ok(());
             }
             *cursor = Some(operation.operation_id.clone());
+            tasks.label(&operation);
             if shared_types::userapp_operation_has_deployment_update_receipt(&operation)
                 && tasks.remaining_capacity() >= 2
             {
@@ -585,6 +751,27 @@ async fn discover(
                     with_stall_budget(
                         "reconcile_fenced_ensure",
                         super::creation::reconcile_fenced_ensure(&state, &operation),
+                    )
+                    .await??;
+                    Ok(())
+                });
+                continue;
+            }
+            if operation.state == UserAppOperationState::Running
+                && super::creation::orphan_settlement_allowed(&operation)
+            {
+                // 执行者已消失的 Running 操作：到这里的记录没有任何 step 级恢复器
+                // 认领，也没有终局证据（此前被静默跳过，连同受理槽位永久围栏该 app：
+                // 生产 app 521/414 在服务滚动重启后各卡 3–4 天）。凭持有者死亡证明
+                // 有界收束；租约仍被持有或未超宽限则原样保持。有自有权威协议的 kind
+                //（流量唤醒、带部署更新回执、删除/存储/数据库族、采用、热部署）只有
+                // 确定从未派发的已认领记录才放行，其余不在此判失败（见
+                // `orphan_settlement_allowed`）。
+                let state = state.clone();
+                tasks.push(operation.operation_id.clone(), async move {
+                    with_stall_budget(
+                        "settle orphaned running operation",
+                        super::creation::reconcile_orphaned_running(&state, &operation),
                     )
                     .await??;
                     Ok(())
@@ -995,5 +1182,194 @@ mod discover_settle_tests {
             matches!(admitted, shared_types::UserAppAdmissionOutcome::Accepted(_)),
             "slot must be freed after settlement: {admitted:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_outcomes_tests {
+    use super::*;
+
+    const ERROR: &str = "Completed builder resource was replaced";
+
+    #[test]
+    fn a_persistent_failure_is_reported_once_then_summarized() {
+        let start = Instant::now();
+        let mut outcomes = RecoveryOutcomes::default();
+        assert_eq!(
+            outcomes.record_failure("op-523", ERROR, start),
+            FailureLogLevel::First,
+            "the first failure is always reported"
+        );
+        // 恢复每 5 秒一轮：随后的相同失败不再刷屏（生产 app 523：36 条/分钟持续 8 天）。
+        for seconds in [5, 10, 15, 250] {
+            assert_eq!(
+                outcomes.record_failure("op-523", ERROR, start + Duration::from_secs(seconds)),
+                FailureLogLevel::Quiet
+            );
+        }
+        assert_eq!(
+            outcomes.record_failure("op-523", ERROR, start + Duration::from_secs(300)),
+            FailureLogLevel::Summary,
+            "a persistent failure is reminded once per summary interval"
+        );
+        assert_eq!(outcomes.failing_count(), 1);
+        assert_eq!(
+            outcomes.failing_for("op-523", start + Duration::from_secs(600)),
+            Some(Duration::from_secs(600))
+        );
+    }
+
+    #[test]
+    fn a_changed_error_is_reported_again_and_success_resets_the_streak() {
+        let start = Instant::now();
+        let mut outcomes = RecoveryOutcomes::default();
+        assert_eq!(
+            outcomes.record_failure("op", "target replaced", start),
+            FailureLogLevel::First
+        );
+        assert_eq!(
+            outcomes.record_failure("op", "target absent", start + Duration::from_secs(5)),
+            FailureLogLevel::Changed
+        );
+        assert_eq!(outcomes.failing_count(), 1);
+        outcomes.record_success("op");
+        assert_eq!(outcomes.failing_count(), 0);
+        assert_eq!(
+            outcomes.failing_for("op", start + Duration::from_secs(6)),
+            None
+        );
+        assert_eq!(
+            outcomes.record_failure("op", "target absent", start + Duration::from_secs(10)),
+            FailureLogLevel::First,
+            "a fresh streak starts over"
+        );
+    }
+
+    /// 不同操作各自计龄；标签带回失败告警，便于定位受影响的 app。
+    #[test]
+    fn failures_are_tracked_per_operation_with_context_labels() {
+        let start = Instant::now();
+        let mut outcomes = RecoveryOutcomes::default();
+        let record = UserAppOperationRecord {
+            operation_id: "op-a".into(),
+            app_id: "523".into(),
+            lifecycle_id: "l".into(),
+            kind: UserAppOperationKind::EnsureBuilder,
+            scope: shared_types::UserAppOperationScope::Dev,
+            state: UserAppOperationState::RecoveryRequired,
+            request_id: None,
+            request_fingerprint: "ab".repeat(32),
+            revision: 1,
+            executor_id: Some("executor".into()),
+            step: "builder_created_observed".into(),
+            checkpoint: serde_json::Value::Null,
+            error_code: None,
+            error_message: None,
+            created_at: chrono::Utc::now(),
+            command: None,
+            admitted_metadata: None,
+            runtime_policy_on_success: None,
+        };
+        outcomes.label(&record);
+        assert_eq!(
+            outcomes.labels["op-a"],
+            "app=523 kind=EnsureBuilder step=builder_created_observed state=RecoveryRequired"
+        );
+        assert_eq!(
+            outcomes.record_failure("op-a", ERROR, start),
+            FailureLogLevel::First
+        );
+        assert_eq!(
+            outcomes.record_failure("op-b", ERROR, start),
+            FailureLogLevel::First
+        );
+        assert_eq!(outcomes.failing_count(), 2);
+        outcomes.record_success("op-a");
+        assert_eq!(outcomes.failing_count(), 1);
+    }
+
+    /// 离开未终态扫描的操作（被别处收束、删除）永远不会"成功"：每轮遍历结束时清理，
+    /// gauge 不多计、标签表不增长。
+    #[test]
+    fn a_completed_sweep_prunes_operations_that_left_the_scan() {
+        let start = Instant::now();
+        let mut outcomes = RecoveryOutcomes::default();
+        let record = |id: &str, step: &str| UserAppOperationRecord {
+            runtime_policy_on_success: None,
+            command: None,
+            admitted_metadata: None,
+            operation_id: id.into(),
+            app_id: id.into(),
+            lifecycle_id: "lifecycle".into(),
+            request_id: None,
+            request_fingerprint: "ab".repeat(32),
+            kind: UserAppOperationKind::Start,
+            scope: shared_types::UserAppOperationScope::Prod,
+            state: UserAppOperationState::RecoveryRequired,
+            revision: 1,
+            executor_id: Some("executor".into()),
+            step: step.into(),
+            checkpoint: serde_json::Value::Null,
+            error_code: None,
+            error_message: None,
+            created_at: chrono::Utc::now(),
+        };
+        // 第一轮：两条操作都在失败。
+        outcomes.label(&record("kept", "stalled"));
+        outcomes.label(&record("gone", "stalled"));
+        assert_eq!(
+            outcomes.record_failure("kept", ERROR, start),
+            FailureLogLevel::First
+        );
+        assert_eq!(
+            outcomes.record_failure("gone", ERROR, start),
+            FailureLogLevel::First
+        );
+        assert_eq!(outcomes.failing_count(), 2);
+        outcomes.sweep_complete();
+        assert_eq!(outcomes.failing_count(), 2, "both were seen in this sweep");
+
+        // 第二轮：只有 kept 仍在未终态扫描里（已推进到新的 step）。
+        outcomes.label(&record("kept", "runtime_updated"));
+        outcomes.sweep_complete();
+        assert_eq!(
+            outcomes.failing_count(),
+            1,
+            "the operation that left the scan is forgotten"
+        );
+        assert!(outcomes.labels.contains_key("kept"));
+        assert!(!outcomes.labels.contains_key("gone"));
+        assert!(outcomes.labels["kept"].contains("step=runtime_updated"));
+        // 留下的那条保持原来的失败连续性：仍是 Quiet，不重新刷首次告警。
+        assert_eq!(
+            outcomes.record_failure("kept", ERROR, start + Duration::from_secs(5)),
+            FailureLogLevel::Quiet
+        );
+    }
+
+    /// 一轮遍历一条记录都没有（未终态队列为空）：所有残留条目都清掉。
+    #[test]
+    fn an_empty_sweep_clears_every_stale_entry() {
+        let start = Instant::now();
+        let mut outcomes = RecoveryOutcomes::default();
+        assert_eq!(
+            outcomes.record_failure("op", ERROR, start),
+            FailureLogLevel::First
+        );
+        outcomes.labels.insert("op".into(), "label".into());
+        outcomes.sweep_complete();
+        assert_eq!(outcomes.failing_count(), 0);
+        assert!(outcomes.labels.is_empty());
+    }
+
+    /// `RecoveryTasks::report` 是任务结果的统一出口：成功离开计数，失败进入计数。
+    #[test]
+    fn report_accounts_results_and_refreshes_the_gauge() {
+        let mut tasks = RecoveryTasks::default();
+        tasks.report("op", &Err(anyhow::anyhow!("boom")));
+        assert_eq!(tasks.outcomes.failing_count(), 1);
+        tasks.report("op", &Err(anyhow::anyhow!("boom")));
+        tasks.report("op", &Ok(()));
+        assert_eq!(tasks.outcomes.failing_count(), 0);
     }
 }

@@ -576,14 +576,47 @@ pub(crate) async fn reconcile_created(
     evidence
         .validate_operation(snapshot)
         .map_err(anyhow::Error::msg)?;
-    let Some(info) = tokio::time::timeout(
+    let observed = tokio::time::timeout(
         RUNTIME_OBSERVATION_TIMEOUT,
         observe_created_ready(state, &evidence),
     )
-    .await
-    .context("Builder recovery observation deadline exceeded")??
-    else {
-        return Ok(false);
+    .await;
+    let info = match observed {
+        Ok(Ok(Some(info))) => info,
+        // 尚未就绪：下一扫描周期再看。
+        Ok(Ok(None)) => return Ok(false),
+        Ok(Err(error)) => {
+            // 记录的创建目标已被现场替换：记录的完成结果永远无法确认，恢复每轮都会
+            // 在这里失败（生产 app 523：builder Pod 在恢复期间被重建，围栏 8 天）。
+            // 凭替换证据、在持有者已死且围栏超龄时收束为可重试的 Failed。
+            let replacement = match crate::userapp_builder::adoption::capture_bound_target(
+                state,
+                &evidence.target.context,
+            )
+            .await
+            {
+                Ok(current) if creation_target_replaced(&evidence, &current) => Some(current),
+                Ok(_) => None,
+                Err(error) => {
+                    tracing::debug!(
+                        operation_id = %snapshot.operation_id,
+                        app_id = %snapshot.app_id,
+                        %error,
+                        "Replaced creation target not re-observed"
+                    );
+                    None
+                }
+            };
+            if let Some(current) = replacement {
+                return settle_replaced_creation_target(state, snapshot, &evidence, &current).await;
+            }
+            return Err(error);
+        }
+        Err(error) => {
+            return Err(
+                anyhow::Error::new(error).context("Builder recovery observation deadline exceeded")
+            );
+        }
     };
     evidence.container = info;
     state

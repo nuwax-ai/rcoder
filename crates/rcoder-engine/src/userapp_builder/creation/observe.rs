@@ -362,6 +362,22 @@ pub(crate) async fn reconcile_completed(
     Ok(true)
 }
 
+/// 记录的创建目标是否已被现场替换：执行上下文、workload UID、Pod UID 任一不同。
+///
+/// 这是肯定性证据——记录的物理资源已不存在，记录的完成结果永远无法被确认，
+/// 不会发布基于过期证据的地址；与"尚未就绪"（`NotReady`，下一轮再看）不同。
+/// 纯判定，不触发任何运行时变更。
+pub(crate) fn creation_target_replaced(
+    evidence: &shared_types::BuilderCreationEvidence,
+    current: &shared_types::BuilderControlTarget,
+) -> bool {
+    current.context != evidence.target.context
+        || current.workload.as_ref().map(|item| &item.uid)
+            != evidence.target.workload.as_ref().map(|item| &item.uid)
+        || current.pod.as_ref().map(|item| &item.uid)
+            != evidence.target.pod.as_ref().map(|item| &item.uid)
+}
+
 /// Pure identity check shared by finalization and its deterministic regression.
 /// It cannot start, wake, or otherwise mutate a runtime resource.
 pub(crate) fn validate_completed_resource(
@@ -370,12 +386,7 @@ pub(crate) fn validate_completed_resource(
     ready: Option<ContainerBasicInfo>,
 ) -> Result<ContainerBasicInfo> {
     current.validate().map_err(anyhow::Error::msg)?;
-    if current.context != evidence.target.context
-        || current.workload.as_ref().map(|item| &item.uid)
-            != evidence.target.workload.as_ref().map(|item| &item.uid)
-        || current.pod.as_ref().map(|item| &item.uid)
-            != evidence.target.pod.as_ref().map(|item| &item.uid)
-    {
+    if creation_target_replaced(evidence, current) {
         return Err(anyhow!("Completed builder resource was replaced"));
     }
     let info = ready.ok_or_else(|| anyhow!("Completed builder is no longer ready"))?;
