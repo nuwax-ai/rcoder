@@ -363,15 +363,24 @@ impl WorkspaceResolver for SubvolumeWorkspaceResolver {
 ///
 /// 放行条件（任一成立）：开关关闭；agent 容器形态（`PROJECT_SOURCE_DIR` 显式注入，
 /// 转发过去的请求在这里落盘到 per-agent 卷）；目标路径不在共享 computer 根下
-/// （Userapp 开发卷等）；用户目录已存在（存量共享用户，迁移前共享卷是其数据面）。
-/// 目标在共享根下但用户目录不存在 → 拒绝；目录存在性探测失败 → 拒绝（fail-closed）。
+/// （Userapp 开发卷等）；**本次请求经转发层判定数据面在共享卷**（`decided_shared`，
+/// 见 `shared_types::data_plane_decision`）；用户目录已存在（存量共享用户，迁移前
+/// 共享卷是其数据面）。
+/// 目标在共享根下但用户目录不存在、且没有转发层结论 → 拒绝；目录存在性探测失败
+/// 且没有转发层结论 → 拒绝（fail-closed）。
+///
+/// 转发层结论优先（codex 复核 P2，2026-01-02）：回滚到共享卷的 fresh-init 用户本就
+/// 没有共享目录，转发层按判据表正确判为共享卷并放行；守卫若再按"目录不存在"拒绝，
+/// 该用户在 agent 重建之前一直 400。数据面结论只由转发层给出一次，这里只拦
+/// **没有经过转发层判定**就落到本地的请求。
 pub fn refuse_fresh_computer_user_decision(
     per_agent_rbd_enabled: bool,
     main_instance: bool,
     user_under_shared_root: Option<&str>,
     user_dir_exists: Option<bool>,
+    decided_shared: bool,
 ) -> AppResult<()> {
-    if !per_agent_rbd_enabled || !main_instance {
+    if !per_agent_rbd_enabled || !main_instance || decided_shared {
         return Ok(());
     }
     let Some(user_id) = user_under_shared_root else {
@@ -400,11 +409,20 @@ pub fn refuse_fresh_computer_user_decision(
 
 /// [`refuse_fresh_computer_user_decision`] 的运行时形态：从 `ws` 推导共享根下的
 /// 用户段并探测其目录是否存在。
+///
+/// 短路先于共享卷 IO（codex 复核 P2）：开关关闭、agent 容器形态、转发层已判定
+/// 共享卷、目标不在共享 computer 根下——这些情形直接放行，不做 `try_exists`。
 pub async fn refuse_fresh_computer_user(
     config: &crate::Config,
     ws: &std::path::Path,
 ) -> AppResult<()> {
-    let user_under_shared_root = ws
+    let per_agent_rbd_enabled = shared_types::per_agent_rbd_enabled();
+    let main_instance = !config.project_source_dir_explicit;
+    let decided_shared = shared_types::data_plane_decision::decided_shared();
+    if !per_agent_rbd_enabled || !main_instance || decided_shared {
+        return Ok(());
+    }
+    let user_id = ws
         .strip_prefix(&config.computer_workspace_dir)
         .ok()
         .and_then(|relative| relative.components().next())
@@ -412,23 +430,27 @@ pub async fn refuse_fresh_computer_user(
             std::path::Component::Normal(segment) => segment.to_str().map(str::to_owned),
             _ => None,
         });
-    let user_dir_exists = match &user_under_shared_root {
-        Some(user_id) => {
-            match tokio::fs::try_exists(config.computer_workspace_dir.join(user_id)).await {
-                Ok(exists) => Some(exists),
-                Err(error) => {
-                    warn!(user_id, %error, "[FILE_SERVER] shared workspace probe failed, fail-closed");
-                    None
-                }
-            }
-        }
-        None => None,
+    let Some(user_id) = user_id else {
+        return Ok(());
     };
+    let user_dir_exists =
+        match tokio::fs::try_exists(config.computer_workspace_dir.join(&user_id)).await {
+            Ok(exists) => Some(exists),
+            Err(error) => {
+                warn!(
+                    user_id,
+                    %error,
+                    "[FILE_SERVER] shared workspace probe failed, fail-closed"
+                );
+                None
+            }
+        };
     refuse_fresh_computer_user_decision(
-        shared_types::per_agent_rbd_enabled(),
-        !config.project_source_dir_explicit,
-        user_under_shared_root.as_deref(),
+        per_agent_rbd_enabled,
+        main_instance,
+        Some(user_id.as_str()),
         user_dir_exists,
+        decided_shared,
     )
 }
 
@@ -440,26 +462,48 @@ mod tests {
     #[test]
     fn fresh_computer_user_is_refused_on_the_shared_volume() {
         let error =
-            refuse_fresh_computer_user_decision(true, true, Some("1798814361"), Some(false))
+            refuse_fresh_computer_user_decision(true, true, Some("1798814361"), Some(false), false)
                 .expect_err("brand-new user must not be created on the shared volume");
         assert!(error.to_string().contains("per-agent volume"), "{error}");
     }
 
+    /// 回滚到共享卷的 fresh-init 用户本就没有共享目录：转发层已判定共享卷并放行，
+    /// 守卫不得再按"目录不存在"拒绝（codex 复核 P2）。
+    #[test]
+    fn a_request_the_forward_layer_decided_shared_is_allowed_without_a_shared_dir() {
+        assert!(
+            refuse_fresh_computer_user_decision(true, true, Some("1798814361"), Some(false), true)
+                .is_ok()
+        );
+        // 探测失败同理：结论由转发层负责。
+        assert!(
+            refuse_fresh_computer_user_decision(true, true, Some("1798814361"), None, true).is_ok()
+        );
+    }
+
     #[test]
     fn existing_shared_user_agent_form_and_other_roots_are_allowed() {
-        assert!(refuse_fresh_computer_user_decision(true, true, Some("u1"), Some(true)).is_ok());
+        assert!(
+            refuse_fresh_computer_user_decision(true, true, Some("u1"), Some(true), false).is_ok()
+        );
         // agent 容器形态（转发过去的请求在 per-agent 卷落盘）
-        assert!(refuse_fresh_computer_user_decision(true, false, Some("u1"), Some(false)).is_ok());
+        assert!(
+            refuse_fresh_computer_user_decision(true, false, Some("u1"), Some(false), false)
+                .is_ok()
+        );
         // 开关关闭
-        assert!(refuse_fresh_computer_user_decision(false, true, Some("u1"), Some(false)).is_ok());
+        assert!(
+            refuse_fresh_computer_user_decision(false, true, Some("u1"), Some(false), false)
+                .is_ok()
+        );
         // 目标不在共享 computer 根下（Userapp 开发卷等）
-        assert!(refuse_fresh_computer_user_decision(true, true, None, None).is_ok());
+        assert!(refuse_fresh_computer_user_decision(true, true, None, None, false).is_ok());
     }
 
     /// 探测失败不得当成"目录不存在"放行，也不得当成"存在"——按拒绝处理。
     #[test]
     fn probe_failure_is_fail_closed() {
-        assert!(refuse_fresh_computer_user_decision(true, true, Some("u1"), None).is_err());
+        assert!(refuse_fresh_computer_user_decision(true, true, Some("u1"), None, false).is_err());
     }
     /// FS-01 消费层验收: 单 app 归属（文件声明、env 未清除）必须实际生效——
     /// 不匹配 appId 拒绝、customTargetDir 拒绝、匹配 appId 返回卷根。

@@ -225,6 +225,7 @@ pub use shared_types_i18n::{
 };
 
 // Validation 模块
+pub mod data_plane_decision;
 pub mod legacy_workspace;
 pub mod migration_gate;
 pub mod reconcile;

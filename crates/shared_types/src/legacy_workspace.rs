@@ -79,9 +79,23 @@ pub async fn probe_shared_user_dir_under(
     }
 }
 
-/// 生产入口：根目录取 [`legacy_shared_root`]（env `COMPUTER_WORKSPACE_DIR`）。
+/// 共享目录探测的时间上限。探测是共享卷（CephFS）上的 IO，慢 OSD 会把它拖住；
+/// 无上限会让请求无限期挂起。超时按 [`SharedUserDirProbe::ProbeFailed`] 处理——
+/// 探测不可信，不是"没有"（两个消费方都 fail-closed：ensure 拒绝初始化，转发层 503）。
+pub const SHARED_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 生产入口：根目录取 [`legacy_shared_root`]（env `COMPUTER_WORKSPACE_DIR`），
+/// 受 [`SHARED_PROBE_TIMEOUT`] 约束。
 pub async fn probe_shared_user_dir(user_dir: &str) -> SharedUserDirProbe {
-    probe_shared_user_dir_under(legacy_shared_root().as_deref(), user_dir).await
+    match tokio::time::timeout(
+        SHARED_PROBE_TIMEOUT,
+        probe_shared_user_dir_under(legacy_shared_root().as_deref(), user_dir),
+    )
+    .await
+    {
+        Ok(probe) => probe,
+        Err(_) => SharedUserDirProbe::ProbeFailed,
+    }
 }
 
 /// `user_dir` 必须是单段目录名：含路径分隔符或指向父目录的输入不得参与拼接
