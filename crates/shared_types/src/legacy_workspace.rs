@@ -141,6 +141,18 @@ impl WorkspaceVolumeOrigin {
     }
 }
 
+/// per-agent PVC 的**新鲜读数**（不经判据缓存）：迁移标记 + 来源标。
+///
+/// 判据缓存有 30s TTL 且为进程内：另一副本刚完成 cutover / 首建 / 回滚时，本副本的
+/// 缓存可能仍说"未迁移"。凡结论会落到共享卷的**写**、以及 ensure 的卷选择，都必须以
+/// 这份新鲜读数为准（codex 复核 P1，2026-01-02）——"有卷 + 探测失败 → 保守共享"只有
+/// 在迁移状态确实未迁移时才是保守，否则就是把已迁移用户的写放行到旧共享卷。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspacePvcState {
+    pub migration_state: crate::WorkspaceMigrationState,
+    pub origin: WorkspaceVolumeOrigin,
+}
+
 /// 未迁移用户的工作区归类（fresh-init 与转发层的共同决策表）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyWorkspaceClass {

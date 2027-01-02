@@ -224,6 +224,21 @@ pub(crate) fn pvc_volume_origin(
     shared_types::legacy_workspace::WorkspaceVolumeOrigin::from_label(label)
 }
 
+/// PVC 迁移标记的规范读取：走 [`shared_types::WorkspaceMigrationState::from_annotation`]
+/// 的 fail-safe 词表（无法识别的值按未迁移），不裸比字符串。与 [`pvc_volume_origin`]
+/// 同为 per-agent PVC 新鲜读数（`WorkspaceRuntime::workspace_pvc_fresh_state`）的组成。
+#[cfg(feature = "kubernetes")]
+pub(crate) fn pvc_migration_state(
+    pvc: &k8s_openapi::api::core::v1::PersistentVolumeClaim,
+) -> shared_types::WorkspaceMigrationState {
+    let value = pvc.metadata.annotations.as_ref().and_then(|annotations| {
+        annotations
+            .get(shared_types::WORKSPACE_MIGRATION_ANNOTATION)
+            .map(|value| value.as_str())
+    });
+    shared_types::WorkspaceMigrationState::from_annotation(value)
+}
+
 /// workspace PVC 卷型选择（`ensure_workspace_pvc` 决策核心, 纯函数供单测）。
 ///
 /// 三臂: ① Userapp 域恒 RWO+RBD(env 可覆盖, 由调用方解析传入) ② 主线 agent 域 +

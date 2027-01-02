@@ -23,7 +23,7 @@ use tracing::info;
 
 use super::k8s_app_helpers::build_hostname_spread_constraint;
 use super::k8s_pod::K8sPodOps;
-use super::k8s_pvc::K8sPvcOps;
+use super::k8s_pvc::{K8sPvcOps, pvc_migration_state};
 use super::k8s_service::K8sServiceOps;
 use super::kubernetes_runtime::{KubernetesRuntime, POD_CACHE_TTL};
 
@@ -102,9 +102,21 @@ impl KubernetesRuntime {
             )
         {
             use container_runtime_api::WorkspaceRuntime;
-            match self
-                .workspace_migration_state(identifier, &service_type)
-                .await?
+            // 以**新鲜读数**判定卷归属（codex 复核，2026-01-02）：判据缓存有 30s TTL
+            // 且为进程内——另一副本刚完成 cutover / 首建 / 回滚时，本副本的缓存可能仍说
+            // "未迁移"，据此把 agent 建在共享卷就是已迁移用户的脑裂。ensure 不是热路径，
+            // 一次 GET 换确定的卷选择；读数同时回写本副本的判据缓存。
+            let fresh_state = self
+                .workspace_pvc_fresh_state(identifier, &service_type)
+                .await
+                .map_err(|error| {
+                    ContainerRuntimeError::ConnectionError(format!(
+                        "cannot read workspace PVC state for '{identifier}': {error}"
+                    ))
+                })?;
+            match fresh_state
+                .map(|fresh| fresh.migration_state)
+                .unwrap_or(shared_types::WorkspaceMigrationState::NotMigrated)
             {
                 shared_types::WorkspaceMigrationState::Migrated => true,
                 shared_types::WorkspaceMigrationState::NotMigrated => {
@@ -119,24 +131,10 @@ impl KubernetesRuntime {
                     //   自愈，不得误判预同步把新用户留在共享卷（复审 P2）。
                     // - 共享 NonEmpty 而无卷：存量用户，须显式两阶段迁移
                     //   （下方 legacy 防护同语义）。
-                    // PVC 读失败原样上抛（fail-fast，不猜——暂态错误下误判
-                    // "真新用户"会让存量用户被切到空卷）。
-                    let pvc = self
-                        .pvcs()
-                        .get_opt(&self.workspace_pvc_name(identifier, &service_type)?)
-                        .await
-                        .map_err(|error| {
-                            ContainerRuntimeError::ConnectionError(format!(
-                                "cannot read workspace PVC state for '{identifier}': {error}"
-                            ))
-                        })?;
                     // 无卷时分类表不读来历（占位仅为类型完整）。
-                    let volume_origin = pvc
-                        .as_ref()
-                        .map(crate::runtime::k8s_pvc::pvc_volume_origin)
-                        .unwrap_or(
-                            shared_types::legacy_workspace::WorkspaceVolumeOrigin::Unlabeled,
-                        );
+                    let volume_origin = fresh_state.map(|fresh| fresh.origin).unwrap_or(
+                        shared_types::legacy_workspace::WorkspaceVolumeOrigin::Unlabeled,
+                    );
                     // 写排空后探测（复审第五轮 P1）：受理中的共享写尚未创建
                     // 目录时，盲探测会误判 Absent——先关该用户的新写（begin，
                     // 与 intercept 的 admit_write 同一把锁），排空在途写，再
@@ -182,7 +180,7 @@ impl KubernetesRuntime {
                         // （ProbeUntrusted 分支 return 前由 MigrationGuard 的 Drop 恢复
                         // 该用户可写）。
                         let fresh_init_decision = match classify_legacy_workspace(
-                            pvc.is_some(),
+                            fresh_state.is_some(),
                             volume_origin,
                             shared_state,
                         ) {
@@ -952,19 +950,6 @@ impl KubernetesRuntime {
 /// RV 栅栏推进注解（codex 复审三态的 Unknown 收敛手段）：写当前时间戳
 /// 推进对象 RV，淘汰携带旧前提 RV 的在途 marker PATCH（其后必 409）。
 const MARKER_FENCE_ANNOTATION: &str = "rcoder.io/marker-fenced-at";
-
-/// PVC 迁移标记的规范读取：走 [`WorkspaceMigrationState::from_annotation`]
-/// 的 fail-safe 词表（无法识别的值按未迁移），不裸比字符串。
-fn pvc_migration_state(
-    pvc: &k8s_openapi::api::core::v1::PersistentVolumeClaim,
-) -> shared_types::WorkspaceMigrationState {
-    let value = pvc.metadata.annotations.as_ref().and_then(|annotations| {
-        annotations
-            .get(shared_types::WORKSPACE_MIGRATION_ANNOTATION)
-            .map(|value| value.as_str())
-    });
-    shared_types::WorkspaceMigrationState::from_annotation(value)
-}
 
 /// 栅栏推进值必须**唯一**（codex 复审 2026-11-23 P1：秒级时间戳同秒重复
 /// PATCH 是 no-op，RV 不推进，旧写前提仍有效——k3s 实测复现）。纳秒+随机

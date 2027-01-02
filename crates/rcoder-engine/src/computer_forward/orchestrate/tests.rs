@@ -219,7 +219,7 @@ pub(crate) mod backfill_orchestration {
         ContainerRuntimeStatus, RuntimeContainerInfo, UserAppDeploymentRuntime, WorkspaceRuntime,
     };
     use dashmap::DashMap;
-    use shared_types::legacy_workspace::WorkspaceVolumeOrigin;
+    use shared_types::legacy_workspace::{WorkspacePvcState, WorkspaceVolumeOrigin};
     use shared_types::{
         ApiKeyAuthConfig, ServiceType, WorkspaceBackfill, WorkspaceBackfillReport,
         WorkspaceMigrationState,
@@ -245,6 +245,14 @@ pub(crate) mod backfill_orchestration {
         pub(crate) ensure_checks_write_gate: bool,
         /// PVC 带 fresh-init 来源标（首建中断待续接的卷；仅在 pvc_exists 时有意义）。
         pub(crate) fresh_init_volume: bool,
+        /// 新鲜读数说已迁移（模拟判据缓存滞后于另一副本）。
+        pub(crate) fresh_migrated: bool,
+        /// 新鲜读数说卷已不在（缓存仍说有卷）。
+        pub(crate) fresh_pvc_gone: bool,
+        /// 新鲜读数读失败。
+        pub(crate) fresh_fails: bool,
+        /// 地址对应的 Pod 挂着 per-agent 卷（实际转发目标的挂载核验）。
+        pub(crate) target_mounts_pvc: bool,
     }
 
     #[derive(Default)]
@@ -257,6 +265,10 @@ pub(crate) mod backfill_orchestration {
         pub(crate) wake_during_backfill: AtomicBool,
         pub(crate) ensure_checks_write_gate: AtomicBool,
         pub(crate) fresh_init_volume: AtomicBool,
+        pub(crate) fresh_migrated: AtomicBool,
+        pub(crate) fresh_pvc_gone: AtomicBool,
+        pub(crate) fresh_fails: AtomicBool,
+        pub(crate) target_mounts_pvc: AtomicBool,
         /// 运行时被调用的轨迹。
         pub(crate) calls: Mutex<Vec<String>>,
     }
@@ -446,19 +458,41 @@ pub(crate) mod backfill_orchestration {
             })
         }
 
-        async fn workspace_volume_origin(
+        async fn workspace_pvc_fresh_state(
             &self,
             _: &str,
             _: &ServiceType,
-        ) -> ContainerRuntimeResult<Option<WorkspaceVolumeOrigin>> {
-            self.state.record("origin".to_string());
-            Ok(self.state.pvc_exists.load(Ordering::SeqCst).then(|| {
-                if self.state.fresh_init_volume.load(Ordering::SeqCst) {
+        ) -> ContainerRuntimeResult<Option<WorkspacePvcState>> {
+            self.state.record("fresh".to_string());
+            if self.state.fresh_fails.load(Ordering::SeqCst) {
+                return Err(ContainerRuntimeError::ConnectionError(
+                    "fresh PVC read failed".to_string(),
+                ));
+            }
+            let present = self.state.pvc_exists.load(Ordering::SeqCst)
+                && !self.state.fresh_pvc_gone.load(Ordering::SeqCst);
+            Ok(present.then(|| WorkspacePvcState {
+                migration_state: if self.state.fresh_migrated.load(Ordering::SeqCst) {
+                    WorkspaceMigrationState::Migrated
+                } else {
+                    WorkspaceMigrationState::NotMigrated
+                },
+                origin: if self.state.fresh_init_volume.load(Ordering::SeqCst) {
                     WorkspaceVolumeOrigin::FreshInit
                 } else {
                     WorkspaceVolumeOrigin::Unlabeled
-                }
+                },
             }))
+        }
+
+        async fn pod_mounts_workspace_pvc(
+            &self,
+            pod_ip: &str,
+            _: &str,
+            _: &ServiceType,
+        ) -> ContainerRuntimeResult<bool> {
+            self.state.record(format!("mount:{pod_ip}"));
+            Ok(self.state.target_mounts_pvc.load(Ordering::SeqCst))
         }
 
         async fn check_workspace_migration_config(&self) -> ContainerRuntimeResult<()> {
@@ -544,6 +578,18 @@ pub(crate) mod backfill_orchestration {
         state
             .fresh_init_volume
             .store(scenario.fresh_init_volume, Ordering::SeqCst);
+        state
+            .fresh_migrated
+            .store(scenario.fresh_migrated, Ordering::SeqCst);
+        state
+            .fresh_pvc_gone
+            .store(scenario.fresh_pvc_gone, Ordering::SeqCst);
+        state
+            .fresh_fails
+            .store(scenario.fresh_fails, Ordering::SeqCst);
+        state
+            .target_mounts_pvc
+            .store(scenario.target_mounts_pvc, Ordering::SeqCst);
         let runtime: Arc<dyn container_runtime_api::ContainerRuntime> = Arc::new(ProbeRuntime {
             state: state.clone(),
         });

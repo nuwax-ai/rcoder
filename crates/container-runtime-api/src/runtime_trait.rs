@@ -1117,19 +1117,35 @@ pub trait WorkspaceRuntime: Send + Sync {
         Ok(shared_types::WorkspaceMigrationState::NotMigrated)
     }
 
-    /// per-agent workspace 卷的来源标（PVC `rcoder.io/volume-origin` 的类型化读侧）。
+    /// per-agent PVC 的**新鲜读数**（不经 30s 判据缓存）：迁移标记 + 来源标。
     ///
-    /// 供转发层数据面决策区分"首建中断待续接"（fresh-init 卷、未迁移、共享目录不
-    /// 存在 → 请求转发给 agent，由唤醒 ensure 重放标记完成初始化）与"应留在共享
-    /// 卷"的卷，判据表见 `shared_types::legacy_workspace::classify_legacy_workspace`。
-    /// **不走** 30s 判据缓存：只在"有卷未迁移且共享目录不存在"的过渡态读取，需要
-    /// 即时值。PVC 不存在 → `None`；Docker 等无 per-agent PVC 的形态恒 `None`。
-    async fn workspace_volume_origin(
+    /// 两类调用方必须用它而不是缓存判据：
+    /// - 转发层在把**写**放行到共享卷之前、以及需要卷来历区分"首建中断"与"应留共享"时；
+    /// - ensure 在选择 agent 建在哪块卷之前（另一副本刚完成迁移时本副本的缓存会滞后）。
+    /// K8s 实现读后回写判据缓存；PVC 不存在 → `None`。Docker 等无 per-agent PVC 的形态恒 `None`。
+    /// 判据表见 `shared_types::legacy_workspace::classify_legacy_workspace`。
+    async fn workspace_pvc_fresh_state(
         &self,
         _identifier: &str,
         _service_type: &ServiceType,
-    ) -> ContainerRuntimeResult<Option<shared_types::legacy_workspace::WorkspaceVolumeOrigin>> {
+    ) -> ContainerRuntimeResult<Option<shared_types::legacy_workspace::WorkspacePvcState>> {
         Ok(None)
+    }
+
+    /// 地址为 `pod_ip` 的 agent Pod 是否确实把 `identifier` 的 per-agent workspace PVC
+    /// 挂在工作区挂载点（**实际转发目标**的挂载核验）。
+    ///
+    /// VolumeAttachment 一类的卷级查询只能说明"这块卷被某个 Pod 挂着"——迁移 Job 或
+    /// 旧 Pod 持有卷时，共享卷 agent 也能通过。这里核对的是地址对应的那个 Pod：
+    /// 归属（名称/标签）、Pod IP 与转发目标一致、工作区挂载点上的卷是 per-agent PVC。
+    /// 任一不满足 → `false`（调用方 503，不转发）。Docker 等形态恒 `false`。
+    async fn pod_mounts_workspace_pvc(
+        &self,
+        _pod_ip: &str,
+        _identifier: &str,
+        _service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<bool> {
+        Ok(false)
     }
 
     /// 翻迁移状态（cutover 落 / 回滚撤）。K8s: patch PVC annotation

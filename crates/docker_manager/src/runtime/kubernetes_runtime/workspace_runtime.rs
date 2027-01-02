@@ -136,22 +136,48 @@ impl WorkspaceRuntime for KubernetesRuntime {
         Ok(state)
     }
 
-    /// 卷来源标的即时读取（不进 30s 判据缓存）：只在"有卷未迁移且共享目录不存在"
-    /// 的过渡态被转发层读取。PVC 不存在 → `None`。
-    async fn workspace_volume_origin(
+    /// per-agent PVC 的新鲜读数（迁移标记 + 来源标），不经 30s 判据缓存；读后回写缓存，
+    /// 使本副本随后的请求立即按新状态路由（不覆盖比本次查询发起更晚的写入）。
+    /// 调用方：转发层在把写放行到共享卷之前 / 需要卷来历时；ensure 在选择卷之前。
+    async fn workspace_pvc_fresh_state(
         &self,
         identifier: &str,
         service_type: &ServiceType,
-    ) -> ContainerRuntimeResult<Option<shared_types::legacy_workspace::WorkspaceVolumeOrigin>> {
-        use crate::runtime::k8s_pvc::K8sPvcOps;
+    ) -> ContainerRuntimeResult<Option<shared_types::legacy_workspace::WorkspacePvcState>> {
+        use crate::runtime::k8s_pvc::{K8sPvcOps, pvc_migration_state, pvc_volume_origin};
+        let cache_key = self.migration_cache_key(identifier, service_type);
+        let sampled_at = std::time::Instant::now();
         let pvc_name = self.workspace_pvc_name(identifier, service_type)?;
-        match self.pvcs().get_opt(&pvc_name).await {
-            Ok(Some(pvc)) => Ok(Some(crate::runtime::k8s_pvc::pvc_volume_origin(&pvc))),
-            Ok(None) => Ok(None),
-            Err(e) => Err(ContainerRuntimeError::K8sError(format!(
-                "workspace_volume_origin: get PVC '{pvc_name}' failed: {e}"
-            ))),
-        }
+        let pvc = self.pvcs().get_opt(&pvc_name).await.map_err(|error| {
+            ContainerRuntimeError::K8sError(format!(
+                "workspace_pvc_fresh_state: get PVC '{pvc_name}' failed: {error}"
+            ))
+        })?;
+        let fresh = pvc
+            .as_ref()
+            .map(|pvc| shared_types::legacy_workspace::WorkspacePvcState {
+                migration_state: pvc_migration_state(pvc),
+                origin: pvc_volume_origin(pvc),
+            });
+        let cached = match &fresh {
+            Some(fresh) => (true, fresh.migration_state),
+            None => (false, shared_types::WorkspaceMigrationState::NotMigrated),
+        };
+        self.upsert_cache_if_not_stale(&cache_key, cached, sampled_at)
+            .await;
+        Ok(fresh)
+    }
+
+    /// 实际转发目标的挂载核验：地址对应的 agent Pod 必须把 `identifier` 的 per-agent
+    /// PVC 挂为工作区卷。见 [`crate::runtime::k8s_agent_query`] 的实现说明。
+    async fn pod_mounts_workspace_pvc(
+        &self,
+        pod_ip: &str,
+        identifier: &str,
+        service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<bool> {
+        self.pod_mounts_workspace_pvc_inner(pod_ip, identifier, service_type)
+            .await
     }
 
     /// 翻迁移状态（patch PVC annotation; NotMigrated = 移除 annotation）。

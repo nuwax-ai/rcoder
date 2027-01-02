@@ -550,12 +550,14 @@ async fn handle_sandbox_files_request(state: Arc<AppState>, req: Request) -> Res
 ///
 /// 标识符非法 → 400。**先读迁移状态**：已迁移用户（绝大多数请求）直接归 per-agent
 /// 卷，不触碰共享卷——目录探测是 CephFS 上的 IO，慢 OSD 会拖住它（codex 复核 P2）。
-/// 未迁移用户才探测共享目录，并交给 [`resolve_data_plane_with`] 决策。
+/// 未迁移用户才探测共享目录，并交给 [`resolve_data_plane_with`] 决策（写请求带
+/// `is_write`：放行共享卷前核对新鲜的 PVC 迁移状态）。
 #[allow(clippy::result_large_err)]
 async fn resolve_data_plane(
     state: &AppState,
     user_id: &str,
     per_agent_rbd_enabled: bool,
+    is_write: bool,
 ) -> Result<DataPlane, Response> {
     if let Err(error) = crate::utils::paths::validate_identifier(user_id, "user_id") {
         tracing::warn!(
@@ -583,23 +585,32 @@ async fn resolve_data_plane(
     // 共享目录探测与 ensure 的 fresh-init 判定是同一实现（env `COMPUTER_WORKSPACE_DIR`
     // 为根，带超时；未设/共享根不可读/超时 → ProbeFailed，不会把任何人判成新用户）。
     let shared_dir = probe_shared_user_dir(user_id).await;
-    resolve_data_plane_with(state, user_id, per_agent_rbd_enabled, shared_dir).await
+    resolve_data_plane_with(state, user_id, per_agent_rbd_enabled, shared_dir, is_write).await
 }
 
 /// [`resolve_data_plane`] 的决策主体：共享目录探测结果由调用方传入（探测是 IO，
 /// 单测直接给定三态；中间件经 [`resolve_data_plane`] 取真实探测）。
 ///
-/// 已迁移用户直接归 per-agent 卷，不读 PVC 与目录（与改造前一致）；其余用户读取
-/// PVC 存在性，只在"有卷且共享目录不存在"的过渡态再读卷来历。读取失败按"输入
-/// 不可得"交给 [`decide_data_plane`]：结论不随该输入变化时照常决策（如共享目录
-/// 非空的存量用户），否则 503（fail-closed）——猜测会把 RBD 用户的请求落到旧共享
-/// 卷（读旧数据 + 写丢失）。
+/// 已迁移用户直接归 per-agent 卷，不读 PVC 与目录（与改造前一致）。未迁移用户读取
+/// PVC 存在性（判据缓存，30s TTL），并在两种情形下改用 **PVC 新鲜读数**
+/// （`workspace_pvc_fresh_state`，codex 复核 P1，2026-01-02）：
+/// - **写请求**：结论可能落到共享卷，而判据缓存是进程内的——另一副本刚完成
+///   cutover / 首建 / 回滚时，本副本的缓存仍说"未迁移"，此时"有卷 + 探测失败 →
+///   保守共享"就不再是保守，而是把已迁移用户的写放行到旧共享卷（放行标记还会让
+///   file-server 跳过目录检查，在共享卷建出用户目录）。新鲜读数说已迁移 → 转发。
+/// - **有卷且共享目录不存在**：只有这时才需要卷来历区分"首建中断"与"应留共享"。
+///
+/// 其它组合不读，避免给 phase-a 用户的每个读请求加一次 API 读。
+///
+/// 读取失败按"输入不可得"交给 [`decide_data_plane`]：结论不随该输入变化时照常决策，
+/// 否则 503（fail-closed）——猜测会把 RBD 用户的请求落到旧共享卷（读旧数据 + 写丢失）。
 #[allow(clippy::result_large_err)]
 async fn resolve_data_plane_with(
     state: &AppState,
     user_id: &str,
     per_agent_rbd_enabled: bool,
     shared_dir: SharedUserDirProbe,
+    is_write: bool,
 ) -> Result<DataPlane, Response> {
     use crate::utils::paths::decide_data_plane;
     let migration_state = match state
@@ -646,29 +657,25 @@ async fn resolve_data_plane_with(
             None
         }
     };
-    // 卷来历只在"有卷且共享目录不存在"时有意义（判据表仅这一行读来历）：区分
-    // 首建中断（fresh-init 卷，转发续接）与应留共享的卷。读取失败按不可得处理 →
-    // 结论有分歧 → Unknown（503）。其它组合不读，避免给 phase-a 用户的每个请求
-    // 增加一次即时 API 读。
-    let volume_origin = if pvc_exists == Some(true) && shared_dir == SharedUserDirProbe::Absent {
-        match state
-            .runtime()
-            .workspace_volume_origin(user_id, &ServiceType::ComputerAgentRunner)
-            .await
-        {
-            Ok(origin) => origin,
-            Err(error) => {
-                tracing::warn!(
-                    user_id,
-                    %error,
-                    "[COMPUTER_FORWARD] workspace volume origin check failed (treated as unknown)"
-                );
-                None
+    let (pvc_exists, volume_origin) =
+        if is_write || (pvc_exists == Some(true) && shared_dir == SharedUserDirProbe::Absent) {
+            match read_fresh_pvc_state(state, user_id).await {
+                Ok(Some(shared_types::legacy_workspace::WorkspacePvcState {
+                    migration_state: shared_types::WorkspaceMigrationState::Migrated,
+                    ..
+                })) => {
+                    // 判据缓存滞后于另一副本：以新鲜读数为准。
+                    return Ok(DataPlane::PerAgent {
+                        fresh_init_pending: false,
+                    });
+                }
+                Ok(Some(fresh)) => (Some(true), Some(fresh.origin)),
+                Ok(None) => (Some(false), None),
+                Err(response) => return Err(response),
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            (pvc_exists, None)
+        };
     let data_plane = decide_data_plane(
         per_agent_rbd_enabled,
         migration_state,
@@ -689,6 +696,26 @@ async fn resolve_data_plane_with(
         ));
     }
     Ok(data_plane)
+}
+
+/// per-agent PVC 的新鲜读数（不经判据缓存）；读取失败 → 503。
+#[allow(clippy::result_large_err)]
+async fn read_fresh_pvc_state(
+    state: &AppState,
+    user_id: &str,
+) -> Result<Option<shared_types::legacy_workspace::WorkspacePvcState>, Response> {
+    state
+        .runtime()
+        .workspace_pvc_fresh_state(user_id, &ServiceType::ComputerAgentRunner)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                user_id,
+                %error,
+                "[COMPUTER_FORWARD] fresh workspace PVC state check failed, 503 fail-closed"
+            );
+            service_unavailable("workspace state temporarily unavailable")
+        })
 }
 
 /// computer 域 RBD 转发拦截（axum middleware）。
@@ -840,11 +867,13 @@ pub async fn computer_rbd_intercept(
     // PVC 且共享目录不存在的全新用户也归 per-agent 卷——本次请求转发前由唤醒
     // ensure 完成 fresh-init，模板/项目内容随请求写进 RBD 卷，共享目录不会被创建。
     // 此前只认 Migrated，新用户的 init-project-template 被放行到本地 file-server，
-    // `create_dir_all` 把用户固定在了共享卷。判据不可得且结论有分歧 → 503。
+    // `create_dir_all` 把用户固定在了共享卷。判据不可得且结论有分歧 → 503；
+    // 写请求放行共享卷前核对新鲜的 PVC 迁移状态（判据缓存可能滞后于另一副本）。
     let data_plane = match resolve_data_plane(
         &state,
         &target.user_id,
         shared_types::per_agent_rbd_enabled(),
+        is_write,
     )
     .await
     {
@@ -868,9 +897,14 @@ pub async fn computer_rbd_intercept(
         if let Some(guard) = &write_admission {
             req.extensions_mut().insert(guard.clone());
         }
-        // 标记"转发层已判定数据面在共享卷"：file-server 的纵深防御据此放行
-        // （如回滚到共享卷、本就没有共享目录的用户），只拦未经转发层判定的请求。
-        let response = shared_types::data_plane_decision::scope_decided_shared(next.run(req)).await;
+        // 标记"转发层已判定 **该用户** 的数据面在共享卷"（写请求的新鲜 PVC 状态已核对）：
+        // file-server 的纵深防御据此放行（如回滚到共享卷、本就没有共享目录的用户），
+        // 只拦未经转发层判定、或最终路径归属与被判定用户不一致的请求。
+        let response = shared_types::data_plane_decision::scope_decided_shared(
+            target.user_id.clone(),
+            next.run(req),
+        )
+        .await;
         return finish_with_guard(response, write_admission);
     }
     if fresh_init_pending {
@@ -959,82 +993,100 @@ enum BodyAdmission {
 
 /// 发送请求体之前的准入（[`BodyAdmission`]）：已持有的原样返回；全新用户走
 /// [`admit_after_fresh_init`]（调用方已在唤醒前归还凭据，`held` 必为 `None`）。
+/// `target_ip` 是即将接收请求体的 agent 地址（Pod IP）。
 #[allow(clippy::result_large_err)]
 async fn acquire_body_admission(
     state: &AppState,
     user_id: &str,
     admission: BodyAdmission,
     held: Option<super::migration_gate::WriteAdmissionGuard>,
+    target_ip: &str,
 ) -> Result<Option<super::migration_gate::WriteAdmissionGuard>, Response> {
     match admission {
         BodyAdmission::Held => Ok(held),
         BodyAdmission::ReacquireAfterWake { is_write } => {
             debug_assert!(held.is_none(), "全新用户在唤醒前已归还写凭据");
-            admit_after_fresh_init(state, user_id, is_write).await
+            admit_after_fresh_init(state, user_id, is_write, target_ip).await
         }
     }
 }
 
-/// 全新用户等待 fresh-init 之后、发送请求体之前的准入（codex 复核 P1）：
+/// 全新用户等待 fresh-init 之后、发送请求体之前的准入（codex 复核 P1，两轮）：
 ///
-/// 1. **核验 agent 实际挂着 per-agent 卷**。ensure 选卷以它自己读到的状态为准，决策
-///    与唤醒之间状态可能变化（并发 phase-a / 回滚 / 其它写入者建出了共享目录），此时
-///    agent 可能建在共享卷上；不核验就把请求体送进去，这笔共享卷写不在排空边界之内。
-///    卷未挂载或查询失败 → 503，不转发。
-/// 2. **重新取得写准入**：自此这笔写重新处于编排 begin / drain 的保护之内。
+/// 1. **先重新取得写准入**：自此这笔写重新处于编排 begin / drain 的保护之内；门禁已关 → 503。
+/// 2. **再核对实际转发目标**（取得准入之后，二者之间不留空档）：地址 `target_ip` 对应的
+///    agent Pod 必须把该用户的 per-agent PVC 挂为工作区卷（`pod_mounts_workspace_pvc`）。
+///    ensure 选卷以它自己读到的状态为准，决策与唤醒之间状态可能变化（并发 phase-a /
+///    回滚 / 其它写入者建出了共享目录），此时 agent 可能建在共享卷上；卷级查询
+///    （VolumeAttachment）不够——迁移 Job 或旧 Pod 持有卷时共享卷 agent 也能通过。
+///    任一不满足 → 503（归还凭据），不转发。
 #[allow(clippy::result_large_err)]
 async fn admit_after_fresh_init(
     state: &AppState,
     user_id: &str,
     is_write: bool,
+    target_ip: &str,
 ) -> Result<Option<super::migration_gate::WriteAdmissionGuard>, Response> {
+    let guard = if is_write {
+        match super::migration_gate::admit_write(user_id) {
+            super::migration_gate::WriteAdmission::Admitted(guard) => Some(guard),
+            super::migration_gate::WriteAdmission::Gated => {
+                tracing::info!(
+                    user_id,
+                    "[COMPUTER_FORWARD] write gated after the fresh-init wake, 503"
+                );
+                return Err(service_unavailable(
+                    "workspace migration in progress, retry shortly",
+                ));
+            }
+        }
+    } else {
+        None
+    };
     match state
         .runtime()
-        .workspace_volume_attached(user_id, &ServiceType::ComputerAgentRunner)
+        .pod_mounts_workspace_pvc(target_ip, user_id, &ServiceType::ComputerAgentRunner)
         .await
     {
-        Ok(true) => {}
+        Ok(true) => Ok(guard),
         Ok(false) => {
             tracing::warn!(
                 user_id,
-                "[COMPUTER_FORWARD] agent is not on its per-agent volume after the fresh-init wake, 503"
+                target_ip,
+                "[COMPUTER_FORWARD] the agent about to receive the request does not mount the \
+                 per-agent volume after the fresh-init wake, 503"
             );
-            return Err(service_unavailable(
+            Err(service_unavailable(
                 "agent container is not on its per-agent volume, retry shortly",
-            ));
+            ))
         }
         Err(error) => {
             tracing::warn!(
                 user_id,
+                target_ip,
                 %error,
-                "[COMPUTER_FORWARD] per-agent volume attachment check failed, 503 fail-closed"
-            );
-            return Err(service_unavailable(
-                "workspace state temporarily unavailable",
-            ));
-        }
-    }
-    if !is_write {
-        return Ok(None);
-    }
-    match super::migration_gate::admit_write(user_id) {
-        super::migration_gate::WriteAdmission::Admitted(guard) => Ok(Some(guard)),
-        super::migration_gate::WriteAdmission::Gated => {
-            tracing::info!(
-                user_id,
-                "[COMPUTER_FORWARD] write gated after the fresh-init wake, 503"
+                "[COMPUTER_FORWARD] target pod mount check failed, 503 fail-closed"
             );
             Err(service_unavailable(
-                "workspace migration in progress, retry shortly",
+                "workspace state temporarily unavailable",
             ))
         }
     }
 }
 
+/// agent 地址里的 Pod IP（`container_ip` 可能带端口）——即将接收请求体的 Pod。
+fn target_ip_of(info: &shared_types::ContainerBasicInfo) -> &str {
+    info.container_ip
+        .split(':')
+        .next()
+        .unwrap_or(info.container_ip.as_str())
+        .trim()
+}
+
 /// wake（幂等 ensure agent 容器, ≤`wake_budget`）+ 全流式转发到其文件入口 :60000。
 /// 常规唤醒用 [`WAKE_BUDGET`]；全新用户的首次唤醒（ensure 内含 fresh-init：建 PVC、
-/// 挂 RBD）用 [`FIRST_WAKE_BUDGET`]。请求体发送前经 [`acquire_body_admission`]，
-/// 凭据随响应流持有到正文发完。
+/// 挂 RBD）用 [`FIRST_WAKE_BUDGET`]。请求体发送前经 [`acquire_body_admission`]
+/// （全新用户在此核对实际转发目标的挂载），凭据随响应流持有到正文发完。
 async fn forward_to_agent(
     state: &AppState,
     user_id: &str,
@@ -1066,10 +1118,13 @@ async fn forward_to_agent(
             if let Err(response) = ensure_running_agent_registered(state, user_id, &info).await {
                 return response;
             }
-            let guard = match acquire_body_admission(state, user_id, admission, held).await {
-                Ok(guard) => guard,
-                Err(response) => return response,
-            };
+            let guard =
+                match acquire_body_admission(state, user_id, admission, held, target_ip_of(&info))
+                    .await
+                {
+                    Ok(guard) => guard,
+                    Err(response) => return response,
+                };
             let response = stream_to_addr(&ready_addr, req).await;
             touch_woken_agent_after_forward(
                 state,
@@ -1099,10 +1154,13 @@ async fn forward_to_agent(
     // period=1s），预上线集群上实测晚 4.2s。预算内探活, 探不到按 503 降级（预览页重试吸收）。
     match wait_file_server_ready(&addr, WAKE_PROBE).await {
         Some(ready_addr) => {
-            let guard = match acquire_body_admission(state, user_id, admission, held).await {
-                Ok(guard) => guard,
-                Err(response) => return response,
-            };
+            let guard =
+                match acquire_body_admission(state, user_id, admission, held, target_ip_of(&info))
+                    .await
+                {
+                    Ok(guard) => guard,
+                    Err(response) => return response,
+                };
             let response = stream_to_addr(&ready_addr, req).await;
             touch_woken_agent_after_forward(
                 state,
@@ -1579,30 +1637,47 @@ mod tests {
         );
     }
 
-    /// 全新用户等待 fresh-init 之后、发送请求体之前的准入（codex 复核 P1）：
-    /// agent 不在 per-agent 卷上 → 503，不转发；在卷上 → 写请求重新取得准入，
+    /// 全新用户等待 fresh-init 之后、发送请求体之前的准入（codex 复核 P1，两轮）：
+    /// 实际转发目标的 Pod 不挂 per-agent 卷 → 503，不转发；挂了 → 写请求取得写准入，
     /// 且这笔准入重新处于排空边界之内。
     #[tokio::test]
-    async fn a_fresh_write_is_readmitted_only_after_the_agent_is_on_its_volume() {
+    async fn a_fresh_write_is_readmitted_only_after_the_target_pod_mounts_its_volume() {
         use crate::computer_forward::orchestrate::tests::backfill_orchestration::{
             Scenario, harness_of,
         };
         use std::sync::atomic::Ordering;
         let user = "readmit-u1";
         let harness = harness_of(&Scenario::default()).await;
+        let target_ip = "10.42.0.7";
 
-        // 卷未挂载（agent 建在了共享卷上，或尚未挂卷）：拒绝。
-        let response = admit_after_fresh_init(&harness.state, user, true)
+        // 地址对应的 Pod 不挂该用户的 per-agent 卷（如 ensure 把 agent 建在了共享卷上，
+        // 或卷被别的 Pod 持有）：拒绝，且不留住在途写。
+        let response = admit_after_fresh_init(&harness.state, user, true, target_ip)
             .await
-            .expect_err("agent 不在 per-agent 卷上必须 503");
+            .expect_err("目标 Pod 不挂 per-agent 卷必须 503");
         assert_eq!(
             response.status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
+        assert_eq!(
+            shared_types::migration_gate::drain_user_writes(user, Duration::from_millis(40)).await,
+            0,
+            "拒绝后在途写必须归零"
+        );
+        assert!(
+            harness
+                .probe
+                .calls()
+                .contains(&format!("mount:{target_ip}")),
+            "核验的必须是实际转发目标的地址"
+        );
 
-        // 在卷上：写准入重新取得，并计入在途写——排空要等它归零。
-        harness.probe.attached.store(true, Ordering::SeqCst);
-        let guard = admit_after_fresh_init(&harness.state, user, true)
+        // 目标 Pod 挂着卷：写准入重新取得，并计入在途写——排空要等它归零。
+        harness
+            .probe
+            .target_mounts_pvc
+            .store(true, Ordering::SeqCst);
+        let guard = admit_after_fresh_init(&harness.state, user, true, target_ip)
             .await
             .unwrap()
             .expect("写请求取得写准入");
@@ -1619,14 +1694,14 @@ mod tests {
 
         // 读请求不登记写准入。
         assert!(
-            admit_after_fresh_init(&harness.state, user, false)
+            admit_after_fresh_init(&harness.state, user, false, target_ip)
                 .await
                 .unwrap()
                 .is_none()
         );
     }
 
-    /// 唤醒之后恰逢编排开始（门禁已关）：写请求被 503，不带着写进入。
+    /// 唤醒之后恰逢编排开始（门禁已关）：写请求被 503，不带着写进入——准入先于挂载核验。
     #[tokio::test]
     async fn a_fresh_write_is_gated_when_a_migration_started_after_the_wake() {
         use crate::computer_forward::orchestrate::tests::backfill_orchestration::{
@@ -1635,14 +1710,25 @@ mod tests {
         use std::sync::atomic::Ordering;
         let user = "readmit-u2";
         let harness = harness_of(&Scenario::default()).await;
-        harness.probe.attached.store(true, Ordering::SeqCst);
+        harness
+            .probe
+            .target_mounts_pvc
+            .store(true, Ordering::SeqCst);
         let held = shared_types::migration_gate::begin_guarded(user).expect("gate free");
-        let response = admit_after_fresh_init(&harness.state, user, true)
+        let response = admit_after_fresh_init(&harness.state, user, true, "10.42.0.8")
             .await
             .expect_err("门禁已关必须 503");
         assert_eq!(
             response.status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            !harness
+                .probe
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("mount:")),
+            "门禁已关时不再做挂载核验"
         );
         drop(held);
     }
@@ -1660,16 +1746,17 @@ mod tests {
         })
         .await;
         assert_eq!(
-            resolve_data_plane(&migrated.state, "plane-u9", true)
+            resolve_data_plane(&migrated.state, "plane-u9", true, true)
                 .await
                 .unwrap(),
             DataPlane::PerAgent {
                 fresh_init_pending: false
             }
         );
+        assert!(!migrated.probe.calls().contains(&"fresh".to_string()));
         // 未迁移用户在共享卷不可探测时 fail-closed（503），不猜"新用户"。
         let fresh = harness_of(&Scenario::default()).await;
-        let response = resolve_data_plane(&fresh.state, "plane-u9", true)
+        let response = resolve_data_plane(&fresh.state, "plane-u9", true, true)
             .await
             .expect_err("探测不可信必须 503");
         assert_eq!(
@@ -1701,18 +1788,30 @@ mod tests {
         })
         .await;
         assert_eq!(
-            resolve_data_plane_with(&migrated.state, user, true, SharedUserDirProbe::Absent)
-                .await
-                .unwrap(),
+            resolve_data_plane_with(
+                &migrated.state,
+                user,
+                true,
+                SharedUserDirProbe::Absent,
+                false
+            )
+            .await
+            .unwrap(),
             DataPlane::PerAgent {
                 fresh_init_pending: false
             }
         );
         // 已迁移用户的结论与目录无关（探测失败也照旧转发）。
         assert_eq!(
-            resolve_data_plane_with(&migrated.state, user, true, SharedUserDirProbe::ProbeFailed)
-                .await
-                .unwrap(),
+            resolve_data_plane_with(
+                &migrated.state,
+                user,
+                true,
+                SharedUserDirProbe::ProbeFailed,
+                false
+            )
+            .await
+            .unwrap(),
             DataPlane::PerAgent {
                 fresh_init_pending: false
             }
@@ -1724,15 +1823,21 @@ mod tests {
         })
         .await;
         assert_eq!(
-            resolve_data_plane_with(&syncing.state, user, true, SharedUserDirProbe::Absent)
-                .await
-                .unwrap(),
+            resolve_data_plane_with(
+                &syncing.state,
+                user,
+                true,
+                SharedUserDirProbe::Absent,
+                false
+            )
+            .await
+            .unwrap(),
             DataPlane::LegacyShared
         );
 
         let fresh = harness_of(&Scenario::default()).await;
         assert_eq!(
-            resolve_data_plane_with(&fresh.state, user, true, SharedUserDirProbe::Absent)
+            resolve_data_plane_with(&fresh.state, user, true, SharedUserDirProbe::Absent, false)
                 .await
                 .unwrap(),
             DataPlane::PerAgent {
@@ -1741,8 +1846,8 @@ mod tests {
         );
     }
 
-    /// 探测不可信（共享卷未挂载/env 未设）时，无卷用户的请求 503——不猜"新用户"，
-    /// 与 ensure 拒绝 fresh-init 同口径；有卷用户保守共享。
+    /// 探测不可信（共享卷未挂载/env 未设/超时）时，无卷用户的请求 503——不猜"新用户"，
+    /// 与 ensure 拒绝 fresh-init 同口径；有卷用户保守共享（读请求）。
     #[tokio::test]
     async fn an_untrusted_shared_probe_is_fail_closed_for_users_without_a_volume() {
         use crate::computer_forward::orchestrate::tests::backfill_orchestration::{
@@ -1750,10 +1855,15 @@ mod tests {
         };
         let user = "plane-u3";
         let fresh = harness_of(&Scenario::default()).await;
-        let response =
-            resolve_data_plane_with(&fresh.state, user, true, SharedUserDirProbe::ProbeFailed)
-                .await
-                .expect_err("无卷 + 探测失败必须 fail-closed");
+        let response = resolve_data_plane_with(
+            &fresh.state,
+            user,
+            true,
+            SharedUserDirProbe::ProbeFailed,
+            false,
+        )
+        .await
+        .expect_err("无卷 + 探测失败必须 fail-closed");
         assert_eq!(
             response.status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
@@ -1769,7 +1879,8 @@ mod tests {
                 &with_volume.state,
                 user,
                 true,
-                SharedUserDirProbe::ProbeFailed
+                SharedUserDirProbe::ProbeFailed,
+                false
             )
             .await
             .unwrap(),
@@ -1778,9 +1889,9 @@ mod tests {
     }
 
     /// 首建中断（卷带 fresh-init 来源标、迁移标记未落、共享目录不存在）：请求仍
-    /// 转发给 agent（唤醒 ensure 重放标记完成初始化），不得判成共享卷——否则重试
+    /// 转发给 agent（唤醒 ensure 重放标记完成�接），不得判成共享卷——否则重试
     /// 被放行到本地、再被 file-server 纵深防御拒绝，用户卡在"无 agent、无目录"。
-    /// 卷来历只在"有卷且共享目录不存在"时读取：已迁移用户与无卷用户都不发这次读。
+    /// 卷来历只在"有卷且共享目录不存在"时读取：已迁移用户与无卷用户的读请求都不发这次读。
     #[tokio::test]
     async fn an_interrupted_first_init_is_forwarded_for_resume_through_the_runtime() {
         use crate::computer_forward::orchestrate::tests::backfill_orchestration::{
@@ -1795,15 +1906,21 @@ mod tests {
         })
         .await;
         assert_eq!(
-            resolve_data_plane_with(&interrupted.state, user, true, SharedUserDirProbe::Absent)
-                .await
-                .unwrap(),
+            resolve_data_plane_with(
+                &interrupted.state,
+                user,
+                true,
+                SharedUserDirProbe::Absent,
+                false
+            )
+            .await
+            .unwrap(),
             DataPlane::PerAgent {
                 fresh_init_pending: true
             }
         );
         assert!(
-            interrupted.probe.calls().contains(&"origin".to_string()),
+            interrupted.probe.calls().contains(&"fresh".to_string()),
             "有卷 + 共享目录不存在必须读卷来历"
         );
 
@@ -1814,21 +1931,27 @@ mod tests {
         })
         .await;
         assert_eq!(
-            resolve_data_plane_with(&unlabeled.state, user, true, SharedUserDirProbe::Absent)
-                .await
-                .unwrap(),
+            resolve_data_plane_with(
+                &unlabeled.state,
+                user,
+                true,
+                SharedUserDirProbe::Absent,
+                false
+            )
+            .await
+            .unwrap(),
             DataPlane::LegacyShared
         );
 
         let fresh = harness_of(&Scenario::default()).await;
-        resolve_data_plane_with(&fresh.state, user, true, SharedUserDirProbe::Absent)
+        resolve_data_plane_with(&fresh.state, user, true, SharedUserDirProbe::Absent, false)
             .await
             .unwrap();
         assert!(
-            !fresh.probe.calls().contains(&"origin".to_string()),
-            "无卷用户不读卷来历"
+            !fresh.probe.calls().contains(&"fresh".to_string()),
+            "无卷用户的读请求不读新鲜状态"
         );
-        // 目录非空（存量）时不读卷来历，即使有卷。
+        // 目录非空（存量）时读请求不读新鲜状态，即使有卷。
         let legacy = harness_of(&Scenario {
             pvc_exists: true,
             fresh_init_volume: true,
@@ -1836,12 +1959,133 @@ mod tests {
         })
         .await;
         assert_eq!(
-            resolve_data_plane_with(&legacy.state, user, true, SharedUserDirProbe::NonEmpty)
-                .await
-                .unwrap(),
+            resolve_data_plane_with(
+                &legacy.state,
+                user,
+                true,
+                SharedUserDirProbe::NonEmpty,
+                false
+            )
+            .await
+            .unwrap(),
             DataPlane::LegacyShared
         );
-        assert!(!legacy.probe.calls().contains(&"origin".to_string()));
+        assert!(!legacy.probe.calls().contains(&"fresh".to_string()));
+    }
+
+    /// 写请求放行共享卷之前必须核对新鲜的 PVC 迁移状态（codex 复核 P1）：判据缓存是
+    /// 进程内 30s TTL——另一副本刚完成 cutover / 首建时，本副本仍缓存"有卷、未迁移"。
+    /// 此时若共享目录探测超时（ProbeFailed），"有卷 + 探测失败 → 共享"会把已迁移用户
+    /// 的写放行到旧共享卷。新鲜读数说已迁移 → 转发。
+    #[tokio::test]
+    async fn a_write_never_falls_back_to_the_shared_volume_on_a_stale_cache() {
+        use crate::computer_forward::orchestrate::tests::backfill_orchestration::{
+            Scenario, harness_of,
+        };
+        let user = "plane-u4";
+        let stale = harness_of(&Scenario {
+            pvc_exists: true,
+            fresh_migrated: true,
+            ..Default::default()
+        })
+        .await;
+        // 读请求保留原有的 ≤30s 滞后（读旧数据，不丢写）；写请求以新鲜读数为准。
+        assert_eq!(
+            resolve_data_plane_with(
+                &stale.state,
+                user,
+                true,
+                SharedUserDirProbe::ProbeFailed,
+                false
+            )
+            .await
+            .unwrap(),
+            DataPlane::LegacyShared
+        );
+        assert!(!stale.probe.calls().contains(&"fresh".to_string()));
+        assert_eq!(
+            resolve_data_plane_with(
+                &stale.state,
+                user,
+                true,
+                SharedUserDirProbe::ProbeFailed,
+                true
+            )
+            .await
+            .unwrap(),
+            DataPlane::PerAgent {
+                fresh_init_pending: false
+            },
+            "已迁移用户（缓存滞后）的写必须转发，不得落共享卷"
+        );
+        assert!(stale.probe.calls().contains(&"fresh".to_string()));
+        // 目录非空同样：切流后旧目录尚未删除的那段时间里，写不能落回旧目录。
+        assert_eq!(
+            resolve_data_plane_with(&stale.state, user, true, SharedUserDirProbe::NonEmpty, true)
+                .await
+                .unwrap(),
+            DataPlane::PerAgent {
+                fresh_init_pending: false
+            }
+        );
+    }
+
+    /// 新鲜读数与缓存一致的写请求照常放行；缓存说有卷而卷已不在（或相反）以新鲜读数为准；
+    /// 新鲜读数读不到 → 503（写不带着未知状态落盘）。
+    #[tokio::test]
+    async fn a_write_follows_the_fresh_pvc_state() {
+        use crate::computer_forward::orchestrate::tests::backfill_orchestration::{
+            Scenario, harness_of,
+        };
+        let user = "plane-u5";
+        // 有卷、未迁移、目录不存在、来源不是 fresh-init：共享卷（如回滚后的用户）。
+        let rolled_back = harness_of(&Scenario {
+            pvc_exists: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(
+            resolve_data_plane_with(
+                &rolled_back.state,
+                user,
+                true,
+                SharedUserDirProbe::Absent,
+                true
+            )
+            .await
+            .unwrap(),
+            DataPlane::LegacyShared
+        );
+        // 缓存说有卷，新鲜读数说卷已不在：以新鲜读数为准 → 真新用户。
+        let gone = harness_of(&Scenario {
+            pvc_exists: true,
+            fresh_pvc_gone: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(
+            resolve_data_plane_with(&gone.state, user, true, SharedUserDirProbe::Absent, true)
+                .await
+                .unwrap(),
+            DataPlane::PerAgent {
+                fresh_init_pending: true
+            }
+        );
+        // 新鲜读数读不到：写请求 503。
+        let failing = harness_of(&Scenario {
+            pvc_exists: true,
+            fresh_fails: true,
+            ..Default::default()
+        })
+        .await;
+        let response =
+            resolve_data_plane_with(&failing.state, user, true, SharedUserDirProbe::Absent, true)
+                .await
+                .expect_err("新鲜读数不可得的写必须 503");
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     /// 标识符非法 → 400（在探测与任何运行时读之前拒绝）。
@@ -1851,7 +2095,7 @@ mod tests {
             Scenario, harness_of,
         };
         let harness = harness_of(&Scenario::default()).await;
-        let response = resolve_data_plane(&harness.state, "../evil", true)
+        let response = resolve_data_plane(&harness.state, "../evil", true, true)
             .await
             .expect_err("path traversal in user id must be rejected");
         assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);

@@ -114,6 +114,95 @@ fn computer_pod_identity_matches(
         }
 }
 
+/// Pod 的 IP 就是转发目标，且名为 `workspace` 的卷是 `expected_claim`（纯函数，供单测）。
+fn pod_mounts_claim_for_target(pod: &Pod, target_ip: &str, expected_claim: &str) -> bool {
+    let pod_ip = pod
+        .status
+        .as_ref()
+        .and_then(|status| status.pod_ip.as_deref());
+    if pod_ip != Some(target_ip) {
+        return false;
+    }
+    pod.spec.as_ref().is_some_and(|spec| {
+        spec.volumes.iter().flatten().any(|volume| {
+            volume.name == "workspace"
+                && volume
+                    .persistent_volume_claim
+                    .as_ref()
+                    .is_some_and(|claim| claim.claim_name == expected_claim)
+        })
+    })
+}
+
+#[cfg(test)]
+mod pod_mount_tests {
+    use super::pod_mounts_claim_for_target;
+    use k8s_openapi::api::core::v1::Pod;
+
+    fn pod(ip: Option<&str>, workspace_claim: Option<&str>) -> Pod {
+        let mut volumes = Vec::new();
+        if let Some(claim) = workspace_claim {
+            volumes.push(serde_json::json!({
+                "name": "workspace",
+                "persistentVolumeClaim": {"claimName": claim}
+            }));
+        }
+        volumes.push(serde_json::json!({"name": "tmp", "emptyDir": {}}));
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "rcoder-computer-agent-runner-u1-0", "namespace": "ns"},
+            "spec": {"containers": [{"name": "agent", "image": "img"}], "volumes": volumes},
+            "status": {"phase": "Running", "podIP": ip}
+        }))
+        .expect("pod fixture")
+    }
+
+    const CLAIM: &str = "rcoder-computer-agent-runner-u1-workspace";
+
+    /// 地址对应的 Pod 把该用户的 per-agent PVC 挂为工作区卷 → 通过。
+    #[test]
+    fn the_target_pod_mounting_the_per_agent_claim_passes() {
+        assert!(pod_mounts_claim_for_target(
+            &pod(Some("10.42.0.7"), Some(CLAIM)),
+            "10.42.0.7",
+            CLAIM
+        ));
+    }
+
+    /// 卷被别的 Pod 持有（迁移 Job / 旧 Pod）时，地址对应的共享卷 agent 不得通过：
+    /// Pod 挂的是共享卷、没有工作区卷、或 IP 与转发目标不一致，都判 false。
+    #[test]
+    fn a_shared_volume_or_foreign_pod_never_passes() {
+        let shared = pod(Some("10.42.0.7"), Some("nuwax-rcoder-computer-workspace"));
+        assert!(!pod_mounts_claim_for_target(&shared, "10.42.0.7", CLAIM));
+        assert!(!pod_mounts_claim_for_target(
+            &pod(Some("10.42.0.7"), None),
+            "10.42.0.7",
+            CLAIM
+        ));
+        // 卷挂着，但不是地址对应的那个 Pod
+        assert!(!pod_mounts_claim_for_target(
+            &pod(Some("10.42.0.8"), Some(CLAIM)),
+            "10.42.0.7",
+            CLAIM
+        ));
+        assert!(!pod_mounts_claim_for_target(
+            &pod(None, Some(CLAIM)),
+            "10.42.0.7",
+            CLAIM
+        ));
+        // 别的用户的卷
+        assert!(!pod_mounts_claim_for_target(
+            &pod(
+                Some("10.42.0.7"),
+                Some("rcoder-computer-agent-runner-u2-workspace")
+            ),
+            "10.42.0.7",
+            CLAIM
+        ));
+    }
+}
+
 impl KubernetesRuntime {
     pub(crate) async fn get_container_info_inner(
         &self,
@@ -332,6 +421,51 @@ impl KubernetesRuntime {
                     workload.metadata.deletion_timestamp.is_some(),
                 )
             }
+            super::k8s_resolution::PodResolution::Conflict { reason } => {
+                Err(ContainerRuntimeError::Conflict(reason))
+            }
+            super::k8s_resolution::PodResolution::Unknown { reason } => {
+                Err(ContainerRuntimeError::K8sError(reason))
+            }
+        }
+    }
+
+    /// 实际转发目标的挂载核验（codex 复核 P1，2026-01-02）。
+    ///
+    /// 转发层在把全新用户的请求体发出去之前调用。VolumeAttachment 一类的卷级查询只能
+    /// 说明"这块卷被某个 Pod 挂着"——迁移 Job 或旧 Pod 持有卷时，共享卷 agent 也能
+    /// 通过。这里核对的是**地址对应的那个 Pod**：
+    /// - Pod 归属（名称 / 标签）与 `identifier` 一致（与 `observe_computer_workload_inner`
+    ///   同一套核验）；
+    /// - Pod IP 就是转发目标地址；
+    /// - 名为 `workspace` 的卷是 `identifier` 的 per-agent PVC（ensure 建卷时的固定卷名）。
+    ///
+    /// 任一不满足 → `false`（调用方 503，不转发）；身份冲突 / 观察不完整 → `Err`。
+    pub(crate) async fn pod_mounts_workspace_pvc_inner(
+        &self,
+        pod_ip: &str,
+        identifier: &str,
+        service_type: &ServiceType,
+    ) -> ContainerRuntimeResult<bool> {
+        use crate::runtime::k8s_pvc::K8sPvcOps;
+        let expected_claim = self.workspace_pvc_name(identifier, service_type)?;
+        match self.resolve_pod(identifier, service_type).await {
+            super::k8s_resolution::PodResolution::Present { pod, .. } => {
+                let expected_workload = self.pod_name(identifier, service_type)?;
+                let expected_labels =
+                    super::k8s_service::build_selector_labels(identifier, service_type);
+                if !computer_pod_identity_matches(
+                    &pod,
+                    &self.namespace,
+                    &expected_workload,
+                    &expected_labels,
+                ) {
+                    return Ok(false);
+                }
+                Ok(pod_mounts_claim_for_target(&pod, pod_ip, &expected_claim))
+            }
+            super::k8s_resolution::PodResolution::Absent { .. }
+            | super::k8s_resolution::PodResolution::WorkloadWithoutPod { .. } => Ok(false),
             super::k8s_resolution::PodResolution::Conflict { reason } => {
                 Err(ContainerRuntimeError::Conflict(reason))
             }

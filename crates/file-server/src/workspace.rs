@@ -410,16 +410,15 @@ pub fn refuse_fresh_computer_user_decision(
 /// [`refuse_fresh_computer_user_decision`] 的运行时形态：从 `ws` 推导共享根下的
 /// 用户段并探测其目录是否存在。
 ///
-/// 短路先于共享卷 IO（codex 复核 P2）：开关关闭、agent 容器形态、转发层已判定
-/// 共享卷、目标不在共享 computer 根下——这些情形直接放行，不做 `try_exists`。
+/// 短路先于共享卷 IO（codex 复核 P2）：开关关闭、agent 容器形态、目标不在共享
+/// computer 根下、转发层已判定**该用户**的共享卷——这些情形直接放行，不做 `try_exists`。
 pub async fn refuse_fresh_computer_user(
     config: &crate::Config,
     ws: &std::path::Path,
 ) -> AppResult<()> {
     let per_agent_rbd_enabled = shared_types::per_agent_rbd_enabled();
     let main_instance = !config.project_source_dir_explicit;
-    let decided_shared = shared_types::data_plane_decision::decided_shared();
-    if !per_agent_rbd_enabled || !main_instance || decided_shared {
+    if !per_agent_rbd_enabled || !main_instance {
         return Ok(());
     }
     let user_id = ws
@@ -433,6 +432,12 @@ pub async fn refuse_fresh_computer_user(
     let Some(user_id) = user_id else {
         return Ok(());
     };
+    // 转发层结论**绑定用户**（codex 复核 P2）：只有被判定的是这个用户时才放行；
+    // 路由身份与最终路径归属不一致时，回到目录检查。
+    let decided_shared = shared_types::data_plane_decision::decided_shared_for(&user_id);
+    if decided_shared {
+        return Ok(());
+    }
     let user_dir_exists =
         match tokio::fs::try_exists(config.computer_workspace_dir.join(&user_id)).await {
             Ok(exists) => Some(exists),
