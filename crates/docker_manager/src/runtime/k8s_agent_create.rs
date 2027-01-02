@@ -230,14 +230,16 @@ impl KubernetesRuntime {
                             // fresh-init 标, rolled-back 卷显式排除在续接之外(复审第四轮
                             // P1: 回滚后的 ensure 不得撤销刚写入的切回决定)。
                             LegacyWorkspaceClass::SharedVolume => false,
-                            // 探测不可信(env 未设/IO 错误/共享根缺失): fail-closed
-                            // 拒绝初始化——误判新用户会让存量用户数据"消失"(空
-                            // RBD 卷+存在即转发)。上抛可重试错误, 不静默回落。
+                            // 探测不可信(env 未设/IO 错误/共享根缺失/超时): fail-closed
+                            // 拒绝决策——无卷时误判新用户会让存量用户数据"消失"(空
+                            // RBD 卷+存在即转发)；有 fresh-init 卷时误判共享会让首建
+                            // 中断的用户因一次探测超时落回共享卷(codex 复核 P1, 第三轮)。
+                            // 上抛可重试错误, 不静默回落。
                             LegacyWorkspaceClass::ProbeUntrusted => {
                                 return Err(ContainerRuntimeError::ConnectionError(format!(
-                                    "cannot probe shared workspace for '{identifier}' \
-                                     (COMPUTER_WORKSPACE_DIR unset, IO error or shared root missing); \
-                                     refusing new-user RBD initialization"
+                                    "cannot probe the shared workspace for '{identifier}' \
+                                     (COMPUTER_WORKSPACE_DIR unset, IO error, shared root missing \
+                                     or probe timed out); refusing to place its data plane, retry later"
                                 )));
                             }
                         };

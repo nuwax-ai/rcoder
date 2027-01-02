@@ -174,7 +174,8 @@ pub enum LegacyWorkspaceClass {
 /// | 卷 | 共享目录 | 来历 | 归类 |
 /// |---|---|---|---|
 /// | 任意 | 非空 | 任意 | [`SharedVolume`](LegacyWorkspaceClass::SharedVolume) |
-/// | 有 | 探测失败 | 任意 | [`SharedVolume`](LegacyWorkspaceClass::SharedVolume)（保守共享） |
+/// | 有 | 探测失败 | fresh-init | [`ProbeUntrusted`](LegacyWorkspaceClass::ProbeUntrusted)（去向只能是 RBD，不猜） |
+/// | 有 | 探测失败 | 其它 | [`SharedVolume`](LegacyWorkspaceClass::SharedVolume)（保守共享） |
 /// | 无 | 探测失败 | 任意 | [`ProbeUntrusted`](LegacyWorkspaceClass::ProbeUntrusted) |
 /// | 无 | 不存在/为空 | 任意 | [`NewUser`](LegacyWorkspaceClass::NewUser) |
 /// | 有 | 不存在/为空 | fresh-init | [`InterruptedFreshInit`](LegacyWorkspaceClass::InterruptedFreshInit) |
@@ -187,8 +188,18 @@ pub fn classify_legacy_workspace(
     match (pvc_exists, probe) {
         // 共享目录有存量是"数据在共享卷"的权威证据，无论卷与来历如何。
         (_, SharedUserDirProbe::NonEmpty) => LegacyWorkspaceClass::SharedVolume,
-        // 有卷但探测不可信：保守共享（phase-a 预同步中/回滚后，共享卷仍是数据面）。
-        (true, SharedUserDirProbe::ProbeFailed) => LegacyWorkspaceClass::SharedVolume,
+        // 有卷但探测不可信：phase-a 预同步中 / 已回滚 / 存量卷，共享卷仍是数据面 → 保守共享。
+        // **fresh-init 卷除外**（codex 复核 P1，第三轮）：首建卷的去向只能是 RBD（续接）；
+        // 探测不可信时猜"共享"，会让首建中断的用户因一次共享目录探测超时就落回共享卷
+        // （转发层放行本地、file-server 凭放行标记跳过目录检查，共享目录被建出来——
+        // 正是最初的落错卷问题）。两个消费方都把它视为可重试的未知态：ensure 拒绝决策，
+        // 转发层 503。
+        (true, SharedUserDirProbe::ProbeFailed) => match origin {
+            WorkspaceVolumeOrigin::FreshInit => LegacyWorkspaceClass::ProbeUntrusted,
+            WorkspaceVolumeOrigin::RolledBack
+            | WorkspaceVolumeOrigin::Unlabeled
+            | WorkspaceVolumeOrigin::Other => LegacyWorkspaceClass::SharedVolume,
+        },
         // 无卷且探测不可信：fail-closed——当成新用户会让存量用户的数据"消失"。
         (false, SharedUserDirProbe::ProbeFailed) => LegacyWorkspaceClass::ProbeUntrusted,
         // 真新用户。
@@ -298,10 +309,15 @@ mod tests {
                     "NonEmpty pvc={pvc} origin={origin:?}"
                 );
             }
-            // 有卷 + 探测失败：保守共享。
+            // 有卷 + 探测失败：phase-a / 存量 / 回滚卷保守共享；fresh-init 卷除外（见下方）。
+            let expected = if origin == O::FreshInit {
+                ProbeUntrusted
+            } else {
+                SharedVolume
+            };
             assert_eq!(
                 classify_legacy_workspace(true, origin, P::ProbeFailed),
-                SharedVolume,
+                expected,
                 "ProbeFailed pvc=true origin={origin:?}"
             );
             // 无卷 + 探测失败：拒绝。
@@ -358,6 +374,32 @@ mod tests {
             ),
             LegacyWorkspaceClass::InterruptedFreshInit
         );
+    }
+
+    /// 首建中断（fresh-init 卷、标记未落）遇到共享目录探测失败/超时：不得猜"共享"——
+    /// 那会让它因一次探测超时就落回共享卷（codex 复核 P1，第三轮）。按未知态处理。
+    #[test]
+    fn an_interrupted_first_init_with_an_untrusted_probe_is_never_sent_to_the_shared_volume() {
+        assert_eq!(
+            classify_legacy_workspace(
+                true,
+                WorkspaceVolumeOrigin::FreshInit,
+                SharedUserDirProbe::ProbeFailed
+            ),
+            LegacyWorkspaceClass::ProbeUntrusted
+        );
+        // 对照：同样探测失败，phase-a / 回滚卷保守共享。
+        for origin in [
+            WorkspaceVolumeOrigin::RolledBack,
+            WorkspaceVolumeOrigin::Unlabeled,
+            WorkspaceVolumeOrigin::Other,
+        ] {
+            assert_eq!(
+                classify_legacy_workspace(true, origin, SharedUserDirProbe::ProbeFailed),
+                LegacyWorkspaceClass::SharedVolume,
+                "{origin:?}"
+            );
+        }
     }
 
     /// 显式回滚后的卷即使共享目录不存在也不得被自动切回 RBD（复审第四轮 P1）。

@@ -656,10 +656,30 @@ mod tests {
                 "{origin:?}"
             );
         }
-        // 有卷 + 探测失败：保守共享
+        // 有卷 + 探测失败：phase-a / 存量 / 回滚卷保守共享；fresh-init 卷去向只能是 RBD，
+        // 探测不可信时不得猜共享 → Unknown（调用方 503，等重试）。
+        for origin in [Origin::RolledBack, Origin::Unlabeled, Origin::Other] {
+            assert_eq!(
+                decide_data_plane(true, NOT_MIGRATED, Some(true), Some(origin), ProbeFailed),
+                DataPlane::LegacyShared,
+                "{origin:?}"
+            );
+        }
+        assert_eq!(
+            decide_data_plane(
+                true,
+                NOT_MIGRATED,
+                Some(true),
+                Some(Origin::FreshInit),
+                ProbeFailed
+            ),
+            DataPlane::Unknown,
+            "首建中断 + 探测超时：不得放行共享卷"
+        );
+        // 来历未知时结论随来历而异 → 运行时形态必须先读新鲜来历；纯函数按未知处理。
         assert_eq!(
             decide_data_plane(true, NOT_MIGRATED, Some(true), None, ProbeFailed),
-            DataPlane::LegacyShared
+            DataPlane::Unknown
         );
     }
 
