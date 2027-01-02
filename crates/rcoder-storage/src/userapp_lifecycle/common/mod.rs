@@ -1351,6 +1351,30 @@ impl UserAppLifecycleStore for ToastyUserAppStore {
         .await
     }
 
+    async fn settle_orphaned_running_operation(
+        &self,
+        snapshot: &UserAppOperationRecord,
+        evidence: &serde_json::Value,
+        release_note: &str,
+    ) -> Result<UserAppOperationRecord, UserAppStoreError> {
+        let snapshot = snapshot.clone();
+        let evidence = evidence.clone();
+        let release_note = release_note.to_string();
+        self.run(false, move |tx, backend| {
+            Box::pin(async move {
+                ops::settle_orphaned_running_operation(
+                    tx,
+                    backend,
+                    &snapshot,
+                    &evidence,
+                    &release_note,
+                )
+                .await
+            })
+        })
+        .await
+    }
+
     async fn bind_recovery_operation_lease(
         &self,
         snapshot: &UserAppOperationRecord,

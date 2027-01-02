@@ -531,6 +531,14 @@ impl UserAppOperationRecord {
             )
     }
 
+    /// The claimed record is known never to have dispatched a side effect: the
+    /// durable `claimed` step with an empty checkpoint precedes every write
+    /// boundary of every kind. Execution failure handling, orphan settlement
+    /// and its storage gate share this one predicate.
+    pub fn never_dispatched(&self) -> bool {
+        self.step == "claimed" && self.checkpoint.is_null()
+    }
+
     pub fn captured_wake_write(&self) -> Option<crate::UserAppMutationTarget> {
         if !self.is_traffic_wake() || self.step != crate::TRAFFIC_WAKE_WRITE_STEP {
             return None;
@@ -1856,6 +1864,24 @@ pub trait UserAppLifecycleStore: Send + Sync {
     ) -> Result<UserAppOperationRecord, UserAppStoreError> {
         Err(UserAppStoreError::InvalidOperation(
             "Stale Running builder settlement is unsupported by this store".into(),
+        ))
+    }
+
+    /// Settle a `Running` operation whose executor is provably gone as Failed.
+    ///
+    /// 调用方必须已取得持有者死亡的证明并放入 `evidence`（K8s/Docker 原生租约
+    /// 已过期/释放/被接管，或已认领却没有任何租约回执且超过收束宽限）。
+    /// 网关：任意 kind、状态 `Running`、有记录的 executor、全快照 CAS；
+    /// `domain::advance` 的转移校验仍然兜底——不允许终态失败的进度会被拒绝。
+    /// 纯记账：原子释放受理槽位，不授予任何运行时写权限，绝不伪造 Succeeded。
+    async fn settle_orphaned_running_operation(
+        &self,
+        _snapshot: &UserAppOperationRecord,
+        _evidence: &serde_json::Value,
+        _release_note: &str,
+    ) -> Result<UserAppOperationRecord, UserAppStoreError> {
+        Err(UserAppStoreError::InvalidOperation(
+            "Orphaned running operation settlement is unsupported by this store".into(),
         ))
     }
 

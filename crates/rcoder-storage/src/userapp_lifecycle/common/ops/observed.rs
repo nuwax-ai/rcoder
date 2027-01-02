@@ -265,6 +265,94 @@ pub(crate) async fn settle_stale_running_builder(
     Ok(op)
 }
 
+/// Settle a `Running` operation whose executor is provably gone as Failed.
+///
+/// 与 [`settle_stale_running_builder`] 同构，但不限定 kind：执行者在服务滚动
+/// 重启中消失后，`running` 记录此前没有任何出口（既没有 step 级恢复器认领，
+/// 也不被仅限 EnsureBuilder 的陈旧收束覆盖），会连同受理槽位一起永久围栏该 app
+/// （生产 app 521/414，2026-12-29/30 起各卡 3–4 天）。调用方负责持有者死亡证明
+/// （原生租约过期/释放/被接管，或已认领却无租约回执且超过收束宽限）并放入
+/// `evidence`；本函数只做网关与记账：状态 `Running`、有 executor、全快照 CAS，
+/// `domain::advance` 的转移校验仍然兜底。终态 Failed 保留原 step 与 executor，
+/// 受理槽位与终态写入原子释放。绝不伪造 Succeeded。
+pub(crate) async fn settle_orphaned_running_operation(
+    tx: &mut dyn Executor,
+    backend: Backend,
+    snapshot: &UserAppOperationRecord,
+    evidence: &serde_json::Value,
+    release_note: &str,
+) -> Result<UserAppOperationRecord, Error> {
+    let (mut app, mut op) = current(
+        tx,
+        backend,
+        &snapshot.app_id,
+        &snapshot.operation_id,
+        &snapshot.lifecycle_id,
+    )
+    .await?;
+    if op != *snapshot
+        || op.state != UserAppOperationState::Running
+        || op.executor_id.is_none()
+        || evidence
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return Err(Error::VersionConflict);
+    }
+    // 持有者死亡证明只对"确定从未派发"的流量唤醒足够：一旦离开 `claimed` + 空
+    // checkpoint，启动写可能已在途，租约过期不是收束依据（与
+    // `settle_fenced_operation` 的已捕获写证据要求同源）。
+    if op.is_traffic_wake() && !op.never_dispatched() {
+        return Err(Error::InvalidOperation(
+            "Orphaned traffic wake settlement requires a claim that never dispatched its write"
+                .into(),
+        ));
+    }
+    let before_app = app.clone();
+    let mut checkpoint = op.checkpoint.clone();
+    checkpoint[domain::FENCE_RELEASED_EVIDENCE_KEY] = evidence.clone();
+    // The record already holds the exclusive executor claim (Running), so the
+    // progress retains that executor; this is pure bookkeeping, never runtime
+    // work.
+    let progress = UserAppOperationProgress {
+        app_id: op.app_id.clone(),
+        lifecycle_id: op.lifecycle_id.clone(),
+        operation_id: op.operation_id.clone(),
+        expected_revision: op.revision,
+        executor_id: op.executor_id.clone().ok_or(Error::VersionConflict)?,
+        state: UserAppOperationState::Failed,
+        step: op.step.clone(),
+        checkpoint,
+        error_code: op
+            .error_code
+            .clone()
+            .or_else(|| Some("ERR_OPERATION_RECOVERY".into())),
+        error_message: Some(format!(
+            "{}; orphaned running released: {}",
+            op.error_message
+                .as_deref()
+                .unwrap_or("executor disappeared without completing the operation"),
+            release_note
+        )),
+    };
+    domain::advance(&mut app, &mut op, &progress)?;
+    repo::save_operation(tx, backend, &op, snapshot).await?;
+    repo::save_app(
+        tx,
+        backend,
+        &app,
+        &before_app.lifecycle_id,
+        before_app.metadata_revision,
+    )
+    .await?;
+    repo::save_slots(tx, backend, &app, &before_app).await?;
+    models::OperationInput::delete_by_operation_id(tx, &op.operation_id)
+        .await
+        .map_err(storage)?;
+    Ok(op)
+}
+
 /// Close an observed hot-deployment SUCCESS by full snapshot CAS: the owner
 /// reported a terminal Running outcome for exactly this operation (or the
 /// converged environment matches the persisted target). Evidence validation

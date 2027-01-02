@@ -368,10 +368,7 @@ impl OwnedOperation {
         .await
     }
     pub(crate) async fn fail(mut self, error: &AppOperationError) -> AppResult<()> {
-        let state = if !error.requires_recovery()
-            && self.record.step == "claimed"
-            && self.record.checkpoint.is_null()
-        {
+        let state = if !error.requires_recovery() && self.record.never_dispatched() {
             UserAppOperationState::Failed
         } else {
             UserAppOperationState::RecoveryRequired

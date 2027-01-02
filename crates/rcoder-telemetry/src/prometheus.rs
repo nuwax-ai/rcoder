@@ -57,6 +57,9 @@ pub const SANDBOX_RECONCILE_STATUSES: [&str; 6] = [
 ];
 /// 容器 ensure（就绪/唤醒/创建）端到端耗时——chat 冷启动观测核心指标
 pub const CONTAINER_ENSURE_DURATION_SECONDS: &str = "container_ensure_duration_seconds";
+/// 恢复持续失败的 UserApp 操作数（恢复扫描器每次任务结果后整体重设）。
+/// 持续非零说明有操作既恢复不了又没人收束，其 app 被受理槽位围栏。
+pub const USERAPP_RECOVERY_FAILING: &str = "userapp_recovery_failing_operations";
 /// SSE 在线订阅数（客户端连接 gauge，连接建立 +1 / 断开 -1）
 pub const SSE_ACTIVE_SUBSCRIPTIONS: &str = "sse_active_subscriptions";
 /// SSE 订阅持续时长（sse_subscribe span 整个生命周期，SpanMetricsLayer 记录）
@@ -183,6 +186,13 @@ fn register_metric_descriptions() {
         SSE_SUBSCRIPTION_DURATION_SECONDS,
         Unit::Seconds,
         "SSE subscription lifetime duration (sse_subscribe span)"
+    );
+
+    // UserApp 恢复指标
+    describe_gauge!(
+        USERAPP_RECOVERY_FAILING,
+        Unit::Count,
+        "UserApp operations whose recovery keeps failing (their app stays fenced)"
     );
 }
 
@@ -315,6 +325,11 @@ pub fn record_container_op(op: &str, result: &str) {
 }
 
 // ============= 沙箱镜像追平指标 =============
+
+/// 恢复持续失败的 UserApp 操作数。每次任务结果后整体重设；恢复成功即离开计数。
+pub fn set_userapp_recovery_failing(count: u64) {
+    gauge!(USERAPP_RECOVERY_FAILING).set(count as f64);
+}
 
 /// 镜像落后且在运行的沙箱数。每次盘点后整体重设。
 pub fn set_sandbox_reconcile_stale(count: u64) {

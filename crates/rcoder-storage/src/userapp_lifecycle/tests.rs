@@ -2722,3 +2722,366 @@ async fn turso_old_lease_cleanup_and_retry_preserve_recreated_lifecycle() {
     let (_directory, store) = database().await;
     old_lease_cleanup_and_retry_preserve_recreated_lifecycle(&store).await;
 }
+
+/// 执行者在服务重启中消失的 `Running` 操作（任意 kind）：凭持有者死亡证明收束为
+/// Failed 并原子释放受理槽位。反例：生产 app 521（Start/claimed）与 414
+/// （StartDeployment/explicit_pg_applied）在执行者 Pod 被替换后各被围栏 3–4 天。
+async fn orphaned_running_settlement_contract(store: &dyn UserAppLifecycleStore) {
+    let app_id = format!("orphaned-running-{}", uuid::Uuid::new_v4().simple());
+    let mut admission = request(&uuid::Uuid::new_v4().to_string(), Kind::Start);
+    admission.app_id = app_id.clone();
+    admission.command = Some(shared_types::UserAppControlCommand::Start { traffic: false });
+    let pending = operation(store.admit(&admission).await.unwrap());
+    let mut claim = progress(&pending, State::Running);
+    claim.step = "claimed".into();
+    claim.checkpoint = serde_json::Value::Null;
+    let orphan = store.advance(&claim).await.unwrap();
+    assert_eq!(orphan.state, State::Running);
+
+    // 围栏事实：执行者已不存在，同 scope 的新请求仍被"操作进行中"挡住。
+    let mut retry = request(&uuid::Uuid::new_v4().to_string(), Kind::Start);
+    retry.app_id = app_id.clone();
+    retry.lifecycle_id = Some(orphan.lifecycle_id.clone());
+    retry.command = Some(shared_types::UserAppControlCommand::Start { traffic: false });
+    assert!(
+        matches!(
+            store.admit(&retry).await,
+            Err(Error::OperationInProgress(_))
+        ),
+        "a Running operation fences its scope regardless of executor liveness"
+    );
+
+    // 没有 kind 的证据不是持有者死亡证明：拒绝且不改记录。
+    assert!(
+        store
+            .settle_orphaned_running_operation(
+                &orphan,
+                &serde_json::json!({"lease": "expired"}),
+                "evidence without kind"
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .get_operation(&app_id, &orphan.operation_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        orphan,
+        "a rejected settlement must not touch the record"
+    );
+
+    let evidence = serde_json::json!({
+        "kind": "lease_expired",
+        "holder": "worker-A",
+        "checked_at_us": 1,
+    });
+    let settled = store
+        .settle_orphaned_running_operation(&orphan, &evidence, "native lease expired")
+        .await
+        .unwrap();
+    assert_eq!(settled.state, State::Failed, "never manufacture success");
+    assert_eq!(settled.step, "claimed", "original step is preserved");
+    assert_eq!(settled.executor_id.as_deref(), Some("worker-A"));
+    assert_eq!(
+        settled.error_code.as_deref(),
+        Some("ERR_OPERATION_RECOVERY"),
+        "no prior error: the settlement names its own reason"
+    );
+    assert!(
+        settled
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("orphaned running released"))
+    );
+    assert_eq!(
+        settled.checkpoint["fence_released_evidence"], evidence,
+        "holder-death evidence is retained for audit"
+    );
+    // 终态落盘：未终态扫描不再看到它。
+    let unfinished = store.unfinished_operations(None, 1000).await.unwrap();
+    assert!(
+        unfinished
+            .iter()
+            .all(|record| record.operation_id != orphan.operation_id),
+        "a settled operation is no longer discovered as unfinished"
+    );
+
+    // 槽位释放：同一用户的重试被受理为后继操作；旧快照不能翻动、不能二次收束。
+    let successor = operation(store.admit(&retry).await.unwrap());
+    assert!(
+        store
+            .advance(&progress(&settled, State::Failed))
+            .await
+            .is_err(),
+        "settled snapshot cannot be advanced anymore"
+    );
+    assert!(
+        store
+            .settle_orphaned_running_operation(&orphan, &evidence, "double settle")
+            .await
+            .is_err(),
+        "a stale snapshot must never settle twice"
+    );
+    assert_eq!(
+        store
+            .get_application(&app_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active_operations
+            .prod
+            .as_deref(),
+        Some(successor.operation_id.as_str()),
+        "settlement frees the original slot and the successor owns it"
+    );
+
+    // 已有错误码与 checkpoint 的 Running 记录：原错误码保留，证据追加而不覆盖。
+    let other_app = format!("orphaned-other-{}", uuid::Uuid::new_v4().simple());
+    let mut stop = request(&uuid::Uuid::new_v4().to_string(), Kind::Stop);
+    stop.app_id = other_app.clone();
+    stop.command = Some(shared_types::UserAppControlCommand::Stop {
+        wake_on_traffic: false,
+    });
+    let pending = operation(store.admit(&stop).await.unwrap());
+    let mut claim = progress(&pending, State::Running);
+    claim.step = "draining".into();
+    claim.checkpoint = serde_json::json!({"drain": "issued"});
+    claim.error_code = Some("ERR_BACKEND_ERROR".into());
+    let running = store.advance(&claim).await.unwrap();
+    let settled = store
+        .settle_orphaned_running_operation(
+            &running,
+            &serde_json::json!({"kind": "no_receipt_beyond_grace"}),
+            "claimed without a lease receipt beyond the settle grace",
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled.error_code.as_deref(), Some("ERR_BACKEND_ERROR"));
+    assert_eq!(
+        settled.checkpoint["drain"], "issued",
+        "captured evidence is kept"
+    );
+    assert_eq!(
+        settled.checkpoint["fence_released_evidence"]["kind"],
+        "no_receipt_beyond_grace"
+    );
+
+    // 非 Running 不在本动作域：Pending 归 resume，RecoveryRequired 归围栏收束器。
+    let pending_app = format!("orphaned-pending-{}", uuid::Uuid::new_v4().simple());
+    let mut pending_request = request(&uuid::Uuid::new_v4().to_string(), Kind::EnsureBuilder);
+    pending_request.app_id = pending_app.clone();
+    let unclaimed = operation(store.admit(&pending_request).await.unwrap());
+    assert!(
+        store
+            .settle_orphaned_running_operation(&unclaimed, &evidence, "pending")
+            .await
+            .is_err(),
+        "unclaimed records belong to pending resume"
+    );
+    let fenced_app = format!("orphaned-fenced-{}", uuid::Uuid::new_v4().simple());
+    let mut fenced_request = request(&uuid::Uuid::new_v4().to_string(), Kind::EnsureBuilder);
+    fenced_request.app_id = fenced_app.clone();
+    let fenced_pending = operation(store.admit(&fenced_request).await.unwrap());
+    let fenced_running = store
+        .advance(&progress(&fenced_pending, State::Running))
+        .await
+        .unwrap();
+    let mut fence = progress(&fenced_running, State::RecoveryRequired);
+    fence.step = "stalled".into();
+    let fenced = store.advance(&fence).await.unwrap();
+    assert!(
+        store
+            .settle_orphaned_running_operation(&fenced, &evidence, "fenced")
+            .await
+            .is_err(),
+        "RecoveryRequired records belong to the fence settler"
+    );
+
+    // 流量唤醒：只有"确定从未派发"的认领可收束。一旦捕获了写目标，启动写可能已在途，
+    // 租约过期不是依据——拒绝且不改记录（与 settle_fenced_operation 的已捕获写证据
+    // 要求同源）。
+    for (index, (step, checkpoint, settleable)) in [
+        ("claimed", serde_json::Value::Null, true),
+        (
+            "traffic_wake_target",
+            serde_json::json!({"target": {"resource": "Deployment"}}),
+            false,
+        ),
+        (
+            shared_types::TRAFFIC_WAKE_WRITE_STEP,
+            serde_json::json!({"target": {"resource": "Deployment"}}),
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let wake_app = format!("orphaned-wake-{index}-{}", uuid::Uuid::new_v4().simple());
+        let mut wake = request(&uuid::Uuid::new_v4().to_string(), Kind::Start);
+        wake.app_id = wake_app.clone();
+        wake.command = Some(shared_types::UserAppControlCommand::Start { traffic: true });
+        let pending = operation(store.admit(&wake).await.unwrap());
+        let mut running = progress(&pending, State::Running);
+        running.step = step.into();
+        running.checkpoint = checkpoint;
+        let wake = store.advance(&running).await.unwrap();
+        let settled = store
+            .settle_orphaned_running_operation(&wake, &evidence, "traffic wake")
+            .await;
+        if settleable {
+            assert_eq!(settled.unwrap().state, State::Failed, "{step}");
+        } else {
+            assert!(
+                settled.is_err(),
+                "{step}: a possibly dispatched wake write is kept"
+            );
+            assert_eq!(
+                store
+                    .get_operation(&wake_app, &wake.operation_id)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                wake,
+                "{step}: a rejected settlement must not touch the record"
+            );
+        }
+    }
+
+    // 有自有权威协议的 kind 死在 `claimed` + 空 checkpoint：没有任何已派发的写需要
+    // 核对，领域层的终态校验接受这种收束（与执行器自身失败路径的判定一致）。
+    // AdoptApplication 不在此表：下方 `operation_scope` CHECK 约束的 prod 列表没有
+    // 'adopt_application'，受理即被拒绝（既有缺陷，已单独上报）。
+    for (index, (kind, command)) in [
+        (Kind::AdoptBuilder, None),
+        (Kind::HotDeploy, None),
+        (
+            Kind::DeleteCompute,
+            Some(shared_types::UserAppControlCommand::DeleteResources {
+                purge: false,
+                expected_resource_version: None,
+            }),
+        ),
+        (
+            Kind::PurgeResources,
+            Some(shared_types::UserAppControlCommand::DeleteResources {
+                purge: true,
+                expected_resource_version: None,
+            }),
+        ),
+        (
+            Kind::DeleteApplication,
+            Some(shared_types::UserAppControlCommand::DeleteApplication),
+        ),
+        (
+            Kind::DestroyDevStorage,
+            Some(shared_types::UserAppControlCommand::DestroyStorage { production: false }),
+        ),
+        (
+            Kind::DestroyProdStorage,
+            Some(shared_types::UserAppControlCommand::DestroyStorage { production: true }),
+        ),
+        (
+            Kind::ClearDevStorage,
+            Some(shared_types::UserAppControlCommand::ClearStorage { production: false }),
+        ),
+        (
+            Kind::ClearProdStorage,
+            Some(shared_types::UserAppControlCommand::ClearStorage { production: true }),
+        ),
+        (
+            Kind::ResetDevDatabasePassword,
+            Some(shared_types::UserAppControlCommand::ResetDatabasePassword {
+                production: false,
+                username: "app".into(),
+            }),
+        ),
+        (
+            Kind::ResetProdDatabasePassword,
+            Some(shared_types::UserAppControlCommand::ResetDatabasePassword {
+                production: true,
+                username: "app".into(),
+            }),
+        ),
+        (
+            Kind::PrepareProdDatabase,
+            Some(shared_types::UserAppControlCommand::PrepareProdDatabase),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let never_app = format!("orphaned-never-{index}-{}", uuid::Uuid::new_v4().simple());
+        let mut admission = request(&uuid::Uuid::new_v4().to_string(), kind);
+        admission.app_id = never_app.clone();
+        admission.command = command;
+        // 采用类受理时必须携带原始输入摘要（与执行器相同的受理形态）。
+        let input = shared_types::UserAppExecutionInput::new("{}".into());
+        let execution_input = if kind == Kind::AdoptBuilder {
+            admission.request_fingerprint = input.digest();
+            Some(&input)
+        } else {
+            None
+        };
+        let pending = operation(
+            store
+                .admit_with_input(&admission, execution_input)
+                .await
+                .unwrap(),
+        );
+        let mut claim = progress(&pending, State::Running);
+        claim.step = "claimed".into();
+        claim.checkpoint = serde_json::Value::Null;
+        let claimed = store.advance(&claim).await.unwrap();
+        assert!(claimed.never_dispatched(), "{kind:?}");
+        let settled = store
+            .settle_orphaned_running_operation(&claimed, &evidence, "never dispatched")
+            .await
+            .unwrap_or_else(|error| panic!("{kind:?}: {error:?}"));
+        assert_eq!(
+            settled.state,
+            State::Failed,
+            "{kind:?}: never manufacture success"
+        );
+        let app = store.get_application(&never_app).await.unwrap().unwrap();
+        assert!(
+            app.active_operations.dev.is_none()
+                && app.active_operations.prod.is_none()
+                && app.active_operations.application.is_none(),
+            "{kind:?}: the admission slot is released with the terminal write"
+        );
+    }
+}
+
+#[tokio::test]
+async fn turso_orphaned_running_settlement_contract() {
+    let (_directory, store) = database().await;
+    orphaned_running_settlement_contract(&store).await;
+}
+
+#[cfg(feature = "pg")]
+#[tokio::test]
+#[ignore = "requires RCODER_USERAPP_PG_TEST_DSN for an isolated PostgreSQL instance"]
+async fn postgres_orphaned_running_settlement_contract() {
+    let dsn = std::env::var("RCODER_USERAPP_PG_TEST_DSN")
+        .expect("explicit isolated PostgreSQL test DSN required");
+    let mut admin = toasty::Db::builder().connect(&dsn).await.unwrap();
+    let schema = format!("orphaned_running_{}", uuid::Uuid::new_v4().simple());
+    toasty::sql::statement(format!("CREATE SCHEMA {schema}"))
+        .exec(&mut admin)
+        .await
+        .unwrap();
+    let separator = if dsn.contains('?') { '&' } else { '?' };
+    let config = crate::config::PostgresConfig {
+        url: Some(format!("{dsn}{separator}options=-csearch_path%3D{schema}")),
+        ..Default::default()
+    };
+    let store = PgUserAppStore::connect(&config).await.unwrap();
+    orphaned_running_settlement_contract(&store).await;
+    store.shutdown().await.unwrap();
+    toasty::sql::statement(format!("DROP SCHEMA {schema} CASCADE"))
+        .exec(&mut admin)
+        .await
+        .unwrap();
+}
